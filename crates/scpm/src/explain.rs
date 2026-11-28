@@ -121,7 +121,7 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     };
     let coursier_creds = CoursierCredentials::load().restricted(&coursier::insecure_credential_origins(&repos));
     let locations = Locations::from_env();
-    Ok(build(
+    let mut e = build(
         &repos,
         &declared,
         machine,
@@ -130,7 +130,20 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
         foreign::applying(foreign::detect(&locations), &repos),
         &|var| std::env::var(var).ok(),
         locations.home.as_deref(),
-    ))
+    );
+    // A single-module project keeps its repositories in scpm.yaml.
+    let file = ws.settings_file();
+    if file != crate::config::WORKSPACE_FILE {
+        for repo in &mut e.repositories {
+            if let Some(c) = repo.credentials.as_mut().filter(|c| c.source == crate::config::WORKSPACE_FILE) {
+                c.source = file.to_string();
+            }
+            for note in &mut repo.notes {
+                *note = note.replace(crate::config::WORKSPACE_FILE, file);
+            }
+        }
+    }
+    Ok(e)
 }
 
 #[allow(clippy::too_many_arguments)]

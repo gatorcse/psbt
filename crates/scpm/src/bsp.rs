@@ -1080,7 +1080,7 @@ impl Server {
         {
             self.notify(
                 "build/showMessage",
-                json!({"type": MSG_WARNING, "message": "scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {semanticdb: true}` in scpm-workspace.yaml (add one next to a lone scpm.yaml) to enable it for scpm compile and scpm bsp alike."}),
+                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.ws.settings_file())}),
             );
         }
     }

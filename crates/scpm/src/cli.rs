@@ -42,8 +42,8 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start a workspace with one app module, or add a module to the workspace around DIR. Never
-    /// overwrites a file; needs no network.
+    /// Start a single-module project (or with --workspace, a workspace with one app module), or
+    /// add a module to the workspace around DIR. Never overwrites a file; needs no network.
     Init {
         /// The directory to initialize (created if missing). Inside a workspace, it becomes a
         /// new library module, and the workspace's `modules:` must match it.
@@ -53,10 +53,19 @@ pub enum Command {
         /// The module's name: default `app` in a new workspace, else the directory's name.
         #[arg(long)]
         name: Option<String>,
-        /// A full Scala version, e.g. `2.13.18`: the new workspace's (default `3.9.0`), or the
-        /// new module's own.
+        /// A full Scala version, e.g. `2.13.18`: the new project's or workspace's (default
+        /// `3.9.0`), or the new module's own.
         #[arg(long, value_name = "VERSION")]
         scala: Option<String>,
+        /// Start a workspace (`scpm-workspace.yaml` and the module in `modules/<name>`) instead
+        /// of a single-module project.
+        #[arg(long)]
+        workspace: bool,
+    },
+    /// Convert a project to another layout.
+    Convert {
+        #[command(subcommand)]
+        to: ConvertTarget,
     },
     /// List modules and their variants.
     Ls,
@@ -122,8 +131,9 @@ pub enum Command {
     /// Compile a module and run its main class with the remaining arguments. The program runs
     /// in the current directory (not the module's, and not `-C`'s), like `java` would.
     Run {
-        /// Variant id or a module with a single variant.
-        target: String,
+        /// Variant id or a module with a single variant; may be left out when there is only one
+        /// module.
+        target: Option<String>,
         /// Main class (default: the module's `mainClass`).
         #[arg(long)]
         main: Option<String>,
@@ -184,6 +194,18 @@ pub enum Command {
     },
     /// Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`).
     Idea(IdeaArgs),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConvertTarget {
+    /// Turn a single-module project into a workspace: the module moves to `modules/<name>`
+    /// (its scpm.yaml and source directories) and the workspace settings move into a new
+    /// scpm-workspace.yaml, comments included. The lock stays valid.
+    Workspace {
+        /// Where the module goes, relative to the root (default `modules/<name>`).
+        #[arg(long, value_name = "DIR")]
+        module_dir: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -279,6 +301,8 @@ pub enum GraphFormat {
 pub enum SchemaFile {
     Workspace,
     Module,
+    /// A single-module project's `scpm.yaml`: module and workspace keys.
+    SingleModule,
     /// The user config with machine-local settings (design §5.9).
     UserConfig,
 }
@@ -388,9 +412,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
         None => cwd,
     };
     match cli.command {
-        Command::Init { path, name, scala } => {
+        Command::Init { path, name, scala, workspace } => {
             let target = start.join(&path);
-            let report = crate::init::init(&target, &crate::init::InitOptions { name, scala }).map_err(|e| {
+            let opts = crate::init::InitOptions { name, scala, workspace };
+            let report = crate::init::init(&target, &opts).map_err(|e| {
                 let message = e.to_string();
                 match e {
                     // Said first, then the diagnostics that explain it.
@@ -409,10 +434,31 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             Ok(())
         }
+        Command::Convert { to: ConvertTarget::Workspace { module_dir } } => {
+            let opts = crate::convert::ConvertOptions { module_dir };
+            let report = crate::convert::to_workspace(&start, &opts).map_err(|e| {
+                let message = e.to_string();
+                match e {
+                    crate::convert::ConvertError::Project(d) | crate::convert::ConvertError::Invalid(d) => {
+                        eprintln!("error: {message}");
+                        Failure::Config(d)
+                    }
+                    crate::convert::ConvertError::Io(_) => Failure::Command(message),
+                    crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
+                }
+            })?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_convert(&report)?;
+            }
+            Ok(())
+        }
         Command::Schema { file } => {
             let schema = match file {
                 SchemaFile::Workspace => schemars::schema_for!(WorkspaceFile),
                 SchemaFile::Module => schemars::schema_for!(ModuleFile),
+                SchemaFile::SingleModule => crate::config::single_module_schema(),
                 SchemaFile::UserConfig => schemars::schema_for!(crate::machine::UserConfigFile),
             };
             Ok(print_json(&schema)?)
@@ -634,6 +680,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Run { target, main, frozen, args } => {
             let (ws, graph) = load(&start)?;
+            let target = match (target, &ws.modules[..]) {
+                (Some(t), _) => t,
+                (None, [only]) => only.name.clone(),
+                (None, modules) => {
+                    let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+                    return Err(Failure::Usage(format!(
+                        "the workspace has {} modules; name the one to run: {}",
+                        names.len(),
+                        names.join(", ")
+                    )));
+                }
+            };
             // The target must also pass the global --filter (an intersection, as for `classpath`).
             let cwd = invocation_dir(&start)?;
             let mut selected = filter::select(&ws, &graph, std::slice::from_ref(&target), &cwd)?;
@@ -1050,6 +1108,7 @@ fn print_install_summary(s: &InstallSummary) -> io::Result<()> {
 fn print_init(report: &crate::init::InitReport) -> io::Result<()> {
     let mut out = io::stdout().lock();
     let what = match report.kind {
+        "single-module" => format!("Created project `{}`", report.module),
         "workspace" => format!("Created a workspace with module `{}`", report.module),
         _ => format!("Added module `{}` ({})", report.module, report.variants.join(", ")),
     };
@@ -1060,17 +1119,55 @@ fn print_init(report: &crate::init::InitReport) -> io::Result<()> {
     for f in &report.updated {
         writeln!(out, "  ~ {f}")?;
     }
-    // The process's own directory, not `-C`'s: the suggested commands run from where the user is.
-    let here = std::env::current_dir().and_then(|d| d.canonicalize()).is_ok_and(|d| d == report.root);
-    let root = report.root.display().to_string();
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    let root = if !root.chars().all(plain) { format!("'{}'", root.replace('\'', r"'\''")) } else { root };
-    let c = if here { String::new() } else { format!("-C {root} ") };
-    if report.kind == "workspace" {
+    let c = dir_flag(&report.root);
+    if report.kind == "single-module" {
+        writeln!(out, "\nNext:\n  scpm {c}run      compile and run it\n  scpm {c}test")?;
+    } else if report.kind == "workspace" {
         writeln!(out, "\nNext:\n  scpm {c}run {}      compile and run it\n  scpm {c}test", report.module)?;
     } else {
         writeln!(out, "\nNext: depend on it with `{}: workspace:*`, then `scpm {c}compile`", report.module)?;
     }
+    Ok(())
+}
+
+/// `-C <root> ` for a suggested command, or nothing when the user is in `root` already. The
+/// process's own directory, not `-C`'s: the suggested commands run from where the user is.
+fn dir_flag(root: &std::path::Path) -> String {
+    let here = std::env::current_dir().and_then(|d| d.canonicalize()).is_ok_and(|d| d == root);
+    let shown = root.display().to_string();
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
+    let shown = if !shown.chars().all(plain) { format!("'{}'", shown.replace('\'', r"'\''")) } else { shown };
+    if here { String::new() } else { format!("-C {shown} ") }
+}
+
+fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Converted {} into a workspace; module `{}` is now in {}",
+        report.root.display(),
+        report.module,
+        report.module_dir
+    )?;
+    for m in &report.moved {
+        writeln!(out, "  > {} -> {}", m.from, m.to)?;
+    }
+    for f in &report.created {
+        writeln!(out, "  + {f}")?;
+    }
+    for f in &report.removed {
+        writeln!(out, "  - {f}")?;
+    }
+    if !report.workspace_keys.is_empty() {
+        writeln!(out, "Moved to {}: {}", crate::config::WORKSPACE_FILE, report.workspace_keys.join(", "))?;
+    }
+    let c = dir_flag(&report.root);
+    let scala = report.new_module_scala.as_ref().map(|v| format!(" --scala {v}")).unwrap_or_default();
+    writeln!(
+        out,
+        "\nIts tests now run with {} as the working directory.\nNext: add a module with `scpm {c}init modules/<name>{scala}`",
+        report.module_dir
+    )?;
     Ok(())
 }
 

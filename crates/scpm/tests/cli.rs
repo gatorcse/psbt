@@ -379,9 +379,12 @@ fn no_workspace_found() {
 
 #[test]
 fn committed_schemas_are_up_to_date() {
-    for (kind, file) in
-        [("workspace", "workspace.json"), ("module", "module.json"), ("user-config", "user-config.json")]
-    {
+    for (kind, file) in [
+        ("workspace", "workspace.json"),
+        ("module", "module.json"),
+        ("single-module", "single-module.json"),
+        ("user-config", "user-config.json"),
+    ] {
         let generated = stdout(&fixture("basic"), &["schema", kind]);
         let committed = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema").join(file))
             .unwrap_or_default();
@@ -1317,7 +1320,7 @@ fn workspace_bom_errors_are_reported_once() {
 fn init_writes_a_workspace_that_loads_then_adds_a_module() {
     let tmp = tempfile::tempdir().unwrap();
     // DIR is relative to -C (and is not mistaken for -C itself). The space makes the hint quote.
-    let report = json(tmp.path(), &["init", "my ws/hello"]);
+    let report = json(tmp.path(), &["init", "my ws/hello", "--workspace"]);
     assert_eq!(report["kind"], "workspace");
     assert_eq!(report["variants"], serde_json::json!(["app@jvm-3"]));
     let root = tmp.path().join("my ws/hello");
@@ -1351,4 +1354,44 @@ fn init_writes_a_workspace_that_loads_then_adds_a_module() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains("is already a workspace: it has an scpm-workspace.yaml"));
+}
+
+#[test]
+fn init_makes_a_single_module_project_that_converts_to_a_workspace() {
+    let tmp = tempfile::tempdir().unwrap();
+    let report = json(tmp.path(), &["init", "My Proj"]);
+    assert_eq!(report["kind"], "single-module");
+    assert_eq!(report["module"], "my-proj");
+    let root = tmp.path().join("My Proj");
+    assert_eq!(stdout(&root, &["ls"]).split_whitespace().collect::<Vec<_>>(), ["my-proj@jvm-3", "."]);
+    let text =
+        String::from_utf8(scpm(&root).args(["init", "--name", "x", "y"]).current_dir(&root).output().unwrap().stderr)
+            .unwrap();
+    assert!(text.contains("inside the single-module project"), "{text}");
+    let yaml = fs::read_to_string(root.join("scpm.yaml")).unwrap();
+    fs::write(root.join("scpm.yaml"), yaml + "\n# Shared versions.\ncatalog:\n  org.scalameta::munit: 1.2.1\n")
+        .unwrap();
+
+    // Run from inside the module's sources: the project is found from there.
+    let report = json(&root.join("src/main"), &["convert", "workspace"]);
+    assert_eq!(report["moduleDir"], "modules/my-proj");
+    assert_eq!(report["workspaceKeys"], serde_json::json!(["catalog"]));
+    assert_eq!(report["newModuleScala"], "3.9.0");
+    assert!(fs::read_to_string(root.join("scpm-workspace.yaml")).unwrap().contains("# Shared versions.\ncatalog:"));
+    assert_eq!(stdout(&root, &["ls"]).split_whitespace().collect::<Vec<_>>(), ["my-proj@jvm-3", "modules/my-proj"]);
+    let text = String::from_utf8(
+        scpm(&root).args(["init", "modules/lib", "--scala", "3.9.0"]).current_dir(&root).output().unwrap().stdout,
+    )
+    .unwrap();
+    assert!(text.starts_with("Added module `lib`"), "{text}");
+    scpm(&root)
+        .args(["run"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("the workspace has 2 modules; name the one to run: lib, my-proj"));
+    scpm(&root)
+        .args(["convert", "workspace"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("is already a workspace"));
 }

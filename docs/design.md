@@ -201,9 +201,38 @@ The explicitness concern ("A depends on B, here are all my projects") is kept tw
 1. **Inter-module edges are still declared explicitly** in the dependent's manifest, as pnpm does with `workspace:`.
 2. Members are an explicit glob list in the root (or a literal list if you prefer). `scpm graph` prints the resolved whole.
 
-A lone `scpm.yaml` with no workspace file is a valid single-module project, just as a lone `package.json` is.
+**Single-module projects.** A lone `scpm.yaml` with no workspace file is a valid single-module project, just as a lone `package.json` is, with sources in `src/main/scala` and `src/test/scala` as sbt lays out a single project. Its `scpm.yaml` holds the workspace settings too:
 
-`scpm init [DIR]` writes the starting point. Outside a workspace it writes `scpm-workspace.yaml` (Scala and munit in the default catalog, `modules: [modules/*]`), one app module `modules/app` with a `Main` and a munit suite, and `.scpm/` in `.gitignore`. Inside a workspace it adds a library module at DIR, which `modules:` must already match (it does not edit the globs). It never overwrites a file, and it loads the result back as a workspace before returning, removing what it wrote if that fails. It resolves nothing; the first `install`, `compile` or `run` does.
+- Every workspace key except `modules` may appear in it (`catalog`, `catalogs`, `repositories`, `toolchain`, `lock`, `overrides`, `presets`, `policy`, …). `modules:` there is an error whose help points at `scpm convert workspace`.
+- Keys both files have (`organization`, `boms`, `tasks`, `$schema`) are read as the module's. For one module that means the same as the workspace's.
+- `ide` takes both kinds of keys: `metals`, `idea` and `semanticdb` are the workspace's, `primary` the module's.
+- Errors keep their line numbers. The file is split by top-level key into two texts with the other half's lines blanked, and each half is parsed as its own file kind. When a split by lines doesn't parse back to the same values (an anchor used across keys, flow style), the halves are re-serialized instead, and errors lose their line numbers but still name the key.
+
+`scpm schema single-module` prints its JSON Schema (`schema/single-module.json`). In a workspace, a workspace key in a module file stays an error, now with help naming `scpm-workspace.yaml`.
+
+`scpm init [DIR]` writes the starting point:
+
+- **Outside a workspace**, it writes a single-module project: `scpm.yaml` with `scala`, `mainClass` and munit, a `Main` and a munit suite under `src/`, and `.scpm/` in `.gitignore`. The module is named after the directory. A directory name that isn't a valid module name (`MyApp`) is lowercased, its other characters become `-`, and the result is written as `name:`.
+- **With `--workspace`**, it writes `scpm-workspace.yaml` (Scala and munit in the default catalog, `modules: [modules/*]`) and one app module `modules/app` instead.
+- **Inside a workspace**, it adds a library module at DIR, which `modules:` must already match (it does not edit the globs).
+- **Inside a single-module project**, it refuses and points at `scpm convert workspace`.
+
+It never overwrites a file, and it loads the result back before returning, removing what it wrote if that fails. It resolves nothing; the first `install`, `compile` or `run` does. `scpm run` needs no module when there is only one.
+
+`scpm convert workspace [--module-dir DIR]` turns a single-module project into a workspace, run from anywhere inside it:
+
+- The module moves to `modules/<name>` (or DIR): its `scpm.yaml`, `src/`, and the first directory of every other source or resource directory its variants use. Everything else stays at the root: the lock, `.scpm/`, `.git`, `.gitignore`, IDE directories, READMEs.
+- The workspace keys move into a new `scpm-workspace.yaml` with `modules: ['modules/*']`, block by block with their comments. Comments above a key travel with it. An `ide` with keys of both kinds is split by value.
+- The module keeps its name: `name:` is written when the new directory's name differs. So variant ids, `.scpm/out/` and the lock's entries stay the same, and the lock stays fresh, since `inputsHash` holds no paths.
+- It refuses, changing nothing, when:
+  - the project doesn't load;
+  - the target exists or is outside the project;
+  - a source directory is the root itself, or one of the root's own entries;
+  - the file can't be split by lines.
+- The result is loaded back and must have the same module and variant ids, or every change is taken back.
+- Tests then run with the module's directory as their working directory.
+
+The reverse (a one-module workspace back to a single file) is not implemented.
 
 ### 4.2 Sketch: workspace file
 

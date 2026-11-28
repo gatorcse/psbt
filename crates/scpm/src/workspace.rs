@@ -12,7 +12,8 @@ use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    DepSpec, MODULE_FILE, ModuleFile, OneOrMany, Repository, TaskDef, VersionScheme, WORKSPACE_FILE, WorkspaceFile,
+    DepSpec, MODULE_FILE, ModuleFile, ModuleIde, OneOrMany, Repository, TaskDef, VersionScheme, WORKSPACE_FILE,
+    WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
 };
 use crate::coord::{Coord, CrossKind};
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths, slash_path};
@@ -22,6 +23,7 @@ use crate::merge::{
 use crate::platform::Platform;
 use crate::selector::{VariantSelector, full_version_parts};
 use crate::version::{Ver, VersionSpec};
+use crate::yaml_blocks::{Blocks, subset};
 
 /// A loaded, fully resolved workspace.
 #[derive(Debug, Clone, Serialize)]
@@ -194,6 +196,12 @@ impl Workspace {
         self.variants().find(|v| v.id == id)
     }
 
+    /// The file that holds the workspace settings: `scpm-workspace.yaml`, or a single-module
+    /// project's `scpm.yaml`.
+    pub fn settings_file(&self) -> &'static str {
+        if self.workspace_file.is_some() { WORKSPACE_FILE } else { MODULE_FILE }
+    }
+
     pub fn module(&self, name: &str) -> Option<&Module> {
         self.modules.iter().find(|m| m.name == name)
     }
@@ -236,16 +244,27 @@ pub fn find_root(start: &Path) -> Result<(PathBuf, Option<PathBuf>), Diagnostics
 
 fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Diagnostics> {
     let mut diags = Diagnostics::default();
-    let (config, raw) = match &workspace_file {
-        Some(path) => parse_file::<WorkspaceFile>(root, path)?,
-        None => (WorkspaceFile::default(), Value::Mapping(Default::default())),
+    let (config, raw, root_module) = match &workspace_file {
+        Some(path) => {
+            let (config, raw) = parse_file::<WorkspaceFile>(root, path)?;
+            (config, raw, None)
+        }
+        None if root.join(MODULE_FILE).is_file() => {
+            let single = split_single(root)?;
+            (single.config, single.raw, Some(single.module))
+        }
+        None => (WorkspaceFile::default(), Value::Mapping(Default::default()), None),
     };
     let mut ctx = Ctx {
         root,
         config: &config,
         presets: IndexMap::new(),
-        ws_file: workspace_file.as_ref().map(|p| rel(root, p)),
+        ws_file: match &workspace_file {
+            Some(p) => Some(rel(root, p)),
+            None => root_module.as_ref().map(|_| PathBuf::from(MODULE_FILE)),
+        },
         boms: Vec::new(),
+        root_module,
     };
     if let Some(Value::Mapping(m)) = raw.get("presets") {
         for (key, value) in m {
@@ -304,6 +323,130 @@ struct Ctx<'a> {
     ws_file: Option<PathBuf>,
     /// Parsed workspace `boms`.
     boms: Vec<Dependency>,
+    /// A single-module project's module: its `scpm.yaml` without the workspace keys.
+    root_module: Option<RootModule>,
+}
+
+/// A single-module project's `scpm.yaml`, split into its workspace and module halves.
+struct Single {
+    config: WorkspaceFile,
+    raw: Value,
+    module: RootModule,
+}
+
+/// The module half of a single-module project's `scpm.yaml`.
+struct RootModule {
+    /// The file with the workspace keys' lines blanked, or (when the file can't be split by
+    /// lines) the module keys re-serialized.
+    text: String,
+    /// The module's part of an `ide` that has keys of both files.
+    ide: Option<Value>,
+    /// Whether line numbers in `text` are the file's.
+    positions: bool,
+}
+
+impl RootModule {
+    fn parse(&self, file: &Path) -> Result<(ModuleFile, Value), Diagnostics> {
+        let (mut typed, mut raw) =
+            parse_text::<ModuleFile>(file, &self.text).map_err(|d| positions(d, self.positions))?;
+        if let Some(ide) = &self.ide {
+            typed.ide = Some(ide_part::<ModuleIde>(ide, file)?);
+            if let Value::Mapping(m) = &mut raw {
+                m.insert("ide".into(), ide.clone());
+            }
+        }
+        Ok((typed, raw))
+    }
+}
+
+/// Reads a single-module project's `scpm.yaml` (at `root`) as a workspace file holding the
+/// workspace keys and a module file holding the rest, keeping line numbers when the file splits
+/// cleanly by lines.
+fn split_single(root: &Path) -> Result<Single, Diagnostics> {
+    let display = PathBuf::from(MODULE_FILE);
+    let text = fs::read_to_string(root.join(MODULE_FILE))
+        .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
+    let raw: Value = serde_yaml_ng::from_str(&text).map_err(|e| Diagnostic::from_yaml_syntax(&display, e))?;
+    let Value::Mapping(map) = &raw else {
+        // Empty, or not a mapping: the module parse says what's wrong, if anything.
+        let module = RootModule { text, ide: None, positions: true };
+        return Ok(Single { config: WorkspaceFile::default(), raw: Value::Mapping(Default::default()), module });
+    };
+    if map.contains_key("modules") {
+        return Err(Diagnostic::new("a single-module project has no `modules:`")
+            .in_file(&display)
+            .at_key("modules")
+            .with_help(format!(
+                "`modules:` belongs in {WORKSPACE_FILE}; run `scpm convert workspace` to turn this project into a workspace"
+            ))
+            .into());
+    }
+    let is_ws_ide = |k: &str| WORKSPACE_IDE_KEYS.contains(&k);
+    // `ide` may hold keys of both files. Written with keys of one kind it goes to that file
+    // whole; with both it is split by value below.
+    let (ide_ws, ide_mixed) = match map.get("ide") {
+        Some(Value::Mapping(ide)) if !ide.is_empty() => {
+            let ws = ide.keys().filter(|k| k.as_str().is_some_and(is_ws_ide)).count();
+            (ws == ide.len(), ws > 0 && ws < ide.len())
+        }
+        _ => (false, false),
+    };
+    let is_ws = |k: &str| WORKSPACE_ONLY_KEYS.contains(&k) || (k == "ide" && ide_ws);
+    let is_module = |k: &str| !is_ws(k) && !(k == "ide" && ide_mixed);
+    let (ws_text, module_text, keep_positions) = match Blocks::verified(&text, &raw) {
+        Some(b) => (b.mask(is_ws), b.mask(is_module), true),
+        None => {
+            let yaml = |v: Value| serde_yaml_ng::to_string(&v).unwrap_or_default();
+            (yaml(subset(&raw, is_ws)), yaml(subset(&raw, is_module)), false)
+        }
+    };
+    let (mut config, mut ws_raw) =
+        parse_text::<WorkspaceFile>(&display, &ws_text).map_err(|d| positions(d, keep_positions))?;
+    let mut module_ide = None;
+    if ide_mixed {
+        let ide = &map["ide"];
+        let ws_part = subset(ide, is_ws_ide);
+        config.ide = Some(ide_part::<WorkspaceIde>(&ws_part, &display)?);
+        if let Value::Mapping(m) = &mut ws_raw {
+            m.insert("ide".into(), ws_part);
+        }
+        module_ide = Some(subset(ide, |k| !is_ws_ide(k)));
+    }
+    let module = RootModule { text: module_text, ide: module_ide, positions: keep_positions };
+    Ok(Single { config, raw: ws_raw, module })
+}
+
+/// Deserializes one file's part of a mixed `ide` mapping, with errors at `ide.<key>`.
+fn ide_part<T: DeserializeOwned>(part: &Value, file: &Path) -> Result<T, Diagnostics> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Ide<T> {
+        ide: T,
+    }
+    let mut m = serde_yaml_ng::Mapping::new();
+    m.insert("ide".into(), part.clone());
+    from_value::<Ide<T>>(&Value::Mapping(m), file).map(|i| i.ide)
+}
+
+/// Says where a workspace key written in a module file of a workspace belongs.
+fn workspace_key_help(mut diags: Diagnostics) -> Diagnostics {
+    for d in &mut diags.0 {
+        let key = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`'));
+        if let Some(key) = key.filter(|k| WORKSPACE_ONLY_KEYS.contains(k)) {
+            d.help = Some(format!("`{key}` is a workspace setting: it belongs in {WORKSPACE_FILE}"));
+        }
+    }
+    diags
+}
+
+/// Drops the line numbers of `diags` unless they are the file's own.
+fn positions(mut diags: Diagnostics, keep: bool) -> Diagnostics {
+    if !keep {
+        for d in &mut diags.0 {
+            (d.line, d.column) = (None, None);
+        }
+    }
+    diags
 }
 
 impl Ctx<'_> {
@@ -321,6 +464,13 @@ fn parse_file<T: DeserializeOwned>(root: &Path, path: &Path) -> Result<(T, Value
     let display = rel(root, path);
     let text = fs::read_to_string(path)
         .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
+    parse_text(&display, &text)
+}
+
+/// [`parse_file`] for a text already read; `display` names the file in errors.
+fn parse_text<T: DeserializeOwned>(display: &Path, text: &str) -> Result<(T, Value), Diagnostics> {
+    let display = display.to_path_buf();
+    let text = text.to_string();
     let raw: Value = serde_yaml_ng::from_str(&text).map_err(|e| Diagnostic::from_yaml_syntax(&display, e))?;
     let raw = if raw.is_null() { Value::Mapping(Default::default()) } else { raw };
     let mut diags = Diagnostics::default();
@@ -1037,7 +1187,10 @@ fn dir_name(root: &Path, rel_dir: &Path) -> String {
 
 fn expand_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, Diagnostics> {
     let file = rel_dir.join(MODULE_FILE);
-    let (typed, mut raw): (ModuleFile, Value) = parse_file(ctx.root, &ctx.root.join(&file))?;
+    let (typed, mut raw): (ModuleFile, Value) = match &ctx.root_module {
+        Some(module) if rel_dir.as_os_str().is_empty() => module.parse(&file)?,
+        _ => parse_file(ctx.root, &ctx.root.join(&file)).map_err(workspace_key_help)?,
+    };
     let mut diags = Diagnostics::default();
     let checks = module_checks(&typed, "", Kind::Module, Some(depth_of(rel_dir)));
     for d in normalize_variant_keys(&mut raw, "").into_iter().chain(checks) {
@@ -1612,6 +1765,86 @@ mod tests {
         assert_eq!(prefix("**/x"), Some("".into()));
         assert_eq!(prefix("mod{a,b}/*"), Some("".into()));
         assert_eq!(prefix("../x/*"), None);
+    }
+
+    fn single(yaml: &str) -> (tempfile::TempDir, Result<Workspace, Diagnostics>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("app");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join(MODULE_FILE), yaml).unwrap();
+        let ws = load(&root);
+        (tmp, ws)
+    }
+
+    #[test]
+    fn a_single_module_project_holds_workspace_settings_too() {
+        let (_tmp, ws) = single(
+            "# The app.\n\
+             scala: catalog\n\
+             mainClass: app.Main\n\
+             \n\
+             # Versions.\n\
+             catalog:\n  scala: 3.9.0\n  org.typelevel::cats-core: 2.13.0\n\
+             repositories:\n- central\n\
+             lock: {jdk: 21}\n\
+             ide: {metals: true, primary: '3'}\n\
+             dependencies:\n  org.typelevel::cats-core: catalog\n",
+        );
+        let ws = ws.unwrap();
+        assert_eq!(ws.workspace_file, None);
+        assert_eq!(ws.config.catalog.len(), 2);
+        assert_eq!(ws.config.repositories.len(), 1);
+        assert_eq!(ws.config.ide.as_ref().and_then(|i| i.metals), Some(true));
+        let [m] = &ws.modules[..] else { panic!("{:?}", ws.modules) };
+        assert_eq!((m.name.as_str(), m.dir.as_str(), m.ide_primary.as_str()), ("app", ".", "app@jvm-3"));
+        let v = &m.variants[0];
+        assert_eq!(v.scala.as_ref().unwrap().full, "3.9.0");
+        assert_eq!(v.dependencies[0].version.to_string(), "2.13.0");
+    }
+
+    #[test]
+    fn errors_in_a_single_module_file_keep_their_line_numbers() {
+        // Line 4 is a workspace key, line 6 a module key.
+        let (_tmp, ws) = single("scala: 3.9.0\n\ncatalog:\n  x: [1]\n\nmainClass: [2]\n");
+        let d = &ws.unwrap_err().0[0];
+        assert_eq!((d.file.as_deref(), d.line), (Some(Path::new(MODULE_FILE)), Some(4)), "{d:?}");
+        let (_tmp, ws) = single("scala: 3.9.0\n\ncatalog:\n  a:b: 1.0.0\n\nmainClass: [2]\n");
+        let d = &ws.unwrap_err().0[0];
+        assert_eq!(
+            (d.file.as_deref(), d.line, d.key.as_deref()),
+            (Some(Path::new(MODULE_FILE)), Some(6), Some("mainClass"))
+        );
+        // A mixed `ide` is split by value: the error names the key, without a line.
+        let (_tmp, ws) = single("scala: 3.9.0\nide: {metals: 1, primary: '3'}\n");
+        let d = &ws.unwrap_err().0[0];
+        assert_eq!(d.key.as_deref(), Some("ide.metals"), "{d:?}");
+        let (_tmp, ws) = single("scala: 3.9.0\nide: {primary: '3', bogus: true}\n");
+        assert!(ws.unwrap_err().to_string().contains("bogus"));
+    }
+
+    #[test]
+    fn a_single_module_file_that_does_not_split_by_lines_still_loads() {
+        // The anchor is in a workspace block and the alias in a module block.
+        let (_tmp, ws) = single("catalog: {scala: &v 3.9.0}\nscala: *v\n");
+        let ws = ws.unwrap();
+        assert_eq!(ws.modules[0].variants[0].scala.as_ref().unwrap().full, "3.9.0");
+        let (_tmp, ws) = single("catalog: {scala: &v 3.9.0}\nscala: *v\nmainClass: [1]\n");
+        let d = &ws.unwrap_err().0[0];
+        assert_eq!((d.key.as_deref(), d.line), (Some("mainClass"), None), "no line numbers to trust: {d:?}");
+    }
+
+    #[test]
+    fn a_single_module_file_has_no_modules_and_module_files_have_no_workspace_keys() {
+        let (_tmp, ws) = single("scala: 3.9.0\nmodules: [lib]\n");
+        let err = ws.unwrap_err().to_string();
+        assert!(err.contains("no `modules:`") && err.contains("scpm convert workspace"), "{err}");
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(WORKSPACE_FILE), "modules: [lib]\ntoolchain: {scala: 3.9.0}\n").unwrap();
+        fs::create_dir(tmp.path().join("lib")).unwrap();
+        fs::write(tmp.path().join("lib").join(MODULE_FILE), "catalog: {a: 1}\n").unwrap();
+        let err = load(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("unknown key `catalog`") && err.contains("belongs in scpm-workspace.yaml"), "{err}");
     }
 
     #[test]
