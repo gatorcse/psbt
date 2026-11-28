@@ -204,15 +204,27 @@ fn module_entries(ws: &Workspace, module_dir: &Path) -> Result<Vec<PathBuf>, Con
         .collect();
     // The entry as the directory spells it: `Src/main/scala` finds `src` on a case-insensitive
     // filesystem, so it is moved (and put back) under its real name.
-    let real = |name: &str| {
-        listing
-            .iter()
-            .find(|e| *e == name)
-            .or_else(|| listing.iter().find(|e| e.eq_ignore_ascii_case(name) && ws.root.join(name).exists()))
-            .cloned()
+    // The filesystem may also fold Unicode normalization (APFS): when no name matches but the
+    // path exists, the entry is the one that is the same file.
+    let real = |name: &str| -> Result<Option<String>, ConvertError> {
+        if let Some(e) = listing.iter().find(|e| *e == name) {
+            return Ok(Some(e.clone()));
+        }
+        let path = ws.root.join(name);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let same = listing.iter().find(|e| e.eq_ignore_ascii_case(name) || same_file(&path, &ws.root.join(e)));
+        match same {
+            Some(e) => Ok(Some(e.clone())),
+            None => Err(ConvertError::Usage(format!(
+                "{} exists, but under a name the directory listing doesn't show; rename it to `{name}` first",
+                path.display()
+            ))),
+        }
     };
     let mut entries = BTreeSet::new();
-    entries.extend(real("src"));
+    entries.extend(real("src")?);
     for v in ws.variants() {
         for dir in v.sources.iter().chain(&v.resources).chain(&v.test_sources).chain(&v.test_resources) {
             let Some(first) = normalized_first(dir) else {
@@ -222,7 +234,7 @@ fn module_entries(ws: &Workspace, module_dir: &Path) -> Result<Vec<PathBuf>, Con
                     dir.display()
                 )));
             };
-            entries.extend(real(&first));
+            entries.extend(real(&first)?);
         }
     }
     let target_first = first_component(module_dir);
@@ -262,8 +274,8 @@ fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String
             }
         }
     } else if meta.is_dir() {
-        let children =
-            fs::read_dir(&path).map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", path.display())))?;
+        // A directory it can't read can't hold a link it could check; the move takes it as is.
+        let Ok(children) = fs::read_dir(&path) else { return Ok(()) };
         for child in children.flatten() {
             relative_links_stay_inside(root, &entry.join(child.file_name()), moved)?;
         }
@@ -374,6 +386,7 @@ fn split(
         pattern.replace('\'', "''")
     );
     let ws_body = without_document_start(&ws_body);
+    let ws_body = ws_body.as_str();
     if !ws_body.is_empty() {
         ws_text.push('\n');
         ws_text.push_str(ws_body);
@@ -385,7 +398,7 @@ fn split(
     if !named && module_dir.file_name().is_none_or(|n| n.to_string_lossy() != name) {
         module_text.push_str(&format!("name: '{}'\n", name.replace('\'', "''")));
     }
-    module_text.push_str(without_document_start(&module_body));
+    module_text.push_str(&without_document_start(&module_body));
     // Keep a CRLF file CRLF: the lines written here use `\n`.
     if text.contains("\r\n") {
         let crlf = |s: String| s.replace("\r\n", "\n").replace('\n', "\r\n");
@@ -396,15 +409,41 @@ fn split(
 
 /// `body` without leading blank lines and a leading `---` (the original file's document start
 /// travels with its first key, which may land after other lines in the new file).
-fn without_document_start(body: &str) -> &str {
+fn without_document_start(body: &str) -> String {
     let body = body.trim_start_matches(['\n', '\r']);
-    let first = body.lines().next().unwrap_or("");
-    if first.trim_end() == "---" || first.starts_with("--- ") {
-        // `--- ` may carry a comment; nothing else can follow it in a block mapping.
-        let rest = &body[body.find('\n').map_or(body.len(), |i| i + 1)..];
-        return rest.trim_start_matches(['\n', '\r']);
+    let mut out = String::new();
+    let mut before_content = true;
+    for line in body.split_inclusive('\n') {
+        let text = line.trim_end_matches(['\n', '\r']);
+        // `--- ` may carry a comment; nothing else can follow it in a block mapping. Comments
+        // above it stay.
+        if before_content && (text == "---" || text.starts_with("--- ")) {
+            before_content = false;
+            continue;
+        }
+        if !(text.trim().is_empty() || text.starts_with('#')) {
+            before_content = false;
+        }
+        out.push_str(line);
     }
-    body
+    out.trim_start_matches(['\n', '\r']).to_string()
+}
+
+/// Whether two paths are the same file (same device and inode on Unix).
+fn same_file(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (fs::metadata(a), fs::metadata(b)) {
+            (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (a, b);
+        false
+    }
 }
 
 fn convert(
@@ -622,6 +661,56 @@ mod tests {
         symlink(tmp.path().join("elsewhere"), root.join("modules")).unwrap();
         let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
         assert!(err.contains("a link out of the project"), "{err}");
+    }
+
+    #[test]
+    fn a_comment_above_the_document_start_stays_and_the_marker_goes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join(MODULE_FILE), "# header\n---\nrepositories:\n  - central\nscala: 3.9.0\n").unwrap();
+        to_workspace(&root, &ConvertOptions::default()).unwrap();
+        let ws = fs::read_to_string(root.join(WORKSPACE_FILE)).unwrap();
+        assert!(ws.contains("\n# header\nrepositories:\n") && !ws.contains("---"), "{ws}");
+    }
+
+    #[test]
+    fn a_source_dir_spelt_in_another_unicode_form_moves_under_its_own_name() {
+        let (_tmp, root) = project("sources: [src/main/scala, \"caf\u{e9}/scala\"]\n");
+        let nfd = "cafe\u{301}";
+        fs::create_dir_all(root.join(nfd).join("scala")).unwrap();
+        let report = to_workspace(&root, &ConvertOptions::default());
+        if !root.join("caf\u{e9}").exists() && !root.join("modules/proj/caf\u{e9}").exists() {
+            // A filesystem that keeps the two forms apart: the configured directory is missing,
+            // and the other one isn't the module's.
+            assert!(report.is_ok() && root.join(nfd).exists());
+            return;
+        }
+        let report = report.unwrap();
+        assert_eq!(report.moved.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), [nfd, "src"]);
+        assert!(root.join("modules/proj").join(nfd).join("scala").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_put_back_when_the_workspace_cannot_search_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_tmp, root) = project("");
+        let private = root.join("src/private");
+        fs::create_dir(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = fs::read_dir(&private).is_ok(); // root ignores permissions
+        let result = to_workspace(&root, &ConvertOptions::default());
+        let moved = root.join("modules/proj/src/private");
+        let _ = fs::set_permissions(if moved.exists() { &moved } else { &private }, fs::Permissions::from_mode(0o755));
+        if readable {
+            return;
+        }
+        // The link check skips it, but module discovery in the new workspace can't search it:
+        // the conversion is taken back.
+        let err = result.unwrap_err();
+        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
+        assert!(private.is_dir() && root.join(MODULE_FILE).is_file() && !root.join("modules").exists());
     }
 
     #[test]

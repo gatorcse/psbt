@@ -1135,10 +1135,14 @@ fn print_init(report: &crate::init::InitReport) -> io::Result<()> {
 /// process's own directory, not `-C`'s: the suggested commands run from where the user is.
 fn dir_flag(root: &std::path::Path) -> String {
     let here = std::env::current_dir().and_then(|d| d.canonicalize()).is_ok_and(|d| d == root);
-    let shown = root.display().to_string();
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-".contains(c);
-    let shown = if !shown.chars().all(plain) { format!("'{}'", shown.replace('\'', r"'\''")) } else { shown };
-    if here { String::new() } else { format!("-C {shown} ") }
+    if here { String::new() } else { format!("-C {} ", shell_word(&root.display().to_string())) }
+}
+
+/// `s` as one shell word: as it is when plain, else single-quoted. `<name>` placeholders count
+/// as plain.
+fn shell_word(s: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-<>".contains(c);
+    if s.chars().all(plain) && !s.is_empty() { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
 
 fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
@@ -1166,7 +1170,9 @@ fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
     let scala = report.new_module_scala.as_ref().map(|v| format!(" --scala {v}")).unwrap_or_default();
     writeln!(out, "\nIts tests now run with {} as the working directory.", report.module_dir)?;
     match report.modules_pattern.strip_suffix("/*") {
-        Some(parent) => writeln!(out, "Next: add a module with `scpm {c}init {parent}/<name>{scala}`")?,
+        Some(parent) => {
+            writeln!(out, "Next: add a module with `scpm {c}init {}{scala}`", shell_word(&format!("{parent}/<name>")))?
+        }
         None => writeln!(
             out,
             "Next: to add modules, widen `modules:` in {} (it lists only {}), then run `scpm {c}init <dir>{scala}`",

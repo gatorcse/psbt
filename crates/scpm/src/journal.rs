@@ -36,8 +36,12 @@ impl Writer {
         let missing: Vec<PathBuf> = dir.ancestors().take_while(|a| !a.exists()).map(Path::to_path_buf).collect();
         // One at a time, each recorded once made: a failure part way still undoes the others.
         for d in missing.into_iter().rev() {
-            fs::create_dir(&d).map_err(|e| io_error("create", &d, e))?;
-            self.ops.push(Op::Created(d));
+            match fs::create_dir(&d) {
+                Ok(()) => self.ops.push(Op::Created(d)),
+                // `a/b/..` once `a/b` exists: it was never missing, so nothing to record.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
+                Err(e) => return Err(io_error("create", &d, e)),
+            }
         }
         Ok(())
     }
@@ -148,5 +152,15 @@ mod tests {
         assert_eq!(fs::read_to_string(root.join("scpm.yaml")).unwrap(), "scala: 3.9.0\n");
         assert_eq!(fs::read_to_string(root.join(".gitignore")).unwrap(), "x\n");
         assert!(!root.join("modules").exists());
+    }
+
+    #[test]
+    fn a_path_through_a_new_directory_and_back_is_created() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = Writer::default();
+        w.create_dir_all(&tmp.path().join("foo/../bar")).unwrap();
+        assert!(tmp.path().join("bar").is_dir() && tmp.path().join("foo").is_dir());
+        w.undo();
+        assert!(!tmp.path().join("bar").exists() && !tmp.path().join("foo").exists());
     }
 }
