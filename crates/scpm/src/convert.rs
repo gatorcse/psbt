@@ -272,6 +272,14 @@ fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String
                     target.display()
                 )));
             }
+        } else if let Some(first) = moved_first(root, &target, moved) {
+            // An absolute link into what moves would point at where it used to be.
+            return Err(ConvertError::Usage(format!(
+                "{} links to {}, inside {first}/, which moves with the module\n  \
+                 help: make it a relative link within {first}/ first",
+                slash(entry),
+                target.display()
+            )));
         }
     } else if meta.is_dir() {
         // A directory it can't read can't hold a link it could check; the move takes it as is.
@@ -281,6 +289,19 @@ fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String
         }
     }
     Ok(())
+}
+
+/// The moved entry an absolute path is inside, if any.
+fn moved_first(root: &Path, target: &Path, moved: &BTreeSet<String>) -> Option<String> {
+    let roots = [Some(root.to_path_buf()), root.canonicalize().ok()];
+    // The target as written and as resolved (`/var/…` is `/private/var/…` on macOS).
+    let targets = [Some(target.to_path_buf()), target.canonicalize().ok()];
+    targets.iter().flatten().find_map(|t| {
+        roots.iter().flatten().find_map(|r| {
+            let first = normalized(t.strip_prefix(r).ok()?)?.into_iter().next()?;
+            moved.contains(&first).then_some(first)
+        })
+    })
 }
 
 /// A root-relative path with `.` and `..` resolved, as its components; `None` if it leaves the
@@ -374,8 +395,9 @@ fn split(
         let mut module_ide = serde_yaml_ng::Mapping::new();
         module_ide.insert("ide".into(), tagged(subset(ide, |k| !is_ws_ide(k))));
         let yaml = |m| serde_yaml_ng::to_string(&Value::Mapping(m)).unwrap_or_default();
-        ws_body.push_str(&format!("\n{}", yaml(ws_ide)));
-        module_body.push_str(&format!("\n{}", yaml(module_ide)));
+        // No blank line before it: a keep-chomped scalar (`|+`) ending the body would take it in.
+        ws_body.push_str(&yaml(ws_ide));
+        module_body.push_str(&yaml(module_ide));
         workspace_keys.push("ide".into());
     }
 
@@ -402,9 +424,23 @@ fn split(
     // Keep a CRLF file CRLF: the lines written here use `\n`.
     if text.contains("\r\n") {
         let crlf = |s: String| s.replace("\r\n", "\n").replace('\n', "\r\n");
-        return Ok((crlf(ws_text), crlf(module_text), workspace_keys));
+        (ws_text, module_text) = (crlf(ws_text), crlf(module_text));
+    }
+    // Every key the old file had must have the same value in the file it went to.
+    if !holds(&ws_text, &subset(&raw, is_ws)) || !holds(&module_text, &subset(&raw, is_module)) {
+        return Err(ConvertError::Usage(format!(
+            "{MODULE_FILE} can't be split line by line without changing a value; move the workspace keys by hand"
+        )));
     }
     Ok((ws_text, module_text, workspace_keys))
+}
+
+/// Whether `text` parses to a mapping that has every entry of `expected` with the same value.
+fn holds(text: &str, expected: &Value) -> bool {
+    let Ok(parsed) = serde_yaml_ng::from_str::<Value>(text) else { return false };
+    let empty = serde_yaml_ng::Mapping::new();
+    let parsed = parsed.as_mapping().unwrap_or(&empty);
+    expected.as_mapping().is_some_and(|m| m.iter().all(|(k, v)| parsed.get(k) == Some(v)))
 }
 
 /// `body` without leading blank lines and a leading `---` (the original file's document start
@@ -614,6 +650,15 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_scalar_at_the_end_keeps_its_value_next_to_a_split_ide() {
+        let (_tmp, root) = project("ide: {metals: true, primary: '3'}\nenv:\n  TEXT: |+\n    hello\n");
+        to_workspace(&root, &ConvertOptions::default()).unwrap();
+        let loaded = workspace::load(&root).unwrap();
+        assert_eq!(loaded.modules[0].variants[0].env["TEXT"], "hello\n");
+        assert_eq!(loaded.config.ide.and_then(|i| i.metals), Some(true));
+    }
+
+    #[test]
     fn glob_characters_and_reserved_names_in_any_case_are_refused() {
         let (_tmp, root) = project("");
         for dir in ["m[1]/x", "a*/x", ".GIT/x", ".Scpm/x"] {
@@ -655,6 +700,13 @@ mod tests {
         symlink(root.join("data"), root.join("src/main/abs")).unwrap();
         to_workspace(&root, &ConvertOptions::default()).unwrap();
         assert!(root.join("modules/proj/src/main/also-scala/proj/Main.scala").is_file());
+
+        // An absolute link into what moves.
+        let (_tmp, root) = project("");
+        symlink(root.join("src/main/scala"), root.join("src/main/alias")).unwrap();
+        let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("src/main/alias links to") && err.contains("inside src/"), "{err}");
+        assert!(root.join(MODULE_FILE).is_file());
 
         // A module dir under a link that leaves the project.
         let (tmp, root) = project("");
