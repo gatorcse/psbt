@@ -44,6 +44,8 @@ pub fn blocks(text: &str) -> Option<Blocks<'_>> {
             last.2 = i;
             continue;
         }
+        // A byte order mark is not part of the first key.
+        let body = if i == 0 { body.trim_start_matches('\u{feff}') } else { body };
         found.push((key_of(body)?, i, i));
     }
     let mut keys = Vec::with_capacity(found.len());
@@ -129,12 +131,22 @@ impl Blocks<'_> {
     }
 }
 
-/// The top-level entries of `value` (a mapping) that `keep` accepts, in order.
+/// The top-level entries of `value` (a mapping) whose string key `keep` accepts, in order.
 pub fn subset(value: &Value, keep: impl Fn(&str) -> bool) -> Value {
+    subset_by(value, |k| k.as_str().is_some_and(&keep))
+}
+
+/// [`subset`], plus every entry whose key is not a string (`3:`, `true:`), so a parse of the
+/// result still reports them as unknown keys.
+pub fn subset_or_odd(value: &Value, keep: impl Fn(&str) -> bool) -> Value {
+    subset_by(value, |k| k.as_str().is_none_or(&keep))
+}
+
+fn subset_by(value: &Value, keep: impl Fn(&Value) -> bool) -> Value {
     let mut out = Mapping::new();
     if let Value::Mapping(m) = value {
         for (k, v) in m {
-            if k.as_str().is_some_and(&keep) {
+            if keep(k) {
                 out.insert(k.clone(), v.clone());
             }
         }
@@ -162,7 +174,10 @@ impl<'a> Blocks<'a> {
         }
         for (key, _) in &b.keys {
             let one = b.select(|k| k == key);
-            if !parses_to(&one, &subset(raw, |k| k == key)) {
+            let expected = subset(raw, |k| k == key);
+            // Also with a blank line after it: `mask` and `select` put blank lines after a block,
+            // which a keep-chomped scalar (`|+`) at its end would take in.
+            if !parses_to(&one, &expected) || !parses_to(&format!("{one}\n"), &expected) {
                 return None;
             }
         }
@@ -252,6 +267,13 @@ trailing: 1
             let raw = serde_yaml_ng::from_str::<Value>(text).unwrap_or(Value::Null);
             assert!(Blocks::verified(text, &raw).is_none(), "{text:?}");
         }
+        // A keep-chomped scalar at the end of a block would take in the blank lines masking adds.
+        for text in ["a: |+\n  x\nb: 1\n", "a:\n  - >+\n    x\nb: 1\n"] {
+            assert!(Blocks::verified(text, &parse(text)).is_none(), "{text:?}");
+        }
+        // A byte order mark before the first key.
+        let text = "\u{feff}a: 1\nb: 2\n";
+        assert_eq!(blocks(text).expect("splits").keys().collect::<Vec<_>>(), ["a", "b"]);
         // An anchor used in another block: each block alone doesn't parse to its value.
         let text = "a: &x {k: 1}\nb: *x\n";
         assert!(blocks(text).is_some());

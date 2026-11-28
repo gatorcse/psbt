@@ -23,7 +23,7 @@ use crate::merge::{
 use crate::platform::Platform;
 use crate::selector::{VariantSelector, full_version_parts};
 use crate::version::{Ver, VersionSpec};
-use crate::yaml_blocks::{Blocks, subset};
+use crate::yaml_blocks::{Blocks, parses_to, subset, subset_or_odd};
 
 /// A loaded, fully resolved workspace.
 #[derive(Debug, Clone, Serialize)]
@@ -339,8 +339,9 @@ struct RootModule {
     /// The file with the workspace keys' lines blanked, or (when the file can't be split by
     /// lines) the module keys re-serialized.
     text: String,
-    /// The module's part of an `ide` that has keys of both files.
-    ide: Option<Value>,
+    /// The module's part of an `ide` that has keys of both files: as written (with any
+    /// `!replace` tag) and plain.
+    ide: Option<(Value, Value)>,
     /// Whether line numbers in `text` are the file's.
     positions: bool,
 }
@@ -348,11 +349,11 @@ struct RootModule {
 impl RootModule {
     fn parse(&self, file: &Path) -> Result<(ModuleFile, Value), Diagnostics> {
         let (mut typed, mut raw) =
-            parse_text::<ModuleFile>(file, &self.text).map_err(|d| positions(d, self.positions))?;
-        if let Some(ide) = &self.ide {
-            typed.ide = Some(ide_part::<ModuleIde>(ide, file)?);
+            parse_text::<ModuleFile>(file, &self.text).map_err(|d| single_file_help(positions(d, self.positions)))?;
+        if let Some((written, plain)) = &self.ide {
+            typed.ide = Some(ide_part::<ModuleIde>(plain, file).map_err(single_file_help)?);
             if let Value::Mapping(m) = &mut raw {
-                m.insert("ide".into(), ide.clone());
+                m.insert("ide".into(), written.clone());
             }
         }
         Ok((typed, raw))
@@ -383,8 +384,16 @@ fn split_single(root: &Path) -> Result<Single, Diagnostics> {
     }
     let is_ws_ide = |k: &str| WORKSPACE_IDE_KEYS.contains(&k);
     // `ide` may hold keys of both files. Written with keys of one kind it goes to that file
-    // whole; with both it is split by value below.
-    let (ide_ws, ide_mixed) = match map.get("ide") {
+    // whole; with both it is split by value below. A `!replace` tag is looked through.
+    let ide_tag = match map.get("ide") {
+        Some(Value::Tagged(t)) => Some(t.tag.clone()),
+        _ => None,
+    };
+    let ide_value = map.get("ide").map(|v| match v {
+        Value::Tagged(t) => &t.value,
+        v => v,
+    });
+    let (ide_ws, ide_mixed) = match ide_value {
         Some(Value::Mapping(ide)) if !ide.is_empty() => {
             let ws = ide.keys().filter(|k| k.as_str().is_some_and(is_ws_ide)).count();
             (ws == ide.len(), ws > 0 && ws < ide.len())
@@ -393,24 +402,34 @@ fn split_single(root: &Path) -> Result<Single, Diagnostics> {
     };
     let is_ws = |k: &str| WORKSPACE_ONLY_KEYS.contains(&k) || (k == "ide" && ide_ws);
     let is_module = |k: &str| !is_ws(k) && !(k == "ide" && ide_mixed);
-    let (ws_text, module_text, keep_positions) = match Blocks::verified(&text, &raw) {
-        Some(b) => (b.mask(is_ws), b.mask(is_module), true),
+    // Each half must parse to exactly its keys' values, or the file is split by value instead.
+    let by_lines = Blocks::verified(&text, &raw)
+        .map(|b| (b.mask(is_ws), b.mask(is_module)))
+        .filter(|(ws, module)| parses_to(ws, &subset(&raw, is_ws)) && parses_to(module, &subset(&raw, is_module)));
+    let (ws_text, module_text, keep_positions) = match by_lines {
+        Some((ws, module)) => (ws, module, true),
         None => {
             let yaml = |v: Value| serde_yaml_ng::to_string(&v).unwrap_or_default();
-            (yaml(subset(&raw, is_ws)), yaml(subset(&raw, is_module)), false)
+            // Keys that aren't strings go to the module, whose parse reports them.
+            (yaml(subset(&raw, is_ws)), yaml(subset_or_odd(&raw, is_module)), false)
         }
     };
     let (mut config, mut ws_raw) =
         parse_text::<WorkspaceFile>(&display, &ws_text).map_err(|d| positions(d, keep_positions))?;
     let mut module_ide = None;
     if ide_mixed {
-        let ide = &map["ide"];
+        let ide = ide_value.expect("mixed");
+        let tagged = |v: Value| match &ide_tag {
+            Some(tag) => Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue { tag: tag.clone(), value: v })),
+            None => v,
+        };
         let ws_part = subset(ide, is_ws_ide);
         config.ide = Some(ide_part::<WorkspaceIde>(&ws_part, &display)?);
         if let Value::Mapping(m) = &mut ws_raw {
-            m.insert("ide".into(), ws_part);
+            m.insert("ide".into(), tagged(ws_part));
         }
-        module_ide = Some(subset(ide, |k| !is_ws_ide(k)));
+        let module_part = subset_or_odd(ide, |k| !is_ws_ide(k));
+        module_ide = Some((tagged(module_part.clone()), module_part));
     }
     let module = RootModule { text: module_text, ide: module_ide, positions: keep_positions };
     Ok(Single { config, raw: ws_raw, module })
@@ -423,6 +442,15 @@ fn ide_part<T: DeserializeOwned>(part: &Value, file: &Path) -> Result<T, Diagnos
     struct Ide<T> {
         ide: T,
     }
+    // A number key would deserialize as a field index, not as an unknown key.
+    if let Some(odd) = part.as_mapping().and_then(|m| m.keys().find(|k| k.as_str().is_none())) {
+        let shown = serde_yaml_ng::to_string(odd).unwrap_or_default();
+        return Err(Diagnostic::new(format!("unknown key `{}`", shown.trim()))
+            .in_file(file)
+            .at_key("ide")
+            .with_help(format!("expected one of: primary, {}", WORKSPACE_IDE_KEYS.join(", ")))
+            .into());
+    }
     let mut m = serde_yaml_ng::Mapping::new();
     m.insert("ide".into(), part.clone());
     from_value::<Ide<T>>(&Value::Mapping(m), file).map(|i| i.ide)
@@ -431,10 +459,32 @@ fn ide_part<T: DeserializeOwned>(part: &Value, file: &Path) -> Result<T, Diagnos
 /// Says where a workspace key written in a module file of a workspace belongs.
 fn workspace_key_help(mut diags: Diagnostics) -> Diagnostics {
     for d in &mut diags.0 {
+        // Only at the top level: `lock` under a task is wrong in either file.
         let key = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`'));
-        if let Some(key) = key.filter(|k| WORKSPACE_ONLY_KEYS.contains(k)) {
+        if let Some(key) = key.filter(|k| d.key.is_none() && WORKSPACE_ONLY_KEYS.contains(k)) {
             d.help = Some(format!("`{key}` is a workspace setting: it belongs in {WORKSPACE_FILE}"));
         }
+    }
+    diags
+}
+
+/// In a single-module `scpm.yaml`, an unknown top-level (or `ide`) key may be a misspelt
+/// workspace key: suggest among both files' keys.
+fn single_file_help(mut diags: Diagnostics) -> Diagnostics {
+    for d in &mut diags.0 {
+        let Some(word) = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`')) else { continue };
+        let extra: &[&str] = match d.key.as_deref() {
+            None => WORKSPACE_ONLY_KEYS,
+            Some("ide") => WORKSPACE_IDE_KEYS,
+            Some(_) => continue,
+        };
+        let Some(listed) = d.help.as_deref().and_then(|h| h.strip_prefix("expected one of: ")) else { continue };
+        let mut all: Vec<&str> = listed.split(", ").collect();
+        all.extend(extra.iter().filter(|k| **k != "modules"));
+        d.help = Some(match closest(word, all.iter().copied()) {
+            Some(c) => format!("did you mean `{c}`?"),
+            None => format!("expected one of: {}", all.join(", ")),
+        });
     }
     diags
 }
@@ -584,7 +634,7 @@ fn not_supported(key: impl Into<String>, what: &str, phase: u8) -> Diagnostic {
 fn unknown_preset(name: &str, known: &[&str]) -> Diagnostic {
     let help = match closest(name, known.iter().copied()) {
         Some(b) => format!("did you mean `{b}`?"),
-        _ if known.is_empty() => "no presets are defined in the workspace file".to_string(),
+        _ if known.is_empty() => "no presets are defined (`presets:` in the workspace settings)".to_string(),
         _ => format!("defined presets: {}", known.join(", ")),
     };
     Diagnostic::new(format!("unknown preset `{name}`")).with_help(help)
@@ -1249,11 +1299,13 @@ fn expand_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, Diagnostics> {
         base.platforms.iter().copied().collect::<BTreeSet<_>>().into_iter().collect()
     };
     let Some(specs) = base.scala.clone().map(OneOrMany::into_vec) else {
+        let toolchain = match ctx.root_module {
+            Some(_) => "`toolchain.scala`".to_string(),
+            None => format!("`toolchain.scala` in {WORKSPACE_FILE}"),
+        };
         return Err(Diagnostic::new("no Scala version")
             .in_file(&file)
-            .with_help(
-                "set `scala:` here, `toolchain.scala` in scpm-workspace.yaml, or `scala: none` for a Java-only module",
-            )
+            .with_help(format!("set `scala:` here, {toolchain}, or `scala: none` for a Java-only module"))
             .into());
     };
     let scalas = match resolve_scala_versions(ctx, &specs) {
@@ -1834,6 +1886,41 @@ mod tests {
     }
 
     #[test]
+    fn a_single_module_file_reports_odd_keys_and_keeps_kept_scalars() {
+        // A key that isn't a string (a forgotten `variants:`) is still an unknown key.
+        for yaml in
+            ["scala: 3.9.0\n3:\n  scalacOptions: [-x]\n", "scala: 3.9.0\nide: {metals: true, primary: '3', 1: x}\n"]
+        {
+            let (_tmp, ws) = single(yaml);
+            assert!(ws.unwrap_err().to_string().contains("unknown key"), "{yaml}");
+        }
+        // A keep-chomped scalar keeps exactly its own trailing newlines.
+        let (_tmp, ws) = single("scala: 3.9.0\nmainClass: |+\n  app.Main\ncatalog:\n  a:b: 1.0.0\n");
+        assert_eq!(ws.unwrap().modules[0].variants[0].main_class.as_deref(), Some("app.Main\n"));
+        // `!replace` on a mixed `ide`.
+        let (_tmp, ws) = single("scala: 3.9.0\nide: !replace {metals: true, primary: '3'}\n");
+        let ws = ws.unwrap();
+        assert_eq!(ws.config.ide.and_then(|i| i.metals), Some(true));
+        assert_eq!(ws.modules[0].ide_primary, "app@jvm-3");
+        let (_tmp, ws) = single("scala: 3.9.0\nide: !replace {metals: true}\n");
+        assert_eq!(ws.unwrap().config.ide.and_then(|i| i.metals), Some(true));
+    }
+
+    #[test]
+    fn single_module_typos_are_matched_against_both_files_keys() {
+        for (yaml, expect) in [
+            ("scala: 3.9.0\nrepositores: [central]\n", "did you mean `repositories`?"),
+            ("scala: 3.9.0\ncatalgo: {}\n", "did you mean `catalog`?"),
+            ("scala: 3.9.0\nide: {semanticDB: true, primary: '3'}\n", "did you mean `semanticdb`?"),
+            ("scala: 3.9.0\nide: {semanticDB: true}\n", "did you mean `semanticdb`?"),
+        ] {
+            let (_tmp, ws) = single(yaml);
+            let err = ws.unwrap_err().to_string();
+            assert!(err.contains(expect), "{yaml}: {err}");
+        }
+    }
+
+    #[test]
     fn a_single_module_file_has_no_modules_and_module_files_have_no_workspace_keys() {
         let (_tmp, ws) = single("scala: 3.9.0\nmodules: [lib]\n");
         let err = ws.unwrap_err().to_string();
@@ -1845,6 +1932,10 @@ mod tests {
         fs::write(tmp.path().join("lib").join(MODULE_FILE), "catalog: {a: 1}\n").unwrap();
         let err = load(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("unknown key `catalog`") && err.contains("belongs in scpm-workspace.yaml"), "{err}");
+        // Nested, the usual help stays: `lock` isn't valid under a task in either file.
+        fs::write(tmp.path().join("lib").join(MODULE_FILE), "tasks:\n  t:\n    lock: x\n").unwrap();
+        let err = load(tmp.path()).unwrap_err().to_string();
+        assert!(err.contains("unknown key `lock`") && !err.contains("belongs in"), "{err}");
     }
 
     #[test]

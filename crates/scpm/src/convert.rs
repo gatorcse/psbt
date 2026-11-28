@@ -23,7 +23,7 @@ use crate::diag::{Diagnostic, Diagnostics};
 use crate::graph::Graph;
 use crate::journal::{WriteError, Writer};
 use crate::workspace::{self, Workspace};
-use crate::yaml_blocks::{Blocks, subset};
+use crate::yaml_blocks::{Blocks, parses_to, subset};
 
 #[derive(Debug, Default)]
 pub struct ConvertOptions {
@@ -329,7 +329,12 @@ fn split(
         )));
     };
     let is_ws_ide = |k: &str| WORKSPACE_IDE_KEYS.contains(&k);
-    let ide = raw.get("ide").and_then(Value::as_mapping);
+    // A `!replace` tag on `ide` is looked through, and kept on both halves of a mixed one.
+    let (ide_tag, ide_value) = match raw.get("ide") {
+        Some(Value::Tagged(t)) => (Some(t.tag.clone()), Some(&t.value)),
+        v => (None, v),
+    };
+    let ide = ide_value.and_then(Value::as_mapping);
     let ide_ws = ide.map_or(0, |m| m.keys().filter(|k| k.as_str().is_some_and(is_ws_ide)).count());
     let ide_len = ide.map_or(0, |m| m.len());
     let ide_whole_ws = ide_ws > 0 && ide_ws == ide_len;
@@ -340,13 +345,22 @@ fn split(
     let mut workspace_keys: Vec<String> = blocks.keys().filter(|k| is_ws(k)).map(str::to_string).collect();
     let mut ws_body = blocks.select(is_ws);
     let mut module_body = blocks.select(is_module);
+    if !parses_to(&ws_body, &subset(&raw, is_ws)) || !parses_to(&module_body, &subset(&raw, is_module)) {
+        return Err(ConvertError::Usage(format!(
+            "{MODULE_FILE} can't be split line by line without changing a value; move the workspace keys by hand"
+        )));
+    }
     if ide_mixed {
         // An `ide` with keys of both files is split by value; comments inside it are lost.
-        let ide = &raw["ide"];
+        let ide = ide_value.expect("mixed");
+        let tagged = |v: Value| match &ide_tag {
+            Some(tag) => Value::Tagged(Box::new(serde_yaml_ng::value::TaggedValue { tag: tag.clone(), value: v })),
+            None => v,
+        };
         let mut ws_ide = serde_yaml_ng::Mapping::new();
-        ws_ide.insert("ide".into(), subset(ide, is_ws_ide));
+        ws_ide.insert("ide".into(), tagged(subset(ide, is_ws_ide)));
         let mut module_ide = serde_yaml_ng::Mapping::new();
-        module_ide.insert("ide".into(), subset(ide, |k| !is_ws_ide(k)));
+        module_ide.insert("ide".into(), tagged(subset(ide, |k| !is_ws_ide(k))));
         let yaml = |m| serde_yaml_ng::to_string(&Value::Mapping(m)).unwrap_or_default();
         ws_body.push_str(&format!("\n{}", yaml(ws_ide)));
         module_body.push_str(&format!("\n{}", yaml(module_ide)));
