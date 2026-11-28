@@ -429,12 +429,13 @@ fn without_document_start(body: &str) -> String {
     out.trim_start_matches(['\n', '\r']).to_string()
 }
 
-/// Whether two paths are the same file (same device and inode on Unix).
+/// Whether two paths are the same directory entry (same device and inode on Unix), without
+/// following symlinks: a link to a directory is not that directory.
 fn same_file(a: &Path, b: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        match (fs::metadata(a), fs::metadata(b)) {
+        match (fs::symlink_metadata(a), fs::symlink_metadata(b)) {
             (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
             _ => false,
         }
@@ -689,6 +690,21 @@ mod tests {
         let report = report.unwrap();
         assert_eq!(report.moved.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), [nfd, "src"]);
         assert!(root.join("modules/proj").join(nfd).join("scala").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_source_dir_is_not_taken_for_it() {
+        let (_tmp, root) = project("sources: [src/main/scala, \"caf\u{e9}/scala\"]\n");
+        let nfd = "cafe\u{301}";
+        fs::create_dir_all(root.join(nfd).join("scala")).unwrap();
+        std::os::unix::fs::symlink(root.join(nfd), root.join("aaa")).unwrap();
+        if !root.join("caf\u{e9}").exists() {
+            return; // the two forms are different names here
+        }
+        let report = to_workspace(&root, &ConvertOptions::default()).unwrap();
+        assert_eq!(report.moved.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), [nfd, "src"]);
+        assert!(root.join("aaa").symlink_metadata().is_ok(), "the link stays at the root");
     }
 
     #[cfg(unix)]
