@@ -683,6 +683,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let target = match (target, &ws.modules[..]) {
                 (Some(t), _) => t,
                 (None, [only]) => only.name.clone(),
+                (None, []) => return Err(Failure::Usage("the workspace has no modules to run".into())),
                 (None, modules) => {
                     let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
                     return Err(Failure::Usage(format!(
@@ -1163,11 +1164,16 @@ fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
     }
     let c = dir_flag(&report.root);
     let scala = report.new_module_scala.as_ref().map(|v| format!(" --scala {v}")).unwrap_or_default();
-    writeln!(
-        out,
-        "\nIts tests now run with {} as the working directory.\nNext: add a module with `scpm {c}init modules/<name>{scala}`",
-        report.module_dir
-    )?;
+    writeln!(out, "\nIts tests now run with {} as the working directory.", report.module_dir)?;
+    match report.modules_pattern.strip_suffix("/*") {
+        Some(parent) => writeln!(out, "Next: add a module with `scpm {c}init {parent}/<name>{scala}`")?,
+        None => writeln!(
+            out,
+            "Next: to add modules, widen `modules:` in {} (it lists only {}), then run `scpm {c}init <dir>{scala}`",
+            crate::config::WORKSPACE_FILE,
+            report.module_dir
+        )?,
+    }
     Ok(())
 }
 

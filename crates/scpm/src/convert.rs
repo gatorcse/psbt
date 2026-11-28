@@ -40,6 +40,9 @@ pub struct ConvertReport {
     pub module: String,
     /// The module's new directory, relative to the root.
     pub module_dir: String,
+    /// The `modules:` pattern the new workspace file lists: `<parent>/*`, or the directory itself
+    /// when it has no parent.
+    pub modules_pattern: String,
     pub variants: Vec<String>,
     /// Directories moved into the module's directory, relative to the root.
     pub moved: Vec<Move>,
@@ -103,7 +106,8 @@ pub fn to_workspace(start: &Path, opts: &ConvertOptions) -> Result<ConvertReport
     let path = root.join(MODULE_FILE);
     let text =
         fs::read_to_string(&path).map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", path.display())))?;
-    let (ws_text, module_text, workspace_keys) = split(&text, &module.name, &module_dir)?;
+    let pattern = modules_pattern(&module_dir);
+    let (ws_text, module_text, workspace_keys) = split(&text, &module.name, &module_dir, &pattern)?;
 
     let mut w = Writer::default();
     let result = convert(&root, &module_dir, &entries, &ws_text, &module_text, &mut w).and_then(|()| {
@@ -124,6 +128,7 @@ pub fn to_workspace(start: &Path, opts: &ConvertOptions) -> Result<ConvertReport
         root: root.clone(),
         module: module.name.clone(),
         module_dir: slash(&module_dir),
+        modules_pattern: pattern,
         variants: module.variants.iter().map(|v| v.id.clone()).collect(),
         moved: entries.iter().map(|e| Move { from: slash(e), to: slash(&module_dir.join(e)) }).collect(),
         created: w.created_files().iter().map(|p| rel(p)).collect(),
@@ -149,9 +154,15 @@ fn target_dir(root: &Path, given: Option<&str>, name: &str) -> Result<PathBuf, C
             dir.display()
         )));
     }
+    let shown = slash(&dir);
+    if shown.contains(['*', '?', '[', ']', '{', '}', '!', '\\']) {
+        return Err(ConvertError::Usage(format!(
+            "--module-dir {shown}: `*?[]{{}}!\\` are glob characters in `modules:`; choose a plain directory name"
+        )));
+    }
     let first = first_component(&dir);
-    if ROOT_ONLY.contains(&first.as_str()) {
-        return Err(ConvertError::Usage(format!("--module-dir {}: {first} belongs to the project", dir.display())));
+    if root_only(&first) {
+        return Err(ConvertError::Usage(format!("--module-dir {shown}: {first} belongs to the project")));
     }
     if root.join(&dir).symlink_metadata().is_ok() {
         return Err(ConvertError::Usage(format!(
@@ -159,16 +170,49 @@ fn target_dir(root: &Path, given: Option<&str>, name: &str) -> Result<PathBuf, C
             root.join(&dir).display()
         )));
     }
+    // An existing parent may be a symlink: the module must still end up inside the project.
+    let existing = root.join(&dir).ancestors().find(|a| a.exists()).map(Path::to_path_buf);
+    let inside = existing.and_then(|a| a.canonicalize().ok()).is_some_and(|a| a.starts_with(root));
+    if !inside {
+        return Err(ConvertError::Usage(format!(
+            "--module-dir {shown}: a directory on the way is a link out of the project"
+        )));
+    }
     Ok(dir)
+}
+
+/// Whether a root entry belongs to the project rather than its module (case-insensitively,
+/// as on macOS and Windows).
+fn root_only(name: &str) -> bool {
+    ROOT_ONLY.iter().any(|r| r.eq_ignore_ascii_case(name))
+}
+
+/// The `modules:` pattern for the module's directory.
+fn modules_pattern(module_dir: &Path) -> String {
+    match module_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(p) => format!("{}/*", slash(p)),
+        None => slash(module_dir),
+    }
 }
 
 /// The root entries that move with the module: `src/`, and the first directory of every source
 /// and resource directory its variants use.
 fn module_entries(ws: &Workspace, module_dir: &Path) -> Result<Vec<PathBuf>, ConvertError> {
+    let listing: Vec<String> = fs::read_dir(&ws.root)
+        .map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", ws.root.display())))?
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    // The entry as the directory spells it: `Src/main/scala` finds `src` on a case-insensitive
+    // filesystem, so it is moved (and put back) under its real name.
+    let real = |name: &str| {
+        listing
+            .iter()
+            .find(|e| *e == name)
+            .or_else(|| listing.iter().find(|e| e.eq_ignore_ascii_case(name) && ws.root.join(name).exists()))
+            .cloned()
+    };
     let mut entries = BTreeSet::new();
-    if ws.root.join("src").exists() {
-        entries.insert("src".to_string());
-    }
+    entries.extend(real("src"));
     for v in ws.variants() {
         for dir in v.sources.iter().chain(&v.resources).chain(&v.test_sources).chain(&v.test_resources) {
             let Some(first) = normalized_first(dir) else {
@@ -178,14 +222,12 @@ fn module_entries(ws: &Workspace, module_dir: &Path) -> Result<Vec<PathBuf>, Con
                     dir.display()
                 )));
             };
-            if ws.root.join(&first).exists() {
-                entries.insert(first);
-            }
+            entries.extend(real(&first));
         }
     }
     let target_first = first_component(module_dir);
     for e in &entries {
-        if ROOT_ONLY.contains(&e.as_str()) || *e == target_first {
+        if root_only(e) || e.eq_ignore_ascii_case(&target_first) {
             return Err(ConvertError::Usage(format!(
                 "the module's sources include {e}/, which can't move into {}\n  \
                  help: point `sources`/`resources` somewhere else first, or pass --module-dir",
@@ -193,7 +235,57 @@ fn module_entries(ws: &Workspace, module_dir: &Path) -> Result<Vec<PathBuf>, Con
             )));
         }
     }
+    for e in &entries {
+        relative_links_stay_inside(&ws.root, Path::new(e), &entries)?;
+    }
     Ok(entries.into_iter().map(PathBuf::from).collect())
+}
+
+/// Refuses a relative symlink at or under `entry` that points outside the moved entries: it
+/// would point somewhere else once moved a level or two deeper.
+fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String>) -> Result<(), ConvertError> {
+    let path = root.join(entry);
+    let meta = path.symlink_metadata().map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", path.display())))?;
+    if meta.file_type().is_symlink() {
+        let target =
+            fs::read_link(&path).map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", path.display())))?;
+        if target.is_relative() {
+            let resolved = normalized(&entry.parent().unwrap_or(Path::new("")).join(&target));
+            let stays = resolved.and_then(|r| r.first().cloned()).is_some_and(|first| moved.contains(&first));
+            if !stays {
+                return Err(ConvertError::Usage(format!(
+                    "{} is a relative link to {}, which would point elsewhere once the module moves\n  \
+                     help: make it an absolute link, or move what it points to inside the module first",
+                    slash(entry),
+                    target.display()
+                )));
+            }
+        }
+    } else if meta.is_dir() {
+        let children =
+            fs::read_dir(&path).map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", path.display())))?;
+        for child in children.flatten() {
+            relative_links_stay_inside(root, &entry.join(child.file_name()), moved)?;
+        }
+    }
+    Ok(())
+}
+
+/// A root-relative path with `.` and `..` resolved, as its components; `None` if it leaves the
+/// root.
+fn normalized(path: &Path) -> Option<Vec<String>> {
+    let mut parts: Vec<String> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Normal(p) => parts.push(p.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(parts)
 }
 
 /// The first directory of a root-relative path once `.` and `..` are resolved; `None` for the
@@ -218,7 +310,12 @@ fn first_component(path: &Path) -> String {
 
 /// The new `scpm-workspace.yaml` and module `scpm.yaml`, split from the project's `scpm.yaml`
 /// by top-level key with comments kept, and the keys that went to the workspace.
-fn split(text: &str, name: &str, module_dir: &Path) -> Result<(String, String, Vec<String>), ConvertError> {
+fn split(
+    text: &str,
+    name: &str,
+    module_dir: &Path,
+    pattern: &str,
+) -> Result<(String, String, Vec<String>), ConvertError> {
     let raw: Value = serde_yaml_ng::from_str(text).map_err(|e| ConvertError::Io(format!("{MODULE_FILE}: {e}")))?;
     let Some(blocks) = Blocks::verified(text, &raw) else {
         return Err(ConvertError::Usage(format!(
@@ -256,17 +353,13 @@ fn split(text: &str, name: &str, module_dir: &Path) -> Result<(String, String, V
         workspace_keys.push("ide".into());
     }
 
-    let parent = module_dir.parent().filter(|p| !p.as_os_str().is_empty());
-    let glob = match parent {
-        Some(p) => format!("{}/*", slash(p)),
-        None => slash(module_dir),
-    };
     let mut ws_text = format!(
         "# The workspace: settings shared by every module. Modules are the directories with an\n\
          # scpm.yaml that `modules:` matches.\n\
-         modules:\n  - '{glob}'\n"
+         modules:\n  - '{}'\n",
+        pattern.replace('\'', "''")
     );
-    let ws_body = ws_body.trim_start_matches(['\n', '\r']);
+    let ws_body = without_document_start(&ws_body);
     if !ws_body.is_empty() {
         ws_text.push('\n');
         ws_text.push_str(ws_body);
@@ -276,10 +369,28 @@ fn split(text: &str, name: &str, module_dir: &Path) -> Result<(String, String, V
     // The module was named after the project's directory; keep that name in its new place.
     let named = raw.get("name").is_some();
     if !named && module_dir.file_name().is_none_or(|n| n.to_string_lossy() != name) {
-        module_text.push_str(&format!("name: '{name}'\n"));
+        module_text.push_str(&format!("name: '{}'\n", name.replace('\'', "''")));
     }
-    module_text.push_str(module_body.trim_start_matches(['\n', '\r']));
+    module_text.push_str(without_document_start(&module_body));
+    // Keep a CRLF file CRLF: the lines written here use `\n`.
+    if text.contains("\r\n") {
+        let crlf = |s: String| s.replace("\r\n", "\n").replace('\n', "\r\n");
+        return Ok((crlf(ws_text), crlf(module_text), workspace_keys));
+    }
     Ok((ws_text, module_text, workspace_keys))
+}
+
+/// `body` without leading blank lines and a leading `---` (the original file's document start
+/// travels with its first key, which may land after other lines in the new file).
+fn without_document_start(body: &str) -> &str {
+    let body = body.trim_start_matches(['\n', '\r']);
+    let first = body.lines().next().unwrap_or("");
+    if first.trim_end() == "---" || first.starts_with("--- ") {
+        // `--- ` may carry a comment; nothing else can follow it in a block mapping.
+        let rest = &body[body.find('\n').map_or(body.len(), |i| i + 1)..];
+        return rest.trim_start_matches(['\n', '\r']);
+    }
+    body
 }
 
 fn convert(
@@ -295,9 +406,11 @@ fn convert(
     for e in entries {
         w.rename(&root.join(e), &target.join(e))?;
     }
+    // Both new files exist before the old one goes, so a process that dies part way never
+    // leaves the workspace keys nowhere.
     w.write(&target.join(MODULE_FILE), module_text)?;
-    w.remove_file(&root.join(MODULE_FILE))?;
     w.write(&root.join(WORKSPACE_FILE), ws_text)?;
+    w.remove_file(&root.join(MODULE_FILE))?;
     Ok(())
 }
 
@@ -427,6 +540,74 @@ mod tests {
         to_workspace(&root, &ConvertOptions::default()).unwrap();
         let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
         assert!(err.contains("is already a workspace"), "{err}");
+    }
+
+    #[test]
+    fn crlf_a_document_start_and_quotes_in_the_module_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("p");
+        fs::create_dir_all(root.join("src/main/scala")).unwrap();
+        fs::write(root.join(MODULE_FILE), "---\r\ncatalog:\r\n  a:b: '1.0'\r\nscala: 3.9.0\r\n").unwrap();
+        let opts = ConvertOptions { module_dir: Some("it's/p".into()) };
+        let report = to_workspace(&root, &opts).unwrap();
+        assert_eq!(report.modules_pattern, "it's/*");
+        let ws = fs::read_to_string(root.join(WORKSPACE_FILE)).unwrap();
+        assert!(ws.contains("modules:\r\n  - 'it''s/*'\r\n\r\ncatalog:\r\n"), "{ws:?}");
+        assert!(!ws.contains("---") && !ws.replace("\r\n", "").contains('\n'), "{ws:?}");
+        let module = fs::read_to_string(root.join("it's/p").join(MODULE_FILE)).unwrap();
+        assert_eq!(module, "scala: 3.9.0\r\n");
+        assert_eq!(workspace::load(&root).unwrap().modules[0].dir, "it's/p");
+    }
+
+    #[test]
+    fn glob_characters_and_reserved_names_in_any_case_are_refused() {
+        let (_tmp, root) = project("");
+        for dir in ["m[1]/x", "a*/x", ".GIT/x", ".Scpm/x"] {
+            let err = to_workspace(&root, &ConvertOptions { module_dir: Some(dir.into()) }).unwrap_err().to_string();
+            assert!(err.contains("glob characters") || err.contains("belongs to the project"), "{dir}: {err}");
+        }
+        assert!(root.join(MODULE_FILE).is_file() && !root.join(WORKSPACE_FILE).exists());
+    }
+
+    #[test]
+    fn a_differently_cased_source_dir_moves_under_its_real_name() {
+        let (_tmp, root) = project("sources: [Src/main/scala]\n");
+        if !root.join("SRC").exists() {
+            return; // a case-sensitive filesystem: `Src` is another directory, and missing
+        }
+        let report = to_workspace(&root, &ConvertOptions::default()).unwrap();
+        assert_eq!(report.moved.iter().map(|m| m.from.as_str()).collect::<Vec<_>>(), ["src"]);
+        let names: Vec<String> = fs::read_dir(root.join("modules/proj"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.contains(&"src".to_string()), "{names:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_links_out_of_the_module_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (_tmp, root) = project("");
+        fs::create_dir_all(root.join("data")).unwrap();
+        symlink("../../../data", root.join("src/main/resources")).unwrap();
+        let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("src/main/resources is a relative link"), "{err}");
+        assert!(root.join(MODULE_FILE).is_file() && root.join("src").is_dir());
+
+        // Links that stay inside what moves, and absolute links, are fine.
+        fs::remove_file(root.join("src/main/resources")).unwrap();
+        symlink("scala", root.join("src/main/also-scala")).unwrap();
+        symlink(root.join("data"), root.join("src/main/abs")).unwrap();
+        to_workspace(&root, &ConvertOptions::default()).unwrap();
+        assert!(root.join("modules/proj/src/main/also-scala/proj/Main.scala").is_file());
+
+        // A module dir under a link that leaves the project.
+        let (tmp, root) = project("");
+        fs::create_dir(tmp.path().join("elsewhere")).unwrap();
+        symlink(tmp.path().join("elsewhere"), root.join("modules")).unwrap();
+        let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("a link out of the project"), "{err}");
     }
 
     #[test]

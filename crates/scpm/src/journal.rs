@@ -34,8 +34,11 @@ pub struct Writer {
 impl Writer {
     pub fn create_dir_all(&mut self, dir: &Path) -> Result<(), WriteError> {
         let missing: Vec<PathBuf> = dir.ancestors().take_while(|a| !a.exists()).map(Path::to_path_buf).collect();
-        fs::create_dir_all(dir).map_err(|e| io_error("create", dir, e))?;
-        self.ops.extend(missing.into_iter().rev().map(Op::Created));
+        // One at a time, each recorded once made: a failure part way still undoes the others.
+        for d in missing.into_iter().rev() {
+            fs::create_dir(&d).map_err(|e| io_error("create", &d, e))?;
+            self.ops.push(Op::Created(d));
+        }
         Ok(())
     }
 
