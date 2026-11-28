@@ -283,7 +283,7 @@
       "description": "Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.",
       "type": "object",
       "additionalProperties": {
-        "$ref": "#"
+        "$ref": "#/$defs/ModuleFile"
       }
     },
     "version": {

@@ -537,6 +537,10 @@ pub fn single_module_schema() -> schemars::Schema {
         "IDE settings: the workspace's (`metals`, `idea`, `semanticdb`) and the module's (`primary`).".into();
     defs.insert("SingleModuleIde".into(), ide);
     schema["properties"]["ide"]["anyOf"][0]["$ref"] = "#/$defs/SingleModuleIde".into();
+    // `variants` overrides are module files: point them at the module file's definition (the
+    // workspace schema's, for presets), not at this schema's root with its workspace keys.
+    assert!(schema["$defs"].get("ModuleFile").is_some(), "the workspace schema defines ModuleFile");
+    schema["properties"]["variants"]["additionalProperties"]["$ref"] = "#/$defs/ModuleFile".into();
     // A `Schema` again, which prints its keywords in the usual order.
     schemars::Schema::try_from(schema).expect("an object")
 }
@@ -556,6 +560,8 @@ mod tests {
         assert_eq!(props["ide"]["anyOf"][0]["$ref"], "#/$defs/SingleModuleIde");
         let ide = &schema["$defs"]["SingleModuleIde"]["properties"];
         assert_eq!(ide.as_object().unwrap().len(), 4);
+        assert_eq!(schema["properties"]["variants"]["additionalProperties"]["$ref"], "#/$defs/ModuleFile");
+        assert!(!schema.to_string().contains("\"$ref\":\"#\""), "nothing refers to the root");
         // Every reference resolves.
         let text = schema.to_string();
         for part in text.split("\"#/$defs/").skip(1) {
