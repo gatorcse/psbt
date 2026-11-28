@@ -172,12 +172,13 @@ impl<'a> Blocks<'a> {
         if m.len() != b.keys.len() || m.keys().any(|k| k.as_str().is_none()) {
             return None;
         }
-        for (key, _) in &b.keys {
+        let last = b.keys.len().saturating_sub(1);
+        for (n, (key, _)) in b.keys.iter().enumerate() {
             let one = b.select(|k| k == key);
             let expected = subset(raw, |k| k == key);
-            // Also with a blank line after it: `mask` and `select` put blank lines after a block,
-            // which a keep-chomped scalar (`|+`) at its end would take in.
-            if !parses_to(&one, &expected) || !parses_to(&format!("{one}\n"), &expected) {
+            // Also with a blank line after it: `mask` and `select` put blank lines after a block
+            // (never after the last), which a keep-chomped scalar (`|+`) at its end would take in.
+            if !parses_to(&one, &expected) || (n < last && !parses_to(&format!("{one}\n"), &expected)) {
                 return None;
             }
         }
@@ -271,6 +272,9 @@ trailing: 1
         for text in ["a: |+\n  x\nb: 1\n", "a:\n  - >+\n    x\nb: 1\n"] {
             assert!(Blocks::verified(text, &parse(text)).is_none(), "{text:?}");
         }
+        // Nothing follows the last block, so a keep-chomped scalar there is safe.
+        let text = "b: 1\na: |+\n  x\n";
+        assert!(Blocks::verified(text, &parse(text)).is_some());
         // A byte order mark before the first key.
         let text = "\u{feff}a: 1\nb: 2\n";
         assert_eq!(blocks(text).expect("splits").keys().collect::<Vec<_>>(), ["a", "b"]);

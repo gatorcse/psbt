@@ -385,12 +385,13 @@ fn split_single(root: &Path) -> Result<Single, Diagnostics> {
     let is_ws_ide = |k: &str| WORKSPACE_IDE_KEYS.contains(&k);
     // `ide` may hold keys of both files. Written with keys of one kind it goes to that file
     // whole; with both it is split by value below. A `!replace` tag is looked through.
+    // Any other tag stays on the value, so the module parse reports it.
     let ide_tag = match map.get("ide") {
-        Some(Value::Tagged(t)) => Some(t.tag.clone()),
+        Some(Value::Tagged(t)) if t.tag == "replace" => Some(t.tag.clone()),
         _ => None,
     };
     let ide_value = map.get("ide").map(|v| match v {
-        Value::Tagged(t) => &t.value,
+        Value::Tagged(t) if t.tag == "replace" => &t.value,
         v => v,
     });
     let (ide_ws, ide_mixed) = match ide_value {
@@ -480,7 +481,11 @@ fn single_file_help(mut diags: Diagnostics) -> Diagnostics {
         };
         let Some(listed) = d.help.as_deref().and_then(|h| h.strip_prefix("expected one of: ")) else { continue };
         let mut all: Vec<&str> = listed.split(", ").collect();
-        all.extend(extra.iter().filter(|k| **k != "modules"));
+        for k in extra.iter().filter(|k| **k != "modules") {
+            if !all.contains(k) {
+                all.push(k);
+            }
+        }
         d.help = Some(match closest(word, all.iter().copied()) {
             Some(c) => format!("did you mean `{c}`?"),
             None => format!("expected one of: {}", all.join(", ")),
@@ -1904,6 +1909,12 @@ mod tests {
         assert_eq!(ws.modules[0].ide_primary, "app@jvm-3");
         let (_tmp, ws) = single("scala: 3.9.0\nide: !replace {metals: true}\n");
         assert_eq!(ws.unwrap().config.ide.and_then(|i| i.metals), Some(true));
+        // Any other tag on a mixed `ide` is reported, as anywhere else.
+        let (_tmp, ws) = single("scala: 3.9.0\nide: !foo {metals: true, primary: '3'}\n");
+        assert!(ws.unwrap_err().to_string().contains("unknown YAML tag"));
+        let (_tmp, ws) = single("scala: 3.9.0\nide: {metals: true, primary: '3', 1: x}\n");
+        let err = ws.unwrap_err().to_string();
+        assert_eq!(err.matches("semanticdb").count(), 1, "{err}");
     }
 
     #[test]

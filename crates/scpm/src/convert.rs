@@ -331,7 +331,7 @@ fn split(
     let is_ws_ide = |k: &str| WORKSPACE_IDE_KEYS.contains(&k);
     // A `!replace` tag on `ide` is looked through, and kept on both halves of a mixed one.
     let (ide_tag, ide_value) = match raw.get("ide") {
-        Some(Value::Tagged(t)) => (Some(t.tag.clone()), Some(&t.value)),
+        Some(Value::Tagged(t)) if t.tag == "replace" => (Some(t.tag.clone()), Some(&t.value)),
         v => (None, v),
     };
     let ide = ide_value.and_then(Value::as_mapping);
