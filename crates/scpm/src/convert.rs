@@ -273,10 +273,10 @@ fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String
                 )));
             }
         } else if let Some(first) = moved_first(root, &target, moved) {
-            // An absolute link into what moves would point at where it used to be.
+            // An absolute link into (or through) what moves would point at where it used to be.
             return Err(ConvertError::Usage(format!(
-                "{} links to {}, inside {first}/, which moves with the module\n  \
-                 help: make it a relative link within {first}/ first",
+                "{} links to {}, through {first}/, which moves with the module\n  \
+                 help: make it a relative link within {first}/, or link to where the files really are",
                 slash(entry),
                 target.display()
             )));
@@ -291,15 +291,20 @@ fn relative_links_stay_inside(root: &Path, entry: &Path, moved: &BTreeSet<String
     Ok(())
 }
 
-/// The moved entry an absolute path is inside, if any.
+/// The moved entry an absolute link target goes through, if any: any prefix of it, as written
+/// (`<root>/src/../data` goes through `src`) or resolved (a hop through another link into
+/// `src`), inside a moved entry. Such a link would dangle once the entry moves.
 fn moved_first(root: &Path, target: &Path, moved: &BTreeSet<String>) -> Option<String> {
     let roots = [Some(root.to_path_buf()), root.canonicalize().ok()];
-    // The target as written and as resolved (`/var/…` is `/private/var/…` on macOS).
-    let targets = [Some(target.to_path_buf()), target.canonicalize().ok()];
-    targets.iter().flatten().find_map(|t| {
-        roots.iter().flatten().find_map(|r| {
-            let first = normalized(t.strip_prefix(r).ok()?)?.into_iter().next()?;
-            moved.contains(&first).then_some(first)
+    target.ancestors().find_map(|prefix| {
+        [Some(prefix.to_path_buf()), prefix.canonicalize().ok()].iter().flatten().find_map(|p| {
+            roots.iter().flatten().find_map(|r| match p.strip_prefix(r).ok()?.components().next()? {
+                Component::Normal(first) => {
+                    let first = first.to_string_lossy().into_owned();
+                    moved.contains(&first).then_some(first)
+                }
+                _ => None,
+            })
         })
     })
 }
@@ -705,8 +710,24 @@ mod tests {
         let (_tmp, root) = project("");
         symlink(root.join("src/main/scala"), root.join("src/main/alias")).unwrap();
         let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
-        assert!(err.contains("src/main/alias links to") && err.contains("inside src/"), "{err}");
+        assert!(err.contains("src/main/alias links to") && err.contains("through src/"), "{err}");
         assert!(root.join(MODULE_FILE).is_file());
+        // One that only passes through what moves, or reaches it through another link.
+        fs::remove_file(root.join("src/main/alias")).unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        symlink(root.join("src/../data"), root.join("src/main/resources")).unwrap();
+        let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("src/main/resources links to"), "{err}");
+        fs::remove_file(root.join("src/main/resources")).unwrap();
+        symlink(root.join("src"), root.join("hop")).unwrap();
+        symlink(root.join("hop/../data"), root.join("src/main/resources")).unwrap();
+        let err = to_workspace(&root, &ConvertOptions::default()).unwrap_err().to_string();
+        assert!(err.contains("src/main/resources links to"), "{err}");
+        // A link straight to what stays is fine.
+        fs::remove_file(root.join("src/main/resources")).unwrap();
+        fs::remove_file(root.join("hop")).unwrap();
+        symlink(root.join("data"), root.join("src/main/resources")).unwrap();
+        to_workspace(&root, &ConvertOptions::default()).unwrap();
 
         // A module dir under a link that leaves the project.
         let (tmp, root) = project("");
