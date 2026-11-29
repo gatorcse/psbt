@@ -355,7 +355,9 @@ fn task_names(doc: &Value) -> Vec<String> {
 }
 
 /// CI needs only a JDK: with an up-to-date lock, `scpm ci` restores from the lock and never
-/// starts `cs` or the resolver sidecar.
+/// starts `cs` or the resolver sidecar. The coursier cache here is the tests' shared, warm one,
+/// so the restore downloads little or nothing; that the restore never uses `cs` either is down to
+/// `fetch::fetch_all` being Rust only (tests/fetch.rs).
 #[cfg(unix)]
 #[test]
 fn ci_needs_no_cs_with_an_up_to_date_lock() {
@@ -435,6 +437,26 @@ fn ci_builds_and_tests_only_what_the_filter_selects() {
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(out.status.success(), "{doc:#}");
     assert_eq!(task_names(&doc), ["javalib@jvm#compile"]);
+
+    // Never the shared daemon, even with it on and no `CI=true`: nothing outlives the build.
+    let javalib = walk_files(&ws.path().join("modules/javalib"))
+        .into_iter()
+        .find(|p| p.extension().is_some_and(|e| e == "java"))
+        .unwrap();
+    let source = fs::read_to_string(&javalib).unwrap();
+    fs::write(&javalib, format!("{source}\n// touched\n")).unwrap();
+    let daemons = tempfile::tempdir().unwrap();
+    let out = scpm(ws.path())
+        .env("SCPM_NO_DAEMON", "0")
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .args(["--json", "-F", "javalib", "ci"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{doc:#}");
+    assert_eq!(statuses(&doc), [("javalib@jvm#compile".to_string(), "ok".to_string())], "it compiled");
+    assert_eq!(walk_files(daemons.path()), Vec::<PathBuf>::new(), "no daemon was started");
 
     // A failing test fails the run, and its JUnit report stays.
     fs::write(
@@ -1605,4 +1627,18 @@ fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
     let out = scpm(&root).args(["--json", "test"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["tests"]["passed"], 1);
+}
+
+fn walk_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk_files(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out.sort();
+    out
 }

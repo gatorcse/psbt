@@ -130,8 +130,13 @@ pub enum Command {
     },
     /// What CI runs: a frozen install (a missing or stale lock is an error), then compile every
     /// selected variant with its test sources and run its tests. Covers the whole workspace
-    /// unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`.
-    Ci,
+    /// unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on
+    /// a worker of its own, never the shared daemon, so nothing outlives the build.
+    Ci {
+        /// Kill a variant's test JVM after this many seconds (0: never).
+        #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
+        timeout: u64,
+    },
     /// Compile a module and run its main class with the remaining arguments. The program runs
     /// in the current directory (not the module's, and not `-C`'s), like `java` would.
     Run {
@@ -648,7 +653,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_deref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
-        Command::Ci => {
+        Command::Ci { timeout } => {
+            // A foreground worker, as design §3.2 has it for CI, whether or not the CI system
+            // sets `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would
+            // idle on after the build.
+            crate::daemon::disable();
             let (ws, graph) = load(&start)?;
             let selected = filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?;
             let started = std::time::Instant::now();
@@ -670,7 +679,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let opts = testing::TestOptions {
                 filters: Vec::new(),
                 test_names: Vec::new(),
-                timeout: Some(std::time::Duration::from_secs(TEST_TIMEOUT_SECS)),
+                timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
                 report_name: None,
             };
             let (ok, error) = match installed {

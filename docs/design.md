@@ -160,7 +160,7 @@ This is the Pants/Bazel shape: a native orchestrator with persistent JVM workers
 
 | Command | JVM? | Notes |
 |---|---|---|
-| `scpm install` / `scpm ci` with up-to-date lock | No | Rust fetches missing jars by URL + sha256. No POMs, no resolution rounds (§5.2). Phase 1 gets the JDK with `cs java-home` (native, cached). |
+| `scpm install` / `scpm ci` with up-to-date lock | No | Rust fetches missing jars by URL + sha256. No POMs, no resolution rounds (§5.2). The JDK is the one found on the machine (`SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`); no `cs java-home`. |
 | `scpm install` with stale lock | `cs` (native); the resolver sidecar from Phase 3 | Coursier resolves and downloads. 40–130 ms warm *measured* with `cs` (cats-effect+circe → spark-sql); the sidecar's cold and warm costs are in §5.2.1. |
 | `scpm compile` no-op | No | Fingerprint check in Rust; bleep's ctime-manifest trick (5 s → 5 ms per project). |
 | `scpm pipeline` all cache hits | No | Restore outputs + replay logs/annotations from the remote cache. |
@@ -1052,7 +1052,7 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - `scpm install --verify` — also re-hash cached files against the lock and re-download any that don't match.
 - A corrupt or merge-conflicted lock is re-locked from scratch (with a warning); with `--frozen` (and so in CI) it is an error suggesting to resolve the conflict, or to re-create the lock locally with a non-frozen `scpm install` and commit it.
 - `scpm compile|test|run` — locally, a stale lock is installed first (aube-style install-before-run) and scpm prints what changed. With `CI=true` or `--frozen`, a stale lock is an error.
-- `scpm ci` — `scpm install --frozen`, then `compile` and `test` over the whole workspace; from Phase 3, `scpm install --frozen` then `scpm pipeline`.
+- `scpm ci` — `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), on a foreground worker; from Phase 3, `scpm install --frozen` then `scpm pipeline`.
 - `scpm update [selector]` — re-resolve within the declared ranges.
 - `scpm outdated` — list newer versions.
 - `scpm why <coord>` — explain why a coordinate is on the classpath. It asks coursier: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and runs `cs resolve --what-depends-on org:name` (the sidecar's `graph` request from Phase 3, §5.2.1), printing each chain from a direct dependency (and which variant declared it). If the artifact is on the classpath but coursier reports no chain, it says so.
@@ -1331,7 +1331,7 @@ There is no maintained native-image `scalac` (the only one we found was a 2018 S
 
 | | Worker JDK | Project JDK |
 |---|---|---|
-| Chosen by | scpm: the JDK pinned per scpm release (25+), or the project JDK if that is newer; obtained with `cs java-home` in Phase 1 | `toolchain.jdk` in the workspace |
+| Chosen by | scpm: the JDK pinned per scpm release (25+), or the project JDK if that is newer; found on the machine in Phase 1 (`SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`; no `cs java-home`) | `toolchain.jdk` in the workspace |
 | Runs | `scpmd`: Zinc, scalafmt, scalafix, linkers | tests and `run` (forked JVMs) |
 | Also | The AOT cache applies here | Java release target: scalac `-release` / `-java-output-version`, javac `--release`; a module's `release:` overrides the default (its major version) |
 
@@ -1807,7 +1807,7 @@ Yes, if ranges stay in our manifests and lockfile and never reach published POMs
 
    Chose **scpm**. Before anything is public, still to do: check trademarks, and claim the crates.io, npm and GitHub org names and the `scpm.dev` domain used in the schema URL.
 2. **bleep overlap.** Decide deliberately whether to compete, collaborate or fork (§2). At the very least, read bleep's compile-server and portable-analysis code before writing ours.
-3. **JDK management** is part of "fast CI". Pin the project JDK in the lock (`boot.jdk`), so `actions/setup-java` isn't needed. Phase 1 obtains it with `cs java-home --jvm <id>` (native, cached); a Rust fetcher reading coursier's JVM index replaces that in Phase 3.
+3. **JDK management** is part of "fast CI". Pin the project JDK in the lock (`boot.jdk`), so `actions/setup-java` isn't needed. Phase 1 uses the JDK found on the machine (no `cs java-home`); a Rust fetcher reading coursier's JVM index replaces that in Phase 3.
 4. **Test running** is its own subsystem:
    - sbt `test-interface` for munit, ScalaTest, weaver and ZIO Test, in forked JVMs;
    - structured per-test events;
