@@ -661,6 +661,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Err(Failure::Command(message)) => Err(message),
                 Err(other) => return Err(other),
             };
+            // Held until the run's log is written, as for `compile` and `test`, so another
+            // command in this checkout never builds or writes `.scpm/runs` at the same time; a
+            // failed install's summary is written under it too.
+            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
             let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
             reporter.emit(Event::RunStart { run: run_id(), command: "ci".into() });
             let opts = testing::TestOptions {
@@ -670,10 +674,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 report_name: None,
             };
             let (ok, error) = match installed {
-                Ok(lock) => match compile::workspace_lock(&ws.root) {
-                    Ok(_guard) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
-                    Err(e) => (false, Some(e.to_string())),
-                },
+                Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
                 Err(message) => (false, Some(message)),
             };
             reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_deref());
