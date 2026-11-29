@@ -160,7 +160,7 @@ This is the Pants/Bazel shape: a native orchestrator with persistent JVM workers
 
 | Command | JVM? | Notes |
 |---|---|---|
-| `scpm install` / `scpm ci` with up-to-date lock | No | Rust fetches missing jars by URL + sha256. No POMs, no resolution rounds (§5.2). The JDK is the one found on the machine (`SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`); no `cs java-home`. |
+| `scpm install` / `scpm ci` with up-to-date lock | No | Rust fetches missing jars by URL + sha256. No POMs, no resolution rounds (§5.2). The JDK is the one found on the machine (`SCPM_JAVA`, `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`); no `cs java-home`. |
 | `scpm install` with stale lock | `cs` (native); the resolver sidecar from Phase 3 | Coursier resolves and downloads. 40–130 ms warm *measured* with `cs` (cats-effect+circe → spark-sql); the sidecar's cold and warm costs are in §5.2.1. |
 | `scpm compile` no-op | No | Fingerprint check in Rust; bleep's ctime-manifest trick (5 s → 5 ms per project). |
 | `scpm pipeline` all cache hits | No | Restore outputs + replay logs/annotations from the remote cache. |
@@ -575,7 +575,7 @@ The sidecar replaces `cs` for everything that resolves: re-locks, boot entries, 
 | Project | `worker/resolver`, a third sbt project in `worker/build.sbt`; Scala 3.9 like the compile worker; main class `scpm.resolver.Main`; runtime dependencies in `worker/deps/resolver.txt` | One build and one dependency-file convention for all JVM helpers |
 | Coursier | `io.get-coursier:coursier_3:2.1.27` | The same version as the pinned `cs`, so the compatibility test (Migration, below) compares coursier with itself. 2.1.25 was the first release with `_3` artifacts, so no Scala 2.13 module is needed (only `scala-library` 2.13.18, which Scala 3 uses anyway). Its closure already has `jsoniter-scala-core_3` 2.43.0, the version the compile worker uses, so the JSON code comes free. Coursier is upgraded by changing `deps/resolver.txt` and the compatibility pin together; once `cs` is gone, by the golden-lock tests alone |
 | Distribution | **GitHub Releases assets on `gatorcse/scpm`**, for now: every jar of the resolver's closure is uploaded to the scpm release, and the built-in list (below) holds each jar's URL, sha256 and size. The Rust fetcher downloads them with the machine's proxy and verifies the sha256 | Public, no authentication, one host. GitHub Packages' Maven registry (`maven.pkg.github.com`) needs a token even to download public packages, so every user would need a PAT; Releases assets are used instead. **Later:** publish to Maven Central, which changes only the built-in list's URLs (repositories, mirrors and `groups` then apply as for any artifact) |
-| JDK | The JDK the compile worker detects (`detect_java`: `SCPM_JAVA`, then `JAVA_HOME`, then `PATH`, reading the JDK's `release` file). **Minimum JDK 17** (Scala 3.9's minimum); 25 or newer for the AOT cache. An older JDK fails with a message naming the version found and how to point `SCPM_JAVA` at another | No JDK download and no `cs java-home` |
+| JDK | The JDK the compile worker detects (`detect_java`: `SCPM_JAVA`, then `SCPM_JAVA_HOME`, then `JAVA_HOME`, then `PATH`, reading the JDK's `release` file). **Minimum JDK 17** (Scala 3.9's minimum); 25 or newer for the AOT cache. An older JDK fails with a message naming the version found and how to point `SCPM_JAVA` at another | No JDK download and no `cs java-home` |
 | Development | `SCPM_RESOLVER_CLASSPATH` overrides the closure, for running a local build | Like the worker's local jars |
 
 **Bootstrap: who resolves the resolver?** Today `cs` resolves every boot closure, and the lock pins it afterwards; a pinned closure needs no resolver. The resolver's own closure can't be resolved by the resolver, so **each scpm release carries that closure as a built-in list** (decided): URL, sha256 and size per jar, generated when the release is built. Only the list is compiled in; the jars stay on the release.
@@ -1331,7 +1331,7 @@ There is no maintained native-image `scalac` (the only one we found was a 2018 S
 
 | | Worker JDK | Project JDK |
 |---|---|---|
-| Chosen by | scpm: the JDK pinned per scpm release (25+), or the project JDK if that is newer; found on the machine in Phase 1 (`SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`; no `cs java-home`) | `toolchain.jdk` in the workspace |
+| Chosen by | scpm: the JDK pinned per scpm release (25+), or the project JDK if that is newer; found on the machine in Phase 1 (`SCPM_JAVA`, `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`; no `cs java-home`) | `toolchain.jdk` in the workspace |
 | Runs | `scpmd`: Zinc, scalafmt, scalafix, linkers | tests and `run` (forked JVMs) |
 | Also | The AOT cache applies here | Java release target: scalac `-release` / `-java-output-version`, javac `--release`; a module's `release:` overrides the default (its major version) |
 
