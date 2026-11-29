@@ -437,8 +437,9 @@ fn a_hostile_environment_does_not_reach_the_sidecar() {
 
 /// The helper list: the resolver's jars restored from `helperMirror`, each checked against its
 /// sha256, into the cache, without credentials; and `SCPM_RESOLVER_CLASSPATH` with its notice.
-// `SCPM_TEST_HELPER_LIST` is read in debug builds only.
-#[cfg(debug_assertions)]
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
+// user cache directory the test isolates.
+#[cfg(all(debug_assertions, unix))]
 #[test]
 fn the_resolvers_jars_come_from_the_pinned_list() {
     let Some(stage) = stage() else { return };
@@ -587,13 +588,13 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "stopped in time");
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).to_vec()
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

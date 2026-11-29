@@ -1494,8 +1494,9 @@ fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
 /// Without `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, and outside a checkout's own build, the
 /// compile worker's and test runner's jars are downloaded from the helper list's release (here a
 /// `helperMirror`) into `<cache>/scpm/helpers`, once, and checked against their sha256.
-// `SCPM_TEST_HELPER_LIST` is read in debug builds only.
-#[cfg(debug_assertions)]
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
+// user cache directory the test isolates.
+#[cfg(all(debug_assertions, unix))]
 #[test]
 fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     if !prerequisites() {
@@ -1553,7 +1554,7 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     assert_eq!(gets(&server), 3, "the worker jar again, nothing else");
 }
 
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, unix))]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
