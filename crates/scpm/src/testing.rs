@@ -140,8 +140,14 @@ pub fn with_tests<'a>(tc: &'a Toolchain, targets: &BTreeSet<String>) -> Result<V
 /// Removes old JUnit reports of `variants`, so a run that fails before tests start (e.g. a
 /// compile error) can't leave a stale passing report for CI to pick up.
 pub fn clear_reports(tc: &Toolchain, variants: &[&Variant]) {
-    for v in variants {
-        let _ = fs::remove_dir_all(tc.ws.root.join(".scpm/out").join(&v.id).join("test-reports"));
+    clear_reports_of(&tc.ws.root, variants.iter().map(|v| v.id.as_str()));
+}
+
+/// [`clear_reports`] by variant id, for a run that fails before it has a toolchain (`scpm ci`
+/// on a stale lock), so a report collector never mistakes the last run's reports for this one's.
+pub fn clear_reports_of<'a>(root: &Path, ids: impl IntoIterator<Item = &'a str>) {
+    for id in ids {
+        let _ = fs::remove_dir_all(root.join(".scpm/out").join(id).join("test-reports"));
     }
 }
 

@@ -278,12 +278,17 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
         .unwrap();
     let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    // A report left by an earlier run is cleared, so it's never taken for this run's.
+    let old_report = dir.path().join(".scpm/out/a@jvm/test-reports/junit.xml");
+    fs::create_dir_all(old_report.parent().unwrap()).unwrap();
+    fs::write(&old_report, "<testsuites/>").unwrap();
     // Text: the error names only the stale variant, then the one summary line.
     ci_scpm(&failing).arg("ci").assert().code(1).stderr(
         predicate::str::contains("scpm-lock.yaml is out of date for: b@jvm\n")
             .and(predicate::str::contains("help: run `scpm install` and commit the result"))
             .and(predicate::str::contains("ci: FAILED")),
     );
+    assert!(!old_report.exists(), "the last run's report is gone");
     // JSON: one summary document, with the error in it.
     let out = ci_scpm(&failing).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
     let doc: Value = serde_json::from_slice(&out).unwrap();

@@ -684,7 +684,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             };
             let (ok, error) = match installed {
                 Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
-                Err(message) => (false, Some(message)),
+                Err(message) => {
+                    // As a run that gets as far as testing does: no report is left from before.
+                    testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
+                    (false, Some(message))
+                }
             };
             reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_deref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
