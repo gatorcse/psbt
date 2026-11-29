@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::coursier;
 use crate::fetch;
 use crate::graph::Graph;
+use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind, InstallError};
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity, TaskStatus};
@@ -125,7 +126,7 @@ impl<'a> Toolchain<'a> {
 
     /// Classpath for the compile worker process itself.
     pub fn worker_classpath(&self) -> Result<Vec<PathBuf>, CompileError> {
-        let mut cp = vec![worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker")?];
+        let mut cp = vec![worker::helper_jar(Helper::CompileWorker)?];
         cp.extend(self.boot(&install::worker_boot())?);
         Ok(cp)
     }
@@ -289,7 +290,7 @@ struct Plan {
 /// recompiles. Found without starting a JVM, so a no-op build stays JVM-free (design §3.2).
 fn tool_identity() -> Result<String, CompileError> {
     let java = worker::java_identity()?;
-    let jar = worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker")?;
+    let jar = worker::helper_jar(Helper::CompileWorker)?;
     let meta = fs::metadata(&jar).map_err(|e| CompileError::Setup(format!("{}: {e}", jar.display())))?;
     let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     Ok(format!("java {java}\nworker {} {} {mtime} {}\n", jar.display(), meta.len(), install::worker_boot()))

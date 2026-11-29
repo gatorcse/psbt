@@ -276,9 +276,12 @@ Notes:
 The worker and test runner are plain jars, not fat jars. Their third-party dependencies
 are listed as Maven coordinates in `worker/deps/<helper>.txt`, one per line. The CLI
 resolves those coordinates through coursier, pins them in the lockfile's `boot` section,
-and launches `java -cp <helper jar>:<deps> <main class>`. During development the CLI finds
-the helper jars via `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, or in the sbt 2 output
-directory of the repo checkout next to the binary:
+and launches `java -cp <helper jar>:<deps> <main class>`. The helper jars themselves belong to
+the scpm binary: each release pins them by sha256 in `worker/helpers.txt` (built into the
+binary) and downloads them from its GitHub release, or `helperMirror`, into
+`<cache>/scpm/helpers/<sha256>.jar` (design §5.2.1). During development the CLI finds them via
+`SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, or in the sbt 2 output directory of the repo
+checkout next to the binary:
 `worker/target/out/jvm/scala-*/scpm-compile-worker/scpm-compile-worker_3-*.jar` and
 `worker/target/out/jvm/u/scpm-test-runner/scpm-test-runner-*.jar` (ignore `*-tests.jar`).
 

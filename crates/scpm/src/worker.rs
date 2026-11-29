@@ -39,23 +39,10 @@ pub enum WorkerError {
     Remote { code: String, message: String },
 }
 
-/// Locates a helper jar: an explicit environment variable, or the sbt 2 build output of the
-/// `worker/` project in a source checkout containing the running binary.
-pub fn helper_jar(env_var: &str, project: &str) -> Result<PathBuf, WorkerError> {
-    if let Some(path) = env::var_os(env_var).filter(|p| !p.is_empty()) {
-        let path = PathBuf::from(path);
-        if !path.is_file() {
-            return Err(WorkerError::Setup(format!("{env_var} points to {}, which does not exist", path.display())));
-        }
-        return Ok(path);
-    }
-    let exe = env::current_exe().map_err(|e| WorkerError::Setup(e.to_string()))?;
-    checkout_ancestors(&exe).into_iter().find_map(|dir| find_jar(&worker_out(&dir), project)).ok_or_else(|| {
-        WorkerError::Setup(format!(
-            "cannot find the {project} jar above {}; build it with `sbt package` in worker/ or set {env_var}",
-            exe.display()
-        ))
-    })
+/// The compile worker's or the test runner's own jar ([`crate::helpers::jars`]).
+pub fn helper_jar(helper: crate::helpers::Helper) -> Result<PathBuf, WorkerError> {
+    let jars = crate::helpers::jars(helper, None).map_err(|e| WorkerError::Setup(e.to_string()))?;
+    jars.paths.into_iter().next().ok_or_else(|| WorkerError::Setup(format!("no jar for the {}", helper.name())))
 }
 
 /// The directories above the scpm binary where a source checkout's `worker/` build output is
@@ -97,21 +84,6 @@ fn strip_verbatim_drive(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(r"\\?\")?;
     let b = rest.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
-}
-
-fn find_jar(out: &Path, project: &str) -> Option<PathBuf> {
-    let mut found = Vec::new();
-    for scala_dir in std::fs::read_dir(out).ok()?.flatten() {
-        let dir = scala_dir.path().join(project);
-        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with(project) && name.ends_with(".jar") && !name.ends_with("-tests.jar") {
-                found.push(entry.path());
-            }
-        }
-    }
-    found.sort();
-    found.pop()
 }
 
 /// The JDK used for helper JVMs and forked runs.
@@ -1189,7 +1161,8 @@ mod checkout_tests {
 
 #[cfg(all(test, unix))]
 mod checkout_symlink_tests {
-    use super::{checkout_ancestors, find_jar, worker_out};
+    use super::{checkout_ancestors, worker_out};
+    use crate::helpers::find_jar;
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};

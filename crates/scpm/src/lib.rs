@@ -20,6 +20,7 @@ pub mod fetch;
 pub mod filter;
 pub mod foreign;
 pub mod graph;
+pub mod helpers;
 pub mod ide;
 pub mod init;
 pub mod install;

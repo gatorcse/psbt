@@ -31,7 +31,8 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
   Actions annotations plus a step summary (automatic under `GITHUB_ACTIONS`), or `--json`.
-  Build the worker first: `cd worker && sbt package` (or set `SCPM_WORKER_JAR`).
+  A release binary downloads the worker from its GitHub release; a build from a checkout uses
+  the checkout's own, so build it first: `cd worker && sbt package` (or set `SCPM_WORKER_JAR`).
 - **M4:** `scpm test [targets] [--suite GLOB] [-t NAME]` runs each variant's tests in a forked
   JVM (sbt test-interface: munit, ScalaTest, weaver, ZIO Test, utest, specs2, JUnit), with
   a timeout, JUnit XML in `.scpm/out/<id>/test-reports/`, failures as GitHub annotations
