@@ -14,8 +14,11 @@
 //! 3. a source checkout's own build above the running binary, in a debug build, or when the
 //!    list names no release (`release none`, a development list);
 //! 4. the pinned jars, downloaded from the release or `helperMirror` and checked against their
-//!    sha256. A release binary never runs jars it didn't check, unless an environment variable
-//!    says so.
+//!    sha256.
+//!
+//! So a release build whose list names a release never runs jars it didn't check, unless a
+//! variable says so (with a notice). A release build of a development list (`release none`)
+//! runs its checkout's own jars.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -179,11 +182,13 @@ pub enum HelperError {
     Fetch(fetch::FetchFailure),
 }
 
-/// A helper's jars, and a note to print when they aren't the pinned ones.
+/// A helper's jars, and a note to print when they replace pinned ones.
 #[derive(Debug, Clone)]
 pub struct Jars {
     pub paths: Vec<PathBuf>,
     pub notice: Option<String>,
+    /// Each jar's pinned sha256, when they came from the list (downloaded or cached).
+    pub pinned: Option<Vec<String>>,
 }
 
 /// `<cache>/scpm/helpers`: the pinned jars, named by their sha256.
@@ -197,7 +202,8 @@ pub fn cache_dir() -> Result<PathBuf, HelperError> {
 /// and `helperMirror` for a download; `None` loads the user's own settings, only when needed.
 pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperError> {
     if let Some(value) = std::env::var_os(helper.env_var()).filter(|v| !v.is_empty()) {
-        return from_env(helper, &value);
+        let released = HelperList::parse(HELPER_LIST).ok().is_some_and(|l| l.release.is_some());
+        return from_env(helper, &value, released);
     }
     let test_list =
         if cfg!(debug_assertions) { std::env::var_os(TEST_LIST_ENV).filter(|c| !c.is_empty()) } else { None };
@@ -206,15 +212,19 @@ pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperErr
             .map_err(|e| HelperError::Setup(format!("{}: {e}", Path::new(&path).display())))?,
         None => HELPER_LIST.to_string(),
     };
-    let list = HelperList::parse(&text)
-        .map_err(|e| HelperError::Setup(format!("scpm's built-in list of helper jars is invalid: {e}")))?;
+    let list = HelperList::parse(&text).map_err(|e| {
+        HelperError::Setup(match &test_list {
+            Some(path) => format!("the helper list {} is invalid: {e}", Path::new(path).display()),
+            None => format!("scpm's built-in list of helper jars is invalid: {e}"),
+        })
+    })?;
     // A debug build is a development build: it runs the checkout's own jars, which may be newer
     // than any release.
     if test_list.is_none()
         && (list.release.is_none() || cfg!(debug_assertions))
         && let Some(paths) = local_build(helper)
     {
-        return Ok(Jars { paths, notice: None });
+        return Ok(Jars { paths, notice: None, pinned: None });
     }
     let loaded;
     let machine = match machine {
@@ -238,24 +248,34 @@ pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperErr
                 if helper == Helper::Resolver { "s' classpath" } else { "" },
             ))
         })?;
-    Ok(Jars { paths: restore(helper, pinned, urls, machine)?, notice: None })
+    let paths = restore(helper, pinned, urls, machine)?;
+    Ok(Jars { paths, notice: None, pinned: Some(pinned.iter().map(|j| j.sha256.clone()).collect()) })
 }
 
-/// The jars an environment variable names, which aren't checked against any pin.
-fn from_env(helper: Helper, value: &std::ffi::OsStr) -> Result<Jars, HelperError> {
+/// The jars an environment variable names, which aren't checked against any pin. The resolver's
+/// variable replaces a whole closure, so it always comes with a notice; the compile worker's and
+/// test runner's, which tests and checkouts set all the time, only when this binary's list names
+/// a release (`released`), whose pinned jar it then replaces.
+fn from_env(helper: Helper, value: &std::ffi::OsStr, released: bool) -> Result<Jars, HelperError> {
     let var = helper.env_var();
     if helper == Helper::Resolver {
         let paths: Vec<PathBuf> = std::env::split_paths(value).collect();
         let notice = format!(
             "{var} replaces the resolver's jars, which are then not checked against the sha256 values built into scpm"
         );
-        return Ok(Jars { paths, notice: Some(notice) });
+        return Ok(Jars { paths, notice: Some(notice), pinned: None });
     }
     let path = PathBuf::from(value);
     if !path.is_file() {
         return Err(HelperError::Setup(format!("{var} points to {}, which does not exist", path.display())));
     }
-    Ok(Jars { paths: vec![path], notice: None })
+    let notice = released.then(|| {
+        format!(
+            "{var} replaces the {} jar, which is then not checked against the sha256 built into scpm",
+            helper.name()
+        )
+    });
+    Ok(Jars { paths: vec![path], notice, pinned: None })
 }
 
 /// A source checkout's own build of `helper`, above the running binary.

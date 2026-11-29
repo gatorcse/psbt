@@ -39,10 +39,28 @@ pub enum WorkerError {
     Remote { code: String, message: String },
 }
 
-/// The compile worker's or the test runner's own jar ([`crate::helpers::jars`]).
+/// The compile worker's or the test runner's own jar ([`helper_jars`]).
 pub fn helper_jar(helper: crate::helpers::Helper) -> Result<PathBuf, WorkerError> {
+    helper_jars(helper)?
+        .paths
+        .into_iter()
+        .next()
+        .ok_or_else(|| WorkerError::Setup(format!("no jar for the {}", helper.name())))
+}
+
+/// [`crate::helpers::jars`] with the user's machine settings; its notice, if any, is printed
+/// once per process.
+pub fn helper_jars(helper: crate::helpers::Helper) -> Result<crate::helpers::Jars, WorkerError> {
+    static SAID: Mutex<Vec<crate::helpers::Helper>> = Mutex::new(Vec::new());
     let jars = crate::helpers::jars(helper, None).map_err(|e| WorkerError::Setup(e.to_string()))?;
-    jars.paths.into_iter().next().ok_or_else(|| WorkerError::Setup(format!("no jar for the {}", helper.name())))
+    if let Some(n) = &jars.notice {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if !said.contains(&helper) {
+            said.push(helper);
+            eprintln!("note: {n}");
+        }
+    }
+    Ok(jars)
 }
 
 /// The directories above the scpm binary where a source checkout's `worker/` build output is
