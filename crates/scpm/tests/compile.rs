@@ -1427,7 +1427,7 @@ fn an_initialized_workspace_runs_and_tests() {
     for scala in [None, Some("2.13.18")] {
         let tmp = tempfile::tempdir().unwrap();
         let mut init = scpm(tmp.path());
-        init.args(["init", "hello"]);
+        init.args(["init", "hello", "--workspace"]);
         if let Some(v) = scala {
             init.args(["--scala", v]);
         }
@@ -1453,4 +1453,39 @@ fn an_initialized_workspace_runs_and_tests() {
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(doc["tests"]["passed"], 2, "{scala:?}");
     }
+}
+
+#[test]
+fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
+    if !prerequisites() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    scpm(tmp.path()).args(["init", "hello", "--scala", "2.13.18"]).assert().success();
+    let root = tmp.path().join("hello");
+    let out = scpm(&root).args(["run", "--", "scpm"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, scpm!\n");
+    let out = scpm(&root).args(["--json", "test"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["tests"]["passed"], 1);
+    let lock = fs::read_to_string(root.join("scpm-lock.yaml")).unwrap();
+
+    scpm(&root).args(["convert", "workspace"]).assert().success();
+    // Nothing the lock records changed: a frozen install accepts it as it is.
+    scpm(&root).args(["install", "--frozen"]).assert().success();
+    assert_eq!(fs::read_to_string(root.join("scpm-lock.yaml")).unwrap(), lock);
+    scpm(&root).args(["init", "modules/json-codec", "--scala", "2.13.18"]).assert().success();
+    let app = root.join("modules/hello/scpm.yaml");
+    let yaml = fs::read_to_string(&app).unwrap();
+    fs::write(&app, yaml.replacen("# dependencies:\n", "dependencies:\n  json-codec: workspace:*\n", 1)).unwrap();
+    let main = root.join("modules/hello/src/main/scala/hello/Main.scala");
+    let code = fs::read_to_string(&main).unwrap();
+    fs::write(&main, code.replace("println(greeting(", "println(json_codec.JsonCodec.greeting(")).unwrap();
+    let out = scpm(&root).args(["run", "hello", "--", "lib"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, lib!\n");
+    let out = scpm(&root).args(["--json", "test"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["tests"]["passed"], 1);
 }

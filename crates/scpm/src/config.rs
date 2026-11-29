@@ -40,6 +40,29 @@ fn boms<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, Ver>, D::Err
 pub const WORKSPACE_FILE: &str = "scpm-workspace.yaml";
 pub const MODULE_FILE: &str = "scpm.yaml";
 
+/// The keys of [`WorkspaceFile`] that a module file doesn't have. A single-module project's
+/// `scpm.yaml` may hold all of them except `modules`; the keys both files have (`organization`,
+/// `boms`, `tasks`, `$schema`) are the module's there, which for one module means the same.
+pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
+    "scpm",
+    "modules",
+    "toolchain",
+    "repositories",
+    "catalog",
+    "catalogs",
+    "overrides",
+    "presets",
+    "pipelines",
+    "pipelineBase",
+    "policy",
+    "versioning",
+    "lock",
+];
+
+/// The keys of the workspace's `ide` (the module's `ide` has `primary`); a single-module
+/// project's `ide` takes both.
+pub const WORKSPACE_IDE_KEYS: &[&str] = &["metals", "idea", "semanticdb"];
+
 /// `scpm-workspace.yaml`: workspace-wide settings.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -488,5 +511,84 @@ impl<'de> Deserialize<'de> for DepSpec {
             other => serde_yaml_ng::from_value(other).map(DepSpec::Version),
         }
         .map_err(D::Error::custom)
+    }
+}
+
+/// The JSON Schema of a single-module project's `scpm.yaml`: the module file's keys, the
+/// workspace-only keys except `modules`, and an `ide` with the keys of both.
+pub fn single_module_schema() -> schemars::Schema {
+    let mut schema = serde_json::to_value(schemars::schema_for!(ModuleFile)).expect("schema");
+    let workspace = serde_json::to_value(schemars::schema_for!(WorkspaceFile)).expect("schema");
+    schema["title"] = "scpm single-module project".into();
+    schema["description"] =
+        "A single-module project's `scpm.yaml`: the module's keys and the workspace's, except `modules`.".into();
+    for key in WORKSPACE_ONLY_KEYS.iter().filter(|k| **k != "modules") {
+        schema["properties"][*key] = workspace["properties"][*key].clone();
+    }
+    let defs = schema["$defs"].as_object_mut().expect("module schema has $defs");
+    for (name, def) in workspace["$defs"].as_object().expect("workspace schema has $defs") {
+        defs.entry(name.clone()).or_insert_with(|| def.clone());
+    }
+    let mut ide = defs["ModuleIde"].clone();
+    for (key, prop) in defs["WorkspaceIde"]["properties"].as_object().expect("WorkspaceIde properties") {
+        ide["properties"][key] = prop.clone();
+    }
+    ide["description"] =
+        "IDE settings: the workspace's (`metals`, `idea`, `semanticdb`) and the module's (`primary`).".into();
+    defs.insert("SingleModuleIde".into(), ide);
+    schema["properties"]["ide"]["anyOf"][0]["$ref"] = "#/$defs/SingleModuleIde".into();
+    // `variants` overrides are module files: point them at the module file's definition (the
+    // workspace schema's, for presets), not at this schema's root with its workspace keys.
+    assert!(schema["$defs"].get("ModuleFile").is_some(), "the workspace schema defines ModuleFile");
+    schema["properties"]["variants"]["additionalProperties"]["$ref"] = "#/$defs/ModuleFile".into();
+    // A `Schema` again, which prints its keywords in the usual order.
+    schemars::Schema::try_from(schema).expect("an object")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_single_module_schema_has_both_files_keys() {
+        let schema = serde_json::to_value(single_module_schema()).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        for key in ["name", "dependencies", "catalog", "repositories", "toolchain", "lock", "presets"] {
+            assert!(props.contains_key(key), "{key}");
+        }
+        assert!(!props.contains_key("modules"));
+        assert_eq!(props["ide"]["anyOf"][0]["$ref"], "#/$defs/SingleModuleIde");
+        let ide = &schema["$defs"]["SingleModuleIde"]["properties"];
+        assert_eq!(ide.as_object().unwrap().len(), 4);
+        assert_eq!(schema["properties"]["variants"]["additionalProperties"]["$ref"], "#/$defs/ModuleFile");
+        assert!(!schema.to_string().contains("\"$ref\":\"#\""), "nothing refers to the root");
+        // Every reference resolves.
+        let text = schema.to_string();
+        for part in text.split("\"#/$defs/").skip(1) {
+            let name = &part[..part.find('"').unwrap()];
+            assert!(schema["$defs"].get(name).is_some(), "{name}");
+        }
+    }
+
+    fn properties<T: JsonSchema>() -> Vec<String> {
+        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
+        schema["properties"].as_object().unwrap().keys().cloned().collect()
+    }
+
+    #[test]
+    fn the_workspace_only_keys_match_the_schemas() {
+        let module = properties::<ModuleFile>();
+        let mut only: Vec<String> =
+            properties::<WorkspaceFile>().into_iter().filter(|k| !module.contains(k) && k != "ide").collect();
+        let mut listed: Vec<String> = WORKSPACE_ONLY_KEYS.iter().map(|k| k.to_string()).collect();
+        only.sort();
+        listed.sort();
+        assert_eq!(only, listed);
+        let mut ide = properties::<WorkspaceIde>();
+        ide.sort();
+        let mut listed: Vec<String> = WORKSPACE_IDE_KEYS.iter().map(|k| k.to_string()).collect();
+        listed.sort();
+        assert_eq!(ide, listed);
+        assert_eq!(properties::<ModuleIde>(), ["primary"], "the ide keys of the two files don't overlap");
     }
 }

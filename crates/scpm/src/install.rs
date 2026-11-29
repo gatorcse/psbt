@@ -983,8 +983,8 @@ pub fn projection(lock: &Lockfile, system: &str) -> Result<(Lockfile, Option<Str
     if lock.has_system_specific_entries() {
         return Err(InstallError::Systems(format!(
             "{host}{system} is not one of the lock's systems ({set}), and the lock has entries that differ by system, \
-             so its classpaths for {system} are unknown\n  help: add {system} to `lock.systems` in \
-             scpm-workspace.yaml and run `scpm install`"
+             so its classpaths for {system} are unknown\n  help: add {system} to `lock.systems` and run \
+             `scpm install`"
         )));
     }
     let note = format!(

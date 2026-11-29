@@ -16,8 +16,12 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
 
 - **M1:** the Rust CLI, config model and module graph:
   `scpm ls`, `scpm config`, `scpm graph`, `scpm schema`, and `-F` filters.
-  `scpm init [DIR]` starts a workspace with one app module (Scala 3.9.0, munit), or, inside a
-  workspace, adds a library module at DIR. It never overwrites a file and needs no network.
+  `scpm init [DIR]` starts a single-module project (one `scpm.yaml`, sources in `src/main/scala`
+  and `src/test/scala`; Scala 3.9.0, munit), or with `--workspace` a workspace with one app
+  module in `modules/`; inside a workspace it adds a library module at DIR. It never overwrites
+  a file and needs no network. A single-module project's `scpm.yaml` may hold workspace
+  settings too (catalog, repositories, toolchain, lock, …), and `scpm convert workspace` turns
+  it into a workspace when it needs more modules, keeping its lock.
 - **M2:** dependencies: `scpm install [--frozen]` locks every variant into
   `scpm-lock.yaml` with coursier (joint resolution, ranges, catalog selections, BOMs,
   exclusions, compiler boot closures) and restores locked jars into the coursier cache with
@@ -72,13 +76,14 @@ cargo build --release
 export PATH="$PWD/target/release:$PATH"   # or symlink target/release/scpm onto your PATH
 ```
 
-Then start a workspace and run it:
+Then start a project and run it:
 
 ```bash
 scpm init hello && cd hello
-scpm run app -- you      # resolves, compiles and runs modules/app
+scpm run -- you          # resolves, compiles and runs it
 scpm test
-scpm init modules/core   # adds a library module; depend on it with `core: workspace:*`
+scpm convert workspace   # when it needs more modules: hello moves to modules/hello
+scpm init modules/core --scala 3.9.0   # a library module; depend on it with `core: workspace:*`
 ```
 
 `SCPM_RESOLVER=sidecar` resolves with the resolver sidecar instead of `cs`, which can lock
@@ -101,4 +106,5 @@ JSON Schemas for the config files live in `schema/`. Regenerate them after chang
 ```bash
 cargo run -q -- schema workspace > schema/workspace.json
 cargo run -q -- schema module > schema/module.json
+cargo run -q -- schema single-module > schema/single-module.json
 ```
