@@ -1,7 +1,6 @@
 //! `scpm compile` end to end: needs `cs`, a JDK, network access, and the worker jar built by
 //! `sbt package` in worker/ (or SCPM_WORKER_JAR). Skipped with a message otherwise.
 
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -1495,6 +1494,8 @@ fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
 /// Without `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, and outside a checkout's own build, the
 /// compile worker's and test runner's jars are downloaded from the helper list's release (here a
 /// `helperMirror`) into `<cache>/scpm/helpers`, once, and checked against their sha256.
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only.
+#[cfg(debug_assertions)]
 #[test]
 fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     if !prerequisites() {
@@ -1504,7 +1505,7 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
         eprintln!("skipping: needs the test runner jar (run `sbt package` in worker/)");
         return;
     };
-    let mut files = HashMap::new();
+    let mut files = std::collections::HashMap::new();
     let mut list = String::from("release none\n");
     for (section, jar) in [("compile-worker", worker_jar()), ("test-runner", runner)] {
         let bytes = fs::read(&jar).unwrap();
@@ -1552,6 +1553,7 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     assert_eq!(gets(&server), 3, "the worker jar again, nothing else");
 }
 
+#[cfg(debug_assertions)]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

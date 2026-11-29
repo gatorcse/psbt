@@ -202,7 +202,9 @@ pub fn cache_dir() -> Result<PathBuf, HelperError> {
 /// and `helperMirror` for a download; `None` loads the user's own settings, only when needed.
 pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperError> {
     if let Some(value) = std::env::var_os(helper.env_var()).filter(|v| !v.is_empty()) {
-        let released = HelperList::parse(HELPER_LIST).ok().is_some_and(|l| l.release.is_some());
+        // A debug build is a development build, where these variables are routine.
+        let released =
+            !cfg!(debug_assertions) && HelperList::parse(HELPER_LIST).ok().is_some_and(|l| l.release.is_some());
         return from_env(helper, &value, released);
     }
     let test_list =
@@ -254,7 +256,7 @@ pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperErr
 
 /// The jars an environment variable names, which aren't checked against any pin. The resolver's
 /// variable replaces a whole closure, so it always comes with a notice; the compile worker's and
-/// test runner's, which tests and checkouts set all the time, only when this binary's list names
+/// test runner's, which tests and checkouts set all the time, only in a release build whose list names
 /// a release (`released`), whose pinned jar it then replaces.
 fn from_env(helper: Helper, value: &std::ffi::OsStr, released: bool) -> Result<Jars, HelperError> {
     let var = helper.env_var();
