@@ -229,6 +229,79 @@ fn classpath_targets_respect_the_global_filter() {
     );
 }
 
+/// A `cs` for workspaces without external dependencies: every resolution is empty (no network).
+/// With `failing`, it fails instead, and records that it ran in `cs-ran` next to it.
+#[cfg(unix)]
+fn fake_cs(dir: &Path, failing: bool) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let (name, body) = if failing {
+        ("failing-cs", format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", dir.join("cs-ran").display()))
+    } else {
+        let body = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --json-output-file ]; then printf '{\"dependencies\":[]}' > \"$2\"; fi\n  shift\ndone\n";
+        ("empty-cs", body.to_string())
+    };
+    let path = dir.join(name);
+    fs::write(&path, body).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_fails_on_a_stale_lock_and_names_the_variant() {
+    let dir = workspace(&[
+        ("scpm-workspace.yaml", "modules: ['modules/*']\n"),
+        ("modules/a/scpm.yaml", "scala: none\n"),
+        ("modules/b/scpm.yaml", "scala: none\n"),
+    ]);
+    let bin = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let ci_scpm = |cs: &Path| {
+        let mut cmd = scpm(dir.path());
+        // The fake `cs` can't resolve compilers or scpm's helpers: leave them out of the lock.
+        cmd.env("SCPM_CS", cs)
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env("COURSIER_CACHE", cache.path())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS");
+        cmd
+    };
+    // No lock at all: every variant is out of date, and `ci` never re-locks.
+    let failing = fake_cs(bin.path(), true);
+    ci_scpm(&failing).arg("ci").assert().code(1).stderr(
+        predicate::str::contains("scpm-lock.yaml is out of date for: a@jvm, b@jvm")
+            .and(predicate::str::contains("ci: FAILED")),
+    );
+    assert!(!dir.path().join("scpm-lock.yaml").exists());
+
+    ci_scpm(&fake_cs(bin.path(), false)).arg("install").assert().success();
+    fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
+        .unwrap();
+    let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    // Text: the error names only the stale variant, then the one summary line.
+    ci_scpm(&failing).arg("ci").assert().code(1).stderr(
+        predicate::str::contains("scpm-lock.yaml is out of date for: b@jvm\n")
+            .and(predicate::str::contains("help: run `scpm install` and commit the result"))
+            .and(predicate::str::contains("ci: FAILED")),
+    );
+    // JSON: one summary document, with the error in it.
+    let out = ci_scpm(&failing).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["command"], "ci");
+    assert_eq!(doc["ok"], false);
+    assert!(doc["error"].as_str().unwrap().contains("out of date for: b@jvm\n"), "{doc:#}");
+    assert_eq!(doc["tasks"], serde_json::json!([]), "nothing is compiled after a failed install");
+    // One run in the event log, and the lock is untouched.
+    let log = fs::read_to_string(dir.path().join(".scpm/runs/latest.ndjson")).unwrap();
+    let events: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(events.len(), 2, "{log}");
+    assert_eq!(events[0]["t"], "run.start");
+    assert_eq!(events[0]["command"], "ci");
+    assert_eq!(events[1]["t"], "run.end");
+    assert_eq!(fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap(), lock);
+    assert!(!bin.path().join("cs-ran").exists(), "a frozen install never runs `cs`");
+}
+
 #[test]
 fn run_target_must_also_pass_the_global_filter() {
     // An include filter that doesn't cover the target excludes it (no union with the target).

@@ -428,7 +428,7 @@ fn summary_doc(state: &State, command: &str, ok: bool, duration_ms: u64, error: 
         "tasks": tasks, "diagnostics": diagnostics,
         "errors": errors, "warnings": warnings,
     });
-    if tests.total() > 0 || command == "test" {
+    if tests.total() > 0 || command == "test" || command == "ci" {
         // Failures only (without stack traces); passing cases are in the event log.
         let failures: Vec<TestCase> = state
             .tests

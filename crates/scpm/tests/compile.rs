@@ -333,6 +333,123 @@ fn runs_tests_and_mains() {
     assert_eq!(out.status.code(), Some(7));
 }
 
+/// Makes `cs` unusable for `cmd`: `SCPM_CS` and the `cs` on `PATH` are a script that fails and
+/// records that it ran in `<bin>/cs-ran`.
+#[cfg(unix)]
+fn without_cs(cmd: &mut Command, bin: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let cs = bin.join("cs");
+    fs::write(&cs, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", bin.join("cs-ran").display())).unwrap();
+    fs::set_permissions(&cs, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    cmd.env("SCPM_CS", &cs).env("PATH", path);
+}
+
+fn task_names(doc: &Value) -> Vec<String> {
+    let mut names: Vec<String> = statuses(doc).into_iter().map(|(t, _)| t).collect();
+    names.sort();
+    names
+}
+
+/// CI needs only a JDK: with an up-to-date lock, `scpm ci` restores from the lock and never
+/// starts `cs` or the resolver sidecar.
+#[cfg(unix)]
+#[test]
+fn ci_needs_no_cs_with_an_up_to_date_lock() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = workspace();
+    scpm(ws.path()).arg("install").assert().success();
+    let bin = tempfile::tempdir().unwrap();
+
+    let mut cmd = scpm(ws.path());
+    without_cs(&mut cmd, bin.path());
+    let out = cmd.args(["--json", "ci"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&out.stderr)));
+    assert!(out.status.success(), "{doc:#}\n{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(doc["command"], "ci");
+    assert_eq!(doc["tests"]["passed"], 2, "{doc:#}");
+    // The whole workspace, test sources included, then the tests.
+    assert_eq!(
+        task_names(&doc),
+        [
+            "app@jvm-3#compile",
+            "app@jvm-3#test",
+            "app@jvm-3#test-compile",
+            "javalib@jvm#compile",
+            "util@jvm-2.13#compile",
+            "util@jvm-3#compile"
+        ]
+    );
+    assert!(ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml").is_file());
+    // One run: a single start and end in the event log.
+    let log = fs::read_to_string(ws.path().join(".scpm/runs/latest.ndjson")).unwrap();
+    let starts: Vec<&str> = log.lines().filter(|l| l.contains(r#""t":"run.start""#)).collect();
+    assert_eq!(starts.len(), 1, "{log}");
+    assert!(starts[0].contains(r#""command":"ci""#), "{log}");
+    assert_eq!(log.lines().filter(|l| l.contains(r#""t":"run.end""#)).count(), 1, "{log}");
+
+    // Nor the resolver sidecar: one that can't start would fail the run.
+    let mut cmd = scpm(ws.path());
+    without_cs(&mut cmd, bin.path());
+    cmd.args(["ci"])
+        .env("SCPM_RESOLVER", "sidecar")
+        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
+        .assert()
+        .success()
+        .stderr(predicates::str::contains("ci: ok"));
+    assert!(!bin.path().join("cs-ran").exists(), "`cs` ran: {:?}", fs::read_to_string(bin.path().join("cs-ran")));
+}
+
+#[test]
+fn ci_builds_and_tests_only_what_the_filter_selects() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = workspace();
+    let out = scpm(ws.path()).args(["--json", "-F", "app", "ci"]).output().unwrap();
+    // `ci` doesn't lock: the fixture has no lock yet.
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc["error"].as_str().unwrap().contains("scpm-lock.yaml is out of date for: app@jvm-3"), "{doc:#}");
+    assert!(!ws.path().join("scpm-lock.yaml").exists());
+
+    scpm(ws.path()).arg("install").assert().success();
+    let out = scpm(ws.path()).args(["--json", "-F", "app", "ci"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{doc:#}");
+    // app and what it depends on; not util's Scala 2.13 variant.
+    assert_eq!(
+        task_names(&doc),
+        ["app@jvm-3#compile", "app@jvm-3#test", "app@jvm-3#test-compile", "javalib@jvm#compile", "util@jvm-3#compile"]
+    );
+    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
+
+    // A selection without tests compiles only that, and passes.
+    let out = scpm(ws.path()).args(["--json", "-F", "javalib", "ci"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{doc:#}");
+    assert_eq!(task_names(&doc), ["javalib@jvm#compile"]);
+
+    // A failing test fails the run, and its JUnit report stays.
+    fs::write(
+        ws.path().join("modules/app/src/test/scala/app/FailSuite.scala"),
+        "package app\n\nclass FailSuite extends munit.FunSuite:\n  test(\"fails\") {\n    assertEquals(1 + 1, 3)\n  }\n",
+    )
+    .unwrap();
+    let out = scpm(ws.path()).args(["-F", "app", "ci"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("ci: FAILED") && err.contains("tests: 2 passed, 1 failed"), "{err}");
+    let junit = fs::read_to_string(ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml")).unwrap();
+    assert!(junit.contains(r#"<testsuite name="app.FailSuite" tests="1" failures="1""#), "{junit}");
+}
+
 #[test]
 fn run_compiles_runtime_only_dependencies() {
     if !prerequisites() {
