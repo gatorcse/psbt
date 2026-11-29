@@ -314,8 +314,11 @@ pub(crate) fn find_jar(out: &Path, project: &str) -> Option<PathBuf> {
     found.pop()
 }
 
-/// Downloads what isn't cached yet, checking each jar's sha256 and size. No credentials are
-/// ever sent: the assets are public, and a mirror must allow anonymous access.
+/// Downloads what isn't cached yet, checking each jar's sha256 and size. A cached jar is hashed
+/// again on every use (they are small, and the resolver's only run on a re-lock): a corrupted
+/// or replaced jar is downloaded again rather than run, and the sha256 a compile fingerprint
+/// uses is always the one just checked. No credentials are ever sent: the assets are public,
+/// and a mirror must allow anonymous access.
 fn restore(
     helper: Helper,
     pinned: &[PinnedJar],
@@ -334,7 +337,7 @@ fn restore(
             size: jar.size,
             auth: Ok(None),
             challenge: Vec::new(),
-            verify_cached: false,
+            verify_cached: true,
             fallbacks: Vec::new(),
         })
         .collect();

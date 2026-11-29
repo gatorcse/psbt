@@ -1541,17 +1541,28 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
     run(&["--json", "test", "app"]);
     assert_eq!(gets(&server), 2, "the cached jars are reused");
+    // A cached jar is checked on every use: one corrupted in place (same size) is downloaded
+    // again rather than run.
+    let cached = |home: &Path| {
+        walk(home).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers"))).collect::<Vec<_>>()
+    };
+    let victim = cached(home.path()).into_iter().next().expect("cached jars");
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes.reverse();
+    fs::write(&victim, bytes).unwrap();
+    run(&["--json", "test", "app"]);
+    assert_eq!(gets(&server), 3, "the corrupted jar, and only it, is fetched again");
     // A pinned jar is fingerprinted by its sha256, not when it was downloaded: with the cache
     // cleared (a fresh CI runner), unchanged variants stay up to date, and only the compile
     // worker's jar is fetched again (for the fingerprint), with no worker started.
-    for p in walk(home.path()).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers"))) {
+    for p in cached(home.path()) {
         fs::remove_file(p).unwrap();
     }
     let out = run(&["--json", "compile", "--tests", "app"]);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let tasks = statuses(&doc);
     assert!(!tasks.is_empty() && tasks.iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
-    assert_eq!(gets(&server), 3, "the worker jar again, nothing else");
+    assert_eq!(gets(&server), 4, "the worker jar again, nothing else");
 }
 
 #[cfg(all(debug_assertions, unix))]
