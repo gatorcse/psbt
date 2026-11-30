@@ -6,8 +6,8 @@ description: Use before committing, or before asking for review, on any scpm cod
 # Before review: what reviewers keep finding
 
 1. **Sweep for drift.** For every term, default, file name, flag or resolver path you changed,
-   search for the old one:
-   `grep -rn '<old term>' README.md docs worker/README.md crates/scpm/src crates/scpm/tests .github`.
+   search the whole tree for the old one: `git grep -n '<old term>'` (that includes CLAUDE.md,
+   `.claude/skills`, `schema/` and `scripts/`).
    Fix help text and notes, test names, headers and skip messages, design.md tables and "As
    implemented" sections, roadmap rows, and comments like "in M1" or "opt-in". Stale text was the
    most common review finding by far.
@@ -26,8 +26,9 @@ description: Use before committing, or before asking for review, on any scpm cod
      `scpm.yaml`, not `scpm-workspace.yaml`) and doesn't tell people to set what is already set.
    - With `--json`, stdout holds exactly one JSON document.
    - Notes pushed before an error are lost: put that context into the error itself.
-5. **CI semantics.** `in_ci()` (`CI=true`) means frozen installs and no shared daemon. Check
-   what your command does with `CI` set and unset (Jenkins and others don't set it).
+5. **CI semantics.** `in_ci()` (`CI=true`) means frozen installs, no shared daemon and no IDE-file
+   refresh. Check what your command does with `CI` set and unset (Jenkins and others don't set
+   it).
 6. **Platforms.** No `\\?\` paths handed to Java, no `/`-joined OS paths, and say what is
    `#[cfg(unix)]` only. Run release clippy when you gate code on `debug_assertions`.
 7. **Timing.** Give wall-clock assertions at least three times the time they take on a 2-vCPU

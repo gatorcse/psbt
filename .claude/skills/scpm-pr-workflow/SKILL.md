@@ -15,6 +15,8 @@ description: Use when opening, reviewing, restacking or merging scpm PRs on gato
   printed "skipping:".
 
 ## Every subagent brief includes
+A subagent working in an older branch's worktree may not get CLAUDE.md or these skills, so the
+brief repeats what matters:
 - Never run `mise trust`; use `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>`.
 - A private `SCPM_DAEMON_DIR`; kill only pids you started; stop any sbt server you start.
 - Rebuild the worker jars before the Rust tests if `worker/` differs from what was built.
@@ -28,8 +30,8 @@ description: Use when opening, reviewing, restacking or merging scpm PRs on gato
 - Auto-fix events: compare the failing head with yours and ignore heads you already replaced.
   Classify the failure (a billing block, a Maven Central 429, a flake, or real) before changing
   code; rerun a job that failed for network reasons (`gh run rerun <id> --failed`).
-- Don't poll CI with sleep loops: wait for the event. If you must wait on something, use the
-  Monitor tool with an until-loop, or one background `gh pr checks N --watch`.
+- To wait for CI before a merge the user asked for, run one background
+  `gh pr checks N --repo gatorcse/scpm --watch`; otherwise wait for the Auto-fix event.
 
 ## Merging
 - Merge only when the user says so, at the head that was reviewed and is green:
@@ -38,6 +40,11 @@ description: Use when opening, reviewing, restacking or merging scpm PRs on gato
   changing the base all refuse stacked PRs.
 - Before `git checkout -B <branch>`, run `git worktree list`: if another worktree has that
   branch, work there.
-- Merging main into a branch or restacking: never `git merge … || …`, search for `^<<<<<<<`
-  before committing, and resolve conflicts keeping both sides' intent. Force-with-lease only
-  during a restack, after the lower PR merged.
+- Merging main into a branch: never `git merge … || …`, search for `^<<<<<<<` before
+  committing, and resolve conflicts keeping both sides' intent.
+- Stacked PRs: keep a lower PR's fixes on its own branch until it merges; don't carry them into
+  the upper branches first. Then restack each upper PR as one commit: apply
+  `git diff --binary <old lower head> <old upper head> | git apply -3` onto the new lower head.
+  Push with `git push --atomic --force-with-lease=<branch>:<old sha> …` (in zsh, build the lease
+  arguments as an array). Force-with-lease only during a restack. `gh stack rebase` replays this
+  repo's merge history badly.

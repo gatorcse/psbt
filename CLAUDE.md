@@ -16,8 +16,9 @@ PR) and `scpm-pr-workflow` (reviews, bots, merging).
 - **Tools:** never run `mise trust`. Prefix commands with
   `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>`. Locally use `cargo test`
   (cargo-nextest is installed on CI only).
-- **Worker jars:** after changing `worker/`, run `(cd worker && sbt -batch "package; resolver/stage")`
-  before the Rust tests, and re-pin with `scripts/helper-list.sh` in the same commit.
+- **Worker jars:** after changing `worker/`, run `(cd worker && sbt --server -batch "package; resolver/stage")`
+  before the Rust tests (`--server` runs sbt in the foreground, so no server is left behind), and
+  re-pin with `scripts/helper-list.sh` in the same commit.
 - **Processes:** other agents run scpm daemons on this machine. Use a private
   `SCPM_DAEMON_DIR`, kill only pids you started, and stop sbt servers you start.
 - **Git:** commit or push only when asked; never merge a PR without the user's say-so; never

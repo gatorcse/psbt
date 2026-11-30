@@ -17,8 +17,9 @@ exactly those. CI's "Build the JVM helpers" step rebuilds the jars from scratch 
   clean build of the same code. The script builds a fresh copy with an empty cache, and that
   matches CI byte for byte.
 - If CI reports that the rebuilt helper jars don't match helpers.txt, re-run helper-list.sh
-  first. Only if a clean local build still differs from CI, compare the jars: the release
-  workflow uploads CI's as the `mismatched-helper-jars` artifact.
+  first. Only if a clean local build still differs from CI, compare the jars: ci.yml uploads
+  nothing, so run the release workflow on your branch (`gh workflow run release.yml --ref <branch>`)
+  and download its `mismatched-helper-jars` artifact.
 - sbt 2's jars are symlinks into its cache: dereference them before caching or copying.
 - Releases follow docs/releasing.md: `scripts/prepare-release.sh X.Y.Z`, a PR, a `vX.Y.Z` tag
   on the merge commit, then a draft release. Never push a `v*` tag or publish a release without
