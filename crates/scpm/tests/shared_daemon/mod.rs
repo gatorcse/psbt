@@ -50,7 +50,7 @@ pub fn env() -> Vec<(&'static str, OsString)> {
     // The worker jar's path is part of the daemon key (and of compile fingerprints): spell it
     // the same way in every test (an `scpm` that looks for the jar itself may spell it
     // differently and get a second daemon). Not canonicalized: sbt links it into its cache.
-    if let Ok(jar) = scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker") {
+    if let Ok(jar) = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker) {
         env.push(("SCPM_WORKER_JAR", jar.into_os_string()));
     }
     env

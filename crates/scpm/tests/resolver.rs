@@ -435,8 +435,11 @@ fn a_hostile_environment_does_not_reach_the_sidecar() {
     assert_eq!(lock(ws.path())["artifacts"]["org.fix:app:1.0"]["repo"], "local");
 }
 
-/// The bootstrap list: jars restored from `resolverMirror`, each checked against its sha256,
-/// into the cache, without credentials; and `SCPM_RESOLVER_CLASSPATH` with its notice.
+/// The helper list: the resolver's jars restored from `helperMirror`, each checked against its
+/// sha256, into the cache, without credentials; and `SCPM_RESOLVER_CLASSPATH` with its notice.
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
+// user cache directory the test isolates.
+#[cfg(all(debug_assertions, unix))]
 #[test]
 fn the_resolvers_jars_come_from_the_pinned_list() {
     let Some(stage) = stage() else { return };
@@ -448,7 +451,7 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
         .collect();
     // Assets are named by their sha256.
     let mut files = HashMap::new();
-    let mut list = String::from("release none\n");
+    let mut list = String::from("release none\n[resolver]\n");
     for n in &names {
         let bytes = fs::read(stage.join(n)).unwrap();
         let sha = scpm::fetch::hex(&sha2_digest(&bytes));
@@ -464,7 +467,7 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
     // file: neither may be sent there.
     let origin = jars.url("/");
     let user_config = |mirror: &str| {
-        format!("resolverMirror: {mirror}\ncredentials:\n  - {{url: '{origin}', user: alice, password: s3cret}}\n")
+        format!("helperMirror: {mirror}\ncredentials:\n  - {{url: '{origin}', user: alice, password: s3cret}}\n")
     };
     fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/jars/"))).unwrap();
     let coursier_credentials = ws.path().join("credentials.properties");
@@ -473,14 +476,14 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
         "m.host=127.0.0.1\nm.username=bob\nm.password=hunter2\nm.auto=true\nm.https-only=false\n",
     )
     .unwrap();
-    // A private cache home for `<cache>/scpm/resolver`.
+    // A private cache home for `<cache>/scpm/helpers`.
     let home = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let in_home = |cmd: &mut Command, home: &Path| {
         cmd.env("HOME", home)
             .env("XDG_CACHE_HOME", home.join(".cache"))
             .env("COURSIER_CREDENTIALS", &coursier_credentials)
-            .env("SCPM_TEST_RESOLVER_LIST", ws.path().join("list.txt"));
+            .env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt"));
     };
     let mut cmd = scpm(ws.path(), cache.path());
     in_home(&mut cmd, home.path());
@@ -492,7 +495,7 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
     assert!(
         resolver_cache
             .iter()
-            .filter(|p| p.parent().is_some_and(|d| d.ends_with(Path::new("scpm").join("resolver"))))
+            .filter(|p| p.parent().is_some_and(|d| d.ends_with(Path::new("scpm").join("helpers"))))
             .count()
             >= names.len()
     );
@@ -585,11 +588,13 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "stopped in time");
 }
 
+#[cfg(all(debug_assertions, unix))]
 fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).to_vec()
 }
 
+#[cfg(all(debug_assertions, unix))]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

@@ -121,7 +121,7 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
 
 /// The test runner's classpath, checked before anything is compiled.
 pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
-    let mut cp = vec![worker::helper_jar("SCPM_TEST_RUNNER_JAR", "scpm-test-runner")?];
+    let mut cp = vec![worker::helper_jar(crate::helpers::Helper::TestRunner)?];
     cp.extend(tc.boot(&install::test_runner_boot())?);
     Ok(cp)
 }
