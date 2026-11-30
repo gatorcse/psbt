@@ -17,14 +17,15 @@ fn daemon_prerequisites() -> bool {
     prerequisites() && scpm::daemon::SUPPORTED
 }
 
+/// The compile worker, and the resolver sidecar that locks the fixtures (no `cs` needed).
 fn prerequisites() -> bool {
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let has_cs = StdCommand::new(cs).arg("version").output().is_ok_and(|o| o.status.success());
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok();
-    if !(has_cs && has_worker) {
-        eprintln!("skipping: needs `cs` and the worker jar (run `sbt package` in worker/)");
+    use scpm::helpers::Helper;
+    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
+    if !(has_worker && has_resolver) {
+        eprintln!("skipping: needs the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)");
     }
-    has_cs && has_worker
+    has_worker && has_resolver
 }
 
 fn workspace() -> tempfile::TempDir {
@@ -1527,9 +1528,17 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
         })
         .collect();
     let ws = workspace();
+    // Locked first on the detected JDK: the resolver sidecar needs a JDK home, which a bare
+    // `SCPM_JAVA` launcher doesn't have (the compile worker runs on one).
+    cold_scpm(ws.path()).arg("install").assert().success();
     let compile = |java: &Path| -> Vec<(String, String)> {
         let out = cold_scpm(ws.path()).args(["--json", "compile", "javalib"]).env("SCPM_JAVA", java).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
         statuses(&serde_json::from_slice(&out.stdout).unwrap())
     };
     compile(&launchers[0]);
@@ -1656,6 +1665,8 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     }
     let server = support::Server::maven(files, None);
     let ws = workspace();
+    // Locked first with the checkout's own resolver: the list below has no `[resolver]`.
+    cold_scpm(ws.path()).arg("install").assert().success();
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("list.txt"), &list).unwrap();
     fs::write(home.path().join("config.yaml"), format!("helperMirror: {}\n", server.url("/jars/"))).unwrap();
@@ -1668,7 +1679,12 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", home.path().join(".cache"));
         let out = cmd.args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
         out
     };
     let out = run(&["--json", "test", "app"]);

@@ -136,7 +136,7 @@ jobs:
           fi
           mkdir -p dist
           tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md
-      # A new project, locked by the resolver sidecar, then built, tested and run by the binary
+      # A new project, locked by the resolver sidecar (the default), then built, tested and run by the binary
       # as installed (outside the checkout, so it can't find the checkout's own jars). Every
       # helper jar it pins must come from a server laid out like a `helperMirror`
       # (<sha256>.jar), as the release's assets will be.
@@ -166,7 +166,7 @@ jobs:
           cd hello
           # GitHub sets CI=true, which makes every install frozen, and a new project has no
           # lock yet. Only here: without CI, `run` would start the shared daemon.
-          CI=false SCPM_RESOLVER=sidecar "$scpm" install
+          CI=false "$scpm" install
           "$scpm" ci
           "$scpm" run | tee run.out
           grep -q 'Hello' run.out

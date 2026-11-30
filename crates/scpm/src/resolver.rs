@@ -1,6 +1,6 @@
 //! The resolver sidecar (design §5.2.1): coursier as a library in a JVM scpm starts itself,
-//! sealed from every ambient setting, speaking JSON lines. In M1 it is opt-in
-//! (`SCPM_RESOLVER=sidecar`), one process per command.
+//! sealed from every ambient setting, speaking JSON lines. The default resolver since M2
+//! (`SCPM_RESOLVER=cs` selects the `cs` fallback), one process per command.
 //!
 //! Its own jars can't be resolved by it, so they are pinned in the list of scpm's helper jars
 //! ([`crate::helpers`]) and restored straight from the release (or `helperMirror`).
@@ -23,7 +23,7 @@ use crate::worker::{Spawn, Worker, WorkerError};
 /// Replaces the pinned jars with a local classpath (development; prints a notice).
 pub const CLASSPATH_ENV: &str = "SCPM_RESOLVER_CLASSPATH"; // Helper::Resolver.env_var()
 
-/// `cs` (the default in M1) or `sidecar`.
+/// `sidecar` (the default since M2) or `cs`.
 pub const RESOLVER_ENV: &str = "SCPM_RESOLVER";
 
 const PROTOCOL_VERSION: u64 = 1;
@@ -130,9 +130,18 @@ impl Sidecar {
         // (asdf, jenv, mise, a site script) may not work in the sealed environment, or pick
         // another JDK there.
         let home = crate::system::worker_jdk().ok_or_else(|| {
+            // `SCPM_JAVA` decides alone when set (`SCPM_JAVA_HOME` and `JAVA_HOME` aren't read).
+            let help = match std::env::var_os("SCPM_JAVA").filter(|j| !j.is_empty()) {
+                Some(java) => format!(
+                    "SCPM_JAVA ({}) has no JDK home around it (a launcher or wrapper script); point it at a JDK's \
+                     bin/java, or unset it and set SCPM_JAVA_HOME to a JDK",
+                    std::path::Path::new(&java).display()
+                ),
+                None => "set SCPM_JAVA_HOME to a JDK".to_string(),
+            };
             ResolverError::Setup(format!(
                 "the resolver sidecar needs a JDK {}+, and no JDK home was found (only a `java` without one, or \
-                 none)\n  help: set SCPM_JAVA_HOME to a JDK",
+                 none)\n  help: {help}",
                 crate::worker::MIN_JAVA
             ))
         })?;

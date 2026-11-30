@@ -553,7 +553,7 @@ The POMs Rust skipped are not missing from anything that needs them. Coursier fe
 
 #### 5.2.1 The resolver sidecar
 
-> Status: **M1 implemented** (opt-in with `SCPM_RESOLVER=sidecar`; "As implemented (M1)" near the end of this section), with a measurement spike (2026-11-26, below). Decided: a **JVM jar first**; native-image later. The user's decisions of 2026-11-27 (bootstrap, distribution, bearer tokens, TLS trust, cold cost, M1 scope) are recorded where they apply and listed at the end.
+> Status: **M2's defaults implemented**: the sidecar resolves by default and new locks get the standard system set ("As implemented (M2)" near the end of this section); M1 is implemented (opt-in with `SCPM_RESOLVER=sidecar` until M2), with a measurement spike (2026-11-26, below). Decided: a **JVM jar first**; native-image later. The user's decisions of 2026-11-27 (bootstrap, distribution, bearer tokens, TLS trust, cold cost, M1 scope) are recorded where they apply and listed at the end.
 
 The sidecar replaces `cs` for everything that resolves: re-locks, boot entries, `why`, and version listing. The Rust fetcher keeps restoring from the lock (§5.2), and no frozen CI run starts the sidecar.
 
@@ -715,7 +715,7 @@ This is what makes the **universal lock** (§5.4, "Systems") possible and cheap.
 |---|---|---|
 | M0 (done) | The spike below | Default |
 | M1 | The minimum: `worker/resolver`, the Rust client and the bootstrap list; `resolve` (with multi-system resolution) and `listVersions`; lockfile version 2 from both resolvers; `SCPM_RESOLVER=sidecar` opts in, and a project may then set several `lock.systems` | Default, single system only; also `why` |
-| M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first non-frozen install (§5.4, "Systems") | Fallback for one release, for single-system workspaces only |
+| M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first explicit non-frozen install (or the first re-lock of a lock `cs` wrote alone; §5.4, "Systems", and "As implemented (M2)" below) | Fallback for one release, for single-system workspaces only |
 | M3 | The `cs` resolve path is deleted | Gone, unless something else still calls it |
 
 - **M1 scope (decided): the minimum, except multi-system resolution.** M1 leaves out:
@@ -781,6 +781,11 @@ Read: AOT + C1 cuts a cold sidecar by 56% (Mac) to 62% (Linux), matching the wor
 5. **Cold cost:** about 160 ms more than native `cs` per re-lock is acceptable; native-image waits.
 6. **M1 scope:** the minimum, except that multi-system resolution is not cut (Migration, above).
 7. **Naming:** an OS and arch pair is a *system* (`lock.systems`, `--system`, `--all-systems`, `natives:`, `lock.nativeClassifiers`); *platform* stays `jvm`/`js`/`native` (§5.4, "Systems").
+
+**As implemented (M2, the defaults).** The sidecar is the default resolver (`SCPM_RESOLVER=cs` selects the fallback; `sidecar` is still accepted). `system::DEFAULT_SYSTEMS` is the standard set, as default set version 2.
+- **The upgrade from default set 1 happens at an explicit, non-frozen install**: `scpm install`, or the MCP `install` tool. The install that `compile`, `test` and `run` start first keeps the header's set, so running a program doesn't re-lock every variant for five systems unasked (default; user may revisit), **except for a lock `cs` wrote alone** (no variant or boot section marked `fullContext`, no `nativeMappings`): the sidecar re-locks all of that anyway, so it moves the set in the same pass rather than re-locking twice, and says so as a warning (that install prints no notes). The note names both sets and points at `lock.systems` for a set of one's own. A re-lock that was moving the set and fails says so, and how to keep the old set.
+- **Under `SCPM_RESOLVER=cs`**, the current default is set 1: a new lock, `--reset-systems` and a lock whose `lock.systems` was removed all get `[linux-x86_64]`, with a note (on a re-lock only) saying the standard set needs the sidecar. An explicit install leaves a set-1 header alone, silently: the note would otherwise repeat on every re-lock of a `cs` user's lock.
+- **Not done yet** (the rest of M2): `why` on the sidecar's `graph` method and the IDE commands' sources download without `cs` (the next step, so no command needs `cs`); the suggestion to drop hand-declared native classifiers that a built-in mapping covers; the kept-alive sidecar for BSP and MCP; the AOT cache; `alsoServes`; release-age data and `size` in results.
 
 **As implemented (M1).** `worker/resolver`, `crates/scpm/src/resolver.rs` (the client and the bootstrap) and `natives.rs` (the mapping table); opt in with `SCPM_RESOLVER=sidecar`. The protocol is documented in [worker-protocol.md](worker-protocol.md). Details settled, or changed, in the implementation:
 
@@ -938,6 +943,7 @@ dependencies:
 - **The system set.**
   - When `lock.systems` is unset and the header carries `defaultSystems: <set version>`, **the header governs** (default; user may revisit).
   - The binary's default set applies only to a new lock, to `scpm install --reset-systems`, and to a header without `defaultSystems`: one written from an explicit `lock.systems` that has since been removed falls back to the current default.
+  - A header from an older default set moves to the current one at an explicit `scpm install`, or when the sidecar re-locks a lock `cs` wrote alone (§5.2.1, "As implemented (M2)"); never frozen. Under `SCPM_RESOLVER=cs` the current default is set 1.
 - **`nativeMappings: <table version>`** in the header (N) is compared with the binary's table (M). The non-frozen rows apply to sidecar runs only: `cs` skips the table comparison, re-locks no variant because of mappings, and keeps the header.
 
   | Run | N vs M | What happens |
@@ -1007,14 +1013,14 @@ artifacts:                           # every system's files, one entry each, all
   - The **boot section** follows the same rule: a non-frozen sidecar run re-resolves an unmarked boot section, whatever `bootInputs` says, and marks it. A `cs`-written boot closure may hold the host's profile choices, and `bootInputs` alone would never notice.
   - A frozen run uses unmarked variants and an unmarked boot section as they are, with a note.
 - **Converting a v1 lock** (Phase 1: one `resolutionContext: {os, arch, jdk}`) gives `systems: [<os-arch>]` and `jdk`, plus `defaultSystems: 1` when the context was Phase 1's default. Conversion **keeps every `inputsHash`**: a single-system set is hashed exactly as v1's context was, absent overrides add nothing, and built-in mappings aren't in the hash, so converting alone re-locks nothing. Converted variants carry no `fullContext`, so the first sidecar run re-locks them. Phase 1's workspace key `lock.resolutionContext` is replaced by `lock.systems` and `lock.jdk` (scpm is unreleased, so there is no alias).
-- **Until M2 (§5.2.1) the default set for new locks is one system, `[linux-x86_64]`** (default set version 1). With `SCPM_RESOLVER=sidecar` (M1), a project can set more systems.
+- **Until M2 (§5.2.1) the default set for new locks was one system, `[linux-x86_64]`** (default set version 1). With `SCPM_RESOLVER=sidecar` (M1), a project could set more systems. M2 is in (§5.2.1, "As implemented (M2)").
   - **Phase 1 limit:** `cs` applies only the JDK part of the context. The lock doesn't record the resolving machine, because that would make otherwise identical locks differ by who resolved them. `scpm install` reports it instead (`resolvedOn` in `--json`) and warns when it differs from the declared system, only when it actually re-locked something.
   - **Local-runtime trade-off:** with the single `linux-x86_64` system, a macOS developer's `run` and `test` get the artifacts a Linux profile selects, including OS-classifier natives. Natives that differ by OS have to be declared by hand, one classifier per OS, in `runtimeDependencies`, and every one of them lands on every classpath.
 - **At M2 the default set becomes the standard set** (version 2).
   - A new lock gets it.
   - An existing lock whose header came from default set 1 (`defaultSystems: 1`, `lock.systems` unset) is upgraded by **the first non-frozen `scpm install`** with an M2 binary, which says so in its summary (default; user may revisit). That keeps the low-effort default the user asked for, shows up as a reviewed lock diff, and never happens in CI (frozen). A lock with an explicit `lock.systems` is left alone.
   - That same install suggests removing hand-declared native classifiers that a built-in mapping now covers.
-  - Under `SCPM_RESOLVER=cs`, the M2 default-set upgrade, and any change to more than one system, is skipped with a note. `cs` then works only for a workspace whose set has a single system.
+  - Under `SCPM_RESOLVER=cs`, the M2 default-set upgrade, and any change to more than one system, is skipped (as implemented, the note comes only with a new lock or a reset, §5.2.1 "As implemented (M2)"). `cs` then works only for a workspace whose set has a single system.
   - **Version skew:** an M1 binary on `cs` running a non-frozen install over a lock that already has several systems (written by an M2 binary, or by the sidecar in M1) stops with the "needs the sidecar" error. A frozen run with it works, because restores need no resolver.
 
 **As implemented (M1, lockfile version 2).** Details the text above leaves open, settled in the implementation:

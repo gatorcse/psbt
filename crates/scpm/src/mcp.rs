@@ -334,7 +334,9 @@ impl Server {
         let summary = install::install(
             &ws,
             &graph,
-            install::InstallOptions { frozen: frozen || install::in_ci(), ..Default::default() },
+            // An explicit install, as `scpm install` is: it may move the lock to the current
+            // default system set.
+            install::InstallOptions { frozen: frozen || install::in_ci(), upgrade_systems: true, ..Default::default() },
         )?;
         Ok(serde_json::to_value(summary)?)
     }

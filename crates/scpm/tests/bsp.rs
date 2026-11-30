@@ -30,10 +30,14 @@ fn prerequisites() -> bool {
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
         && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
     let has_java = scpm::worker::java().is_ok();
-    if !(has_cs && has_worker && has_java) {
-        eprintln!("skipping: needs `cs`, a JDK and the worker jars (run `sbt package` in worker/)");
+    // The resolver sidecar locks the fixtures; `cs` still fetches sources (dependencySources).
+    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
+    if !(has_cs && has_worker && has_java && has_resolver) {
+        eprintln!(
+            "skipping: needs `cs`, a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)"
+        );
     }
-    has_cs && has_worker && has_java
+    has_cs && has_worker && has_java && has_resolver
 }
 
 fn workspace(fixture: &str) -> tempfile::TempDir {
