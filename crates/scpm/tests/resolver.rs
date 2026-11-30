@@ -377,6 +377,65 @@ fn the_sidecar_relocks_only_variants_cs_wrote() {
     assert_eq!(lock(ws.path())["variants"]["a@jvm"]["fullContext"], true);
 }
 
+/// The resolver sidecar is the default, and a new lock gets the standard system set (default set
+/// 2). A lock whose header came from default set 1 keeps it through the install before other
+/// commands and through a frozen one, until an explicit `scpm install` moves it, once, with a
+/// note (design §5.2.1, "As implemented (M2)").
+#[test]
+fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, "  jdk: 25\n");
+    // Only `b`: no system-specific entries, so any host may use a one-system lock.
+    fs::remove_dir_all(ws.path().join("modules/a")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let default = || {
+        let mut cmd = scpm(ws.path(), cache.path());
+        cmd.env_remove("SCPM_RESOLVER");
+        cmd
+    };
+    let header = || {
+        let l = lock(ws.path());
+        let systems: Vec<String> =
+            l["systems"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        (systems, l["defaultSystems"].as_u64())
+    };
+    let standard: Vec<String> = scpm::system::DEFAULT_SYSTEMS.iter().map(|s| s.to_string()).collect();
+    let install = |args: &[&str]| -> Value {
+        let out = default().args(["--json", "install"]).args(args).assert().success().get_output().stdout.clone();
+        serde_json::from_slice(&out).unwrap()
+    };
+    let summary = install(&[]);
+    assert_eq!(header(), (standard.clone(), Some(2)), "{summary}");
+    assert_eq!(lock(ws.path())["variants"]["b@jvm"]["fullContext"], true, "written by the sidecar");
+
+    // A lock from default set 1, as an M1 binary wrote it.
+    let path = ws.path().join("scpm-lock.yaml");
+    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    l["systems"] = serde_yaml_ng::to_value(["linux-x86_64"]).unwrap();
+    l["defaultSystems"] = 1.into();
+    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
+    let one = (vec!["linux-x86_64".to_string()], Some(1));
+    // The install before another command re-locks for the header's set, and keeps it.
+    default().args(["classpath", "b"]).assert().success();
+    assert_eq!(header(), one);
+    // So does a frozen install.
+    let summary = install(&["--frozen"]);
+    assert_eq!(header(), one, "{summary}");
+    // An explicit install moves it to the standard set, and says so, once.
+    let summary = install(&[]);
+    assert_eq!(header(), (standard, Some(2)), "{summary}");
+    assert_eq!(summary["relocked"], serde_json::json!(["b@jvm"]), "{summary}");
+    let notes = summary["notes"].to_string();
+    assert!(notes.contains("moved the lock from default system set 1 (linux-x86_64) to set 2"), "{summary}");
+    let summary = install(&[]);
+    assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
+    assert!(!summary["notes"].to_string().contains("moved the lock"), "{summary}");
+}
+
 /// Every golden single-system fixture gives the same lock from `cs` and the sidecar, but for
 /// what only the sidecar writes (design §5.2.1, "Compatibility test"). The fixture is resolved
 /// for the machine's own system, where `cs` applies the same profiles, and maps no natives.

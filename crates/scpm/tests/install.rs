@@ -53,6 +53,9 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
         fs::write(&config, "").unwrap();
     }
     cmd.env("SCPM_CONFIG", config);
+    // These tests cover the `cs` fallback (until M3, design §5.2.1): its sealing, credentials
+    // and mirrors. The resolver sidecar, the default, has its own in tests/resolver.rs.
+    cmd.env("SCPM_RESOLVER", "cs");
     cmd
 }
 
@@ -1314,7 +1317,9 @@ fn foreign_mirror_settings_do_not_redirect_cs() {
 
     // One notice names an ignored setting that touched the repository, and how to see more.
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert_eq!(stderr.matches("note:").count(), 1, "{stderr}");
+    // (Besides the note that `cs` locks the single-system default set.)
+    let notes = stderr.lines().filter(|l| l.starts_with("note:") && !l.contains("SCPM_RESOLVER=cs locks")).count();
+    assert_eq!(notes, 1, "{stderr}");
     assert!(stderr.contains("~/hostile-m2/settings.xml (CS_MAVEN_HOME): mirror \"corp\" for *"), "{stderr}");
     // The other two files, and COURSIER_MODE, COURSIER_TTL and COURSIER_REPOSITORIES, which this
     // re-lock's `cs` didn't get.

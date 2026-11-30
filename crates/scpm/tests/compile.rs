@@ -1527,9 +1527,17 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
         })
         .collect();
     let ws = workspace();
+    // Locked first on the detected JDK: the resolver sidecar needs a JDK home, which a bare
+    // `SCPM_JAVA` launcher doesn't have (the compile worker runs on one).
+    cold_scpm(ws.path()).arg("install").assert().success();
     let compile = |java: &Path| -> Vec<(String, String)> {
         let out = cold_scpm(ws.path()).args(["--json", "compile", "javalib"]).env("SCPM_JAVA", java).output().unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
         statuses(&serde_json::from_slice(&out.stdout).unwrap())
     };
     compile(&launchers[0]);
@@ -1656,6 +1664,8 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     }
     let server = support::Server::maven(files, None);
     let ws = workspace();
+    // Locked first with the checkout's own resolver: the list below has no `[resolver]`.
+    cold_scpm(ws.path()).arg("install").assert().success();
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("list.txt"), &list).unwrap();
     fs::write(home.path().join("config.yaml"), format!("helperMirror: {}\n", server.url("/jars/"))).unwrap();
@@ -1668,7 +1678,12 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
             .env("HOME", home.path())
             .env("XDG_CACHE_HOME", home.path().join(".cache"));
         let out = cmd.args(args).output().unwrap();
-        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{args:?}: {}{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout)
+        );
         out
     };
     let out = run(&["--json", "test", "app"]);

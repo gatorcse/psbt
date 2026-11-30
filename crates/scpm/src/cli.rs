@@ -534,7 +534,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } else {
                 install::RestoreSystems::Also(systems)
             };
-            let summary = install::install(&ws, &graph, InstallOptions { frozen, verify, restore, reset_systems })?;
+            let summary = install::install(
+                &ws,
+                &graph,
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
+            )?;
             if cli.json {
                 print_json(&summary)?;
             } else {

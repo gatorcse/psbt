@@ -25,8 +25,12 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
 - **M2:** dependencies: `scpm install [--frozen]` locks every variant into
   `scpm-lock.yaml` with coursier (joint resolution, ranges, catalog selections, BOMs,
   exclusions, compiler boot closures) and restores locked jars into the coursier cache with
-  the Rust fetcher; `scpm why`, `scpm classpath`. Needs the native coursier CLI (`cs`) on
-  `PATH` (or `SCPM_CS`); the network tests in `tests/install.rs` skip without it.
+  the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in scpm's resolver sidecar
+  (a JVM on the coursier API), which locks every standard system at once: Linux, macOS and
+  Windows on x86_64 and arm64 (`lock.systems` narrows or extends the set). `scpm why` and the
+  IDE commands' sources download still use the native coursier CLI (`cs`, or `SCPM_CS`), and
+  `SCPM_RESOLVER=cs` resolves with it for a single-system workspace; the network tests in
+  `tests/install.rs` cover that fallback, and skip without it.
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
@@ -84,8 +88,9 @@ tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/b
 ```
 
 A release binary downloads its JVM helper jars from the same release on first use, checked
-against the sha256 it has built in. It needs a JDK (17 or newer) and, for `scpm install`,
-coursier's `cs`. [docs/releasing.md](docs/releasing.md) describes how a release is made.
+against the sha256 it has built in. It needs a JDK (17 or newer); only `scpm why` and the
+IDE commands' sources download still need coursier's `cs`. [docs/releasing.md](docs/releasing.md)
+describes how a release is made.
 
 ## Try it from a checkout
 
@@ -109,9 +114,10 @@ scpm convert workspace   # when it needs more modules: hello moves to modules/he
 scpm init modules/core --scala 3.9.0   # a library module; depend on it with `core: workspace:*`
 ```
 
-`SCPM_RESOLVER=sidecar` resolves with the resolver sidecar instead of `cs`, which can lock
-for several systems at once (`lock: {systems: [linux-x86_64, macos-aarch64]}` in
-`scpm-workspace.yaml`).
+The lock covers the standard systems (Linux, macOS and Windows, x86_64 and arm64) unless
+`lock: {systems: [linux-x86_64, macos-aarch64]}` in `scpm-workspace.yaml` (or `scpm.yaml`)
+names a set of its own. A lock made before that default (one system) moves to it at the next
+`scpm install`, which says so; installs before `compile`, `test` and `run` leave it alone.
 
 ## Development
 
