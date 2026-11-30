@@ -9,6 +9,7 @@ use std::process::Command as StdCommand;
 use assert_cmd::Command;
 use serde_json::Value;
 
+mod fixture_lock;
 mod shared_daemon;
 mod support;
 
@@ -32,6 +33,17 @@ fn workspace() -> tempfile::TempDir {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&src, dir.path());
+    dir
+}
+
+/// Copies the `app` fixture and seeds a cached `scpm-lock.yaml` so tests that don't exercise
+/// locking skip starting a cold resolver JVM.
+fn locked_workspace() -> tempfile::TempDir {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&src, dir.path());
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache");
+    fixture_lock::seed_lock("app", &src, dir.path(), &cache);
     dir
 }
 
@@ -147,7 +159,7 @@ fn reports_diagnostics_and_skips_dependents() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     fs::write(
         ws.path().join("modules/util/src/main/scala-3/util/Broken.scala"),
         "package util\n\nval broken: Int = \"nope\"\n",
@@ -213,7 +225,7 @@ fn test_scope_cycles_compile_and_test_fingerprints_follow_test_dependencies() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     add_testkit(ws.path());
     let (ok, doc) = compile_json(ws.path(), &["--tests"]);
     assert!(ok, "a test-scope cycle must not hang or fail: {doc:#}");
@@ -239,7 +251,7 @@ fn deleting_every_source_clears_old_classes() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     assert!(compile_json(ws.path(), &["app"]).0);
     fs::remove_file(ws.path().join("modules/javalib/src/main/java/javalib/Shout.java")).unwrap();
     let (ok, doc) = compile_json(ws.path(), &["app"]);
@@ -252,7 +264,7 @@ fn deleting_every_test_source_clears_old_test_classes() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     assert!(compile_json(ws.path(), &["--tests", "app"]).0);
     let out = ws.path().join(".scpm/out/app@jvm-3");
     assert!(out.join("test-classes/app/MainSuite.class").is_file());
@@ -269,7 +281,7 @@ fn json_output_is_one_document_when_the_worker_cannot_start() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = cold_scpm(ws.path())
         .args(["--json", "compile", "app"])
         .env("SCPM_WORKER_JAR", "/nonexistent/worker.jar")
@@ -286,7 +298,7 @@ fn runs_tests_and_mains() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = scpm(ws.path()).args(["run", "app", "--", "Ann", "Bob"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "HELLO, ANN; HELLO, BOB!\n", "build output stays off stdout");
@@ -366,8 +378,7 @@ fn ci_needs_no_cs_with_an_up_to_date_lock() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
-    scpm(ws.path()).arg("install").assert().success();
+    let ws = locked_workspace();
     let bin = tempfile::tempdir().unwrap();
 
     let mut cmd = scpm(ws.path());
@@ -439,14 +450,16 @@ fn ci_builds_and_tests_only_what_the_filter_selects() {
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(out.status.success(), "{doc:#}");
     assert_eq!(task_names(&doc), ["javalib@jvm#compile"]);
+}
+
+#[test]
+fn ci_reports_test_failures_without_starting_a_daemon() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
 
     // Never the shared daemon, even with it on and no `CI=true`: nothing outlives the build.
-    let javalib = walk_files(&ws.path().join("modules/javalib"))
-        .into_iter()
-        .find(|p| p.extension().is_some_and(|e| e == "java"))
-        .unwrap();
-    let source = fs::read_to_string(&javalib).unwrap();
-    fs::write(&javalib, format!("{source}\n// touched\n")).unwrap();
     let daemons = tempfile::tempdir().unwrap();
     let out = scpm(ws.path())
         .env("SCPM_NO_DAEMON", "0")
@@ -479,7 +492,7 @@ fn run_compiles_runtime_only_dependencies() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let rt = ws.path().join("modules/rt");
     fs::create_dir_all(rt.join("src/main/java/rt")).unwrap();
     fs::write(rt.join("scpm.yaml"), "scala: none\n").unwrap();
@@ -505,7 +518,7 @@ fn test_failures_crashes_and_timeouts_are_reported() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let tests = ws.path().join("modules/app/src/test/scala/app");
     // A filter that matches nothing is an error, not a silent pass.
     let out = scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.NoSuch*"]).output().unwrap();
@@ -542,8 +555,15 @@ fn test_failures_crashes_and_timeouts_are_reported() {
     assert!(task["message"].as_str().unwrap().contains("exited with code 7"), "{doc:#}");
     let junit = fs::read_to_string(ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml")).unwrap();
     assert!(junit.contains("<error message="), "{junit}");
-    fs::remove_file(tests.join("HaltSuite.scala")).unwrap();
+}
 
+#[test]
+fn hung_test_suite_times_out_and_is_reported() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let tests = ws.path().join("modules/app/src/test/scala/app");
     // A hanging test whose grandchild keeps stdout open is killed at the timeout, grandchild too.
     let pid_file = ws.path().join("sleep.pid");
     fs::write(
@@ -555,14 +575,12 @@ fn test_failures_crashes_and_timeouts_are_reported() {
     )
     .unwrap();
     let started = std::time::Instant::now();
-    let out = scpm(ws.path())
-        .args(["--json", "test", "app", "--suite", "app.HangSuite", "--timeout", "20"])
-        .output()
-        .unwrap();
+    let out =
+        scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.HangSuite", "--timeout", "8"]).output().unwrap();
     assert!(started.elapsed() < std::time::Duration::from_secs(75), "took {:?}", started.elapsed());
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let task = doc["tasks"].as_array().unwrap().iter().find(|t| t["task"] == "app@jvm-3#test").unwrap().clone();
-    assert!(task["message"].as_str().unwrap().contains("timed out after 20s"), "{doc:#}");
+    assert!(task["message"].as_str().unwrap().contains("timed out after 8s"), "{doc:#}");
     // The timeout must leave the test JVM time to start and reach the test body (slow CI runners
     // took over 5 s), or there is no grandchild to check.
     let pid = fs::read_to_string(&pid_file)
@@ -583,7 +601,7 @@ fn a_test_compile_failure_leaves_no_stale_junit_report() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let junit = ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
     assert!(scpm(ws.path()).args(["test", "app"]).output().unwrap().status.success());
     assert!(junit.is_file());
@@ -688,7 +706,7 @@ fn removing_every_test_clears_the_report_and_filters_still_must_match() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let junit = ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
     assert!(scpm(ws.path()).args(["test", "app"]).output().unwrap().status.success());
     assert!(junit.is_file());
@@ -707,7 +725,7 @@ fn mcp_server_compiles_and_reports() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     fs::write(
         ws.path().join("modules/app/src/test/scala/app/LoudSuite.scala"),
         "package app\n\nclass LoudSuite extends munit.FunSuite:\n  test(\"loud\") {\n    println(\"to stdout\")\n    assertEquals(1, 2)\n  }\n",
@@ -845,7 +863,7 @@ fn shared_daemon_serves_compiles_and_routes_diagnostics() {
     if !daemon_prerequisites() {
         return;
     }
-    let ws = workspace();
+    let ws = locked_workspace();
     let daemons = daemon_dir();
     let _guard = DaemonGuard(daemons.path().to_path_buf());
     let with_daemon = |args: &[&str]| {
@@ -1008,8 +1026,12 @@ const CANCEL_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Sources that keep util@jvm-3 compiling for a while (many units, so a cancel takes effect
 /// between them).
 fn add_slow_sources(ws: &Path) {
+    add_slow_sources_n(ws, SLOW_FILES);
+}
+
+fn add_slow_sources_n(ws: &Path, files: usize) {
     let dir = ws.join("modules/util/src/main/scala-3/util");
-    for o in 0..SLOW_FILES {
+    for o in 0..files {
         let mut src = format!("package util\n\nobject Slow{o}:\n");
         for i in 0..250 {
             src.push_str(&format!(
@@ -1021,7 +1043,11 @@ fn add_slow_sources(ws: &Path) {
 }
 
 fn remove_slow_sources(ws: &Path) {
-    for o in 0..SLOW_FILES {
+    remove_slow_sources_n(ws, SLOW_FILES);
+}
+
+fn remove_slow_sources_n(ws: &Path, files: usize) {
+    for o in 0..files {
         let _ = fs::remove_file(ws.join(format!("modules/util/src/main/scala-3/util/Slow{o}.scala")));
     }
 }
@@ -1032,7 +1058,7 @@ fn concurrent_daemon_clients_only_see_their_own_diagnostics() {
         return;
     }
     let daemons = Daemons::new();
-    let (a, b) = (workspace(), workspace());
+    let (a, b) = (locked_workspace(), locked_workspace());
     fs::write(
         a.path().join("modules/app/src/main/scala/app/BrokenA.scala"),
         "package app\n\nval brokenA: Int = \"a\"\n",
@@ -1069,7 +1095,7 @@ fn a_client_killed_mid_compile_has_its_compile_cancelled() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     assert!(daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap().status.success());
     add_slow_sources(ws.path());
     let mut client = daemons
@@ -1099,7 +1125,7 @@ fn mcp_cancel_reaches_the_daemon_and_leaves_no_stale_diagnostics() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     add_slow_sources(ws.path());
     let broken = ws.path().join("modules/util/src/main/scala-3/util/Broken.scala");
     fs::write(&broken, "package util\n\nval broken: Int = \"x\"\n").unwrap();
@@ -1163,7 +1189,7 @@ fn a_too_long_daemon_dir_falls_back_to_a_short_one() {
         }
     }
     let _stop = Stop(long.clone(), short.path().to_path_buf());
-    let ws = workspace();
+    let ws = locked_workspace();
     let started = std::time::Instant::now();
     let out = scpm(ws.path())
         .args(["compile", "javalib"])
@@ -1199,7 +1225,7 @@ fn a_slow_terminal_does_not_get_a_client_disconnected() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     assert!(daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap().status.success());
     let mut src = String::from("package util\n\nobject Noisy:\n");
     for i in 0..3000 {
@@ -1227,9 +1253,9 @@ fn a_compile_during_a_graceful_stop_does_not_disable_the_daemon() {
         return;
     }
     let daemons = Daemons::new();
-    let (busy, other) = (workspace(), workspace());
+    let (busy, other) = (locked_workspace(), locked_workspace());
     assert!(daemons.scpm(busy.path()).args(["compile", "javalib"]).output().unwrap().status.success());
-    add_slow_sources(busy.path());
+    add_slow_sources_n(busy.path(), 40);
     let mut compile = daemons
         .std_scpm(busy.path())
         .args(["compile", "util@jvm-3"])
@@ -1304,7 +1330,7 @@ fn a_worker_slower_to_start_than_the_rpc_timeout_still_gets_the_daemon() {
         fs::set_permissions(&java, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).env("SCPM_JAVA_HOME", home.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
@@ -1339,7 +1365,7 @@ fn a_java_symlinked_to_a_differently_named_launcher_gets_the_daemon() {
     fs::create_dir_all(home.path().join("bin")).unwrap();
     std::os::unix::fs::symlink(&launcher, home.path().join("bin/java")).unwrap();
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).env("SCPM_JAVA_HOME", home.path()).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
@@ -1362,7 +1388,7 @@ fn a_non_executable_java_earlier_on_path_is_skipped() {
     dirs.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
     let path = std::env::join_paths(dirs).unwrap();
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = daemons
         .scpm(ws.path())
         .args(["compile", "javalib"])
@@ -1384,7 +1410,7 @@ fn parallel_cold_starts_share_one_daemon() {
         return;
     }
     let daemons = Daemons::new();
-    let workspaces: Vec<_> = (0..4).map(|_| workspace()).collect();
+    let workspaces: Vec<_> = (0..4).map(|_| locked_workspace()).collect();
     std::thread::scope(|s| {
         for ws in &workspaces {
             let daemons = &daemons;
@@ -1415,7 +1441,7 @@ fn the_daemon_rejects_an_unsupported_protocol() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let ls = daemons.ls();
@@ -1453,7 +1479,7 @@ fn an_idle_daemon_exits() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).env("SCPM_DAEMON_IDLE_SECS", "1").output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(wait_for(std::time::Duration::from_secs(15), || daemons.ls() == serde_json::json!([])), "still running");
@@ -1468,7 +1494,7 @@ fn daemon_stop_terminates_a_daemon_that_does_not_answer() {
         return;
     }
     let daemons = Daemons::new();
-    let ws = workspace();
+    let ws = locked_workspace();
     assert!(daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap().status.success());
     let ls = daemons.ls();
     let (pid, worker) = (ls[0]["pid"].as_u64().unwrap(), ls[0]["workerPid"].as_u64().unwrap());
@@ -1527,10 +1553,7 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
             l
         })
         .collect();
-    let ws = workspace();
-    // Locked first on the detected JDK: the resolver sidecar needs a JDK home, which a bare
-    // `SCPM_JAVA` launcher doesn't have (the compile worker runs on one).
-    cold_scpm(ws.path()).arg("install").assert().success();
+    let ws = locked_workspace();
     let compile = |java: &Path| -> Vec<(String, String)> {
         let out = cold_scpm(ws.path()).args(["--json", "compile", "javalib"]).env("SCPM_JAVA", java).output().unwrap();
         assert!(
@@ -1566,42 +1589,36 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
     assert!(after_path_switch.iter().any(|(_, s)| s != "upToDate"), "{after_path_switch:?}");
 }
 
-/// What `scpm init` writes runs and tests as it is, on Scala 3 and 2.13, and a library module it
-/// adds can be depended on.
+/// What `scpm init` writes runs and tests as it is on Scala 3, and a library module it adds can
+/// be depended on. (Scala 2.13 init/run/test/add-module is covered by
+/// [`a_single_module_project_runs_tests_and_converts_with_its_lock`].)
 #[test]
 fn an_initialized_workspace_runs_and_tests() {
     if !prerequisites() {
         return;
     }
-    for scala in [None, Some("2.13.18")] {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut init = scpm(tmp.path());
-        init.args(["init", "hello", "--workspace"]);
-        if let Some(v) = scala {
-            init.args(["--scala", v]);
-        }
-        init.assert().success();
-        let ws = tmp.path().join("hello");
-        let out = scpm(&ws).args(["run", "app", "--", "scpm"]).output().unwrap();
-        assert!(out.status.success(), "{scala:?}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, scpm!\n");
+    let tmp = tempfile::tempdir().unwrap();
+    scpm(tmp.path()).args(["init", "hello", "--workspace"]).assert().success();
+    let ws = tmp.path().join("hello");
+    let out = scpm(&ws).args(["run", "app", "--", "scpm"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, scpm!\n");
 
-        scpm(&ws).args(["init", "modules/json-codec"]).assert().success();
-        let app = ws.join("modules/app/scpm.yaml");
-        let yaml = fs::read_to_string(&app).unwrap();
-        fs::write(&app, yaml.replacen("# dependencies:\n", "dependencies:\n  json-codec: workspace:*\n", 1)).unwrap();
-        let main = ws.join("modules/app/src/main/scala/app/Main.scala");
-        let code = fs::read_to_string(&main).unwrap();
-        fs::write(&main, code.replace("println(greeting(", "println(json_codec.JsonCodec.greeting(")).unwrap();
-        let out = scpm(&ws).args(["run", "app", "--", "lib"]).output().unwrap();
-        assert!(out.status.success(), "{scala:?}: {}", String::from_utf8_lossy(&out.stderr));
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, lib!\n");
+    scpm(&ws).args(["init", "modules/json-codec"]).assert().success();
+    let app = ws.join("modules/app/scpm.yaml");
+    let yaml = fs::read_to_string(&app).unwrap();
+    fs::write(&app, yaml.replacen("# dependencies:\n", "dependencies:\n  json-codec: workspace:*\n", 1)).unwrap();
+    let main = ws.join("modules/app/src/main/scala/app/Main.scala");
+    let code = fs::read_to_string(&main).unwrap();
+    fs::write(&main, code.replace("println(greeting(", "println(json_codec.JsonCodec.greeting(")).unwrap();
+    let out = scpm(&ws).args(["run", "app", "--", "lib"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "Hello, lib!\n");
 
-        let out = scpm(&ws).args(["--json", "test"]).output().unwrap();
-        assert!(out.status.success(), "{scala:?}: {}", String::from_utf8_lossy(&out.stderr));
-        let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(doc["tests"]["passed"], 2, "{scala:?}");
-    }
+    let out = scpm(&ws).args(["--json", "test"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tests"]["passed"], 2);
 }
 
 #[test]
@@ -1664,9 +1681,7 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
         files.insert(format!("/jars/{sha}.jar"), bytes);
     }
     let server = support::Server::maven(files, None);
-    let ws = workspace();
-    // Locked first with the checkout's own resolver: the list below has no `[resolver]`.
-    cold_scpm(ws.path()).arg("install").assert().success();
+    let ws = locked_workspace();
     let home = tempfile::tempdir().unwrap();
     fs::write(home.path().join("list.txt"), &list).unwrap();
     fs::write(home.path().join("config.yaml"), format!("helperMirror: {}\n", server.url("/jars/"))).unwrap();

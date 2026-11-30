@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
+mod fixture_lock;
 mod shared_daemon;
 
 /// Which compile daemon a test's server uses.
@@ -44,6 +45,17 @@ fn workspace(fixture: &str) -> tempfile::TempDir {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&src, dir.path());
+    dir
+}
+
+/// Copies `fixture` and seeds a cached `scpm-lock.yaml` so tests that don't exercise initial
+/// locking skip starting a cold resolver JVM.
+fn locked_workspace(fixture: &str) -> tempfile::TempDir {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&src, dir.path());
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache");
+    fixture_lock::seed_lock(fixture, &src, dir.path(), &cache);
     dir
 }
 
@@ -533,7 +545,7 @@ fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     let daemons = DaemonGuard(tempfile::tempdir().unwrap());
     let broken = ws.path().join("modules/util/src/main/scala-3/util/Broken.scala");
     fs::write(&broken, "package util\n\nval broken: Int = \"nope\"\n").unwrap();
@@ -596,36 +608,15 @@ fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
 }
 
 #[test]
-fn runs_tests_and_programs_and_cancels_them() {
+fn runs_tests_and_cancels_them() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     let tests_dir = ws.path().join("modules/app/src/test/scala/app");
     fs::write(
         tests_dir.join("FailSuite.scala"),
         "package app\n\nclass FailSuite extends munit.FunSuite:\n  test(\"fails\") {\n    println(\"from a test\")\n    assertEquals(1 + 1, 3)\n  }\n",
-    )
-    .unwrap();
-    let main_dir = ws.path().join("modules/app/src/main/scala/app");
-    fs::write(main_dir.join("Exit.scala"), "package app\n\n@main def Exit(): Unit = sys.exit(7)\n").unwrap();
-    fs::write(
-        main_dir.join("Bytes.scala"),
-        "package app\n\n@main def Bytes(): Unit =\n  System.out.write(Array[Byte](0xff.toByte, 0xfe.toByte, 10))\n  System.out.flush()\n  println(\"after bad bytes\")\n",
-    )
-    .unwrap();
-    // Leaves a background process (another JVM, so it works everywhere) holding its stdout and
-    // stderr open.
-    fs::write(
-        main_dir.join("Spawn.scala"),
-        "package app\n\n@main def Spawn(): Unit =\n  val java = ProcessHandle.current().info().command().get()\n  new ProcessBuilder(java, \"-cp\", System.getProperty(\"java.class.path\"), \"app.Linger\").inheritIO().start()\n  println(\"spawned\")\n",
-    )
-    .unwrap();
-    fs::write(main_dir.join("Linger.scala"), "package app\n\n@main def Linger(): Unit = Thread.sleep(600000)\n")
-        .unwrap();
-    fs::write(
-        main_dir.join("Sleep.scala"),
-        "package app\n\n@main def Sleep(): Unit =\n  println(\"sleeping\")\n  Thread.sleep(600000)\n",
     )
     .unwrap();
     let mut c = Client::start(ws.path(), Daemon::Shared);
@@ -699,6 +690,45 @@ fn runs_tests_and_programs_and_cancels_them() {
         "{notes:#?}"
     );
 
+    // A cancelled test run: the next request still works.
+    let id = c.send_request("buildTarget/test", json!({"targets": [t_test]}));
+    c.notify("$/cancelRequest", json!({"id": id}));
+    assert_eq!(c.response(id)["error"]["code"], -32800);
+    let r = c.ok("buildTarget/compile", json!({"targets": [t_app]}));
+    assert_eq!(r["statusCode"], 1);
+    c.shutdown();
+}
+
+#[test]
+fn runs_programs_and_cancels_them() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let main_dir = ws.path().join("modules/app/src/main/scala/app");
+    fs::write(main_dir.join("Exit.scala"), "package app\n\n@main def Exit(): Unit = sys.exit(7)\n").unwrap();
+    fs::write(
+        main_dir.join("Bytes.scala"),
+        "package app\n\n@main def Bytes(): Unit =\n  System.out.write(Array[Byte](0xff.toByte, 0xfe.toByte, 10))\n  System.out.flush()\n  println(\"after bad bytes\")\n",
+    )
+    .unwrap();
+    // Leaves a background process (another JVM, so it works everywhere) holding its stdout and
+    // stderr open.
+    fs::write(
+        main_dir.join("Spawn.scala"),
+        "package app\n\n@main def Spawn(): Unit =\n  val java = ProcessHandle.current().info().command().get()\n  new ProcessBuilder(java, \"-cp\", System.getProperty(\"java.class.path\"), \"app.Linger\").inheritIO().start()\n  println(\"spawned\")\n",
+    )
+    .unwrap();
+    fs::write(main_dir.join("Linger.scala"), "package app\n\n@main def Linger(): Unit = Thread.sleep(600000)\n")
+        .unwrap();
+    fs::write(
+        main_dir.join("Sleep.scala"),
+        "package app\n\n@main def Sleep(): Unit =\n  println(\"sleeping\")\n  Thread.sleep(600000)\n",
+    )
+    .unwrap();
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+
     // Programs: output as log messages, exit codes as status codes.
     let r = c.ok("buildTarget/run", json!({"target": t_app, "originId": "r1", "arguments": ["Ann"]}));
     assert_eq!(r, json!({"originId": "r1", "statusCode": 1}));
@@ -744,13 +774,6 @@ fn runs_tests_and_programs_and_cancels_them() {
     let r = c.response(id);
     assert_eq!(r["error"]["code"], -32800, "{r}");
     assert!(cancelled_at.elapsed() < Duration::from_secs(15), "took {:?}", cancelled_at.elapsed());
-
-    // A cancelled test run: the next request still works.
-    let id = c.send_request("buildTarget/test", json!({"targets": [t_test]}));
-    c.notify("$/cancelRequest", json!({"id": id}));
-    assert_eq!(c.response(id)["error"]["code"], -32800);
-    let r = c.ok("buildTarget/compile", json!({"targets": [t_app]}));
-    assert_eq!(r["statusCode"], 1);
     c.shutdown();
 }
 
@@ -827,7 +850,7 @@ fn a_cancelled_compile_reports_cancelled_tasks() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     add_slow_sources(ws.path(), 60);
     // Its own worker, which the cancel kills (the daemon's cancel is tested in compile.rs).
     let mut c = Client::start(ws.path(), Daemon::Off);
@@ -864,7 +887,7 @@ fn semanticdb_for_metals() {
         return;
     }
     // Without `ide.semanticdb`, a Metals client is told how to turn it on.
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     let mut c = Client::start_as(ws.path(), Daemon::Shared, "Metals");
     c.ok("workspace/buildTargets", json!({}));
     let hint = c.wait_notification(Duration::from_secs(5), |n| n["method"] == "build/showMessage");
@@ -919,7 +942,7 @@ fn a_broken_config_keeps_the_last_good_model() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let t_app = c.target("app@jvm-3");
     c.ok("workspace/buildTargets", json!({}));
@@ -949,7 +972,7 @@ fn new_modules_and_symlinked_sources_are_seen() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     // app's main sources live elsewhere, behind a symlink.
     let real = ws.path().join("elsewhere/app-sources");
     fs::create_dir_all(real.parent().unwrap()).unwrap();
