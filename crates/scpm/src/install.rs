@@ -1092,18 +1092,29 @@ fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String>) -> Resul
 /// artifact into the coursier cache.
 pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
     let mut moved = None;
-    install_moving(ws, graph, opts, &mut moved).map_err(|e| match (e, moved) {
-        // A re-lock that moved the default set and then failed (a system that can't resolve,
-        // a mapping missing for a new system) says so, and how to keep the old set.
-        (InstallError::Resolve(msg), Some((to, from))) => InstallError::Resolve(format!(
+    install_moving(ws, graph, opts, &mut moved).map_err(|e| match moved {
+        Some((to, from)) => with_moved_set(e, &to, &from),
+        None => e,
+    })
+}
+
+/// A re-lock that moved the default set and then failed (a system that can't resolve, a
+/// mapping missing for a new system) says so, and how to keep the old set; also inside a
+/// notice about other tools' settings.
+fn with_moved_set(e: InstallError, to: &[String], from: &[String]) -> InstallError {
+    match e {
+        InstallError::Resolve(msg) => InstallError::Resolve(format!(
             "{msg}\n  note: this install was moving the lock to scpm's default system set ({}); to keep \
-             resolving for {} only, set `lock.systems: [{}]` in the workspace",
+             resolving for {} only, set `lock: {{systems: [{}]}}` in scpm-workspace.yaml (or scpm.yaml)",
             to.join(", "),
             from.join(", "),
             from.join(", ")
         )),
-        (e, _) => e,
-    })
+        InstallError::WithNotice { error, notice } => {
+            InstallError::WithNotice { error: Box::new(with_moved_set(*error, to, from)), notice }
+        }
+        e => e,
+    }
 }
 
 /// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
@@ -1741,8 +1752,8 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
         } else {
             out.push_str(&format!(
                 "\n  note: group `{group}` is covered by no `groups` rule, so only the repositories without `groups` \
-                 ({}) were asked\n  help: if a repository with `groups` serves it through a combined URL that also \
-                 proxies Central, point that repository at its internal-only URL (such as \
+                 ({}) were asked\n  help: check the coordinates; if a repository with `groups` serves it through a \
+                 combined URL that also proxies Central, point that repository at its internal-only URL (such as \
                  …/repository/acme-releases/), and reach Central through a mirror of `central` (in the user config)",
                 ids(group)
             ));
@@ -2269,6 +2280,23 @@ mod tests {
             jdk: "25".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_failed_move_to_the_default_set_says_how_to_keep_the_old_one() {
+        let (to, from) =
+            (vec!["linux-x86_64".to_string(), "macos-aarch64".to_string()], vec!["linux-x86_64".to_string()]);
+        let hint = "set `lock: {systems: [linux-x86_64]}` in scpm-workspace.yaml (or scpm.yaml)";
+        let e = with_moved_set(InstallError::Resolve("boom".into()), &to, &from).to_string();
+        assert!(e.starts_with("boom\n  note: this install was moving the lock") && e.contains(hint), "{e}");
+        // Also inside a notice about other tools' settings.
+        let wrapped =
+            InstallError::WithNotice { error: Box::new(InstallError::Resolve("boom".into())), notice: "n".into() };
+        let InstallError::WithNotice { error, .. } = with_moved_set(wrapped, &to, &from) else { panic!() };
+        assert!(error.to_string().contains(hint));
+        // Other errors are left alone.
+        let e = with_moved_set(InstallError::Stale(vec!["a@jvm".into()]), &to, &from);
+        assert!(matches!(e, InstallError::Stale(_)));
     }
 
     #[test]
