@@ -33,7 +33,8 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - Semver ranges (§5.5) in dependencies and catalogs, resolved to exact versions at lock time.
 - Module settings: sbt/Maven source layout plus `sources`/`resources`/`testSources`/`testResources`, `scala: none` (Java-only), `compilerPlugins`, `javacOptions`, `release`, `mainClass`, `jvmOptions`, `env`. (`generatedSources` comes with tasks in Phase 3.)
 - `scpm install` / `--frozen` and `scpm-lock.yaml` (§5.4): variant ids even for single-variant modules, four classpaths per variant, joint resolution over the workspace closure, per-variant `specifiers` and `inputsHash`, a fixed resolution context, the boot section, sha256 values.
-- Stale lock: locally `compile`/`test`/`run` install first and print what changed; with `CI=true` or `--frozen` it is an error. `scpm ci` = `scpm install --frozen`, then `compile` and `test` over the whole workspace (it switches to `scpm pipeline` in Phase 3).
+- Stale lock: locally `compile`/`test`/`run` install first and print what changed; with `CI=true` or `--frozen` it is an error.
+- [x] `scpm ci` = `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), as one run with one summary. With an up-to-date lock it needs only a JDK: no `cs`, no resolver. It switches to `scpm pipeline` in Phase 3.
 - Resolution through the `cs` CLI. Project JDK via `cs java-home --jvm <id>` (native, cached).
 - Rust lock-restore fetcher: direct jar downloads into the coursier cache layout, no POMs, with repository `credentials` and coursier's `COURSIER_CREDENTIALS` / `credentials.properties`. Ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache.
 

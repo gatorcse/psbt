@@ -123,10 +123,19 @@ pub enum Command {
         #[arg(short = 't', long = "test", value_name = "NAME")]
         tests: Vec<String>,
         /// Kill a variant's test JVM after this many seconds.
-        #[arg(long, default_value_t = 1800)]
+        #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
         timeout: u64,
         #[arg(long)]
         frozen: bool,
+    },
+    /// What CI runs: a frozen install (a missing or stale lock is an error), then compile every
+    /// selected variant with its test sources and run its tests. Covers the whole workspace
+    /// unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on
+    /// a worker of its own, never the shared daemon, so nothing outlives the build.
+    Ci {
+        /// Kill a variant's test JVM after this many seconds (0: never).
+        #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
+        timeout: u64,
     },
     /// Compile a module and run its main class with the remaining arguments. The program runs
     /// in the current directory (not the module's, and not `-C`'s), like `java` would.
@@ -634,48 +643,54 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let started = std::time::Instant::now();
             let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
             reporter.emit(Event::RunStart { run: run_id(), command: "test".into() });
-            let filtered = !suites.is_empty() || !tests.is_empty();
             let opts = testing::TestOptions {
                 filters: suites,
                 test_names: tests,
                 timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
                 report_name: None,
             };
-            let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
-                // Clear every selected variant's report, including ones that no longer have tests.
-                let all: Vec<_> = selected.iter().filter_map(|id| ws.variant(id)).collect();
-                testing::clear_reports(&tc, &all);
-                let variants = testing::with_tests(&tc, &selected)?;
-                // Check the runner before compiling anything.
-                let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
-                let handle = compile::WorkerHandle::new(&tc, reporter.clone());
-                let compiled =
-                    compile::compile(&tc, &graph, &selected, compile::Scope { tests: true, runtime: true }, &handle);
-                // The compile worker isn't needed while tests run.
-                handle.shutdown();
-                if !compiled? {
-                    return Ok(Ok(false));
-                }
-                if variants.is_empty() {
-                    if filtered {
-                        return Ok(Err("no tests matched --suite / --test".to_string()));
-                    }
-                    eprintln!("no test sources in the selected modules");
-                    return Ok(Ok(true));
-                }
-                let ok = testing::run_tests(&tc, &variants, &runner_cp, &opts, &reporter);
-                if filtered && reporter.tests_run() == 0 {
-                    return Ok(Err("no tests matched --suite / --test".to_string()));
-                }
-                Ok(Ok(ok))
-            });
-            let elapsed = started.elapsed().as_millis() as u64;
-            let (ok, error) = match result {
-                Ok(Ok(ok)) => (ok, None),
-                Ok(Err(message)) => (false, Some(message)),
-                Err(e) => (false, Some(e.to_string())),
+            let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter);
+            reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_deref());
+            if ok { Ok(()) } else { Err(Failure::Silent) }
+        }
+        Command::Ci { timeout } => {
+            // A foreground worker, as design §3.2 has it for CI, whether or not the CI system
+            // sets `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would
+            // idle on after the build.
+            crate::daemon::disable();
+            let (ws, graph) = load(&start)?;
+            let selected = filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?;
+            let started = std::time::Instant::now();
+            // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock
+            // this only restores from the lock, so it never runs `cs` or the resolver. Frozen
+            // also leaves IDE files alone.
+            let installed = match ensure_installed(&ws, &graph, true) {
+                Ok((lock, _)) => Ok(lock),
+                // A stale lock, a failed download, …: part of the run's one summary.
+                Err(Failure::Command(message)) => Err(message),
+                Err(other) => return Err(other),
             };
-            reporter.finish("test", ok, elapsed, error.as_deref());
+            // Held until the run's log is written, as for `compile` and `test`, so another
+            // command in this checkout never builds or writes `.scpm/runs` at the same time; a
+            // failed install's summary is written under it too.
+            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+            let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
+            reporter.emit(Event::RunStart { run: run_id(), command: "ci".into() });
+            let opts = testing::TestOptions {
+                filters: Vec::new(),
+                test_names: Vec::new(),
+                timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
+                report_name: None,
+            };
+            let (ok, error) = match installed {
+                Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
+                Err(message) => {
+                    // As a run that gets as far as testing does: no report is left from before.
+                    testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
+                    (false, Some(message))
+                }
+            };
+            reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_deref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
         Command::Run { target, main, frozen, args } => {
@@ -958,6 +973,55 @@ fn run(cli: Cli) -> Result<(), Failure> {
             out.flush()?;
             Ok(())
         }
+    }
+}
+
+/// How long a variant's test JVM may run by default (`scpm test --timeout`, `scpm ci`).
+const TEST_TIMEOUT_SECS: u64 = 1800;
+
+/// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the
+/// runtime classpath), then runs the tests of those that have any (JUnit reports included).
+/// Returns whether everything passed, and an error for the summary that isn't a task result.
+fn compile_and_test(
+    ws: &Workspace,
+    graph: &Graph,
+    lock: &Lockfile,
+    selected: &std::collections::BTreeSet<String>,
+    opts: &testing::TestOptions,
+    reporter: &std::sync::Arc<Reporter>,
+) -> (bool, Option<String>) {
+    let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
+    // Clear every selected variant's report first, including ones that no longer have tests,
+    // so no failure after this point (a missing JDK included) leaves the last run's reports.
+    testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
+    let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
+        let variants = testing::with_tests(&tc, selected)?;
+        // Check the runner before compiling anything.
+        let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
+        let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+        let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
+        // The compile worker isn't needed while tests run.
+        handle.shutdown();
+        if !compiled? {
+            return Ok(Ok(false));
+        }
+        if variants.is_empty() {
+            if filtered {
+                return Ok(Err("no tests matched --suite / --test".to_string()));
+            }
+            eprintln!("no test sources in the selected modules");
+            return Ok(Ok(true));
+        }
+        let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter);
+        if filtered && reporter.tests_run() == 0 {
+            return Ok(Err("no tests matched --suite / --test".to_string()));
+        }
+        Ok(Ok(ok))
+    });
+    match result {
+        Ok(Ok(ok)) => (ok, None),
+        Ok(Err(message)) => (false, Some(message)),
+        Err(e) => (false, Some(e.to_string())),
     }
 }
 
