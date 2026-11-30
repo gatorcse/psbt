@@ -2068,7 +2068,10 @@ fn read_message(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-/// `scpm bsp`: serves stdin/stdout. Returns the process exit code.
+/// `scpm bsp`: serves stdin/stdout on a protected protocol channel. Returns the process exit code.
+///
+/// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
+/// stray writes cannot corrupt the BSP stream; it is intended for one-shot CLI entry.
 pub fn serve(start: PathBuf) -> io::Result<i32> {
     let out = crate::protocol_stdout();
     Server::new(start, out).serve(io::stdin())

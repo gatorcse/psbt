@@ -49,20 +49,21 @@ pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// The protocol channel for stdio servers (`scpm bsp`, `scpm mcp`): the real stdout, moved to a
-/// private descriptor, with descriptor 1 pointed at stderr so stray output (ours or a child's)
-/// cannot corrupt the protocol stream (on Unix).
+/// private close-on-exec descriptor, with descriptor 1 pointed at stderr so stray output (ours or
+/// a child's) cannot corrupt the protocol stream (on Unix).
+///
+/// On Unix, the fd 1 redirection persists for the lifetime of the process.
 pub(crate) fn protocol_stdout() -> Box<dyn std::io::Write + Send> {
     #[cfg(unix)]
     {
         use std::io::Write;
         use std::os::fd::FromRawFd;
         let _ = std::io::stdout().flush();
-        // SAFETY: dup/dup2/fcntl on this process's standard descriptors; the new descriptor is
-        // owned by the returned File alone.
+        // SAFETY: fcntl/dup2 on this process's standard descriptors; F_DUPFD_CLOEXEC atomically
+        // creates a private close-on-exec descriptor owned by the returned File alone.
         unsafe {
-            let fd = libc::dup(1);
+            let fd = libc::fcntl(1, libc::F_DUPFD_CLOEXEC, 3);
             if fd >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                 if libc::dup2(2, 1) >= 0 {
                     return Box::new(std::fs::File::from_raw_fd(fd));
                 }

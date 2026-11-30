@@ -75,6 +75,10 @@ fn tool_error(message: impl Into<String>) -> ToolError {
 }
 
 /// `scpm mcp`: serves stdin/stdout on a protected protocol channel.
+///
+/// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
+/// stray writes cannot corrupt the JSON-RPC stream; it is intended for one-shot CLI entry.
+/// Embedders that reuse the process should construct [`Server::with_output`] directly.
 pub fn serve(start: PathBuf) -> io::Result<()> {
     Server::with_output(start, crate::protocol_stdout()).serve()
 }
