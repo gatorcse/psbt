@@ -8,12 +8,15 @@
 
 #![allow(dead_code)]
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::UNIX_EPOCH;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
+
+const SEED_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Copies a cached `scpm-lock.yaml` for `fixture` into `ws_dir`, generating it once on first use.
 pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cache: &Path) {
@@ -43,8 +46,8 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
         fs::write(&empty_cfg, "").unwrap();
     }
 
-    let out = Command::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .arg("-C")
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("scpm"));
+    cmd.arg("-C")
         .arg(tmp.path())
         .arg("install")
         .env("COURSIER_CACHE", coursier_cache)
@@ -53,14 +56,12 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
         .env_remove("GITHUB_ACTIONS")
         .env_remove("COURSIER_CREDENTIALS")
         .env_remove("SCPM_RESOLVER")
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "fixture_lock install failed for {fixture}:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+        .env_remove("SCPM_TEST_SKIP_BOOT");
+
+    if let Err(msg) = run_with_timeout(fixture, &mut cmd, SEED_TIMEOUT) {
+        drop(lock_file);
+        panic!("{msg}");
+    }
 
     let lock_bytes = fs::read(tmp.path().join("scpm-lock.yaml")).unwrap();
     let staging = cache_dir.join(format!(".{fixture}-{key}.{}.tmp", std::process::id()));
@@ -69,8 +70,56 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
     fs::copy(&cached, &dest).unwrap();
 }
 
+fn run_with_timeout(fixture: &str, cmd: &mut Command, timeout: Duration) -> Result<(), String> {
+    let mut stdout_file = tempfile::tempfile().unwrap();
+    let mut stderr_file = tempfile::tempfile().unwrap();
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(stdout_file.try_clone().unwrap()))
+        .stderr(Stdio::from(stderr_file.try_clone().unwrap()));
+
+    let mut child = cmd.spawn().map_err(|e| format!("fixture_lock failed to spawn install for {fixture}: {e}"))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return Ok(()),
+            Ok(Some(status)) => {
+                let (stdout, stderr) = read_logs(&mut stdout_file, &mut stderr_file);
+                return Err(format!(
+                    "fixture_lock install failed for {fixture} ({status}):\nstdout: {stdout}\nstderr: {stderr}"
+                ));
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let (stdout, stderr) = read_logs(&mut stdout_file, &mut stderr_file);
+                return Err(format!(
+                    "fixture_lock install timed out after {}s for {fixture}:\nstdout: {stdout}\nstderr: {stderr}",
+                    timeout.as_secs()
+                ));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("fixture_lock failed waiting on install for {fixture}: {e}"));
+            }
+        }
+    }
+}
+
+fn read_logs(stdout_file: &mut File, stderr_file: &mut File) -> (String, String) {
+    fn read_all(file: &mut File) -> String {
+        let _ = file.seek(SeekFrom::Start(0));
+        let mut buf = Vec::new();
+        let _ = file.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+    (read_all(stdout_file), read_all(stderr_file))
+}
+
 fn cache_key(fixture: &str, fixture_src: &Path) -> String {
     let mut hasher = Sha256::new();
+    hasher.update(b"v2\0");
     hasher.update(fixture.as_bytes());
     hasher.update([0]);
     hasher.update(std::env::consts::OS.as_bytes());
