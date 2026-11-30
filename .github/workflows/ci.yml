@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -27,10 +27,10 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
 
   # The integration tests are dominated by JVM start-up, Scala compiles and downloads, on a
-  # 2-vCPU runner, so they are spread over parallel shards (nextest's `count:` partitioning
+  # standard runner, so they are spread over parallel shards (nextest's `count:` partitioning
   # distributes each test binary evenly across shards).
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04-arm
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -53,10 +53,10 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: target/tmp/coursier-cache
-          key: coursier-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**') }}
+          key: coursier-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**') }}
           restore-keys: |
-            coursier-${{ matrix.shard }}-
-            coursier-
+            coursier-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
+            coursier-${{ runner.os }}-${{ runner.arch }}-
       # The worker jars depend only on worker/'s sources, so a cache hit lets the shards skip
       # sbt. The hash leaves out build output: the cache's post step hashes again after the
       # build, and must get the same key.
@@ -64,7 +64,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: worker/target/out/jvm
-          key: worker-jars-v2-${{ hashFiles('worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
+          key: worker-jars-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
       - name: Build the JVM helpers
         if: steps.worker-jars.outputs.cache-hit != 'true'
         working-directory: worker
