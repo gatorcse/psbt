@@ -143,11 +143,18 @@ pub fn clear_reports(tc: &Toolchain, variants: &[&Variant]) {
     clear_reports_of(&tc.ws.root, variants.iter().map(|v| v.id.as_str()));
 }
 
-/// [`clear_reports`] by variant id, for a run that fails before it has a toolchain (`scpm ci`
-/// on a stale lock), so a report collector never mistakes the last run's reports for this one's.
+/// [`clear_reports`] by variant id, for a run that may fail before it has a toolchain (a stale
+/// lock, no JDK), so a report collector never mistakes the last run's reports for this one's.
+/// A report that can't be removed is a warning: the run goes on, but CI may collect it.
 pub fn clear_reports_of<'a>(root: &Path, ids: impl IntoIterator<Item = &'a str>) {
     for id in ids {
-        let _ = fs::remove_dir_all(root.join(".scpm/out").join(id).join("test-reports"));
+        let dir = root.join(".scpm/out").join(id).join("test-reports");
+        match fs::remove_dir_all(&dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                eprintln!("warning: could not remove the old test reports in {}: {e}", dir.display())
+            }
+            _ => {}
+        }
     }
 }
 

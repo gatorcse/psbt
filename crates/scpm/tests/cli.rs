@@ -305,6 +305,19 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     assert_eq!(events[1]["t"], "run.end");
     assert_eq!(fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap(), lock);
     assert!(!bin.path().join("cs-ran").exists(), "a frozen install never runs `cs`");
+    // With the lock up to date again, a run that fails after the install (here: no JDK) clears
+    // the last run's report too.
+    fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\n").unwrap();
+    fs::create_dir_all(old_report.parent().unwrap()).unwrap();
+    fs::write(&old_report, "<testsuites/>").unwrap();
+    let missing = bin.path().join("no-such-java");
+    ci_scpm(&failing)
+        .arg("ci")
+        .env("SCPM_JAVA", &missing)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no-such-java").and(predicate::str::contains("ci: FAILED")));
+    assert!(!old_report.exists(), "a run that fails after the install leaves no report from before");
 }
 
 #[test]

@@ -991,10 +991,10 @@ fn compile_and_test(
     reporter: &std::sync::Arc<Reporter>,
 ) -> (bool, Option<String>) {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
+    // Clear every selected variant's report first, including ones that no longer have tests,
+    // so no failure after this point (a missing JDK included) leaves the last run's reports.
+    testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
     let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
-        // Clear every selected variant's report, including ones that no longer have tests.
-        let all: Vec<_> = selected.iter().filter_map(|id| ws.variant(id)).collect();
-        testing::clear_reports(&tc, &all);
         let variants = testing::with_tests(&tc, selected)?;
         // Check the runner before compiling anything.
         let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
