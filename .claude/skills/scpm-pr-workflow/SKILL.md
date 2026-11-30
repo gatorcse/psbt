@@ -35,9 +35,12 @@ brief repeats what matters:
 
 ## Merging
 - Merge only when the user says so, at the head that was reviewed and is green:
-  `gh api -X PUT repos/gatorcse/scpm/pulls/N/merge-async -f merge_method=merge -f merge_action=direct_merge -f sha=<head>`,
-  then `gh api repos/gatorcse/scpm/pulls/N/merge-async/<uuid>`. `gh pr merge`, update-branch and
-  changing the base all refuse stacked PRs.
+  `gh api -X PUT repos/gatorcse/scpm/pulls/N/merge-async -f merge_method=merge -f merge_action=direct_merge -f sha=<head>`.
+  Then check `gh api repos/gatorcse/scpm/pulls/N/merge-async/<uuid>` until its `status` is no
+  longer `pending`, and report a failure. `gh pr merge`, update-branch and changing the base all
+  refuse stacked PRs.
+- Merging a stacked PR also merges the open PRs below it in the stack: before the request, list
+  every PR it includes, and make sure the user approved each one, at its reviewed, green head.
 - Before `git checkout -B <branch>`, run `git worktree list`: if another worktree has that
   branch, work there.
 - Merging main into a branch: never `git merge … || …`, search for `^<<<<<<<` before
