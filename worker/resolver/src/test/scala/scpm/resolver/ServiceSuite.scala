@@ -210,6 +210,13 @@ class ServiceSuite extends munit.FunSuite:
     val c = service.graph(GraphParams(repos, cache.getPath, request = cut))
     assert(!c.edges.exists(_.to == "org.fix:base"), c.edges)
     assert(!c.nodes.exists(_.module == "org.fix:base"), c.nodes)
+    // An intransitive root doesn't hide what the same module brings in transitively elsewhere.
+    server.module("public", "org.fix", "leaf", "1.0")
+    server.module("public", "org.fix", "mid", "1.0", deps = Seq("org.fix:leaf:1.0"))
+    server.module("public", "org.fix", "top", "1.0", deps = Seq("org.fix:mid:1.0"))
+    val both = req.copy(roots = List(RootSpec("org.fix:mid", "1.0", transitive = false), RootSpec("org.fix:top", "1.0")))
+    val t = service.graph(GraphParams(repos, cache.getPath, request = both))
+    assert(t.edges.contains(GraphEdge("org.fix:mid", "org.fix:leaf", "1.0")), t.edges)
     // One system only.
     val e = intercept[ResolverError](service.graph(GraphParams(repos, cache.getPath, request = request(three))))
     assertEquals(e.body.code, "bad_request")

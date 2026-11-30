@@ -263,6 +263,19 @@ impl Sidecar {
         repos: &[Repo],
         cache: &Path,
     ) -> Result<Vec<Result<crate::install::Resolution, String>>, ResolverError> {
+        let results = self.resolve_raw(requests, systems, jdk, repos, cache)?;
+        Ok(results.into_iter().map(RequestResult::resolution).collect())
+    }
+
+    /// [`Self::resolve`], each request's result as the sidecar sent it (its error code kept).
+    fn resolve_raw(
+        &self,
+        requests: &[&ResolveRequest],
+        systems: &[String],
+        jdk: &str,
+        repos: &[Repo],
+        cache: &Path,
+    ) -> Result<Vec<RequestResult>, ResolverError> {
         let repositories = repository_params(repos)?;
         let requests: Vec<Value> = requests
             .iter()
@@ -285,9 +298,8 @@ impl Sidecar {
             json!({"repositories": repositories, "cache": cache, "requests": requests}),
             self.timeouts.request,
         )?;
-        let results: Vec<RequestResult> = serde_json::from_value(result["results"].clone())
-            .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `resolve` with {e}")))?;
-        Ok(results.into_iter().map(RequestResult::resolution).collect())
+        serde_json::from_value(result["results"].clone())
+            .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `resolve` with {e}")))
     }
 
     /// The versions of `org:name` in the repositories its group may come from, ascending.
@@ -326,31 +338,40 @@ impl Sidecar {
             .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `graph` with {e}")))
     }
 
-    /// Sources jars of `modules` (`org:name:version`) for `system`, as `org:name:version` →
-    /// file: one intransitive request per module for its `sources` classifier. A module without
-    /// one is left out (sources are optional); each request fails alone.
+    /// Sources jars of `modules` (`org:name:version`) for `system`: one intransitive request
+    /// per module for its `sources` classifier, each failing alone. A module the repositories
+    /// have no sources jar for (`not_found`, `no_artifact`) is in neither map; one whose request
+    /// failed otherwise (a refused token, a timeout) is in `failed`, with why, so it isn't taken
+    /// for a module that publishes none.
     pub fn sources(
         &self,
         modules: &[String],
         system: &str,
+        jdk: &str,
         repos: &[Repo],
         cache: &Path,
-    ) -> Result<BTreeMap<String, PathBuf>, ResolverError> {
+    ) -> Result<SourcesFetch, ResolverError> {
         let requests: Vec<ResolveRequest> = modules
             .iter()
             .map(|m| ResolveRequest { intransitive: vec![format!("{m},classifier=sources")], ..Default::default() })
             .collect();
         let refs: Vec<&ResolveRequest> = requests.iter().collect();
-        let results = self.resolve(&refs, &[system.to_string()], "25", repos, cache)?;
-        let mut found = BTreeMap::new();
+        let results = self.resolve_raw(&refs, &[system.to_string()], jdk, repos, cache)?;
+        let mut out = SourcesFetch::default();
         for (module, result) in modules.iter().zip(results) {
-            let Ok(resolution) = result else { continue };
+            if let Some(e) = &result.error
+                && !matches!(e.code.as_str(), "not_found" | "no_artifact")
+            {
+                out.failed.insert(module.clone(), e.describe());
+                continue;
+            }
+            let Ok(resolution) = result.resolution() else { continue };
             let want = format!("{module}:sources");
             if let Some(a) = resolution.artifacts().into_iter().find(|a| a.key == want) {
-                found.insert(module.clone(), a.file.clone());
+                out.found.insert(module.clone(), a.file.clone());
             }
         }
-        Ok(found)
+        Ok(out)
     }
 
     /// Asks the sidecar to exit, and kills it if it doesn't within the shutdown timeout.
@@ -358,6 +379,14 @@ impl Sidecar {
         let _ = self.worker.request_timeout("shutdown", json!({}), Some(self.timeouts.shutdown));
         self.worker.close(Some(self.timeouts.shutdown));
     }
+}
+
+/// What [`Sidecar::sources`] got: sources jars by module, and modules whose request failed for
+/// another reason than there being none.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SourcesFetch {
+    pub found: BTreeMap<String, PathBuf>,
+    pub failed: BTreeMap<String, String>,
 }
 
 /// A request's dependency graph on one system: its roots (`org:name`), each module's selected
@@ -415,13 +444,18 @@ impl DependencyGraph {
                 return;
             }
             path.push(at);
-            let ups: Vec<&str> = parents.get(at).into_iter().flatten().copied().filter(|p| !path.contains(p)).collect();
-            if graph.roots.iter().any(|r| r == at) || ups.is_empty() {
+            let all = parents.get(at).map(Vec::as_slice).unwrap_or_default();
+            // A chain ends at a root, or at a module nothing depends on: not at one whose
+            // parents are all on the path already (a cycle), which no root reaches that way.
+            if graph.roots.iter().any(|r| r == at) || all.is_empty() {
                 let chain: Vec<String> = path.iter().rev().map(|m| coord(m)).collect();
                 if !chains.contains(&chain) {
                     chains.push(chain);
                 }
             }
+            // Roots first, so a direct dependency's short chain is never the one the cap cuts.
+            let mut ups: Vec<&str> = all.iter().copied().filter(|p| !path.contains(p)).collect();
+            ups.sort_by_key(|p| !graph.roots.iter().any(|r| r == p));
             for up in ups {
                 walk(up, path, graph, parents, chains, coord);
             }
@@ -637,6 +671,11 @@ mod tests {
                 vec!["g:b:1", "g:a:1", "g:c:2", "g:d:3"],
                 vec!["g:b:1", "g:c:2", "g:d:3"],
             ]
+        );
+        // c is inside the cycle with d: d, reached only through c, starts no chain of its own.
+        assert_eq!(
+            g.chains_to("g:c"),
+            vec![vec!["g:a:1", "g:c:2"], vec!["g:b:1", "g:a:1", "g:c:2"], vec!["g:b:1", "g:c:2"]]
         );
         // A root explains itself; a module not in the graph has no chain.
         assert_eq!(g.chains_to("g:b"), vec![vec!["g:b:1"]]);

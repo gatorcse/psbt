@@ -183,13 +183,14 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
     def key(d: Dependency) = s"${d.module.organization.value}:${d.module.name.value}"
     val nodes = scala.collection.mutable.LinkedHashMap[String, String]()
     val edges = scala.collection.mutable.LinkedHashSet[GraphEdge]()
-    // A subtree depends on its module, version and the exclusions in force: each walked once.
-    val seen = scala.collection.mutable.HashSet[(String, String, MinimizedExclusions)]()
+    // A subtree depends on its module, version, the exclusions in force and whether it is
+    // transitive (an intransitive root has no children): each walked once.
+    val seen = scala.collection.mutable.HashSet[(String, String, MinimizedExclusions, Boolean)]()
     def visit(t: DependencyTree): Unit =
       val m = key(t.dependency)
       val version = t.retainedVersion0.asString
       nodes.getOrElseUpdate(m, version)
-      if seen.add((m, version, t.dependency.minimizedExclusions)) then
+      if seen.add((m, version, t.dependency.minimizedExclusions, t.dependency.transitive)) then
         for c <- t.children do
           // `dependency` carries the version the POM asked for; its node, the one selected.
           edges += GraphEdge(m, key(c.dependency), c.dependency.versionConstraint.asString)

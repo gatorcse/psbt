@@ -28,6 +28,7 @@ use crate::coursier;
 use crate::credentials::CoursierCredentials;
 use crate::install::InstallError;
 use crate::lockfile::Lockfile;
+use crate::resolver::SourcesFetch;
 use crate::workspace::Workspace;
 
 #[derive(Debug, thiserror::Error)]
@@ -168,19 +169,20 @@ pub fn sources_jars(
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
-    let fetch = |modules: &[String]| -> Result<BTreeMap<String, PathBuf>, String> {
+    let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = coursier::cache_dir();
         match crate::install::Resolver::from_env().map_err(|e| e.to_string())? {
             crate::install::Resolver::Sidecar => {
                 let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
-                let found = sidecar.sources(modules, &crate::system::host().system, &repos, &cache);
+                let got = sidecar.sources(modules, &crate::system::host().system, &tc.lock.jdk, &repos, &cache);
                 sidecar.shutdown();
-                found.map_err(|e| e.to_string())
+                got.map_err(|e| e.to_string())
             }
             crate::install::Resolver::Cs => {
                 let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
                 coursier::fetch_sources(modules, &repos, &machine.proxy, &cache, scratch.path())
+                    .map(|found| SourcesFetch { found, ..Default::default() })
                     .map_err(|e| e.to_string())
             }
         }
@@ -196,7 +198,7 @@ fn find_sources(
     jars: &BTreeMap<String, PathBuf>,
     fingerprint: &str,
     opts: SourcesOptions,
-    fetch: impl FnOnce(&[String]) -> Result<BTreeMap<String, PathBuf>, String>,
+    fetch: impl FnOnce(&[String]) -> Result<SourcesFetch, String>,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let mut report = SourcesReport::default();
@@ -229,10 +231,24 @@ fn find_sources(
         let to_fetch: Vec<String> = wanted.iter().filter(|m| !known_missing.contains(*m)).cloned().collect();
         if !to_fetch.is_empty() {
             match fetch(&to_fetch) {
-                Ok(fetched) => {
+                Ok(SourcesFetch { found: fetched, failed }) => {
                     report.fetched += fetched.len();
-                    known_missing.extend(to_fetch.iter().filter(|m| !fetched.contains_key(*m)).cloned());
+                    // Only modules the repositories answered "none" for are recorded; a failed
+                    // request (a refused token, a timeout) is asked again next time.
+                    known_missing.extend(
+                        to_fetch.iter().filter(|m| !fetched.contains_key(*m) && !failed.contains_key(*m)).cloned(),
+                    );
                     found.extend(fetched);
+                    if let Some((module, why)) = failed.iter().next() {
+                        let more = match failed.len() {
+                            1 => String::new(),
+                            n => format!(" (and {} more)", n - 1),
+                        };
+                        warnings.push(format!(
+                            "could not fetch the sources jar of {module}{more}, so navigation into it is limited; \
+                             the next `scpm ide …` asks again: {why}"
+                        ));
+                    }
                 }
                 // Nothing is recorded: the next `scpm ide …` asks again.
                 Err(e) => {
@@ -395,7 +411,7 @@ mod tests {
         let none = |m: &[String]| {
             assert_eq!(m, ["org:b:1"], "only uncached jar modules are asked for");
             calls.set(calls.get() + 1);
-            Ok(BTreeMap::new())
+            Ok(SourcesFetch::default())
         };
         let fetch = SourcesOptions { fetch: true, refresh: false };
         let mut w = Vec::new();
@@ -426,8 +442,22 @@ mod tests {
         assert!(w[0].contains("could not fetch sources jars") && w[0].contains("HTTP 429"), "{w:?}");
         assert_eq!(fs::read_to_string(root.join(NO_SOURCES)).unwrap(), "# repositories fp\n");
         let fetched = root.join("cache/b-1-sources.jar");
-        let (found, report) =
-            find_sources(root, &jars, "fp", fetch, |m| Ok([(m[0].clone(), fetched.clone())].into()), &mut Vec::new());
+        // A module whose own request failed (not "no sources jar") warns and is asked again.
+        let refused = |m: &[String]| {
+            Ok(SourcesFetch { failed: [(m[0].clone(), "unauthorized (401)".to_string())].into(), ..Default::default() })
+        };
+        let mut w = Vec::new();
+        find_sources(root, &jars, "fp", fetch, refused, &mut w);
+        assert!(w[0].contains("could not fetch the sources jar of org:b:1") && w[0].contains("401"), "{w:?}");
+        assert_eq!(fs::read_to_string(root.join(NO_SOURCES)).unwrap(), "# repositories fp\n", "not recorded");
+        let (found, report) = find_sources(
+            root,
+            &jars,
+            "fp",
+            fetch,
+            |m| Ok(SourcesFetch { found: [(m[0].clone(), fetched.clone())].into(), ..Default::default() }),
+            &mut Vec::new(),
+        );
         assert_eq!((report.fetched, found.get("org:b:1")), (1, Some(&fetched)), "retried next time");
     }
 }

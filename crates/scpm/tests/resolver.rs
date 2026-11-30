@@ -407,6 +407,9 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     );
     let linux = why(&["winonly", "--system", "linux-x86_64"]);
     assert_eq!((linux["paths"].as_array().unwrap().len(), linux["unexplained"].as_array().unwrap().len()), (0, 0));
+    // On Linux, from Linux's graph: the native jar's module is explained like any other.
+    let nat = why(&["org.fix:nat", "--system", "linux-x86_64"]);
+    assert_eq!(nat["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:nat:1.0"]), "{nat}");
     // A transitive dependency of a root, on the default (host) system.
     let base = why(&["org.fix:base"]);
     assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");

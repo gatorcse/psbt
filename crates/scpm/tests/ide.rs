@@ -279,7 +279,7 @@ fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn compile_refreshes_ide_files_without_starting_cs() {
+fn compile_refreshes_ide_files_without_fetching_sources() {
     if !resolver_available() || cfg!(windows) {
         return;
     }
@@ -292,8 +292,11 @@ fn compile_refreshes_ide_files_without_starting_cs() {
     let util = dir.join("modules/util/scpm.yaml");
     fs::write(&util, format!("{}scalacOptions: [-deprecation]\n", read(dir, "modules/util/scpm.yaml"))).unwrap();
     let (wrapper, log) = logging_cs(dir);
+    // Nothing is re-locked and the refresh uses only cached sources jars, so neither `cs` nor
+    // the resolver sidecar starts: an unusable sidecar classpath would show if it did.
     let out = scpm(dir)
         .env("SCPM_CS", &wrapper)
+        .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .envs(shared_daemon::env())
         .args(["compile", "javalib"])
         .assert()
@@ -306,6 +309,8 @@ fn compile_refreshes_ide_files_without_starting_cs() {
     assert_eq!(strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
     assert!(read(dir, ".idea/scala_compiler.xml").contains("<parameter value=\"-deprecation\" />"));
     assert!(!log.exists(), "no cs process: {}", fs::read_to_string(&log).unwrap_or_default());
+    assert!(!err.contains("resolver") && !err.contains("SCPM_RESOLVER_CLASSPATH"), "no sidecar: {err}");
+    assert!(!dir.join(".scpm/ide/no-sources").exists(), "no sources fetch was attempted");
     assert_eq!(read(dir, "scpm-lock.yaml"), lock);
 }
 

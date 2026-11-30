@@ -228,7 +228,8 @@ Params: `repositories`, `cache`, `ttl`, `refresh`, `offline`, and `request`: one
 no artifact is downloaded. Result: `{roots: ["org:name"], nodes: [{module, version}], edges:
 [{from, to, requested}]}`: every module at its selected version, and every dependency the
 resolution kept, with the version its POM asked for (so `requested` ≠ `to`'s version is an
-eviction). Dependencies an exclusion cut aren't edges. Errors as for `resolve`; more than one
+eviction). Dependencies an exclusion cut aren't edges. A failure is the envelope's `error`
+(with `resolve`'s codes), not a per-request entry as in `resolve`'s results; more than one
 system is `bad_request`.
 
 ### `shutdown`

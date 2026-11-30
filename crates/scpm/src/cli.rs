@@ -858,20 +858,24 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     )));
                 }
             }
-            let (lock, install_notices) = ensure_installed(&ws, &graph, false)?;
-            // Another system's projection of the same lock: `why` needs no files, only the graph.
             let target = system.unwrap_or_else(|| host.clone());
-            let lock = if target == host {
-                lock
+            // Another system's projection, installed for that system rather than the host (which
+            // may be outside the lock's set); a note when it is outside the set itself.
+            let mut outside_note = None;
+            let (lock, install_notices) = if target == host {
+                ensure_installed(&ws, &graph, false)?
             } else {
-                match crate::lockfile::Lockfile::read(&ws.root).map_err(install::InstallError::from)? {
-                    Some(raw) => install::projection(&raw, &target)?.0,
-                    None => lock,
+                let (lock, summary) = install::ensure_for(&ws, &graph, false, Some(&target))?;
+                report_ensure(&summary);
+                if let Some(raw) = crate::lockfile::Lockfile::read(&ws.root).map_err(install::InstallError::from)? {
+                    outside_note = install::projection(&raw, &target)?.1;
                 }
+                (lock, summary.notices)
             };
             let selected: Vec<String> =
                 filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?.into_iter().collect();
             let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target)?;
+            report.notices.extend(outside_note);
             if cli.json {
                 // The install before `why` may have taken the notice (printed on stderr); keep it here too.
                 report.notices.splice(0..0, install_notices);
