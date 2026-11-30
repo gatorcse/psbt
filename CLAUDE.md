@@ -23,3 +23,5 @@ PR) and `scpm-pr-workflow` (reviews, bots, merging).
   `SCPM_DAEMON_DIR`, kill only pids you started, and stop sbt servers you start.
 - **Git:** commit or push only when asked; never merge a PR without the user's say-so; never
   push a `v*` tag or publish a release without the user's explicit yes.
+- **GitHub:** every PR body, comment, review and reply you post ends with
+  `🤖 Generated with [Claude Code](https://claude.com/claude-code)`.

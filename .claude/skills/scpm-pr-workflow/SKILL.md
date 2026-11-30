@@ -23,6 +23,12 @@ brief repeats what matters:
 - Push only to your own branch, fast-forward only.
 - Don't call the task-list or wrap-up tools (they belong to the main session).
 
+## Attribution
+Commits end with the `Co-Authored-By` trailer the session gives. Everything posted on GitHub
+(PR bodies, comments, review bodies, inline review comments, thread replies, edits of them)
+ends with `🤖 Generated with [Claude Code](https://claude.com/claude-code)`; a subagent that
+posts gets the same line in its brief.
+
 ## Bots and events
 - CodeRabbit: fix its findings without replying; it resolves its threads itself. Reply only
   to disagree or to ask. Its "review in progress" comment needs nothing.
