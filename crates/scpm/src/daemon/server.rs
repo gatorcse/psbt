@@ -265,9 +265,10 @@ pub fn serve(args: ServeArgs) -> Result<(), WorkerError> {
             clear_env: false,
             java: None,
             aot: allow_aot.then_some(crate::helpers::Helper::CompileWorker),
+            cancel: None,
         };
         let attempt = Worker::spawn(spec, |_| {}).and_then(|w| {
-            let aot_cache = w.aot_cache().map(Path::to_path_buf);
+            let aot_cache = w.aot_cache().cloned();
             info.worker_pid = w.pid();
             write_info(&p.info, &info);
             match w.initialize(None) {
@@ -279,8 +280,8 @@ pub fn serve(args: ServeArgs) -> Result<(), WorkerError> {
         match attempt {
             Ok(Ok(ready)) => break ready,
             Ok(Err(aot_cache)) => {
-                if let Some(path) = aot_cache {
-                    crate::aot::invalidate_cache(&path);
+                if let Some(archive) = &aot_cache {
+                    crate::aot::invalidate_cache(archive);
                 }
                 allow_aot = false;
             }

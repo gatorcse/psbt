@@ -7,10 +7,10 @@ use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -27,7 +27,8 @@ pub const AOT_DIR_ENV: &str = "SCPM_AOT_DIR";
 
 const CACHE_VERSION: &str = "v1";
 const KEY_LEN: usize = 16;
-const TRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Leaves headroom inside `daemon::START_TIMEOUT` (30 s) for JVM startup and `initialize`.
+const TRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const AMBIENT_JAVA_ENVS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -53,6 +54,16 @@ impl Drop for InProcessGuard {
             crate::lock(map).remove(&self.0);
         }
     }
+}
+
+/// An AOT archive selected for a worker launch, carrying its file identity so invalidation only
+/// removes the exact generation that failed.
+#[derive(Debug, Clone)]
+pub struct AotArchive {
+    pub path: PathBuf,
+    lock_path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
 }
 
 /// Whether Leyden AOT caching is enabled by the environment (`SCPM_NO_AOT` unset, empty, or `"0"`).
@@ -89,6 +100,10 @@ fn has_incompatible_option(opt: &str) -> bool {
         || opt.starts_with("-javaagent:")
         || opt.starts_with("-agentlib:")
         || opt.starts_with("-agentpath:")
+        || matches!(opt, "--patch-module" | "--upgrade-module-path" | "--limit-modules")
+        || opt.starts_with("--patch-module=")
+        || opt.starts_with("--upgrade-module-path=")
+        || opt.starts_with("--limit-modules=")
 }
 
 /// Whether this helper launch can safely train and use a Leyden AOT cache.
@@ -177,6 +192,7 @@ pub fn cache_key(input: &CacheKeyInput<'_>) -> String {
     }
     for p in input.classpath {
         let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        // Second-resolution mtime matches HotSpot's CDS location check and survives tar-based CI caches.
         let (len, mtime) = fs::metadata(&abs).map_or((0, 0), |m| (m.len(), mtime_secs(&m)));
         h.update(format!("cp={} {len} {mtime}\n", abs.display()));
     }
@@ -194,9 +210,33 @@ pub fn aot_jvm_args(cache: &Path) -> [String; 2] {
     ["-XX:AOTMode=on".to_string(), format!("-XX:AOTCache={}", cache.display())]
 }
 
-/// Deletes a corrupt or stale AOT cache file (best-effort).
-pub fn invalidate_cache(path: &Path) {
-    let _ = fs::remove_file(path);
+/// Deletes `archive` under its publication lock only if it is still the same file generation that
+/// failed, so a concurrent process's valid replacement is never evicted.
+pub fn invalidate_cache(archive: &AotArchive) {
+    let Ok(lock_file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&archive.lock_path)
+    else {
+        return;
+    };
+    let Ok(true) = fetch::try_lock(&lock_file) else {
+        return;
+    };
+    if let Ok(meta) = fs::metadata(&archive.path)
+        && meta.is_file()
+        && meta.len() == archive.len
+        && meta.modified().ok() == archive.modified
+    {
+        let _ = fs::remove_file(&archive.path);
+    }
+}
+
+fn archive_stamp(path: &Path, lock_path: &Path) -> Option<AotArchive> {
+    let meta = fs::metadata(path).ok()?;
+    (meta.is_file() && meta.len() > 0).then(|| AotArchive {
+        path: path.to_path_buf(),
+        lock_path: lock_path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+    })
 }
 
 fn is_valid_cache_file(path: &Path) -> bool {
@@ -216,9 +256,9 @@ fn ambient_java_options(clear_env: bool) -> Vec<(&'static str, String)> {
         .collect()
 }
 
-/// Returns an existing or freshly trained AOT cache path for `spec`, or `None` when AOT is
-/// ineligible, disabled, currently being trained by another worker, or training failed.
-pub fn prepare_cache(spec: &Spawn<'_>, java: &Java, java_flags: &[&str], classpath: &[PathBuf]) -> Option<PathBuf> {
+/// Returns an existing or freshly trained AOT archive for `spec`, or `None` when AOT is
+/// ineligible, disabled, cancelled, currently being trained by another worker, or training failed.
+pub fn prepare_cache(spec: &Spawn<'_>, java: &Java, java_flags: &[&str], classpath: &[PathBuf]) -> Option<AotArchive> {
     let dir = cache_dir()?;
     prepare_cache_in(&dir, spec, java, java_flags, classpath)
 }
@@ -229,8 +269,11 @@ fn prepare_cache_in(
     java: &Java,
     java_flags: &[&str],
     classpath: &[PathBuf],
-) -> Option<PathBuf> {
+) -> Option<AotArchive> {
     let helper = spec.aot?;
+    if spec.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return None;
+    }
     let ambient_owned = ambient_java_options(spec.clear_env);
     let ambient: Vec<(&str, &str)> = ambient_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if !is_eligible(helper, java, spec.jvm_options, classpath, &ambient) {
@@ -247,35 +290,48 @@ fn prepare_cache_in(
         ambient_java_opts: &ambient,
     });
     let aot_path = cache_path(dir, helper, &key);
-    if is_valid_cache_file(&aot_path) {
-        return Some(aot_path);
+    let lock_path = dir.join(format!("{}-{key}.lock", helper.name()));
+    if let Some(existing) = archive_stamp(&aot_path, &lock_path) {
+        return Some(existing);
     }
 
     let _in_process = InProcessGuard::try_acquire(&aot_path)?;
-    let lock_path = dir.join(format!("{}-{key}.lock", helper.name()));
     let lock_file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
     if !fetch::try_lock(&lock_file).ok()? {
         return None;
     }
     // Another process may have finished training just before we acquired the lock.
-    if is_valid_cache_file(&aot_path) {
-        return Some(aot_path);
+    if let Some(existing) = archive_stamp(&aot_path, &lock_path) {
+        return Some(existing);
     }
 
-    train_cache(dir, &aot_path, helper, &key, spec, java, java_flags, classpath)
+    train_cache(dir, &aot_path, &lock_path, helper, &key, spec, java, java_flags, classpath)
+}
+
+fn kill_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // SAFETY: plain syscall targeting the process group created by `process_group(0)`.
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 #[allow(clippy::too_many_arguments)]
 fn train_cache(
     dir: &Path,
     aot_path: &Path,
+    lock_path: &Path,
     helper: Helper,
     key: &str,
     spec: &Spawn<'_>,
     java: &Java,
     java_flags: &[&str],
     classpath: &[PathBuf],
-) -> Option<PathBuf> {
+) -> Option<AotArchive> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = dir.join(format!("{}-{key}.aot.tmp-{}-{seq}", helper.name(), std::process::id()));
     let config_tmp = PathBuf::from(format!("{}.config", tmp_path.display()));
@@ -303,6 +359,12 @@ fn train_cache(
     if let Some(cwd) = spec.cwd {
         cmd.current_dir(cwd);
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // Own process group so timeout/cancel stops both the training JVM and its AOT assembly child.
+        cmd.process_group(0);
+    }
     // Discard HotSpot's training/CDS diagnostic messages so scpm's stdout and stderr stay clean.
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
 
@@ -315,14 +377,17 @@ fn train_cache(
 
     let started = Instant::now();
     let status = loop {
+        if spec.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            kill_process_tree(&mut child);
+            break None;
+        }
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
             Ok(None) if started.elapsed() < TRAIN_TIMEOUT => {
                 std::thread::sleep(Duration::from_millis(15));
             }
             Ok(None) | Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_tree(&mut child);
                 break None;
             }
         }
@@ -338,7 +403,7 @@ fn train_cache(
     }
     let _ = fs::remove_file(&config_tmp);
 
-    is_valid_cache_file(aot_path).then(|| aot_path.to_path_buf())
+    archive_stamp(aot_path, lock_path)
 }
 
 #[cfg(test)]
@@ -377,7 +442,7 @@ mod tests {
         assert!(!is_eligible_with(true, Helper::Resolver, &j25, &[], &[tmp.path().join("missing.jar")], &[]));
         assert!(!is_eligible_with(true, Helper::Resolver, &j25, &[], &[tmp.path().to_path_buf()], &[]));
 
-        // Helper flags used in production are allowed; conflicting AOT/agent flags disable AOT.
+        // Helper flags used in production are allowed; conflicting AOT/agent/module flags disable AOT.
         let prod_opts = vec![
             "-XX:TieredStopAtLevel=1".into(),
             "-Xmx512m".into(),
@@ -385,14 +450,18 @@ mod tests {
             "-XX:+DisableAttachMechanism".into(),
         ];
         assert!(is_eligible_with(true, Helper::Resolver, &j25, &prod_opts, std::slice::from_ref(&jar), &[]));
-        assert!(!is_eligible_with(
-            true,
-            Helper::CompileWorker,
-            &j25,
-            &["-javaagent:/tmp/a.jar".into()],
-            std::slice::from_ref(&jar),
-            &[]
-        ));
+        for bad in [
+            vec!["-javaagent:/tmp/a.jar".into()],
+            vec!["--patch-module=java.base=/tmp/patch".into()],
+            vec!["--patch-module".into(), "java.base=/tmp/patch".into()],
+            vec!["--upgrade-module-path=/tmp/up".into()],
+            vec!["--limit-modules".into(), "java.base".into()],
+        ] {
+            assert!(
+                !is_eligible_with(true, Helper::CompileWorker, &j25, &bad, std::slice::from_ref(&jar), &[]),
+                "{bad:?}"
+            );
+        }
         assert!(!is_eligible_with(
             true,
             Helper::CompileWorker,
@@ -400,6 +469,14 @@ mod tests {
             &[],
             std::slice::from_ref(&jar),
             &[("JAVA_TOOL_OPTIONS", "-XX:AOTCache=/tmp/other.aot")]
+        ));
+        assert!(!is_eligible_with(
+            true,
+            Helper::CompileWorker,
+            &j25,
+            &[],
+            std::slice::from_ref(&jar),
+            &[("JDK_JAVA_OPTIONS", "--patch-module java.base=/tmp/patch")]
         ));
     }
 
@@ -411,14 +488,31 @@ mod tests {
         assert!(!enabled_from(Some(OsStr::new("1"))));
         assert!(!enabled_from(Some(OsStr::new("true"))));
 
-        let custom = Path::new("/tmp/custom-aot");
-        let fallback = PathBuf::from("/tmp/platform-cache");
-        assert_eq!(cache_dir_from(Some(custom.as_os_str()), Some(fallback.clone())), Some(custom.to_path_buf()));
-        assert_eq!(
-            cache_dir_from(Some(OsStr::new("")), Some(fallback)),
-            Some(PathBuf::from("/tmp/platform-cache/scpm/aot"))
-        );
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("custom-aot");
+        let fallback = tmp.path().join("platform-cache");
+        assert_eq!(cache_dir_from(Some(custom.as_os_str()), Some(fallback.clone())), Some(custom));
+        assert_eq!(cache_dir_from(Some(OsStr::new("")), Some(fallback.clone())), Some(fallback.join("scpm/aot")));
         assert_eq!(cache_dir_from(None, None), None);
+    }
+
+    #[test]
+    fn invalidate_cache_preserves_newer_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let aot_path = tmp.path().join("resolver-test.aot");
+        let lock_path = tmp.path().join("resolver-test.lock");
+        fs::write(&aot_path, b"corrupt-gen-1").unwrap();
+        let stale = archive_stamp(&aot_path, &lock_path).unwrap();
+
+        // Replace with a newer generation (different length) before stale invalidation runs.
+        fs::write(&aot_path, b"valid-gen-2-larger").unwrap();
+        invalidate_cache(&stale);
+        assert!(aot_path.exists(), "newer generation must not be deleted");
+
+        // Matching generation is removed cleanly.
+        let current = archive_stamp(&aot_path, &lock_path).unwrap();
+        invalidate_cache(&current);
+        assert!(!aot_path.exists(), "matching failed generation should be deleted");
     }
 
     #[test]

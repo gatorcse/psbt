@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -470,6 +470,8 @@ pub struct Spawn<'a> {
     pub java: Option<Java>,
     /// Helper kind eligible for Project Leyden AOT caching (`Resolver` / `CompileWorker`), or `None`.
     pub aot: Option<crate::helpers::Helper>,
+    /// Optional cancellation flag observed while preparing an AOT cache.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Requests waiting for a reply; `None` once the worker's stdout has closed.
@@ -502,8 +504,8 @@ pub struct Worker {
     /// The connection, when connected to a daemon (to close it both ways).
     #[cfg(unix)]
     socket: Option<std::os::unix::net::UnixStream>,
-    /// The AOT cache path passed to this worker on launch, if any (used to invalidate corrupt caches).
-    aot_cache: Option<PathBuf>,
+    /// The AOT archive identity passed to this worker on launch, if any (used to invalidate corrupt caches).
+    aot_cache: Option<crate::aot::AotArchive>,
 }
 
 fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
@@ -527,8 +529,8 @@ impl Worker {
             return match worker.initialize(None) {
                 Ok(_) => Ok(worker),
                 Err(WorkerError::Exited(_)) if worker.aot_cache().is_some() => {
-                    if let Some(path) = worker.aot_cache() {
-                        crate::aot::invalidate_cache(path);
+                    if let Some(archive) = worker.aot_cache() {
+                        crate::aot::invalidate_cache(archive);
                     }
                     drop(worker);
                     let retry = Self::spawn_inner(&spec, move |v| crate::lock(&on_event)(v), false)?;
@@ -566,8 +568,8 @@ impl Worker {
             cmd.env_clear();
         }
         cmd.args(&flags).args(spec.jvm_options);
-        if let Some(cache) = &aot_cache {
-            cmd.args(crate::aot::aot_jvm_args(cache));
+        if let Some(archive) = &aot_cache {
+            cmd.args(crate::aot::aot_jvm_args(&archive.path));
         }
         cmd.arg("-cp").arg(cp).arg(spec.main).envs(spec.env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
         if let Some(dir) = spec.cwd {
@@ -650,9 +652,9 @@ impl Worker {
         self.init.get()
     }
 
-    /// The Leyden AOT cache path used when launching this worker, if any.
-    pub fn aot_cache(&self) -> Option<&Path> {
-        self.aot_cache.as_deref()
+    /// The Leyden AOT archive used when launching this worker, if any.
+    pub fn aot_cache(&self) -> Option<&crate::aot::AotArchive> {
+        self.aot_cache.as_ref()
     }
 
     /// Wires a worker around a transport: a thread reads responses and events from `reader`.

@@ -642,17 +642,18 @@ impl WorkerSlot {
                 clear_env: false,
                 java: None,
                 aot: allow_aot.then_some(Helper::CompileWorker),
+                cancel: Some(&self.cancelled),
             };
             let worker = Worker::spawn(spec, on_event.clone())?;
-            let aot_cache = worker.aot_cache().map(Path::to_path_buf);
+            let aot_cache = worker.aot_cache().cloned();
             let w = install(&mut slot, worker, false)?;
             match w.initialize(None) {
                 Ok(_) => return Ok(w),
                 Err(WorkerError::Exited(_)) if aot_cache.is_some() && !self.cancelled.load(Ordering::SeqCst) => {
                     slot.take();
                     crate::lock(&self.live).take();
-                    if let Some(path) = aot_cache {
-                        crate::aot::invalidate_cache(&path);
+                    if let Some(archive) = &aot_cache {
+                        crate::aot::invalidate_cache(archive);
                     }
                     allow_aot = false;
                 }

@@ -193,15 +193,16 @@ impl Sidecar {
                 clear_env: true,
                 java: Some(java.clone()),
                 aot: allow_aot.then_some(Helper::Resolver),
+                cancel: None,
             };
             let worker = Worker::spawn(spec, |_| {})?;
-            let aot_cache = worker.aot_cache().map(Path::to_path_buf);
+            let aot_cache = worker.aot_cache().cloned();
             let sidecar = Sidecar { worker, notice: notice.clone(), timeouts };
             match sidecar.call::<_, wire::InitializeResult>("initialize", &init_params, sidecar.timeouts.initialize) {
                 Ok(init) => break (sidecar, init),
                 Err(ResolverError::Worker(WorkerError::Exited(_))) if aot_cache.is_some() => {
-                    if let Some(path) = aot_cache {
-                        crate::aot::invalidate_cache(&path);
+                    if let Some(archive) = &aot_cache {
+                        crate::aot::invalidate_cache(archive);
                     }
                     allow_aot = false;
                 }
