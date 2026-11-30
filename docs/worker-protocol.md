@@ -221,6 +221,17 @@ repositories the module's group may come from are asked. Result: `versions` (asc
 `repositories: [{id, versions}]`. A 404 counts as no versions; a 401, 403 or transport failure
 fails the request.
 
+### `graph`
+
+Params: `repositories`, `cache`, `ttl`, `refresh`, `offline`, and `request`: one `resolve` request
+(`{label, systems, jdk, roots, boms, forced}`) with exactly one system. Resolves metadata only:
+no artifact is downloaded. Result: `{roots: ["org:name"], nodes: [{module, version}], edges:
+[{from, to, requested}]}`: every module at its selected version, and every dependency the
+resolution kept, with the version its POM asked for (so `requested` ≠ `to`'s version is an
+eviction). Dependencies an exclusion cut aren't edges. A failure is the envelope's `error`
+(with `resolve`'s codes), not a per-request entry as in `resolve`'s results; more than one
+system is `bad_request`.
+
 ### `shutdown`
 
 Lets requests still running finish and answer, then answers `{}` and exits. End of input exits at once.

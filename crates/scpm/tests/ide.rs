@@ -1,22 +1,22 @@
 //! `scpm ide metals` (`.metals/mbt.json`) and `scpm idea` (IntelliJ project files) on the
-//! fixture workspaces. They resolve with the native coursier CLI and fetch sources jars, so they
-//! need `cs` and network access, and are skipped with a message when `cs` is missing.
+//! fixture workspaces. They resolve with the resolver sidecar and fetch sources jars through it
+//! (`SCPM_CS` points nowhere, so nothing falls back to `cs`), so they need the staged resolver
+//! and network access, and are skipped with a message without the resolver.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
 use serde_json::Value;
 
 mod shared_daemon;
 
-fn cs_available() -> bool {
-    let bin = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let ok = StdCommand::new(bin).arg("version").output().is_ok_and(|o| o.status.success());
+/// The resolver sidecar, which locks the fixtures and fetches sources jars (no `cs` needed).
+fn resolver_available() -> bool {
+    let ok = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
     if !ok {
-        eprintln!("skipping: coursier CLI `cs` not found");
+        eprintln!("skipping: needs the resolver (run `sbt resolver/stage` in worker/)");
     }
     ok
 }
@@ -47,7 +47,13 @@ fn copy_dir(from: &Path, to: &Path) {
 
 fn scpm(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
-    cmd.arg("-C").arg(dir).env("COURSIER_CACHE", shared_cache()).env_remove("CI").env_remove("COURSIER_CREDENTIALS");
+    cmd.arg("-C")
+        .arg(dir)
+        .env("COURSIER_CACHE", shared_cache())
+        .env("SCPM_CS", "/nonexistent/cs")
+        .env_remove("SCPM_RESOLVER")
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS");
     cmd
 }
 
@@ -114,7 +120,7 @@ fn check_mbt_shape(m: &Value) {
 
 #[test]
 fn mbt_json_for_the_app_fixture() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("app");
@@ -174,7 +180,7 @@ fn mbt_json_for_the_app_fixture() {
 
 #[test]
 fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let basic = copy_fixture("basic");
@@ -216,7 +222,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
 
 #[test]
 fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("app");
@@ -273,8 +279,8 @@ fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
 }
 
 #[test]
-fn compile_refreshes_ide_files_without_starting_cs() {
-    if !cs_available() || cfg!(windows) {
+fn compile_refreshes_ide_files_without_fetching_sources() {
+    if !resolver_available() || cfg!(windows) {
         return;
     }
     let ws = copy_fixture("app");
@@ -286,8 +292,11 @@ fn compile_refreshes_ide_files_without_starting_cs() {
     let util = dir.join("modules/util/scpm.yaml");
     fs::write(&util, format!("{}scalacOptions: [-deprecation]\n", read(dir, "modules/util/scpm.yaml"))).unwrap();
     let (wrapper, log) = logging_cs(dir);
+    // Nothing is re-locked and the refresh uses only cached sources jars, so neither `cs` nor
+    // the resolver sidecar starts: an unusable sidecar classpath would show if it did.
     let out = scpm(dir)
         .env("SCPM_CS", &wrapper)
+        .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .envs(shared_daemon::env())
         .args(["compile", "javalib"])
         .assert()
@@ -300,12 +309,14 @@ fn compile_refreshes_ide_files_without_starting_cs() {
     assert_eq!(strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
     assert!(read(dir, ".idea/scala_compiler.xml").contains("<parameter value=\"-deprecation\" />"));
     assert!(!log.exists(), "no cs process: {}", fs::read_to_string(&log).unwrap_or_default());
+    assert!(!err.contains("resolver") && !err.contains("SCPM_RESOLVER_CLASSPATH"), "no sidecar: {err}");
+    assert!(!dir.join(".scpm/ide/no-sources").exists(), "no sources fetch was attempted");
     assert_eq!(read(dir, "scpm-lock.yaml"), lock);
 }
 
 #[test]
 fn install_leaves_an_mbt_json_it_did_not_write_alone() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -337,7 +348,7 @@ fn install_leaves_an_mbt_json_it_did_not_write_alone() {
 
 #[test]
 fn idea_leaves_intellij_files_it_did_not_write_alone() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("app");
@@ -374,7 +385,7 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
 
 #[test]
 fn ide_metals_setting_generates_on_install() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -390,7 +401,7 @@ fn ide_metals_setting_generates_on_install() {
 
 #[test]
 fn metals_output_flag_writes_elsewhere() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -402,7 +413,7 @@ fn metals_output_flag_writes_elsewhere() {
 
 #[test]
 fn idea_project_files_for_the_app_fixture() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("app");
@@ -489,7 +500,7 @@ fn idea_project_files_for_the_app_fixture() {
 
 #[test]
 fn idea_primary_variant_and_scopes() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("app");

@@ -140,7 +140,7 @@ fn fixture() -> Server {
 /// [`fixture`] with only these classifier jars of the epoll transport.
 fn fixture_with(epoll_classifiers: &[&str]) -> Server {
     let mut r = Repo::default();
-    r.module("org.fix:base:1.0", &[], &[], &[])
+    r.module("org.fix:base:1.0", &[], &[], &["sources"])
         .module("org.fix:winonly:1.0", &[], &[], &[])
         .module("org.fix:nat:1.0", &[], &[], &["linux-x86_64", "osx-aarch_64"])
         .module("org.fix:app:1.0", &["org.fix:base:1.0", "org.fix:nat:1.0"], &["org.fix:winonly:1.0"], &[])
@@ -375,6 +375,85 @@ fn the_sidecar_relocks_only_variants_cs_wrote() {
     let summary = json_install(ws.path(), cache.path());
     assert_eq!(summary["relocked"], serde_json::json!(["a@jvm"]), "{summary}");
     assert_eq!(lock(ws.path())["variants"]["a@jvm"]["fullContext"], true);
+}
+
+/// `why` explains any system's classpath from the sidecar's `graph` (design §5.2.1): the
+/// Windows-only dependency is explained on Windows and absent elsewhere, with no `cs`.
+#[test]
+fn why_explains_any_system_from_the_sidecars_graph() {
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, THREE);
+    let cache = tempfile::tempdir().unwrap();
+    json_install(ws.path(), cache.path());
+    let why = |args: &[&str]| -> Value {
+        let out = scpm(ws.path(), cache.path())
+            .env_remove("SCPM_RESOLVER")
+            .env("SCPM_CS", "/nonexistent/cs")
+            .args(["--json", "why"])
+            .args(args)
+            .assert()
+            .success();
+        serde_json::from_slice(&out.get_output().stdout).unwrap()
+    };
+    let windows = why(&["winonly", "--system", "windows-x86_64"]);
+    assert_eq!(
+        windows["paths"],
+        serde_json::json!([{"variant": "a@jvm", "declaredBy": "a@jvm", "chain": ["org.fix:app:1.0", "org.fix:winonly:1.0"]}]),
+        "{windows}"
+    );
+    let linux = why(&["winonly", "--system", "linux-x86_64"]);
+    assert_eq!((linux["paths"].as_array().unwrap().len(), linux["unexplained"].as_array().unwrap().len()), (0, 0));
+    // On Linux, from Linux's graph: the native jar's module is explained like any other.
+    let nat = why(&["org.fix:nat", "--system", "linux-x86_64"]);
+    assert_eq!(nat["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:nat:1.0"]), "{nat}");
+    // A transitive dependency of a root, on the default (host) system.
+    let base = why(&["org.fix:base"]);
+    assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");
+}
+
+/// `scpm ide metals` fetches missing sources jars through the sidecar, with no `cs`: base
+/// publishes one, the others don't, which is no error (sources are optional).
+#[test]
+fn sources_jars_come_through_the_sidecar() {
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, "  jdk: 25\n");
+    let cache = tempfile::tempdir().unwrap();
+    json_install(ws.path(), cache.path());
+    let out = scpm(ws.path(), cache.path())
+        .env_remove("SCPM_RESOLVER")
+        .env("SCPM_CS", "/nonexistent/cs")
+        .args(["ide", "metals"])
+        .assert()
+        .success();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    // A module the repository has no sources jar for is remembered quietly, not retried.
+    assert!(!err.contains("could not fetch"), "{err}");
+    let no_sources = fs::read_to_string(ws.path().join(".scpm/ide/no-sources")).unwrap();
+    assert!(no_sources.lines().any(|l| l == "org.fix:app:1.0"), "{no_sources}");
+    assert!(!no_sources.contains("org.fix:base"), "{no_sources}");
+    let mbt: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".metals/mbt.json")).unwrap()).unwrap();
+    let module = |suffix: &str| -> Value {
+        mbt["dependencyModules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["jar"].as_str().is_some_and(|j| j.ends_with(suffix)))
+            .cloned()
+            .unwrap_or_else(|| panic!("no module with a jar ending {suffix}: {mbt:#}"))
+    };
+    let sources = module("base-1.0.jar")["sources"].as_str().unwrap_or_default().to_string();
+    assert!(sources.ends_with("base-1.0-sources.jar"), "{mbt:#}");
+    assert!(module("app-1.0.jar").get("sources").is_none(), "app publishes none: {mbt:#}");
+    let paths: Vec<String> = server.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert!(paths.iter().any(|p| p.ends_with("base-1.0-sources.jar")), "{paths:?}");
 }
 
 /// The resolver sidecar is the default, and a new lock gets the standard system set (default set

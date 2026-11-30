@@ -28,10 +28,11 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in scpm's resolver sidecar
   (a JVM on the coursier API), which locks every standard system at once: `linux-aarch64`,
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
-  the set, or extends it, e.g. with `windows-aarch64`). `scpm why` and downloading sources
-  jars (the IDE commands, BSP's `buildTarget/dependencySources`) still use the native coursier
-  CLI (`cs`, or `SCPM_CS`), and `SCPM_RESOLVER=cs` resolves with it, for a single-system
-  workspace, until M3; `tests/install.rs` runs on the sidecar, and on `cs` for the fallback.
+  the set, or extends it, e.g. with `windows-aarch64`). `scpm why [--system S]` explains any
+  system's classpath from the sidecar's dependency graph, and the IDE commands and BSP fetch
+  sources jars through it, so nothing needs the coursier CLI. `SCPM_RESOLVER=cs` still selects
+  `cs` (or `SCPM_CS`) for a single-system workspace, until M3; `tests/install.rs` runs on the
+  sidecar, and on `cs` for the fallback.
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
@@ -91,10 +92,9 @@ tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/b
 ```
 
 A release binary downloads its JVM helper jars from the same release on first use, checked
-against the sha256 it has built in. It needs a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
-`java` on `PATH` inside one); only `scpm why` and downloading sources jars (the IDE commands and
-BSP) still need coursier's `cs`. [docs/releasing.md](docs/releasing.md)
-describes how a release is made.
+against the sha256 it has built in. It needs only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
+`java` on `PATH` inside one); coursier's `cs` is needed only for the `SCPM_RESOLVER=cs`
+fallback. [docs/releasing.md](docs/releasing.md) describes how a release is made.
 
 ## Try it from a checkout
 

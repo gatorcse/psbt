@@ -4,11 +4,12 @@
 //!
 //! Neither generator resolves anything: classpaths are the lock's, and jars resolve into the
 //! coursier cache exactly as for `scpm compile`. Sources jars are not in the lock (design §5.4):
-//! the explicit `scpm ide …` commands fetch missing ones with `cs fetch --sources`, which
-//! verifies them against the repository's checksums. Nothing about them is recorded except a
+//! the explicit `scpm ide …` commands fetch missing ones through the resolver sidecar (or
+//! `cs fetch --sources` under `SCPM_RESOLVER=cs`), which verifies them against the
+//! repository's checksums. Nothing about them is recorded except a
 //! local list of modules that publish none (`.scpm/ide/no-sources`), tagged with a fingerprint
 //! of the repositories and credentials it was made with. The automatic refresh after installs
-//! ([`refresh`]) only uses sources jars that are already cached, so it never starts `cs`.
+//! ([`refresh`]) only uses sources jars that are already cached, so it never starts a resolver.
 
 pub mod bsp;
 pub mod idea;
@@ -27,6 +28,7 @@ use crate::coursier;
 use crate::credentials::CoursierCredentials;
 use crate::install::InstallError;
 use crate::lockfile::Lockfile;
+use crate::resolver::SourcesFetch;
 use crate::workspace::Workspace;
 
 #[derive(Debug, thiserror::Error)]
@@ -157,7 +159,8 @@ fn sources_fingerprint(ws: &Workspace) -> String {
 }
 
 /// Sources jars for the artifacts `keys` (lock keys), by [`sources_module`]: jars already in the
-/// cache next to the artifact, plus (with `opts.fetch`) whatever one `cs` call downloads.
+/// cache next to the artifact, plus (with `opts.fetch`) whatever the resolver sidecar downloads
+/// (one intransitive `sources` request per module; `cs fetch --sources` under `SCPM_RESOLVER=cs`).
 /// Failures to fetch are warnings, never errors: sources are optional.
 pub fn sources_jars(
     tc: &Toolchain,
@@ -166,11 +169,23 @@ pub fn sources_jars(
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
-    let fetch = |modules: &[String]| -> Result<BTreeMap<String, PathBuf>, String> {
+    let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
-        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-        coursier::fetch_sources(modules, &repos, &machine.proxy, &coursier::cache_dir(), scratch.path())
-            .map_err(|e| e.to_string())
+        let cache = coursier::cache_dir();
+        match crate::install::Resolver::from_env().map_err(|e| e.to_string())? {
+            crate::install::Resolver::Sidecar => {
+                let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
+                let got = sidecar.sources(modules, &crate::system::host().system, &tc.lock.jdk, &repos, &cache);
+                sidecar.shutdown();
+                got.map_err(|e| e.to_string())
+            }
+            crate::install::Resolver::Cs => {
+                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+                coursier::fetch_sources(modules, &repos, &machine.proxy, &cache, scratch.path())
+                    .map(|found| SourcesFetch { found, ..Default::default() })
+                    .map_err(|e| e.to_string())
+            }
+        }
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };
     find_sources(&tc.ws.root, &jars, &fingerprint, opts, fetch, warnings)
@@ -183,7 +198,7 @@ fn find_sources(
     jars: &BTreeMap<String, PathBuf>,
     fingerprint: &str,
     opts: SourcesOptions,
-    fetch: impl FnOnce(&[String]) -> Result<BTreeMap<String, PathBuf>, String>,
+    fetch: impl FnOnce(&[String]) -> Result<SourcesFetch, String>,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let mut report = SourcesReport::default();
@@ -216,10 +231,24 @@ fn find_sources(
         let to_fetch: Vec<String> = wanted.iter().filter(|m| !known_missing.contains(*m)).cloned().collect();
         if !to_fetch.is_empty() {
             match fetch(&to_fetch) {
-                Ok(fetched) => {
+                Ok(SourcesFetch { found: fetched, failed }) => {
                     report.fetched += fetched.len();
-                    known_missing.extend(to_fetch.iter().filter(|m| !fetched.contains_key(*m)).cloned());
+                    // Only modules the repositories answered "none" for are recorded; a failed
+                    // request (a refused token, a timeout) is asked again next time.
+                    known_missing.extend(
+                        to_fetch.iter().filter(|m| !fetched.contains_key(*m) && !failed.contains_key(*m)).cloned(),
+                    );
                     found.extend(fetched);
+                    if let Some((module, why)) = failed.iter().next() {
+                        let more = match failed.len() {
+                            1 => String::new(),
+                            n => format!(" (and {} more)", n - 1),
+                        };
+                        warnings.push(format!(
+                            "could not fetch the sources jar of {module}{more}, so navigation into it is limited; \
+                             the next `scpm ide …` asks again: {why}"
+                        ));
+                    }
                 }
                 // Nothing is recorded: the next `scpm ide …` asks again.
                 Err(e) => {
@@ -253,7 +282,7 @@ pub struct Refreshed {
 /// - The IntelliJ files when `scpm idea` ran before (or the workspace sets `ide.idea: true`).
 /// - `.bsp/scpm.json` when scpm wrote it (`scpm bsp --setup`), so it names the current binary.
 ///
-/// Only cached sources jars are used, so no `cs` process starts; failures become warnings and
+/// Only cached sources jars are used, so no resolver starts; failures become warnings and
 /// never fail the command. With no file in play, it returns after a few small reads.
 pub fn refresh(ws: &Workspace, lock: &Lockfile) -> Refreshed {
     refresh_with(ws, lock, RefreshOptions { idea: true })
@@ -382,7 +411,7 @@ mod tests {
         let none = |m: &[String]| {
             assert_eq!(m, ["org:b:1"], "only uncached jar modules are asked for");
             calls.set(calls.get() + 1);
-            Ok(BTreeMap::new())
+            Ok(SourcesFetch::default())
         };
         let fetch = SourcesOptions { fetch: true, refresh: false };
         let mut w = Vec::new();
@@ -413,8 +442,22 @@ mod tests {
         assert!(w[0].contains("could not fetch sources jars") && w[0].contains("HTTP 429"), "{w:?}");
         assert_eq!(fs::read_to_string(root.join(NO_SOURCES)).unwrap(), "# repositories fp\n");
         let fetched = root.join("cache/b-1-sources.jar");
-        let (found, report) =
-            find_sources(root, &jars, "fp", fetch, |m| Ok([(m[0].clone(), fetched.clone())].into()), &mut Vec::new());
+        // A module whose own request failed (not "no sources jar") warns and is asked again.
+        let refused = |m: &[String]| {
+            Ok(SourcesFetch { failed: [(m[0].clone(), "unauthorized (401)".to_string())].into(), ..Default::default() })
+        };
+        let mut w = Vec::new();
+        find_sources(root, &jars, "fp", fetch, refused, &mut w);
+        assert!(w[0].contains("could not fetch the sources jar of org:b:1") && w[0].contains("401"), "{w:?}");
+        assert_eq!(fs::read_to_string(root.join(NO_SOURCES)).unwrap(), "# repositories fp\n", "not recorded");
+        let (found, report) = find_sources(
+            root,
+            &jars,
+            "fp",
+            fetch,
+            |m| Ok(SourcesFetch { found: [(m[0].clone(), fetched.clone())].into(), ..Default::default() }),
+            &mut Vec::new(),
+        );
         assert_eq!((report.fetched, found.get("org:b:1")), (1, Some(&fetched)), "retried next time");
     }
 }

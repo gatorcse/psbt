@@ -2,8 +2,10 @@
 //!
 //! The lock records classpaths, not the dependency graph (which would depend on the order
 //! variants were locked in), so `why` asks coursier: it rebuilds the variant's widest
-//! resolution request (the test runtime classpath) at the locked versions and runs
-//! `cs resolve --what-depends-on` (design §5.4).
+//! resolution request (the test runtime classpath) at the locked versions and asks the resolver
+//! sidecar for that request's graph on the system being explained (`graph`, design §5.2.1),
+//! computing chains from it. Under `SCPM_RESOLVER=cs` it runs `cs resolve --what-depends-on`
+//! instead, which explains only the host system (design §5.4).
 
 use std::collections::BTreeSet;
 
@@ -63,17 +65,23 @@ fn artifact_name(variant: &Variant, dep: &Dependency) -> String {
     }
 }
 
+/// Explains `pattern` on `selected` variants' test runtime classpaths in `lock`, which is
+/// `system`'s projection.
 pub fn why(
     ws: &Workspace,
     graph: &Graph,
     lock: &Lockfile,
     pattern: &str,
     selected: &[String],
+    system: &str,
 ) -> Result<WhyReport, InstallError> {
     let (repos, machine) = crate::install::repositories(ws)?;
     let cache = coursier::cache_dir();
+    let resolver = crate::install::Resolver::from_env()?;
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
     let mut ran_cs = false;
+    // Started on the first variant that needs it, and stopped at the end.
+    let sidecar: std::cell::OnceCell<crate::resolver::Sidecar> = std::cell::OnceCell::new();
     for id in selected {
         let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variants.get(id)) else { continue };
         let found: Vec<&str> = ClasspathKind::TestRuntime
@@ -106,10 +114,32 @@ pub fn why(
         let mut owners = vec![id.clone()];
         owners.extend(upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
+        // One graph per variant from the sidecar; one `cs` call per module otherwise.
+        let dependency_graph = match resolver {
+            crate::install::Resolver::Sidecar => {
+                let s = match sidecar.get() {
+                    Some(s) => s,
+                    None => {
+                        let started = crate::resolver::Sidecar::start(machine)?;
+                        sidecar.get_or_init(|| started)
+                    }
+                };
+                Some(
+                    s.graph(&req, system, &lock.jdk, &repos, &cache)
+                        .map_err(|e| crate::install::with_notice(e.into(), &repos, false))?,
+                )
+            }
+            crate::install::Resolver::Cs => None,
+        };
         for module in &modules {
-            let chains = coursier::what_depends_on(&req, module, &repos, &machine.proxy, &cache)
-                .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
-            ran_cs = true;
+            let chains = match &dependency_graph {
+                Some(g) => g.chains_to(module),
+                None => {
+                    ran_cs = true;
+                    coursier::what_depends_on(&req, module, &repos, &machine.proxy, &cache)
+                        .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?
+                }
+            };
             if chains.is_empty() {
                 unexplained.extend(found.iter().filter(|k| module_of(k) == *module).map(|k| k.to_string()));
             }
@@ -125,8 +155,13 @@ pub fn why(
             report.unexplained.push(Unexplained { variant: id.clone(), artifacts: unexplained });
         }
     }
-    if ran_cs {
-        report.notices.extend(crate::foreign::take_notice(&repos, true));
+    // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
+    let ran_sidecar = sidecar.get().is_some();
+    if let Some(s) = sidecar.into_inner() {
+        s.shutdown();
+    }
+    if ran_cs || ran_sidecar {
+        report.notices.extend(crate::foreign::take_notice(&repos, ran_cs));
     }
     Ok(report)
 }

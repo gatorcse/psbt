@@ -484,7 +484,8 @@ impl Server {
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
         let (lock, _) = install::ensure(&ws, &graph, false)?;
-        Ok(serde_json::to_value(crate::why::why(&ws, &graph, &lock, artifact, &selected)?)?)
+        let host = &crate::system::host().system;
+        Ok(serde_json::to_value(crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?)?)
     }
 
     fn classpath(&self, args: &Value) -> Result<Value, ToolError> {
