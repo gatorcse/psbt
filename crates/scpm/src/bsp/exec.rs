@@ -20,6 +20,8 @@ use super::{
     STATUS_OK, Server, TEST_TIMEOUT_SECS,
 };
 
+/// One test-runner request: these suites (all when empty), limited to these cases (all when
+/// empty). The runner applies `tests` to every suite of the request.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub(super) struct TestRun {
     pub(super) suites: Vec<String>,

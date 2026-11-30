@@ -3,9 +3,9 @@
 //! The subset is what IntelliJ's BSP client (intellij-scala `bsp-builtin`) and Metals v1
 //! (`BuildServerConnection`, `ImportedBuild`) actually use. Every answer comes from the same
 //! code paths as the CLI: targets and options from the workspace, the lock and
-//! [`compile::compiler_options`]; builds through [`compile::compile`] on a shared worker slot
-//! (the daemon when available), tests through [`testing::run_tests`], programs through
-//! [`testing::main_command`].
+//! [`crate::compile::compiler_options`]; builds through [`crate::compile::compile`] on a shared
+//! worker slot (the daemon when available), tests through [`crate::testing::run_tests`], programs
+//! through [`crate::testing::main_command`].
 //!
 //! - **Framing:** LSP-style `Content-Length` headers. Only protocol messages go to stdout: on
 //!   Unix the real stdout is moved to a private descriptor and descriptor 1 points at stderr,
