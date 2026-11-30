@@ -223,7 +223,7 @@ fn workspace(dir: &Path, server: &Server, lock_settings: &str) {
     }
 }
 
-const THREE: &str = "  systems: [windows-x86_64, linux-x86_64, macos-aarch64]\n  nativeClassifiers:\n    - {module: 'org.fix:nat', natives: {linux-x86_64: linux-x86_64, macos-aarch64: osx-aarch_64}}\n";
+const FOUR: &str = "  systems: [windows-x86_64, linux-x86_64, linux-aarch64, macos-aarch64]\n  nativeClassifiers:\n    - {module: 'org.fix:nat', natives: {linux-x86_64: linux-x86_64, macos-aarch64: osx-aarch_64}}\n";
 
 fn fake_jdk(dir: &Path, os: &str, arch: &str) -> PathBuf {
     let home = dir.join(format!("jdk-{os}-{arch}"));
@@ -240,12 +240,12 @@ fn one_lock_holds_every_systems_classpath() {
     }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, THREE);
+    workspace(ws.path(), &server, FOUR);
     let cache = tempfile::tempdir().unwrap();
     let summary = json_install(ws.path(), cache.path());
     assert_eq!(summary["relocked"], serde_json::json!(["a@jvm", "b@jvm"]), "{summary}");
     let l = lock(ws.path());
-    assert_eq!(l["systems"], serde_json::json!(["linux-x86_64", "macos-aarch64", "windows-x86_64"]));
+    assert_eq!(l["systems"], serde_json::json!(["linux-aarch64", "linux-x86_64", "macos-aarch64", "windows-x86_64"]));
     assert_eq!(l["nativeMappings"], 1);
     assert!(l.get("defaultSystems").is_none());
     let a = &l["variants"]["a@jvm"];
@@ -257,6 +257,7 @@ fn one_lock_holds_every_systems_classpath() {
         [
             "org.fix:app:1.0",
             "io.netty:netty-transport-native-epoll:4.1.115.Final",
+            "io.netty:netty-transport-native-epoll:4.1.115.Final:linux-aarch_64 [linux-aarch64]",
             "io.netty:netty-transport-native-epoll:4.1.115.Final:linux-x86_64 [linux-x86_64]",
             "org.fix:winonly:1.0 [windows-x86_64]",
             "org.fix:base:1.0",
@@ -285,7 +286,10 @@ fn one_lock_holds_every_systems_classpath() {
         server.requests.lock().unwrap()[requests_before..].iter().map(|r| r.path.clone()).collect();
     assert!(paths.iter().any(|p| p.ends_with("nat-1.0-linux-x86_64.jar")), "{paths:?}");
     assert!(paths.iter().any(|p| p.ends_with("epoll-4.1.115.Final-linux-x86_64.jar")), "{paths:?}");
-    assert!(!paths.iter().any(|p| p.contains("osx") || p.contains("winonly") || p.ends_with(".pom")), "{paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.contains("osx") || p.contains("winonly") || p.contains("aarch") || p.ends_with(".pom")),
+        "{paths:?}"
+    );
     // And it never starts the sidecar: an unusable resolver classpath doesn't matter.
     scpm(ws.path(), empty.path())
         .env_remove("SCPM_JAVA")
@@ -308,7 +312,7 @@ fn mapping_table_changes_relock_only_affected_variants() {
     }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  systems: [linux-x86_64, macos-aarch64]\n");
+    workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
     let path = ws.path().join("scpm-lock.yaml");
@@ -386,7 +390,7 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, THREE);
+    workspace(ws.path(), &server, FOUR);
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
     let why = |args: &[&str]| -> Value {
@@ -586,7 +590,7 @@ fn a_hostile_environment_does_not_reach_the_sidecar() {
     }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  systems: [linux-x86_64, macos-aarch64]\n");
+    workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
     let cache = tempfile::tempdir().unwrap();
     let mirrors = ws.path().join("mirrors.properties");
     fs::write(&mirrors, format!("m.from={}\nm.to=https://127.0.0.1:1/nowhere\n", server.url("/maven"))).unwrap();
