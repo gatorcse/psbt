@@ -1032,7 +1032,7 @@ fn compile_and_test(
             eprintln!("no test sources in the selected modules");
             return Ok(Ok(true));
         }
-        let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter);
+        let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter, &testing::CancelToken::new());
         if filtered && reporter.tests_run() == 0 {
             return Ok(Err("no tests matched --suite / --test".to_string()));
         }

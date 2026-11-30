@@ -17,29 +17,45 @@ use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_te
 use crate::worker::{self, Worker};
 use crate::workspace::Variant;
 
-/// Test JVMs currently running, so a cancelled MCP call can stop them.
-static RUNNING: Mutex<Vec<std::sync::Weak<Worker>>> = Mutex::new(Vec::new());
-
-/// Set by [`cancel_all`]: no further test JVMs start until [`reset_cancel`].
-static CANCELLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Cancels a test run: kills running test JVMs and starts no more.
-pub fn cancel_all(reason: &str) {
-    CANCELLED.store(true, std::sync::atomic::Ordering::SeqCst);
-    kill_running(reason);
+/// Cancellation handle for a single test run: tracks the cancellation flag and the test JVMs
+/// spawned for that run so cancelling kills only that run's workers and prevents starting more.
+#[derive(Default)]
+pub struct CancelToken {
+    cancelled: std::sync::atomic::AtomicBool,
+    running: Mutex<Vec<std::sync::Weak<Worker>>>,
 }
 
-/// Allows test JVMs to start again (at the start of a run).
-pub fn reset_cancel() {
-    CANCELLED.store(false, std::sync::atomic::Ordering::SeqCst);
-}
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
 
-/// Kills every running test JVM (and its process group).
-pub fn kill_running(reason: &str) {
-    let mut running = crate::lock(&RUNNING);
-    running.retain(|w| w.strong_count() > 0);
-    for w in running.iter().filter_map(std::sync::Weak::upgrade) {
-        w.kill(reason);
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Marks this run cancelled and kills every live test JVM registered with it.
+    pub fn cancel(&self, reason: &str) {
+        self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut running = crate::lock(&self.running);
+        running.retain(|w| w.strong_count() > 0);
+        for w in running.iter().filter_map(std::sync::Weak::upgrade) {
+            w.kill(reason);
+        }
+    }
+
+    /// Registers a live runner and immediately kills it if cancellation already fired.
+    fn register(&self, runner: &Arc<Worker>) {
+        {
+            let mut running = crate::lock(&self.running);
+            running.retain(|w| w.strong_count() > 0);
+            running.push(Arc::downgrade(runner));
+        }
+        // A cancel between the queue's check and the registration above didn't see this runner;
+        // re-checking after registering closes the race (`cancel` sets the flag, then kills).
+        if self.is_cancelled() {
+            runner.kill("was stopped (request cancelled)");
+        }
     }
 }
 
@@ -165,6 +181,7 @@ pub fn run_tests(
     runner_cp: &[PathBuf],
     opts: &TestOptions,
     reporter: &Arc<Reporter>,
+    cancel: &CancelToken,
 ) -> bool {
     reporter.set_stream_logs(variants.len() == 1);
     let all_ok = Mutex::new(true);
@@ -177,11 +194,11 @@ pub fn run_tests(
                     // Pop in its own statement: the guard must not live through the run.
                     let next = crate::lock(&queue).pop();
                     let Some(v) = next else { break };
-                    if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
+                    if cancel.is_cancelled() {
                         *crate::lock(&all_ok) = false;
                         break;
                     }
-                    if !run_variant_tests(tc, v, runner_cp, opts, reporter) {
+                    if !run_variant_tests(tc, v, runner_cp, opts, reporter, cancel) {
                         *crate::lock(&all_ok) = false;
                     }
                 }
@@ -215,12 +232,13 @@ fn run_variant_tests(
     runner_cp: &[PathBuf],
     opts: &TestOptions,
     reporter: &Arc<Reporter>,
+    cancel: &CancelToken,
 ) -> bool {
     let task = format!("{}#test", v.id);
     reporter.emit(Event::TaskStart { task: task.clone() });
     let started = Instant::now();
     let cases: Arc<Mutex<Vec<TestCase>>> = Arc::new(Mutex::new(Vec::new()));
-    let (status, message) = match fork_runner(tc, v, runner_cp, opts, reporter, &task, &cases) {
+    let (status, message) = match fork_runner(tc, v, runner_cp, opts, reporter, &task, &cases, cancel) {
         Ok(outcome) => outcome,
         Err(e) => (TaskStatus::Crashed, Some(e.to_string())),
     };
@@ -233,6 +251,7 @@ fn run_variant_tests(
     status == TaskStatus::Ok
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fork_runner(
     tc: &Toolchain,
     v: &Variant,
@@ -241,6 +260,7 @@ fn fork_runner(
     reporter: &Arc<Reporter>,
     task: &str,
     cases: &Arc<Mutex<Vec<TestCase>>>,
+    cancel: &CancelToken,
 ) -> Result<(TaskStatus, Option<String>), CompileError> {
     let mut classpath = runner_cp.to_vec();
     classpath.extend(runtime_classpath(tc, v, true)?);
@@ -292,12 +312,7 @@ fn fork_runner(
         }
     };
     let runner = Arc::new(Worker::spawn(spec, on_event)?);
-    crate::lock(&RUNNING).push(Arc::downgrade(&runner));
-    // A cancel between the queue's check and the registration above didn't see this runner;
-    // re-checking after registering closes the gap (`cancel_all` sets the flag, then kills).
-    if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
-        runner.kill("was stopped (request cancelled)");
-    }
+    cancel.register(&runner);
     let started = Instant::now();
 
     // The watchdog stops waiting as soon as the run finishes (no thread sleeps out the full
@@ -543,5 +558,25 @@ mod tests {
             Some("m/src/test/scala/other/Weird.scala")
         );
         assert_eq!(resolve_failure_file(ws.path(), &roots, "Nope.scala"), None);
+    }
+
+    #[test]
+    fn cancel_token_starts_uncancelled_and_cancels_independently() {
+        let a = CancelToken::new();
+        let b = CancelToken::new();
+        assert!(!a.is_cancelled());
+        assert!(!b.is_cancelled());
+
+        a.cancel("stopped");
+        assert!(a.is_cancelled());
+        assert!(!b.is_cancelled());
+    }
+
+    #[test]
+    fn cancel_token_is_idempotent() {
+        let token = CancelToken::new();
+        token.cancel("first");
+        token.cancel("second");
+        assert!(token.is_cancelled());
     }
 }

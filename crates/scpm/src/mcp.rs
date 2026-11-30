@@ -23,7 +23,7 @@ use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::report::{Event, Mode, Reporter, TaskStatus};
-use crate::testing;
+use crate::testing::{self, CancelToken};
 use crate::workspace::{self, Workspace};
 
 /// Newest first; an unknown requested version gets the newest.
@@ -40,14 +40,20 @@ const INVALID_PARAMS: i64 = -32602;
 const INTERNAL_ERROR: i64 = -32603;
 const RESOURCE_NOT_FOUND: i64 = -32002;
 
+struct ActiveCall {
+    id: Value,
+    flag: Arc<AtomicBool>,
+    tests: Arc<CancelToken>,
+}
+
 pub struct Server {
     start: PathBuf,
     slot: Arc<WorkerSlot>,
     out: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Serializes calls that build or write the lock.
     build_lock: Mutex<()>,
-    /// The build call in progress: its request id and cancellation flag.
-    current: Mutex<Option<(Value, Arc<AtomicBool>)>>,
+    /// The build call in progress: its request id, cancellation flag, and test cancellation token.
+    current: Mutex<Option<ActiveCall>>,
     /// Requests cancelled while waiting for the build lock.
     cancelled_ids: Mutex<std::collections::HashSet<String>>,
     /// Set when stdin closes: build calls still waiting for the lock never start.
@@ -221,8 +227,8 @@ impl Server {
     fn cancel_current(&self) {
         // Bind first: a guard held in an `if let` scrutinee would live through `cancel`, which
         // locks `current` again (a self-deadlock).
-        let running = lock(&self.current).clone();
-        if let Some((id, _)) = running {
+        let running = lock(&self.current).as_ref().map(|c| c.id.clone());
+        if let Some(id) = running {
             self.cancel(&id);
         }
     }
@@ -230,10 +236,10 @@ impl Server {
     fn cancel(&self, request_id: &Value) {
         let current = lock(&self.current);
         match current.as_ref() {
-            Some((id, flag)) if id == request_id => {
-                flag.store(true, Ordering::SeqCst);
+            Some(c) if c.id == *request_id => {
+                c.flag.store(true, Ordering::SeqCst);
                 self.slot.cancel("was stopped (request cancelled)");
-                testing::cancel_all("was stopped (request cancelled)");
+                c.tests.cancel("was stopped (request cancelled)");
             }
             // Not running yet (waiting for the build lock): skip it when its turn comes.
             _ => {
@@ -254,12 +260,13 @@ impl Server {
         let progress = params.pointer("/_meta/progressToken").cloned();
         let builds = !tool["annotations"]["readOnlyHint"].as_bool().unwrap_or(false);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let test_cancel = Arc::new(CancelToken::new());
         let _guard = builds.then(|| {
             let guard = lock(&self.build_lock);
             // Reset before publishing `current`: a cancel landing in between must not be undone.
             self.slot.reset_cancel();
-            testing::reset_cancel();
-            *lock(&self.current) = Some((id.clone(), cancelled.clone()));
+            *lock(&self.current) =
+                Some(ActiveCall { id: id.clone(), flag: cancelled.clone(), tests: test_cancel.clone() });
             guard
         });
         // `closing` is checked after publishing `current`: either this sees it, or the EOF
@@ -273,9 +280,10 @@ impl Server {
             return None;
         }
         // A panic in a tool must not leave the client waiting (or poison the build lock).
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_tool(name, &args, progress, &cancelled)))
-                .unwrap_or_else(|_| Err(tool_error(format!("internal error in `{name}`"))));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.run_tool(name, &args, progress, &cancelled, &test_cancel)
+        }))
+        .unwrap_or_else(|_| Err(tool_error(format!("internal error in `{name}`"))));
         if builds {
             *lock(&self.current) = None;
         }
@@ -289,6 +297,7 @@ impl Server {
         args: &Value,
         progress: Option<Value>,
         cancelled: &Arc<AtomicBool>,
+        test_cancel: &CancelToken,
     ) -> Result<Value, ToolError> {
         let args = args.clone();
         let progress = progress.filter(|_| !cancelled.load(Ordering::SeqCst)).map(|t| (t, cancelled.clone()));
@@ -298,7 +307,7 @@ impl Server {
             "config" => self.config(&args),
             "install" => self.install(&args),
             "compile" => self.compile(&args, progress),
-            "test" => self.test(&args, progress),
+            "test" => self.test(&args, progress, test_cancel),
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
             "classpath" => self.classpath(&args),
@@ -419,7 +428,7 @@ impl Server {
         })
     }
 
-    fn test(&self, args: &Value, progress: Progress) -> Result<Value, ToolError> {
+    fn test(&self, args: &Value, progress: Progress, cancel: &CancelToken) -> Result<Value, ToolError> {
         let strings = |k: &str| -> Vec<String> {
             args[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
         };
@@ -452,7 +461,7 @@ impl Server {
             if variants.is_empty() {
                 return if filtered { Err("no tests matched `suites` / `tests`".into()) } else { Ok(true) };
             }
-            let ok = testing::run_tests(tc, &variants, &runner_cp, &opts, reporter);
+            let ok = testing::run_tests(tc, &variants, &runner_cp, &opts, reporter, cancel);
             if filtered && reporter.tests_run() == 0 {
                 return Err("no tests matched `suites` / `tests`".into());
             }
@@ -740,7 +749,8 @@ mod tests {
     fn cancelling_on_stdin_eof_does_not_deadlock() {
         let server = Arc::new(Server::new(PathBuf::from(".")));
         let flag = Arc::new(AtomicBool::new(false));
-        *lock(&server.current) = Some((json!(7), flag.clone()));
+        let test_cancel = Arc::new(CancelToken::new());
+        *lock(&server.current) = Some(ActiveCall { id: json!(7), flag: flag.clone(), tests: test_cancel.clone() });
         let (tx, rx) = std::sync::mpsc::channel();
         let s = server.clone();
         std::thread::spawn(move || {
@@ -748,9 +758,9 @@ mod tests {
             let _ = tx.send(());
         });
         let finished = rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
-        testing::reset_cancel();
         assert!(finished, "cancel_current deadlocked");
         assert!(flag.load(Ordering::SeqCst));
+        assert!(test_cancel.is_cancelled());
     }
 
     #[test]
@@ -765,11 +775,15 @@ mod tests {
     #[test]
     fn a_cancelled_read_only_call_keeps_the_running_build_current() {
         let server = Server::new(PathBuf::from("/nonexistent-scpm-workspace"));
-        *lock(&server.current) = Some((json!(7), Arc::new(AtomicBool::new(false))));
+        *lock(&server.current) = Some(ActiveCall {
+            id: json!(7),
+            flag: Arc::new(AtomicBool::new(false)),
+            tests: Arc::new(CancelToken::new()),
+        });
         lock(&server.cancelled_ids).insert(json!(9).to_string());
         let call = json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "diagnostics"}});
         assert!(server.handle(&call).is_none(), "a cancelled call was answered");
-        assert_eq!(lock(&server.current).as_ref().map(|(id, _)| id.clone()), Some(json!(7)));
+        assert_eq!(lock(&server.current).as_ref().map(|c| c.id.clone()), Some(json!(7)));
     }
 
     #[test]

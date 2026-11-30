@@ -35,7 +35,7 @@ use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::{ClasspathEntry, LOCK_FILE, Lockfile};
 use crate::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
-use crate::testing::{self, test_classes_dir};
+use crate::testing::{self, CancelToken, test_classes_dir};
 use crate::workspace::{self, Variant, Workspace};
 
 const PARSE_ERROR: i64 = -32700;
@@ -888,8 +888,8 @@ pub struct Server {
     build_lock: Mutex<()>,
     /// Requests in flight: id → cancellation flag.
     requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// The build request running now.
-    current: Mutex<Option<String>>,
+    /// The build request running now and its test cancellation token.
+    current: Mutex<Option<(String, Arc<CancelToken>)>>,
     /// The process group of a program started by `buildTarget/run`.
     program: Mutex<Option<u32>>,
     /// The last load failure: the config/lock stamp it happened at (empty without a model) and
@@ -1046,7 +1046,7 @@ impl Server {
                     current.clone()
                 };
                 // Stop a running build; queries in flight still get their answers.
-                if let Some(key) = running {
+                if let Some((key, _)) = running {
                     self.cancel_key(&key);
                 }
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
@@ -1117,14 +1117,14 @@ impl Server {
         })
     }
 
-    /// Publishes `key` as the running build, unless `build/shutdown` came first (a build that
-    /// was queued behind another then doesn't start).
-    fn register(&self, key: &str) -> Rpc<()> {
+    /// Publishes `key` and its test cancellation token as the running build, unless
+    /// `build/shutdown` came first (a build that was queued behind another then doesn't start).
+    fn register(&self, key: &str, tests: Arc<CancelToken>) -> Rpc<()> {
         let mut current = lock(&self.current);
         if self.shutdown.load(Ordering::SeqCst) {
             return Err((INVALID_REQUEST, "the server is shutting down".into()));
         }
-        *current = Some(key.to_string());
+        *current = Some((key.to_string(), tests));
         Ok(())
     }
 
@@ -1146,9 +1146,11 @@ impl Server {
         // Hold `current` while stopping the work: the build clears it (under this lock) before
         // releasing the build lock, so the next build can't start, and be hit, in between.
         let current = lock(&self.current);
-        if current.as_deref() == Some(key) {
+        if let Some((active_key, tests)) = current.as_ref()
+            && active_key == key
+        {
             self.slot.cancel("was stopped (request cancelled)");
-            testing::cancel_all("was stopped (request cancelled)");
+            tests.cancel("was stopped (request cancelled)");
             if let Some(pid) = *lock(&self.program) {
                 kill_group(pid);
             }
@@ -1572,8 +1574,8 @@ impl Server {
         let _guard = lock(&self.build_lock);
         // Reset before publishing `current`: a cancel landing in between must not be undone.
         self.slot.reset_cancel();
-        testing::reset_cancel();
-        self.register(key)?;
+        let test_cancel = Arc::new(CancelToken::new());
+        self.register(key, test_cancel.clone())?;
         let result = (|| -> Rpc<u8> {
             if flag.load(Ordering::SeqCst) {
                 return Ok(STATUS_CANCELLED);
@@ -1605,7 +1607,15 @@ impl Server {
             let started = std::time::Instant::now();
             let result = Toolchain::new(&model.ws, &model.lock).map_err(|e| e.to_string()).and_then(|tc| {
                 let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
-                let build = Build { server: self, model: &model, tc: &tc, handle: &handle, reporter: &reporter, flag };
+                let build = Build {
+                    server: self,
+                    model: &model,
+                    tc: &tc,
+                    handle: &handle,
+                    reporter: &reporter,
+                    flag,
+                    cancel: &test_cancel,
+                };
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&build)))
                     .unwrap_or_else(|_| Err(format!("internal error in {title}")));
                 handle.shutdown();
@@ -1761,7 +1771,7 @@ impl Server {
                         // Each run keeps its own report: an earlier failure must not be overwritten.
                         report_name: (i > 0).then(|| format!("junit-{}.xml", i + 1)),
                     };
-                    ok &= testing::run_tests(b.tc, &[v], &runner_cp, &opts, b.reporter);
+                    ok &= testing::run_tests(b.tc, &[v], &runner_cp, &opts, b.reporter, b.cancel);
                 }
             }
             Ok(ok)
@@ -1880,7 +1890,7 @@ impl Server {
         if flag.load(Ordering::SeqCst) {
             return Ok(json!({"cleaned": false}));
         }
-        self.register(key)?;
+        self.register(key, Arc::new(CancelToken::new()))?;
         let lock_file = compile::workspace_lock_unless(&model.ws.root, flag);
         *lock(&self.current) = None;
         let Some(_ws_lock) = lock_file.map_err(internal)? else { return Ok(json!({"cleaned": false})) };
@@ -2001,6 +2011,7 @@ struct Build<'a> {
     handle: &'a WorkerHandle<'a>,
     reporter: &'a Arc<Reporter>,
     flag: &'a Arc<AtomicBool>,
+    cancel: &'a CancelToken,
 }
 
 /// A target's main classes: the configured `mainClass` first, then those found in its compiled
