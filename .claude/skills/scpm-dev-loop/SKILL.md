@@ -9,12 +9,16 @@ Tools come from `mise.toml` (Rust with rustfmt and clippy, Java 25, coursier, sb
 through the `mise exec` prefix in CLAUDE.md.
 
 ## Commands
-- Locally use `cargo test`: cargo-nextest is installed on CI only. Before pushing:
-  `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --no-fail-fast`.
+- Before pushing: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo nextest run --no-fail-fast` (as CI does; each test in its own process) and
+  `cargo test --doc`. Without nextest, `cargo test --no-fail-fast` covers both.
   Add `cargo clippy --release --all-targets -- -D warnings` when you touched `cfg` or test gating
   (debug-only code turns into dead code in release).
 - Run long suites in the background, writing to a new file in the scratchpad with `>|`
   (zsh has noclobber). Never read an older log as the new result.
+- Workflows and scripts: `jactionlint` (a GitHub Actions linter; it checks `.github/workflows`
+  from anywhere in the repo) and `shellcheck scripts/*.sh` before pushing a change to them.
+- Timing claims (startup, cold vs warm): measure with `hyperfine`, not one `time` run.
 
 ## JVM helpers (worker/)
 - The Rust tests run the checkout's own helper jars. After any change under `worker/`, or after

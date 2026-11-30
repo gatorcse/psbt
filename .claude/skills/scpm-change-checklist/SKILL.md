@@ -38,5 +38,7 @@ description: Use before committing, or before asking for review, on any scpm cod
    without touching anything; to build and test the result, merge in a scratch worktree
    (`git worktree add --detach <scratch> <a>`, then `git merge <b>` there) and run clippy and
    the tests in it.
-9. **Helper jars.** If `worker/` changed, did you re-pin with `scripts/helper-list.sh` in the
+9. **Workflows and scripts.** Changed `.github/` or `scripts/`? `jactionlint` and `shellcheck`
+   are clean for what you touched (CI runs neither yet).
+10. **Helper jars.** If `worker/` changed, did you re-pin with `scripts/helper-list.sh` in the
    same commit? (scpm-helper-jars skill.)
