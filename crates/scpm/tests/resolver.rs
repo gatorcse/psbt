@@ -725,7 +725,7 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     let silent = "Thread.sleep(Long.MAX_VALUE);";
     // Answers `initialize` (id 1), then nothing.
     let init_only = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
-        System.out.println(\"{\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":1}}\"); System.out.flush(); \
+        System.out.println(\"{\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":1,\\\"resolverVersion\\\":\\\"fake\\\",\\\"coursierVersion\\\":\\\"fake\\\",\\\"javaVersion\\\":\\\"25\\\",\\\"pid\\\":1}}\"); System.out.flush(); \
         Thread.sleep(Long.MAX_VALUE);";
     for (name, body, method) in [("silent", silent, "initialize"), ("init-only", init_only, "resolve")] {
         let Some(classes) = fake_resolver(&ws.path().join(name), body) else { return };

@@ -761,23 +761,23 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     println!("no daemons running");
                 } else {
                     for d in daemons {
-                        let key = d["key"].as_str().unwrap_or("");
-                        if d["state"] != "running" {
-                            println!("{key}  pid {}  {}", d["pid"], d["state"].as_str().unwrap_or("unknown"));
+                        let pid = d.pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+                        if d.state != "running" {
+                            println!("{}  pid {pid}  {}", d.key, d.state);
                             continue;
                         }
-                        let rss = d["workerRssKb"].as_u64().map_or("?".to_string(), |kb| format!("{}M", kb / 1024));
+                        let rss = d.worker_rss_kb.map_or_else(|| "?".to_string(), |kb| format!("{}M", kb / 1024));
+                        let worker_pid = d.worker_pid.map_or_else(|| "?".to_string(), |p| p.to_string());
                         println!(
-                            "{key}  pid {}  worker {} ({rss} of {} heap)  up {}s  idle {}s  {} active  {} requests  {} client(s)  {} workspace(s)",
-                            d["pid"],
-                            d["workerPid"],
-                            d["heap"].as_str().unwrap_or("?"),
-                            d["uptimeSeconds"],
-                            d["idleSeconds"],
-                            d["activeRequests"],
-                            d["requests"],
-                            d["clients"],
-                            d["workspaces"].as_array().map_or(0, Vec::len)
+                            "{}  pid {pid}  worker {worker_pid} ({rss} of {} heap)  up {}s  idle {}s  {} active  {} requests  {} client(s)  {} workspace(s)",
+                            d.key,
+                            d.heap.as_deref().unwrap_or("?"),
+                            d.uptime_seconds.unwrap_or(0),
+                            d.idle_seconds.unwrap_or(0),
+                            d.active_requests.unwrap_or(0),
+                            d.requests.unwrap_or(0),
+                            d.clients.unwrap_or(0),
+                            d.workspaces.as_ref().map_or(0, Vec::len)
                         );
                     }
                 }

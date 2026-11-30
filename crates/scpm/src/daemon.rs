@@ -18,11 +18,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::fetch;
+use crate::rpc::compile::{CancelParams, InitializeParams};
+use crate::rpc::daemon::{DaemonStatus, StopParams, StopResult};
+use crate::rpc::envelope::{Empty, ErrorBody, ErrorResponse, Notification, ResultResponse};
 use crate::worker::{self, Worker, WorkerError};
 
 /// Default idle time before a daemon exits; `SCPM_DAEMON_IDLE_SECS` overrides it.
@@ -478,14 +482,14 @@ pub fn connect_or_start(_: &[PathBuf], _: impl Fn(Value) + Send + Clone + 'stati
 }
 
 #[cfg(unix)]
-fn request(sock: &Path, method: &str, params: Value) -> Result<Value, WorkerError> {
+fn request_typed<P: Serialize, R: DeserializeOwned>(sock: &Path, method: &str, params: &P) -> Result<R, WorkerError> {
     // Without `initialize`: a status request doesn't count as activity.
     let stream = std::os::unix::net::UnixStream::connect(sock).map_err(|e| setup(sock, e))?;
     if !peer_is_us(&stream) {
         return Err(setup(sock, "served by another user"));
     }
     let w = Worker::over_socket(NAME, stream, RPC_TIMEOUT, false, |_| {})?;
-    let r = w.request_timeout(method, params, Some(RPC_TIMEOUT));
+    let r = w.request_typed_timeout(method, params, Some(RPC_TIMEOUT));
     w.shutdown();
     r
 }
@@ -501,7 +505,7 @@ fn ps(pid: u32, field: &str) -> Option<String> {
 /// Status of every known daemon. Leftovers of daemons that are gone are removed; a daemon
 /// that holds its lock but doesn't answer (starting, or hung) is listed with its `state`.
 #[cfg(unix)]
-pub fn list() -> Vec<Value> {
+pub fn list() -> Vec<DaemonStatus> {
     let mut out = Vec::new();
     let Ok(dir) = dir() else { return out };
     let keys: BTreeSet<String> = fs::read_dir(&dir)
@@ -516,10 +520,10 @@ pub fn list() -> Vec<Value> {
         .collect();
     for key in keys {
         let p = Paths::new(&dir, &key);
-        match request(&p.sock, "daemon/status", json!({})) {
+        match request_typed::<_, DaemonStatus>(&p.sock, "daemon/status", &Empty {}) {
             Ok(mut status) => {
-                if let Some(rss) = status["workerPid"].as_u64().and_then(|pid| ps(pid as u32, "rss")) {
-                    status["workerRssKb"] = rss.parse::<u64>().map_or(Value::Null, Value::from);
+                if let Some(rss) = status.worker_pid.and_then(|pid| ps(pid as u32, "rss")) {
+                    status.worker_rss_kb = rss.parse::<u64>().ok();
                 }
                 out.push(status);
             }
@@ -530,7 +534,27 @@ pub fn list() -> Vec<Value> {
                         (false, true) => "stopping",
                         (false, false) => "starting",
                     };
-                    out.push(json!({"key": key, "state": state, "pid": info.pid, "workerPid": info.worker_pid, "error": e.to_string()}));
+                    out.push(DaemonStatus {
+                        key: key.clone(),
+                        state: state.into(),
+                        pid: info.pid,
+                        scpm_version: None,
+                        uptime_seconds: None,
+                        idle_seconds: None,
+                        active_requests: None,
+                        requests: None,
+                        clients: None,
+                        clients_total: None,
+                        workspaces: None,
+                        heap: None,
+                        jvm_options: None,
+                        worker_pid: info.worker_pid.map(u64::from),
+                        worker_rss_kb: None,
+                        socket: None,
+                        log: None,
+                        worker: None,
+                        error: Some(e.to_string()),
+                    });
                 }) else {
                     continue;
                 };
@@ -555,7 +579,7 @@ pub fn list() -> Vec<Value> {
 }
 
 #[cfg(not(unix))]
-pub fn list() -> Vec<Value> {
+pub fn list() -> Vec<DaemonStatus> {
     Vec::new()
 }
 
@@ -567,14 +591,14 @@ pub fn stop_all(force: bool, notify: impl Fn(&str)) -> (usize, Vec<String>) {
     let Ok(dir) = dir() else { return (0, Vec::new()) };
     let (mut stopped, mut failed) = (0, Vec::new());
     for entry in list() {
-        let Some(key) = entry["key"].as_str() else { continue };
+        let key = &entry.key;
         let p = Paths::new(&dir, key);
         // The instance we are stopping: a replacement that takes the key meanwhile is left alone.
-        let pid = entry["pid"].as_u64().map(|p| p as u32);
-        let done = if entry["state"] == "running" {
-            match request(&p.sock, "daemon/stop", json!({"force": force})) {
+        let pid = entry.pid;
+        let done = if entry.state == "running" {
+            match request_typed::<_, StopResult>(&p.sock, "daemon/stop", &StopParams { force }) {
                 Ok(r) => {
-                    let active = r["activeRequests"].as_u64().unwrap_or(0);
+                    let active = r.active_requests;
                     if active > 0 && !force {
                         notify(&format!(
                             "daemon {key}: waiting for {active} active request{} (--force cancels them)",
@@ -585,7 +609,7 @@ pub fn stop_all(force: bool, notify: impl Fn(&str)) -> (usize, Vec<String>) {
                 }
                 Err(_) => terminate(&p, key, pid),
             }
-        } else if entry["state"] == "stopping" {
+        } else if entry.state == "stopping" {
             // Already draining: `--force` escalates; otherwise wait for it as above.
             if force {
                 terminate(&p, key, pid)
@@ -741,11 +765,12 @@ struct Client {
 
 #[cfg(unix)]
 impl Client {
-    fn send(&self, msg: Value) {
+    fn send<T: Serialize>(&self, msg: &T) {
         if self.dead.load(Ordering::SeqCst) {
             return;
         }
-        if self.queue.try_send(msg.to_string()).is_err() {
+        let Ok(line) = serde_json::to_string(msg) else { return };
+        if self.queue.try_send(line).is_err() {
             self.disconnect("it is not reading its messages");
         }
     }
@@ -786,32 +811,31 @@ impl State {
         *crate::lock(&self.last_activity) = Instant::now();
     }
 
-    fn status(&self) -> Value {
-        let heap = self.jvm_options.iter().find_map(|o| o.strip_prefix("-Xmx")).unwrap_or_default();
-        json!({
-            "key": self.key,
-            "state": "running",
-            "pid": std::process::id(),
-            "scpmVersion": env!("CARGO_PKG_VERSION"),
-            "uptimeSeconds": self.started.elapsed().as_secs(),
-            "idleSeconds": if self.active.load(Ordering::SeqCst) > 0 {
-                0
-            } else {
-                crate::lock(&self.last_activity).elapsed().as_secs()
-            },
-            "activeRequests": self.active.load(Ordering::SeqCst),
-            "requests": self.requests.load(Ordering::SeqCst),
+    fn status(&self) -> DaemonStatus {
+        let heap = self.jvm_options.iter().find_map(|o| o.strip_prefix("-Xmx")).unwrap_or_default().to_string();
+        let active = self.active.load(Ordering::SeqCst);
+        DaemonStatus {
+            key: self.key.clone(),
+            state: "running".into(),
+            pid: Some(std::process::id()),
+            scpm_version: Some(env!("CARGO_PKG_VERSION").into()),
+            uptime_seconds: Some(self.started.elapsed().as_secs()),
+            idle_seconds: Some(if active > 0 { 0 } else { crate::lock(&self.last_activity).elapsed().as_secs() }),
+            active_requests: Some(active),
+            requests: Some(self.requests.load(Ordering::SeqCst)),
             // Connected clients, not counting the one asking.
-            "clients": self.clients.load(Ordering::SeqCst).saturating_sub(1),
-            "clientsTotal": self.clients_total.load(Ordering::SeqCst),
-            "workspaces": *crate::lock(&self.workspaces),
-            "heap": heap,
-            "jvmOptions": self.jvm_options,
-            "workerPid": self.init["pid"],
-            "socket": self.sock,
-            "log": self.log,
-            "worker": self.init,
-        })
+            clients: Some(self.clients.load(Ordering::SeqCst).saturating_sub(1)),
+            clients_total: Some(self.clients_total.load(Ordering::SeqCst)),
+            workspaces: Some(crate::lock(&self.workspaces).iter().cloned().collect()),
+            heap: Some(heap),
+            jvm_options: Some(self.jvm_options.clone()),
+            worker_pid: self.init["pid"].as_u64(),
+            worker_rss_kb: None,
+            socket: Some(self.sock.clone()),
+            log: Some(self.log.clone()),
+            worker: Some(self.init.clone()),
+            error: None,
+        }
     }
 
     /// Waits up to `limit` for the active requests to finish.
@@ -1156,6 +1180,12 @@ fn write_loop(client: Arc<Client>, mut stream: std::os::unix::net::UnixStream, r
     }
 }
 
+/// Decodes `params` into `T` only when it is a JSON object (rejecting positional arrays).
+#[cfg(unix)]
+fn decode_object<T: DeserializeOwned>(params: Value) -> Option<T> {
+    params.is_object().then(|| serde_json::from_value(params).ok()).flatten()
+}
+
 /// Serves one client connection until it closes; then cancels what still runs for it.
 #[cfg(unix)]
 fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
@@ -1196,29 +1226,36 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
             "initialize" => {
                 // The same check as the worker's own: a client speaking another protocol gets
                 // `unsupported_protocol`, not the cached result.
-                if params["protocolVersion"].as_u64() != Some(worker::PROTOCOL_VERSION) {
-                    client.send(json!({"id": cid, "error": {
-                        "code": "unsupported_protocol",
-                        "message": format!("the scpm daemon speaks protocol {}", worker::PROTOCOL_VERSION),
-                    }}));
+                let valid = decode_object::<InitializeParams>(params)
+                    .is_some_and(|p| p.protocol_version == worker::PROTOCOL_VERSION);
+                if !valid {
+                    client.send(&ErrorResponse {
+                        id: Some(cid),
+                        error: ErrorBody {
+                            code: "unsupported_protocol".into(),
+                            message: format!("the scpm daemon speaks protocol {}", worker::PROTOCOL_VERSION),
+                            data: None,
+                        },
+                    });
                     continue;
                 }
                 state.touch();
-                client.send(json!({"id": cid, "result": state.init}));
+                client.send(&ResultResponse { id: cid, result: &state.init });
             }
-            "shutdown" => client.send(json!({"id": cid, "result": {}})),
-            "daemon/status" => client.send(json!({"id": cid, "result": state.status()})),
+            "shutdown" => client.send(&ResultResponse { id: cid, result: Empty {} }),
+            "daemon/status" => client.send(&ResultResponse { id: cid, result: state.status() }),
             "daemon/stop" => {
                 let active = state.active.load(Ordering::SeqCst);
-                client.send(json!({"id": cid, "result": {"activeRequests": active}}));
+                client.send(&ResultResponse { id: cid, result: StopResult { active_requests: active } });
                 if !state.stopping.swap(true, Ordering::SeqCst) {
                     let state = state.clone();
-                    let force = params["force"].as_bool().unwrap_or(false);
+                    let force = decode_object::<StopParams>(params).is_some_and(|p| p.force);
                     std::thread::spawn(move || state.stop(force));
                 }
             }
             "cancel" => {
-                let wid = params["requestId"].as_u64().and_then(|c| {
+                let wid = decode_object::<CancelParams>(params).and_then(|p| {
+                    let c = p.request_id;
                     let mut r = crate::lock(&client.requests);
                     match r.ids.get(&c).copied() {
                         Some(Some(wid)) => Some(wid),
@@ -1233,7 +1270,7 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 if let Some(wid) = wid {
                     state.worker.send_cancel(wid);
                 }
-                client.send(json!({"id": cid, "result": {}}));
+                client.send(&ResultResponse { id: cid, result: Empty {} });
             }
             "compile" => {
                 // Counted before the check: either this compile sees `stopping`, or `stop`
@@ -1246,9 +1283,14 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 }
                 if state.stopping.load(Ordering::SeqCst) {
                     state.active.fetch_sub(1, Ordering::SeqCst);
-                    client.send(
-                        json!({"id": cid, "error": {"code": "unavailable", "message": "the daemon is stopping"}}),
-                    );
+                    client.send(&ErrorResponse {
+                        id: Some(cid),
+                        error: ErrorBody {
+                            code: "unavailable".into(),
+                            message: "the daemon is stopping".into(),
+                            data: None,
+                        },
+                    });
                     continue;
                 }
                 if let Some(ws) = params.pointer("/rootPaths/WS").and_then(Value::as_str) {
@@ -1263,14 +1305,24 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 if !spawn(move || compile(st, cl, cid, params)) {
                     crate::lock(&client.requests).ids.remove(&cid);
                     state.active.fetch_sub(1, Ordering::SeqCst);
-                    client.send(
-                        json!({"id": cid, "error": {"code": "internal", "message": "the daemon is out of threads"}}),
-                    );
+                    client.send(&ErrorResponse {
+                        id: Some(cid),
+                        error: ErrorBody {
+                            code: "internal".into(),
+                            message: "the daemon is out of threads".into(),
+                            data: None,
+                        },
+                    });
                 }
             }
-            other => client.send(
-                json!({"id": cid, "error": {"code": "unknown_method", "message": format!("unknown method `{other}`")}}),
-            ),
+            other => client.send(&ErrorResponse {
+                id: Some(cid),
+                error: ErrorBody {
+                    code: "unknown_method".into(),
+                    message: format!("unknown method `{other}`"),
+                    data: None,
+                },
+            }),
         }
     }
     // The client is gone: cancel its requests (one that isn't sent yet is cancelled when it is).
@@ -1292,7 +1344,7 @@ fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
         let client = client.clone();
         Arc::new(move |mut event: Value| {
             event["requestId"] = cid.into();
-            client.send(json!({"method": "event", "params": event}));
+            client.send(&Notification { method: "event".into(), params: event });
         })
     };
     let on_id = |wid: u64| {
@@ -1311,11 +1363,16 @@ fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
         r.ids.remove(&cid);
         r.early_cancels.remove(&cid);
     }
-    client.send(match reply {
-        Ok(result) => json!({"id": cid, "result": result}),
-        Err(WorkerError::Remote { code, message }) => json!({"id": cid, "error": {"code": code, "message": message}}),
-        Err(e) => json!({"id": cid, "error": {"code": "internal", "message": e.to_string()}}),
-    });
+    match reply {
+        Ok(result) => client.send(&ResultResponse { id: cid, result }),
+        Err(WorkerError::Remote { code, message }) => {
+            client.send(&ErrorResponse { id: Some(cid), error: ErrorBody { code, message, data: None } })
+        }
+        Err(e) => client.send(&ErrorResponse {
+            id: Some(cid),
+            error: ErrorBody { code: "internal".into(), message: e.to_string(), data: None },
+        }),
+    }
     // Touched first: the idle timer must not see the end of a long compile as idle time.
     state.touch();
     state.active.fetch_sub(1, Ordering::SeqCst);
@@ -1332,5 +1389,18 @@ mod tests {
         assert_eq!(parse_size("1k"), None, "too small");
         assert_eq!(parse_size("lots"), None);
         assert_eq!(parse_size("4gb"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn decode_object_rejects_positional_arrays() {
+        assert_eq!(decode_object::<StopParams>(serde_json::json!([true])), None);
+        assert_eq!(decode_object::<StopParams>(serde_json::json!(true)), None);
+        assert_eq!(decode_object::<StopParams>(serde_json::json!({"force": true})), Some(StopParams { force: true }));
+        assert_eq!(decode_object::<CancelParams>(serde_json::json!([1])), None);
+        assert_eq!(
+            decode_object::<CancelParams>(serde_json::json!({"requestId": 1})),
+            Some(CancelParams { request_id: 1 })
+        );
     }
 }

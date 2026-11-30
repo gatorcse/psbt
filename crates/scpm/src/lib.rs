@@ -33,6 +33,7 @@ pub mod natives;
 pub mod platform;
 pub mod report;
 pub mod resolver;
+pub mod rpc;
 pub mod selector;
 pub mod semver;
 pub mod system;

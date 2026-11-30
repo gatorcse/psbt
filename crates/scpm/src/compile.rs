@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::coursier;
@@ -19,6 +19,9 @@ use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind, InstallError};
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity, TaskStatus};
+use crate::rpc::compile::{
+    Action, CompileEvent, CompileParams, CompileResult, CompileStatus, Pos, Range as RpcRange, UpstreamAnalysis,
+};
 use crate::worker::{self, Worker, WorkerError};
 use crate::workspace::Workspace;
 
@@ -278,7 +281,7 @@ impl Node {
 /// Everything needed to compile one node, in the worker's terms.
 struct Plan {
     node: Node,
-    params: Value,
+    params: CompileParams,
     sources_empty: bool,
     fingerprint: String,
     classes: PathBuf,
@@ -356,29 +359,30 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     let cache = coursier::cache_dir();
     // Upstream modules' analyses let Zinc see their API changes (like sbt's inter-project
     // lookup) instead of treating their classes directories as opaque libraries.
-    let upstream_analyses: Vec<Value> = classpath
+    let upstream_analyses: Vec<UpstreamAnalysis> = classpath
         .iter()
         .filter(|(key, _)| key.is_none())
         .filter_map(|(_, dir)| {
             let out = dir.parent()?;
-            Some(json!({"classesDir": dir, "analysisFile": out.join("analysis.zip")}))
+            Some(UpstreamAnalysis { classes_dir: dir.clone(), analysis_file: out.join("analysis.zip") })
         })
         .collect();
-    let params = json!({
-        "target": node.task(),
-        "scalaVersion": scala,
-        "scalaCompilerClasspath": tc.boot(&format!("scala-compiler@{scala}"))?,
-        "scalaLibraryClasspath": library,
-        "compilerBridge": tc.boot(&install::bridge_boot(&scala))?.first().cloned().unwrap_or_default(),
-        "sources": sources,
-        "classpath": classpath.iter().map(|(_, p)| p).collect::<Vec<_>>(),
-        "classesDir": classes,
-        "analysisFile": analysis,
-        "scalacOptions": scalac_options,
-        "javacOptions": javac_options,
-        "rootPaths": {"WS": ws.root, "CACHE": cache},
-        "upstreamAnalyses": upstream_analyses,
-    });
+    let params = CompileParams {
+        target: node.task(),
+        scala_version: scala.clone(),
+        scala_compiler_classpath: tc.boot(&format!("scala-compiler@{scala}"))?,
+        scala_library_classpath: library,
+        compiler_bridge: tc.boot(&install::bridge_boot(&scala))?.first().cloned().unwrap_or_default(),
+        sources: sources.clone(),
+        classpath: classpath.into_iter().map(|(_, p)| p).collect(),
+        classes_dir: classes.clone(),
+        analysis_file: analysis.clone(),
+        scalac_options,
+        javac_options,
+        java_home: None,
+        root_paths: BTreeMap::from([("WS".into(), ws.root.clone()), ("CACHE".into(), cache)]),
+        upstream_analyses,
+    };
     Ok(Plan {
         node: node.clone(),
         params,
@@ -419,46 +423,48 @@ fn absolute_plugins(root: &Path, options: &[String]) -> Vec<String> {
 }
 
 /// Makes the edit paths of a quick-fix action workspace-relative.
-fn relative_edits(root: &Path, mut action: Value) -> Value {
-    if let Some(edits) = action.get_mut("edits").and_then(Value::as_array_mut) {
-        for edit in edits {
-            if let Some(file) = edit["file"].as_str().map(Path::new).and_then(|f| f.strip_prefix(root).ok()) {
-                edit["file"] = file.to_string_lossy().replace('\\', "/").into();
-            }
+fn relative_edits(root: &Path, mut action: Action) -> Value {
+    for edit in &mut action.edits {
+        if let Some(rel) = edit.file.as_deref().map(Path::new).and_then(|f| f.strip_prefix(root).ok()) {
+            edit.file = Some(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-    action
+    serde_json::to_value(action).unwrap_or(Value::Null)
 }
 
 /// Converts a worker diagnostic event to the run schema (workspace-relative paths).
-fn diagnostic(root: &Path, task: &str, e: &Value) -> Diagnostic {
-    let severity = match e["severity"].as_str() {
-        Some("error") => Severity::Error,
-        Some("warning") => Severity::Warning,
+#[allow(clippy::too_many_arguments)]
+fn diagnostic(
+    root: &Path,
+    task: &str,
+    severity: &str,
+    file: Option<&str>,
+    range: Option<RpcRange>,
+    code: Option<String>,
+    message: String,
+    rendered: Option<String>,
+    actions: Vec<Action>,
+) -> Diagnostic {
+    let severity = match severity {
+        "error" => Severity::Error,
+        "warning" => Severity::Warning,
         _ => Severity::Info,
     };
-    let file = e["file"].as_str().map(|f| {
+    let file = file.map(|f| {
         let p = Path::new(f);
         p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
     });
-    let pos = |v: &Value| Position { line: v["line"].as_u64().unwrap_or(0), col: v["col"].as_u64().unwrap_or(0) };
-    let range =
-        e.get("range").filter(|r| r.is_object()).map(|r| Range { start: pos(&r["start"]), end: pos(&r["end"]) });
+    let pos = |p: Pos| Position { line: p.line, col: p.col };
+    let range = range.map(|r| Range { start: pos(r.start), end: pos(r.end) });
     Diagnostic {
         task: task.to_string(),
         severity,
         file,
         range,
-        code: e["code"].as_str().map(str::to_string),
-        message: e["message"].as_str().unwrap_or_default().to_string(),
-        rendered: e["rendered"].as_str().map(str::to_string),
-        actions: e["actions"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|a| relative_edits(root, a))
-            .collect(),
+        code,
+        message,
+        rendered,
+        actions: actions.into_iter().map(|a| relative_edits(root, a)).collect(),
     }
 }
 
@@ -549,16 +555,28 @@ impl WorkerSlot {
         let generation = self.generations.fetch_add(1, Ordering::SeqCst) + 1;
         let route = self.route.clone();
         let on_event = move |event: Value| {
-            if event["t"] != "diagnostic" {
+            let Ok(CompileEvent::Diagnostic {
+                target, severity, file, range, code, message, rendered, actions, ..
+            }) = serde_json::from_value::<CompileEvent>(event)
+            else {
                 return;
-            }
+            };
             let route = crate::lock(&route);
             if generation <= route.cancelled_upto {
                 return;
             }
             if let Some(reporter) = route.reporter.as_ref() {
-                let task = event["target"].as_str().unwrap_or_default();
-                reporter.emit(Event::Diagnostic(diagnostic(&route.root, task, &event)));
+                reporter.emit(Event::Diagnostic(diagnostic(
+                    &route.root,
+                    &target,
+                    &severity,
+                    file.as_deref(),
+                    range,
+                    code,
+                    message,
+                    rendered,
+                    actions,
+                )));
             }
         };
         let install = |slot: &mut Option<SlotWorker>, w: Worker, daemon: bool| {
@@ -712,12 +730,12 @@ impl<'a> WorkerHandle<'a> {
 
     /// Sends a compile request. One that reaches a daemon while it stops (after its idle
     /// timeout, or `scpm daemon stop`) is retried once on a new connection.
-    fn compile(&self, params: &Value) -> Result<Value, WorkerError> {
+    fn compile(&self, params: &CompileParams) -> Result<CompileResult, WorkerError> {
         let w = self.get().map_err(WorkerError::Setup)?;
-        match w.request("compile", params.clone()) {
+        match w.request_typed("compile", params) {
             Err(WorkerError::Remote { code, .. }) if code == "unavailable" => {
                 self.slot.discard(&w);
-                self.get().map_err(WorkerError::Setup)?.request("compile", params.clone())
+                self.get().map_err(WorkerError::Setup)?.request_typed("compile", params)
             }
             reply => reply,
         }
@@ -911,11 +929,11 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
             return Ok(None);
         }
     };
-    let status = match result["status"].as_str() {
-        Some("ok") => TaskStatus::Ok,
-        Some("failed") => TaskStatus::Failed,
-        Some("cancelled") => TaskStatus::Cancelled,
-        _ => TaskStatus::Crashed,
+    let status = match result.status {
+        CompileStatus::Ok => TaskStatus::Ok,
+        CompileStatus::Failed => TaskStatus::Failed,
+        CompileStatus::Cancelled => TaskStatus::Cancelled,
+        CompileStatus::Crashed => TaskStatus::Crashed,
     };
     if status == TaskStatus::Ok {
         let _ = fs::write(&plan.fingerprint_file, &plan.fingerprint);
@@ -931,7 +949,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     if fs::write(&tmp, serde_json::to_vec(&diagnostics).unwrap_or_default()).is_ok() {
         let _ = fs::rename(&tmp, &diagnostics_file);
     }
-    end(status, elapsed, result["message"].as_str().map(str::to_string));
+    end(status, elapsed, result.message);
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))
 }
 
