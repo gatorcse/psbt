@@ -79,6 +79,7 @@ attestations:
 ```bash
 curl -fsSLO https://github.com/gatorcse/scpm/releases/download/vX.Y.Z/scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz
 gh attestation verify scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz --repo gatorcse/scpm
+mkdir -p ~/.local/bin
 tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/bin/
 ```
 

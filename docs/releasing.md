@@ -35,7 +35,7 @@ Every asset also has a [build provenance attestation](https://docs.github.com/en
    - smoke-tests the binaries for Linux x86_64, Linux arm64 and macOS arm64 (the Intel macOS binary is built on an arm64 runner and isn't run). Each binary, unpacked outside the checkout, runs `init` on a new project, `install` with the resolver sidecar, then `ci` and `run`. Every jar in `helpers.txt` (compile worker, test runner, and the resolver's whole closure) must be downloaded from a local server laid out like a `helperMirror` (`<sha256>.jar`);
    - writes `SHA256SUMS`, attests every asset, and attaches everything to a **draft** release with generated notes.
 
-   The workflow never publishes. If the draft already exists (a rerun), it replaces that draft's assets. If the release is already published, the run fails, so release a new version instead.
+   The workflow never publishes. If the draft already exists (a rerun), it replaces that draft's assets. After uploading it checks that the draft holds exactly the assets this run built; don't publish a draft whose run failed or is still going. If the release is already published, the run fails, so release a new version instead.
 
    Restrict who can push `v*` tags with a tag ruleset. The "on main" check only catches mistakes, since a tag on another commit runs that commit's copy of the workflow.
 
@@ -52,7 +52,7 @@ Main's `worker/helpers.txt` must always match a clean build of its worker source
 ## Verifying a download
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing
+sha256sum -c SHA256SUMS --ignore-missing      # macOS without coreutils: shasum -a 256 -c SHA256SUMS --ignore-missing
 gh attestation verify scpm-v0.2.0-x86_64-unknown-linux-musl.tar.gz --repo gatorcse/scpm
 ```
 

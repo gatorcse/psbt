@@ -223,4 +223,12 @@ jobs:
             exit 1
           fi
           gh release upload "$VERSION" dist/* --clobber
+          # The draft holds exactly what this run built, so no partial upload gets published.
+          attached=$(gh release view "$VERSION" --json assets --jq '.assets[].name' | sort)
+          built=$(cd dist && ls -1 | sort)
+          if [ "$attached" != "$built" ]; then
+            echo "::error::the draft's assets differ from this run's"
+            diff <(echo "$built") <(echo "$attached") || true
+            exit 1
+          fi
           gh release view "$VERSION" --json url --jq .url
