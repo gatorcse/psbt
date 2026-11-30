@@ -59,8 +59,8 @@ posts gets the same line in its brief.
   main was merged into both.)
   `base=$(git rev-list --first-parent <old lower head> | while read c; do git merge-base --is-ancestor "$c" <old upper head> && { echo "$c"; break; }; done)`,
   then `git diff --binary "$base" <old upper head> | git apply -3`. If the upper branch merged
-  main since, main's changes are in that diff too: where they clash with the same change
-  already on the new lower head, keep the lower head's. Run `git apply --check` first; it fails
+  main since, main's changes are in that diff too: resolve a conflict by keeping both main's
+  change (already on the new lower head) and the upper branch's own edit on top of it. Run `git apply --check` first; it fails
   the whole patch on a file the new lower head no longer has (main deleted it in both), so
   re-run with `--exclude=<path>` for each such path.
   Push with `git push --atomic --force-with-lease=<branch>:<old sha> …` (in zsh, build the lease
