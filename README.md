@@ -26,8 +26,9 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   `scpm-lock.yaml` with coursier (joint resolution, ranges, catalog selections, BOMs,
   exclusions, compiler boot closures) and restores locked jars into the coursier cache with
   the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in scpm's resolver sidecar
-  (a JVM on the coursier API), which locks every standard system at once: Linux, macOS and
-  Windows on x86_64 and arm64 (`lock.systems` narrows or extends the set). `scpm why` and the
+  (a JVM on the coursier API), which locks every standard system at once: `linux-aarch64`,
+  `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
+  the set, or extends it, e.g. with `windows-aarch64`). `scpm why` and the
   IDE commands' sources download still use the native coursier CLI (`cs`, or `SCPM_CS`), and
   `SCPM_RESOLVER=cs` resolves with it for a single-system workspace; the network tests in
   `tests/install.rs` cover that fallback, and skip without it.
@@ -114,9 +115,10 @@ scpm convert workspace   # when it needs more modules: hello moves to modules/he
 scpm init modules/core --scala 3.9.0   # a library module; depend on it with `core: workspace:*`
 ```
 
-The lock covers the standard systems (Linux, macOS and Windows, x86_64 and arm64) unless
-`lock: {systems: [linux-x86_64, macos-aarch64]}` in `scpm-workspace.yaml` (or `scpm.yaml`)
-names a set of its own. A lock made before that default (one system) moves to it at the next
+The lock covers the standard systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`,
+`macos-x86_64` and `windows-x86_64`) unless `lock: {systems: [linux-x86_64, macos-aarch64]}` in
+`scpm-workspace.yaml` (or `scpm.yaml`) names a set of its own; Windows on arm64 has to be added
+there (`windows-aarch64`). A lock made before that default (one system) moves to it at the next
 `scpm install`, which says so; installs before `compile`, `test` and `run` leave it alone.
 
 ## Development

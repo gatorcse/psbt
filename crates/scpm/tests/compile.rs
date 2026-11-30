@@ -17,14 +17,15 @@ fn daemon_prerequisites() -> bool {
     prerequisites() && scpm::daemon::SUPPORTED
 }
 
+/// The compile worker, and the resolver sidecar that locks the fixtures (no `cs` needed).
 fn prerequisites() -> bool {
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let has_cs = StdCommand::new(cs).arg("version").output().is_ok_and(|o| o.status.success());
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok();
-    if !(has_cs && has_worker) {
-        eprintln!("skipping: needs `cs` and the worker jar (run `sbt package` in worker/)");
+    use scpm::helpers::Helper;
+    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
+    if !(has_worker && has_resolver) {
+        eprintln!("skipping: needs the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)");
     }
-    has_cs && has_worker
+    has_worker && has_resolver
 }
 
 fn workspace() -> tempfile::TempDir {
