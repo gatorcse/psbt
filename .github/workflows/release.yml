@@ -135,7 +135,7 @@ jobs:
             ! grep -q NEEDED <<< "$dynamic" || { echo "::error::$bin needs shared libraries"; exit 1; }
           fi
           mkdir -p dist
-          tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md
+          tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md LICENSE-MIT LICENSE-APACHE
       # A new project, locked by the resolver sidecar (the default), then built, tested and run by the binary
       # as installed (outside the checkout, so it can't find the checkout's own jars). Every
       # helper jar it pins must come from a server laid out like a `helperMirror`

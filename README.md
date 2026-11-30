@@ -144,3 +144,14 @@ cargo run -q -- schema workspace > schema/workspace.json
 cargo run -q -- schema module > schema/module.json
 cargo run -q -- schema single-module > schema/single-module.json
 ```
+
+## License
+
+scpm is licensed under either of
+
+- the Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)), or
+- the MIT license ([LICENSE-MIT](LICENSE-MIT)),
+
+at your option. Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in scpm by you, as defined in the Apache-2.0 license, shall be dual licensed as
+above, without any additional terms or conditions.

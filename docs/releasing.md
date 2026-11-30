@@ -4,7 +4,7 @@ A release is a `v*` tag on main plus a GitHub release with these assets:
 
 | Asset | What it is |
 | --- | --- |
-| `scpm-vX.Y.Z-<target>.tar.gz` | the `scpm` binary (and README) for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. The Linux binaries are static. |
+| `scpm-vX.Y.Z-<target>.tar.gz` | the `scpm` binary (with the README and both licence files) for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. The Linux binaries are static. |
 | `<sha256>.jar` | each of scpm's JVM helper jars pinned in `worker/helpers.txt`, named by content. Release binaries download these (design §5.2.1). |
 | `helpers.txt` | the list those binaries embed |
 | `SHA256SUMS` | the sha256 of every other asset |
