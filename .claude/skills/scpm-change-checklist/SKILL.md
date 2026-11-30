@@ -6,7 +6,7 @@ description: Use before committing, or before asking for review, on any scpm cod
 # Before review: what reviewers keep finding
 
 1. **Sweep for drift.** For every term, default, file name, flag or resolver path you changed,
-   search the whole tree for the old one: `git grep -nF --untracked -e '<old term>'` (that includes CLAUDE.md,
+   search the whole tree for the old one: `git grep -nF --untracked -e '<old term>' -- ':/'` (`:/` is the repository root, wherever you run it) (that includes CLAUDE.md,
    `.claude/skills`, `schema/` and `scripts/`).
    Fix help text and notes, test names, headers and skip messages, design.md tables and "As
    implemented" sections, roadmap rows, and comments like "in M1" or "opt-in". Stale text was the
@@ -33,8 +33,10 @@ description: Use before committing, or before asking for review, on any scpm cod
    `#[cfg(unix)]` only. Run release clippy when you gate code on `debug_assertions`.
 7. **Timing.** Give wall-clock assertions at least three times the time they take on a 2-vCPU
    CI runner.
-8. **Sibling PRs.** Before merging two PRs that touch the same area, test-merge them
-   (`git merge-tree`, then clippy and the tests on the result): each was only tested against
-   the old main.
+8. **Sibling PRs.** Before merging two PRs that touch the same area, test-merge them: each was
+   only tested against the old main. `git merge-tree --write-tree <a> <b>` shows conflicts
+   without touching anything; to build and test the result, merge in a scratch worktree
+   (`git worktree add --detach <scratch> <a>`, then `git merge <b>` there) and run clippy and
+   the tests in it.
 9. **Helper jars.** If `worker/` changed, did you re-pin with `scripts/helper-list.sh` in the
    same commit? (scpm-helper-jars skill.)

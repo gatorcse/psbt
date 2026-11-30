@@ -52,8 +52,10 @@ posts gets the same line in its brief.
 - Merging main into a branch: never `git merge … || …`, search for `^<<<<<<<` before
   committing, and resolve conflicts keeping both sides' intent.
 - Stacked PRs: keep a lower PR's fixes on its own branch until it merges; don't carry them into
-  the upper branches first. Then restack each upper PR as one commit: apply
-  `git diff --binary <old lower head> <old upper head> | git apply -3` onto the new lower head.
+  the upper branches first. Then restack each upper PR as one commit onto the new lower head,
+  diffing from where the upper branch left the lower one (the lower branch may have had fixes
+  since, which a diff from its head would revert):
+  `git diff --binary "$(git merge-base <old lower head> <old upper head>)" <old upper head> | git apply -3`.
   Push with `git push --atomic --force-with-lease=<branch>:<old sha> …` (in zsh, build the lease
   arguments as an array). Force-with-lease only during a restack. `gh stack rebase` replays this
   repo's merge history badly.

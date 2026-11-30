@@ -18,8 +18,8 @@ through the `mise exec` prefix in CLAUDE.md.
 
 ## JVM helpers (worker/)
 - The Rust tests run the checkout's own helper jars. After any change under `worker/`, or after
-  switching to a branch that changed it, rebuild before running them:
-  `(cd worker && sbt --server -batch "package; resolver/stage")`.
+  switching to a branch that changed it, rebuild before running them, from the repository root:
+  `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- sh -c 'cd worker && sbt --server -batch "package; resolver/stage"'`.
   Stale jars cause failures that look like code bugs, such as BSP's "unknown method".
 - sbt 2:
   - Pass several commands as one quoted string. `sbt -batch package testFull` fails with
