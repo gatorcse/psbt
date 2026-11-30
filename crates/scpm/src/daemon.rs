@@ -1182,6 +1182,11 @@ fn write_loop(client: Arc<Client>, mut stream: std::os::unix::net::UnixStream, r
 
 /// Serves one client connection until it closes; then cancels what still runs for it.
 #[cfg(unix)]
+/// Decodes `params` into `T` only when it is a JSON object (rejecting positional arrays).
+fn decode_object<T: DeserializeOwned>(params: Value) -> Option<T> {
+    params.is_object().then(|| serde_json::from_value(params).ok()).flatten()
+}
+
 fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
     use std::io::{BufRead, BufReader, Read};
 
@@ -1220,8 +1225,8 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
             "initialize" => {
                 // The same check as the worker's own: a client speaking another protocol gets
                 // `unsupported_protocol`, not the cached result.
-                let valid = serde_json::from_value::<InitializeParams>(params)
-                    .is_ok_and(|p| p.protocol_version == worker::PROTOCOL_VERSION);
+                let valid = decode_object::<InitializeParams>(params)
+                    .is_some_and(|p| p.protocol_version == worker::PROTOCOL_VERSION);
                 if !valid {
                     client.send(&ErrorResponse {
                         id: Some(cid),
@@ -1243,12 +1248,12 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 client.send(&ResultResponse { id: cid, result: StopResult { active_requests: active } });
                 if !state.stopping.swap(true, Ordering::SeqCst) {
                     let state = state.clone();
-                    let force = serde_json::from_value::<StopParams>(params).is_ok_and(|p| p.force);
+                    let force = decode_object::<StopParams>(params).is_some_and(|p| p.force);
                     std::thread::spawn(move || state.stop(force));
                 }
             }
             "cancel" => {
-                let wid = serde_json::from_value::<CancelParams>(params).ok().and_then(|p| {
+                let wid = decode_object::<CancelParams>(params).and_then(|p| {
                     let c = p.request_id;
                     let mut r = crate::lock(&client.requests);
                     match r.ids.get(&c).copied() {
@@ -1383,5 +1388,17 @@ mod tests {
         assert_eq!(parse_size("1k"), None, "too small");
         assert_eq!(parse_size("lots"), None);
         assert_eq!(parse_size("4gb"), None);
+    }
+
+    #[test]
+    fn decode_object_rejects_positional_arrays() {
+        assert_eq!(decode_object::<StopParams>(serde_json::json!([true])), None);
+        assert_eq!(decode_object::<StopParams>(serde_json::json!(true)), None);
+        assert_eq!(decode_object::<StopParams>(serde_json::json!({"force": true})), Some(StopParams { force: true }));
+        assert_eq!(decode_object::<CancelParams>(serde_json::json!([1])), None);
+        assert_eq!(
+            decode_object::<CancelParams>(serde_json::json!({"requestId": 1})),
+            Some(CancelParams { request_id: 1 })
+        );
     }
 }

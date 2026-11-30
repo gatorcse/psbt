@@ -775,6 +775,9 @@ impl Worker {
         timeout: Option<Duration>,
     ) -> Result<Value, WorkerError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let req = rpc::envelope::Request { id, method, params };
+        let line = serde_json::to_string(&req)
+            .map_err(|e| WorkerError::Setup(format!("{} failed to encode `{method}` request: {e}", self.name)))?;
         let (tx, rx) = channel();
         // Release `pending` before `exited()`, which locks `child` (`is_alive` takes `child`
         // first): holding both in opposite orders deadlocks.
@@ -791,8 +794,7 @@ impl Worker {
         if let Some(sink) = sink {
             crate::lock(&self.sinks).insert(id, sink);
         }
-        let req = rpc::envelope::Request { id, method, params };
-        let reply = if self.write_line(&req) {
+        let reply = if self.write_raw_line(&line) {
             on_id(id);
             let received = match timeout {
                 Some(t) => rx.recv_timeout(t),
@@ -825,19 +827,9 @@ impl Worker {
         reply
     }
 
-    /// Writes one message. A failed (possibly partial) write leaves the stream unusable: it
-    /// is closed and everything waiting on it fails.
-    fn write_line<T: Serialize>(&self, msg: &T) -> bool {
-        let line = match serde_json::to_string(msg) {
-            Ok(line) => line,
-            Err(e) => {
-                let waiting = crate::lock(&self.pending).take().unwrap_or_default();
-                for (_, tx) in waiting {
-                    let _ = tx.send(Err(WorkerError::Setup(format!("{} failed to encode request: {e}", self.name))));
-                }
-                return false;
-            }
-        };
+    /// Writes one pre-encoded message. A failed (possibly partial) write leaves the stream
+    /// unusable: it is closed and everything waiting on it fails.
+    fn write_raw_line(&self, line: &str) -> bool {
         let failed = {
             let mut writer = crate::lock(&self.writer);
             let Some(w) = writer.as_mut() else { return false };
@@ -865,7 +857,9 @@ impl Worker {
             method: "cancel",
             params: &rpc::compile::CancelParams { request_id: id },
         };
-        self.write_line(&req);
+        if let Ok(line) = serde_json::to_string(&req) {
+            self.write_raw_line(&line);
+        }
     }
 
     /// Closes a daemon connection in both directions, so the reading thread ends and the
@@ -1270,5 +1264,70 @@ mod checkout_symlink_tests {
 
         let found = find(&co.join("target/release/scpm")).expect("found above the path as started");
         assert!(found.starts_with(&co), "{}", found.display());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod request_encoding_tests {
+    use super::{Worker, WorkerError};
+    use serde::Serialize;
+    use std::ffi::OsStr;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[test]
+    fn encoding_error_stays_local_and_keeps_worker_usable() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            let mut reader = BufReader::new(server);
+            let mut line = String::new();
+            while reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                if req["method"] == "slow" {
+                    started_tx.send(()).unwrap();
+                    let _ = gate_rx.recv();
+                }
+                writeln!(writer, "{{\"id\":{id},\"result\":{{\"ok\":true}}}}").unwrap();
+                writer.flush().unwrap();
+                line.clear();
+            }
+        });
+
+        let worker =
+            Arc::new(Worker::over_socket("test worker", client, Duration::from_secs(5), false, |_| {}).unwrap());
+
+        // Start an in-flight request and wait until the server has received it.
+        let w1 = worker.clone();
+        let in_flight = std::thread::spawn(move || w1.request("slow", serde_json::json!({})));
+        started_rx.recv().unwrap();
+
+        // Send a request with a non-UTF-8 PathBuf that fails JSON serialization.
+        #[derive(Serialize)]
+        struct BadPath {
+            path: PathBuf,
+        }
+        let bad = BadPath { path: PathBuf::from(OsStr::from_bytes(b"\xff")) };
+        let err = worker.request_typed::<_, serde_json::Value>("bad", &bad).unwrap_err();
+        assert!(matches!(err, WorkerError::Setup(ref m) if m.contains("failed to encode")), "{err}");
+
+        // Release the concurrent in-flight request and verify it completes normally.
+        gate_tx.send(()).unwrap();
+        let slow_reply = in_flight.join().unwrap().unwrap();
+        assert_eq!(slow_reply["ok"], true);
+
+        // Verify the worker still accepts subsequent requests.
+        let ok_reply: serde_json::Value = worker.request_typed("ping", &serde_json::json!({})).unwrap();
+        assert_eq!(ok_reply["ok"], true);
+
+        Arc::try_unwrap(worker).ok().expect("only reference left").shutdown();
+        let _ = server_thread.join();
     }
 }

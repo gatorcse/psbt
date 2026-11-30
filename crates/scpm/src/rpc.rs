@@ -519,8 +519,9 @@ pub mod test_runner {
         pub message: Option<String>,
         #[serde(default)]
         pub file: Option<String>,
+        /// Java `StackTraceElement.getLineNumber()` emits `-1` (or `-2`) when line info is unavailable.
         #[serde(default)]
-        pub line: Option<u64>,
+        pub line: Option<i64>,
         #[serde(default)]
         pub stack_trace: Option<String>,
     }
@@ -874,6 +875,15 @@ mod tests {
                 assert_eq!(duration_ms, None);
                 assert_eq!(failure.unwrap().line, Some(9));
             }
+            other => panic!("unexpected test event: {other:?}"),
+        }
+
+        let unknown_line: test_runner::TestEvent = serde_json::from_str(
+            r#"{"t":"test.case","suite":"app.MathSuite","name":"boom","status":"failed","failure":{"message":"nope","file":"MathSuite.scala","line":-1}}"#,
+        )
+        .unwrap();
+        match unknown_line {
+            test_runner::TestEvent::TestCase { failure, .. } => assert_eq!(failure.unwrap().line, Some(-1)),
             other => panic!("unexpected test event: {other:?}"),
         }
     }

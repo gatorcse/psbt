@@ -272,7 +272,7 @@ fn fork_runner(
                     let failure = failure.map(|f| TestFailure {
                         message: plain_text(f.message.as_deref().unwrap_or_default()),
                         file: f.file.as_deref().and_then(|rel| resolve_failure_file(&ws_root, &roots, rel)),
-                        line: f.line,
+                        line: f.line.and_then(|n| u64::try_from(n).ok()),
                         stack_trace: f.stack_trace.as_deref().map(plain_text),
                     });
                     let case = TestCase {
