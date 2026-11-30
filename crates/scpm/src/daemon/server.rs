@@ -249,31 +249,45 @@ pub fn serve(args: ServeArgs) -> Result<(), WorkerError> {
         }
     };
 
-    let spec = worker::Spawn {
-        name: "the compile worker",
-        classpath: &args.classpath,
-        main: "scpm.worker.Main",
-        jvm_options: &args.jvm_options,
-        env: Vec::new(),
-        cwd: None,
-        log_file: Some(&p.log),
-        // Initialized below, once its pid is on record (so `stop` can find it meanwhile).
-        initialize: false,
-        own_process_group: false,
-        clear_env: false,
-        java: None,
-    };
-    let worker = Worker::spawn(spec, |_| {}).and_then(|w| {
-        info.worker_pid = w.pid();
-        write_info(&p.info, &info);
-        let init = w.initialize(None)?;
-        Ok((w, init))
-    });
-    let (worker, init) = match worker {
-        Ok(w) => w,
-        Err(e) => {
-            cleanup(true);
-            return Err(e);
+    let mut allow_aot = true;
+    let (worker, init) = loop {
+        let spec = worker::Spawn {
+            name: "the compile worker",
+            classpath: &args.classpath,
+            main: "scpm.worker.Main",
+            jvm_options: &args.jvm_options,
+            env: Vec::new(),
+            cwd: None,
+            log_file: Some(&p.log),
+            // Initialized below, once its pid is on record (so `stop` can find it meanwhile).
+            initialize: false,
+            own_process_group: false,
+            clear_env: false,
+            java: None,
+            aot: allow_aot.then_some(crate::helpers::Helper::CompileWorker),
+        };
+        let attempt = Worker::spawn(spec, |_| {}).and_then(|w| {
+            let aot_cache = w.aot_cache().map(Path::to_path_buf);
+            info.worker_pid = w.pid();
+            write_info(&p.info, &info);
+            match w.initialize(None) {
+                Ok(init) => Ok(Ok((w, init))),
+                Err(WorkerError::Exited(_)) if aot_cache.is_some() => Ok(Err(aot_cache)),
+                Err(e) => Err(e),
+            }
+        });
+        match attempt {
+            Ok(Ok(ready)) => break ready,
+            Ok(Err(aot_cache)) => {
+                if let Some(path) = aot_cache {
+                    crate::aot::invalidate_cache(&path);
+                }
+                allow_aot = false;
+            }
+            Err(e) => {
+                cleanup(true);
+                return Err(e);
+            }
         }
     };
     info.ready = true;

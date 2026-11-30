@@ -623,29 +623,48 @@ impl WorkerSlot {
         if self.cancelled.load(Ordering::SeqCst) {
             return cancelled();
         }
-        let spec = worker::Spawn {
-            name: "the compile worker",
-            classpath: &classpath,
-            main: "scpm.worker.Main",
-            jvm_options: &[],
-            env: Vec::new(),
-            cwd: None,
-            log_file: Some(log),
-            // The handshake runs below, once a cancel can reach the worker.
-            initialize: false,
-            own_process_group: false,
-            clear_env: false,
-            java: None,
-        };
-        let w = install(&mut slot, Worker::spawn(spec, on_event)?, false)?;
-        if let Err(e) = w.initialize(None) {
-            // Don't keep a worker that failed its handshake (it may still be running).
-            slot.take();
-            crate::lock(&self.live).take();
-            w.kill("failed to start");
-            return Err(e.into());
+        let mut allow_aot = true;
+        loop {
+            if self.cancelled.load(Ordering::SeqCst) {
+                return cancelled();
+            }
+            let spec = worker::Spawn {
+                name: "the compile worker",
+                classpath: &classpath,
+                main: "scpm.worker.Main",
+                jvm_options: &[],
+                env: Vec::new(),
+                cwd: None,
+                log_file: Some(log),
+                // The handshake runs below, once a cancel can reach the worker.
+                initialize: false,
+                own_process_group: false,
+                clear_env: false,
+                java: None,
+                aot: allow_aot.then_some(Helper::CompileWorker),
+            };
+            let worker = Worker::spawn(spec, on_event.clone())?;
+            let aot_cache = worker.aot_cache().map(Path::to_path_buf);
+            let w = install(&mut slot, worker, false)?;
+            match w.initialize(None) {
+                Ok(_) => return Ok(w),
+                Err(WorkerError::Exited(_)) if aot_cache.is_some() && !self.cancelled.load(Ordering::SeqCst) => {
+                    slot.take();
+                    crate::lock(&self.live).take();
+                    if let Some(path) = aot_cache {
+                        crate::aot::invalidate_cache(&path);
+                    }
+                    allow_aot = false;
+                }
+                Err(e) => {
+                    // Don't keep a worker that failed its handshake (it may still be running).
+                    slot.take();
+                    crate::lock(&self.live).take();
+                    w.kill("failed to start");
+                    return Err(e.into());
+                }
+            }
         }
-        Ok(w)
     }
 
     /// Cancels the current command (e.g. a cancelled MCP call): in-flight compiles fail with

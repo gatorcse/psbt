@@ -89,6 +89,14 @@ jobs:
           done
           test -z "$(find target/out/jvm -type l)"
           find target/out/jvm -name '*.jar' | grep -q .
+      # Project Leyden AOT caches for resolver and compile-worker (JDK 25+), keyed by runner
+      # OS/arch, JDK version (mise.toml), and worker inputs.
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/scpm/aot
+          key: aot-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml', 'worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
+          restore-keys: |
+            aot-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
       - run: cargo test --doc
         if: matrix.shard == 1

@@ -278,6 +278,7 @@ fn fork_runner(
         own_process_group: true,
         clear_env: false,
         java: None,
+        aot: None,
     };
     let on_event = {
         let reporter = reporter.clone();
@@ -507,6 +508,7 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         own_process_group: true,
         clear_env: false,
         java: None,
+        aot: None,
     };
     let runner = Worker::spawn(spec, |_| {})?;
     let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };

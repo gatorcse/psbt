@@ -761,6 +761,99 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "stopped in time");
 }
 
+#[test]
+fn leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
+    if stage().is_none() {
+        return;
+    }
+    let Ok(java) = scpm::worker::java() else {
+        skip("no JDK available");
+        return;
+    };
+    if java.major < scpm::aot::MIN_JAVA {
+        skip(&format!("JDK {} < {}", java.major, scpm::aot::MIN_JAVA));
+        return;
+    }
+
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, "  jdk: 25\n");
+    let cache = tempfile::tempdir().unwrap();
+    let aot_dir = tempfile::tempdir().unwrap();
+    let aot_files = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "aot"))
+            .collect()
+    };
+
+    // Run 1: trains resolver-<key>.aot cleanly with silent stderr/stdout.
+    let out = scpm(ws.path(), cache.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "install"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty(), "unexpected stderr during AOT train: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["relocked"], serde_json::json!(["a@jvm", "b@jvm"]));
+
+    let files = aot_files(aot_dir.path());
+    assert_eq!(files.len(), 1, "expected one resolver .aot cache: {files:?}");
+    let aot_file = files[0].clone();
+    assert!(aot_file.file_name().unwrap().to_string_lossy().starts_with("resolver-"));
+    assert!(fs::metadata(&aot_file).unwrap().len() > 0);
+    let mtime1 = fs::metadata(&aot_file).unwrap().modified().unwrap();
+
+    // Run 2: reuses the existing .aot cache cleanly (same file, unchanged mtime).
+    let out = scpm(ws.path(), cache.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "why", "org.fix:base"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(out.stderr.is_empty(), "unexpected stderr on warm AOT run: {}", String::from_utf8_lossy(&out.stderr));
+    let why: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!why["paths"].as_array().unwrap().is_empty(), "{why:#}");
+    assert_eq!(fs::metadata(&aot_file).unwrap().modified().unwrap(), mtime1);
+
+    // Run 3: corrupt .aot cache triggers removal + clean fallback without AOT.
+    fs::write(&aot_file, b"corrupt-aot-cache").unwrap();
+    let out = scpm(ws.path(), cache.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "why", "org.fix:base"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    assert!(
+        out.stderr.is_empty(),
+        "unexpected stderr on corrupt AOT fallback: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let why: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(!why["paths"].as_array().unwrap().is_empty(), "{why:#}");
+    assert!(!aot_file.exists(), "corrupt AOT cache should have been removed");
+
+    // Run 4: SCPM_NO_AOT=1 skips creating any AOT cache.
+    let disabled_dir = tempfile::tempdir().unwrap();
+    scpm(ws.path(), cache.path())
+        .env("SCPM_AOT_DIR", disabled_dir.path())
+        .env("SCPM_NO_AOT", "1")
+        .args(["--json", "why", "org.fix:base"])
+        .assert()
+        .success();
+    assert!(aot_files(disabled_dir.path()).is_empty());
+}
+
 #[cfg(all(debug_assertions, unix))]
 fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
     use sha2::Digest;
