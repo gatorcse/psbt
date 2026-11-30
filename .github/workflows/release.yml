@@ -128,8 +128,11 @@ jobs:
           file "$bin"
           if [ "$RUNNER_OS" = Linux ]; then
             # x86_64 musl binaries are static-pie: no interpreter, and no shared libraries.
-            ! readelf -lW "$bin" | grep -q INTERP || { echo "::error::$bin has a dynamic loader"; exit 1; }
-            ! readelf -dW "$bin" | grep -q NEEDED || { echo "::error::$bin needs shared libraries"; exit 1; }
+            # (Read first, so a failing readelf fails the step rather than passing the check.)
+            headers=$(readelf -lW "$bin")
+            dynamic=$(readelf -dW "$bin")
+            ! grep -q INTERP <<< "$headers" || { echo "::error::$bin has a dynamic loader"; exit 1; }
+            ! grep -q NEEDED <<< "$dynamic" || { echo "::error::$bin needs shared libraries"; exit 1; }
           fi
           mkdir -p dist
           tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md
