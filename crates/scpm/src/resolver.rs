@@ -226,7 +226,7 @@ impl Sidecar {
             let state = &state;
             s.spawn(move || {
                 if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = finished.recv_timeout(limit) {
-                    let mut st = state.lock().expect("call state");
+                    let mut st = crate::lock(state);
                     if !st.0 {
                         st.1 = true;
                         self.worker.kill("was stopped: it did not answer in time");
@@ -234,7 +234,7 @@ impl Sidecar {
                 }
             });
             let result = self.worker.request(method, params);
-            let mut st = state.lock().expect("call state");
+            let mut st = crate::lock(state);
             if !st.1 {
                 st.0 = true;
             }
@@ -242,7 +242,7 @@ impl Sidecar {
             let _ = done.send(());
             result
         });
-        let expired = state.lock().expect("call state").1;
+        let expired = crate::lock(&state).1;
         match result {
             _ if expired => Err(WorkerError::Timeout(format!(
                 "the resolver sidecar did not answer `{method}` within {}s, and was stopped",

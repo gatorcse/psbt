@@ -517,13 +517,13 @@ impl Default for WorkerSlot {
 
 impl WorkerSlot {
     fn daemon_due(&self) -> bool {
-        self.use_daemon && self.daemon_retry_at.lock().expect("retry").is_none_or(|t| Instant::now() >= t)
+        self.use_daemon && crate::lock(&self.daemon_retry_at).is_none_or(|t| Instant::now() >= t)
     }
 
     /// At the start of a command: if we fell back to our own worker a while ago, try the
     /// daemon again (nothing is in flight between commands, so switching is safe).
     fn begin_command(&self) {
-        let fallback = self.worker.lock().expect("worker slot").as_ref().is_some_and(|w| !w.daemon);
+        let fallback = crate::lock(&self.worker).as_ref().is_some_and(|w| !w.daemon);
         self.retry_daemon.store(fallback && self.daemon_due(), Ordering::SeqCst);
     }
 
@@ -537,7 +537,7 @@ impl WorkerSlot {
         if self.cancelled.load(Ordering::SeqCst) {
             return cancelled();
         }
-        let mut slot = self.worker.lock().expect("worker slot");
+        let mut slot = crate::lock(&self.worker);
         let retry = self.retry_daemon.swap(false, Ordering::SeqCst);
         if let Some(s) = slot.as_ref()
             && s.classpath == classpath
@@ -552,7 +552,7 @@ impl WorkerSlot {
             if event["t"] != "diagnostic" {
                 return;
             }
-            let route = route.lock().expect("route");
+            let route = crate::lock(&route);
             if generation <= route.cancelled_upto {
                 return;
             }
@@ -562,17 +562,17 @@ impl WorkerSlot {
             }
         };
         let install = |slot: &mut Option<SlotWorker>, w: Worker, daemon: bool| {
-            self.live.lock().expect("live").take();
+            crate::lock(&self.live).take();
             if let Some(old) = slot.take()
                 && let Ok(old) = Arc::try_unwrap(old.worker)
             {
                 old.shutdown();
             }
             let w = Arc::new(w);
-            *self.live.lock().expect("live") = Some(w.clone());
+            *crate::lock(&self.live) = Some(w.clone());
             {
                 // A cancel that came in while the worker started applies to it too.
-                let route = self.route.lock().expect("route");
+                let route = crate::lock(&self.route);
                 if self.cancelled.load(Ordering::SeqCst) {
                     drop(route);
                     w.kill("was stopped (request cancelled)");
@@ -585,12 +585,12 @@ impl WorkerSlot {
         if self.daemon_due() {
             match crate::daemon::connect_or_start(&classpath, on_event.clone()) {
                 Ok(w) => {
-                    *self.daemon_retry_at.lock().expect("retry") = None;
+                    *crate::lock(&self.daemon_retry_at) = None;
                     return install(&mut slot, w, true);
                 }
                 Err(e) => {
                     eprintln!("warning: compiling without the shared daemon: {e}");
-                    *self.daemon_retry_at.lock().expect("retry") = Some(Instant::now() + DAEMON_RETRY);
+                    *crate::lock(&self.daemon_retry_at) = Some(Instant::now() + DAEMON_RETRY);
                     // Keep using our own worker if it is fine.
                     if let Some(s) = slot.as_ref()
                         && s.classpath == classpath
@@ -623,7 +623,7 @@ impl WorkerSlot {
         if let Err(e) = w.initialize(None) {
             // Don't keep a worker that failed its handshake (it may still be running).
             slot.take();
-            self.live.lock().expect("live").take();
+            crate::lock(&self.live).take();
             w.kill("failed to start");
             return Err(e.into());
         }
@@ -635,18 +635,18 @@ impl WorkerSlot {
     /// worker is (re)started until [`WorkerSlot::reset_cancel`].
     pub fn cancel(&self, reason: &str) {
         self.cancelled.store(true, Ordering::SeqCst);
-        self.route.lock().expect("route").cancelled_upto = self.generations.load(Ordering::SeqCst);
-        if let Some(w) = self.live.lock().expect("live").as_ref() {
+        crate::lock(&self.route).cancelled_upto = self.generations.load(Ordering::SeqCst);
+        if let Some(w) = crate::lock(&self.live).as_ref() {
             w.kill(reason);
         }
     }
 
     /// Forgets `w` (if it is still the slot's worker), so the next request gets a new one.
     fn discard(&self, w: &Arc<Worker>) {
-        let mut slot = self.worker.lock().expect("worker slot");
+        let mut slot = crate::lock(&self.worker);
         if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.worker, w)) {
             slot.take();
-            self.live.lock().expect("live").take();
+            crate::lock(&self.live).take();
         }
     }
 
@@ -657,8 +657,8 @@ impl WorkerSlot {
 
     /// Stops the worker, if one is running.
     pub fn shutdown(&self) {
-        self.live.lock().expect("live").take();
-        if let Some(s) = self.worker.lock().expect("worker slot").take()
+        crate::lock(&self.live).take();
+        if let Some(s) = crate::lock(&self.worker).take()
             && let Ok(w) = Arc::try_unwrap(s.worker)
         {
             w.shutdown();
@@ -686,7 +686,7 @@ impl<'a> WorkerHandle<'a> {
     /// `owned`.
     pub fn shared(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, slot: Arc<WorkerSlot>, owned: bool) -> Self {
         {
-            let mut route = slot.route.lock().expect("route");
+            let mut route = crate::lock(&slot.route);
             route.reporter = Some(reporter.clone());
             route.root = tc.ws.root.clone();
         }
@@ -695,7 +695,7 @@ impl<'a> WorkerHandle<'a> {
     }
 
     fn get(&self) -> Result<Arc<Worker>, String> {
-        let mut failed = self.failed.lock().expect("failed");
+        let mut failed = crate::lock(&self.failed);
         if let Some(e) = failed.as_ref() {
             return Err(e.clone());
         }
@@ -724,7 +724,7 @@ impl<'a> WorkerHandle<'a> {
     }
 
     pub fn shutdown(self) {
-        self.slot.route.lock().expect("route").reporter = None;
+        crate::lock(&self.slot.route).reporter = None;
         if self.owned {
             self.slot.shutdown();
         }
@@ -820,22 +820,22 @@ pub fn compile(
                 loop {
                     // Take a queued node whose dependencies have all finished.
                     let node = {
-                        let mut q = queue.lock().expect("queue");
+                        let mut q = crate::lock(&queue);
                         loop {
                             if q.is_empty() {
                                 return;
                             }
-                            let d = done.lock().expect("done");
+                            let d = crate::lock(&done);
                             if let Some(pos) = q.iter().rposition(|n| deps[n].iter().all(|u| d.contains_key(u))) {
                                 break q.remove(pos);
                             }
                             drop(q);
-                            drop(changed.wait(d).expect("condvar"));
-                            q = queue.lock().expect("queue");
+                            drop(changed.wait(d).unwrap_or_else(std::sync::PoisonError::into_inner));
+                            q = crate::lock(&queue);
                         }
                     };
                     let upstream: Option<Vec<String>> = {
-                        let d = done.lock().expect("done");
+                        let d = crate::lock(&done);
                         deps[&node].iter().map(|u| d[u].clone()).collect()
                     };
                     // A panic must not leave the other threads waiting forever.
@@ -854,24 +854,24 @@ pub fn compile(
                     let result = match outcome {
                         Ok(Ok(fp)) => fp,
                         Ok(Err(e)) => {
-                            first_error.lock().expect("error").get_or_insert(e);
+                            crate::lock(&first_error).get_or_insert(e);
                             None
                         }
                         Err(_) => {
-                            first_error.lock().expect("error").get_or_insert(CompileError::Setup(format!(
+                            crate::lock(&first_error).get_or_insert(CompileError::Setup(format!(
                                 "internal error while building {}",
                                 node.task()
                             )));
                             None
                         }
                     };
-                    done.lock().expect("done").insert(node, result);
+                    crate::lock(&done).insert(node, result);
                     changed.notify_all();
                 }
             });
         }
     });
-    if let Some(e) = first_error.into_inner().expect("error") {
+    if let Some(e) = first_error.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner) {
         return Err(e);
     }
     Ok(done.into_inner().expect("done").values().all(Option::is_some))

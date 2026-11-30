@@ -54,7 +54,7 @@ pub fn helper_jars(helper: crate::helpers::Helper) -> Result<crate::helpers::Jar
     static SAID: Mutex<Vec<crate::helpers::Helper>> = Mutex::new(Vec::new());
     let jars = crate::helpers::jars(helper, None).map_err(|e| WorkerError::Setup(e.to_string()))?;
     if let Some(n) = &jars.notice {
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        let mut said = crate::lock(&SAID);
         if !said.contains(&helper) {
             said.push(helper);
             eprintln!("note: {n}");
@@ -499,7 +499,7 @@ pub struct Worker {
 }
 
 fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
-    let mut t = tail.lock().expect("tail");
+    let mut t = crate::lock(tail);
     if t.len() == 40 {
         t.pop_front();
     }
@@ -651,9 +651,8 @@ impl Worker {
                         msg if msg.get("method").and_then(Value::as_str) == Some("event") => {
                             let params = msg["params"].clone();
                             // Called outside the lock: one sink must never hold up the others.
-                            let sink = params["requestId"]
-                                .as_u64()
-                                .and_then(|id| sinks.lock().expect("sinks").get(&id).cloned());
+                            let sink =
+                                params["requestId"].as_u64().and_then(|id| crate::lock(&sinks).get(&id).cloned());
                             match sink {
                                 Some(sink) => sink(params),
                                 None => on_event(params),
@@ -668,7 +667,7 @@ impl Worker {
                                     }),
                                     None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                                 };
-                                let sender = pending.lock().expect("pending").as_mut().and_then(|p| p.remove(&id));
+                                let sender = crate::lock(&pending).as_mut().and_then(|p| p.remove(&id));
                                 if let Some(tx) = sender {
                                     let _ = tx.send(reply);
                                 }
@@ -678,7 +677,7 @@ impl Worker {
                 }
                 // EOF: fail everything still waiting, and refuse new requests.
                 let context = format!("{name} exited unexpectedly{}", tail_context(&tail));
-                let waiting = pending.lock().expect("pending").take().unwrap_or_default();
+                let waiting = crate::lock(&pending).take().unwrap_or_default();
                 for (_, tx) in waiting {
                     let _ = tx.send(Err(WorkerError::Exited(context.clone())));
                 }
@@ -701,7 +700,7 @@ impl Worker {
 
     /// The child process id (not for a daemon connection).
     pub fn pid(&self) -> Option<u32> {
-        self.child.lock().expect("child").as_ref().map(Child::id)
+        crate::lock(&self.child).as_ref().map(Child::id)
     }
 
     /// Sends `initialize` and checks the protocol version (for a worker spawned without it).
@@ -757,7 +756,7 @@ impl Worker {
         let (tx, rx) = channel();
         // Release `pending` before `exited()`, which locks `child` (`is_alive` takes `child`
         // first): holding both in opposite orders deadlocks.
-        let registered = match self.pending.lock().expect("pending").as_mut() {
+        let registered = match crate::lock(&self.pending).as_mut() {
             Some(p) => {
                 p.insert(id, tx);
                 true
@@ -768,7 +767,7 @@ impl Worker {
             return Err(self.exited());
         }
         if let Some(sink) = sink {
-            self.sinks.lock().expect("sinks").insert(id, sink);
+            crate::lock(&self.sinks).insert(id, sink);
         }
         let reply = if self.write_line(&json!({"id": id, "method": method, "params": params})) {
             on_id(id);
@@ -782,7 +781,7 @@ impl Worker {
                 Ok(Err(WorkerError::Exited(m))) if m.contains("exited unexpectedly") => Err(self.exited()),
                 Ok(reply) => reply,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(p) = self.pending.lock().expect("pending").as_mut() {
+                    if let Some(p) = crate::lock(&self.pending).as_mut() {
                         p.remove(&id);
                     }
                     Err(WorkerError::Timeout(format!(
@@ -794,12 +793,12 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => Err(self.exited()),
             }
         } else {
-            if let Some(p) = self.pending.lock().expect("pending").as_mut() {
+            if let Some(p) = crate::lock(&self.pending).as_mut() {
                 p.remove(&id);
             }
             Err(self.exited())
         };
-        self.sinks.lock().expect("sinks").remove(&id);
+        crate::lock(&self.sinks).remove(&id);
         reply
     }
 
@@ -807,7 +806,7 @@ impl Worker {
     /// is closed and everything waiting on it fails.
     fn write_line(&self, msg: &Value) -> bool {
         let failed = {
-            let mut writer = self.writer.lock().expect("writer");
+            let mut writer = crate::lock(&self.writer);
             let Some(w) = writer.as_mut() else { return false };
             match writeln!(w, "{msg}").and_then(|()| w.flush()) {
                 Ok(()) => return true,
@@ -818,7 +817,7 @@ impl Worker {
             }
         };
         self.close_socket();
-        let waiting = self.pending.lock().expect("pending").take().unwrap_or_default();
+        let waiting = crate::lock(&self.pending).take().unwrap_or_default();
         for (_, tx) in waiting {
             let _ = tx.send(Err(WorkerError::Exited(format!("{} cannot be sent requests: {failed}", self.name))));
         }
@@ -839,7 +838,7 @@ impl Worker {
         if let Some(s) = &self.socket {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        self.writer.lock().map(|mut w| w.take()).ok();
+        crate::lock(&self.writer).take();
     }
 
     /// An `Exited` error with the exit status (if known) and the end of stderr.
@@ -848,17 +847,19 @@ impl Worker {
         if self.socket.is_some() {
             return WorkerError::Exited(format!("{} closed the connection (see `scpm daemon logs`)", self.name));
         }
-        let status = self.child.lock().ok().and_then(|mut c| {
-            let c = c.as_mut()?;
-            // Give the process a moment to finish exiting so its status is available.
-            for _ in 0..20 {
-                if let Ok(Some(s)) = c.try_wait() {
-                    return Some(s);
+        let status = {
+            let mut c = crate::lock(&self.child);
+            c.as_mut().and_then(|c| {
+                // Give the process a moment to finish exiting so its status is available.
+                for _ in 0..20 {
+                    if let Ok(Some(s)) = c.try_wait() {
+                        return Some(s);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
                 }
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            None
-        });
+                None
+            })
+        };
         let status = status.map(|s| format!(" ({s})")).unwrap_or_default();
         WorkerError::Exited(format!("{} exited unexpectedly{status}{}", self.name, tail_context(&self.stderr_tail)))
     }
@@ -866,8 +867,8 @@ impl Worker {
     /// Whether the process is still running (or the daemon connection still open).
     pub fn is_alive(&self) -> bool {
         // One lock at a time: `child` and `pending` are never held together.
-        let running = self.child.lock().expect("child").as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)));
-        running && self.pending.lock().expect("pending").is_some()
+        let running = crate::lock(&self.child).as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)));
+        running && crate::lock(&self.pending).is_some()
     }
 
     /// Kills the process (and its process group, if it has its own) and fails pending
@@ -875,7 +876,7 @@ impl Worker {
     /// may keep it open). For a daemon connection, the requests in flight are cancelled and
     /// the connection is closed (the daemon stays up).
     pub fn kill(&self, reason: &str) {
-        if let Some(child) = self.child.lock().expect("child").as_mut() {
+        if let Some(child) = crate::lock(&self.child).as_mut() {
             #[cfg(unix)]
             if self.own_group {
                 // SAFETY: plain syscall on a pid we own; a negative pid targets its group.
@@ -886,13 +887,13 @@ impl Worker {
             let _ = child.kill();
         } else {
             let in_flight: Vec<u64> =
-                self.pending.lock().expect("pending").as_ref().map(|p| p.keys().copied().collect()).unwrap_or_default();
+                crate::lock(&self.pending).as_ref().map(|p| p.keys().copied().collect()).unwrap_or_default();
             for id in in_flight {
                 self.send_cancel(id);
             }
             self.close_socket();
         }
-        let waiting = self.pending.lock().expect("pending").take().unwrap_or_default();
+        let waiting = crate::lock(&self.pending).take().unwrap_or_default();
         for (_, tx) in waiting {
             let _ = tx.send(Err(WorkerError::Exited(format!("{} {reason}", self.name))));
         }
@@ -906,10 +907,10 @@ impl Worker {
 
     /// [`Worker::wait_timeout`] for a worker that may be shared.
     pub fn close(&self, limit: Option<std::time::Duration>) -> Option<std::process::ExitStatus> {
-        self.writer.lock().expect("writer").take();
+        crate::lock(&self.writer).take();
         let started = std::time::Instant::now();
         loop {
-            if let Ok(Some(status)) = self.child.lock().expect("child").as_mut()?.try_wait() {
+            if let Ok(Some(status)) = crate::lock(&self.child).as_mut()?.try_wait() {
                 return Some(status);
             }
             if limit.is_some_and(|l| started.elapsed() >= l) {
@@ -923,11 +924,11 @@ impl Worker {
     /// Asks a child worker to exit and waits for it; a daemon connection is just closed (the
     /// daemon is shared and stays up).
     pub fn shutdown(self) {
-        if self.child.lock().expect("child").is_some() {
+        if crate::lock(&self.child).is_some() {
             let _ = self.request("shutdown", json!({}));
         }
         self.close_socket();
-        if let Some(c) = self.child.lock().expect("child").as_mut() {
+        if let Some(c) = crate::lock(&self.child).as_mut() {
             let _ = c.wait();
         }
     }
@@ -939,7 +940,7 @@ fn absolute(p: &Path) -> PathBuf {
 }
 
 fn tail_context(tail: &Mutex<VecDeque<String>>) -> String {
-    let t = tail.lock().expect("tail");
+    let t = crate::lock(tail);
     if t.is_empty() { String::new() } else { format!(":\n{}", t.iter().cloned().collect::<Vec<_>>().join("\n")) }
 }
 
@@ -948,8 +949,8 @@ impl Drop for Worker {
         // Closing stdin is a clean shutdown for the worker; make sure it doesn't outlive us.
         // A daemon connection is closed both ways, so the daemon drops what it runs for us.
         self.close_socket();
-        if let Ok(mut child) = self.child.lock()
-            && let Some(child) = child.as_mut()
+        let mut child = crate::lock(&self.child);
+        if let Some(child) = child.as_mut()
             && matches!(child.try_wait(), Ok(None))
         {
             std::thread::sleep(std::time::Duration::from_millis(200));

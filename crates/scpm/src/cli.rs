@@ -839,7 +839,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Err(e) => Err(Failure::Command(e.to_string())),
         },
         Command::Mcp => {
-            crate::mcp::Server::new(start).serve().map_err(|e| Failure::Command(e.to_string()))?;
+            crate::mcp::serve(start).map_err(|e| Failure::Command(e.to_string()))?;
             Ok(())
         }
         Command::Why { artifact, system } => {

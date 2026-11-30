@@ -601,18 +601,18 @@ impl Selector<'_> {
             Range::parse(range).map_err(|e| InstallError::Resolve(format!("{}: {}: {e}", variant.id, dep.coord)))?;
         let catalog_key = catalog_key(variant, dep);
         if let Some(key) = &catalog_key {
-            if let Some(sel) = self.catalogs.lock().expect("catalogs").get(key) {
+            if let Some(sel) = crate::lock(&self.catalogs).get(key) {
                 return Ok(sel.version.clone());
             }
             if let Some(prev) = self.previous.get(key).filter(|p| &p.range == range) {
-                self.catalogs.lock().expect("catalogs").insert(key.clone(), prev.clone());
+                crate::lock(&self.catalogs).insert(key.clone(), prev.clone());
                 return Ok(prev.version.clone());
             }
         }
         let artifact = artifact_name(variant, &dep.coord);
         let list_key = format!("{}:{artifact}", dep.coord.org);
         let versions = {
-            let cached = self.listed.lock().expect("listed").get(&list_key).cloned();
+            let cached = crate::lock(&self.listed).get(&list_key).cloned();
             match cached {
                 Some(v) => v,
                 None => {
@@ -636,7 +636,7 @@ impl Selector<'_> {
                         None => coursier::list_versions(&dep.coord.org, &artifact, &allowed, self.proxy, self.cache)
                             .map_err(|e| with_notice(e.into(), self.repos, true))?,
                     };
-                    self.listed.lock().expect("listed").insert(list_key.clone(), v.clone());
+                    crate::lock(&self.listed).insert(list_key.clone(), v.clone());
                     v
                 }
             }
@@ -650,9 +650,7 @@ impl Selector<'_> {
             ))
         })?;
         if let Some(key) = catalog_key {
-            self.catalogs
-                .lock()
-                .expect("catalogs")
+            crate::lock(&self.catalogs)
                 .insert(key, CatalogSelection { range: range.clone(), version: chosen.to_string() });
         }
         Ok(chosen.to_string())
@@ -1890,14 +1888,14 @@ fn resolve_concurrently<'a>(
         for _ in 0..threads {
             s.spawn(|| {
                 loop {
-                    let Some(req) = queue.lock().expect("queue").pop() else { break };
+                    let Some(req) = crate::lock(&queue).pop() else { break };
                     let r = coursier::resolve(req, repos, proxy, cache, scratch);
-                    results.lock().expect("results").insert(req, r);
+                    crate::lock(&results).insert(req, r);
                 }
             });
         }
     });
-    let mut results = results.into_inner().expect("results");
+    let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut out = HashMap::new();
     // Report failures in a stable order (the order requests were built in).
     for req in distinct {

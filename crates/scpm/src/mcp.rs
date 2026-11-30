@@ -1,9 +1,11 @@
 //! `scpm mcp`: a Model Context Protocol server over stdio (design §9.3).
 //!
 //! Every tool is the same code path as a CLI command, returning compact JSON. The server keeps
-//! one compile worker warm across calls. Messages are read on the main thread: `ping`,
-//! `initialize` and listings are answered at once, tool calls run on their own threads, and
-//! build calls (anything that may compile, test or write the lock) run one at a time and can
+//! one compile worker warm across calls. Only protocol messages go to stdout: on Unix the real
+//! stdout is moved to a private descriptor and descriptor 1 points at stderr, so stray output
+//! (ours or a child's) cannot corrupt the JSON-RPC stream. Messages are read on the main thread:
+//! `ping`, `initialize` and listings are answered at once, tool calls run on their own threads,
+//! and build calls (anything that may compile, test or write the lock) run one at a time and can
 //! be cancelled with `notifications/cancelled`.
 
 use std::collections::BTreeSet;
@@ -19,6 +21,7 @@ use crate::compile::{self, Toolchain, WorkerHandle, WorkerSlot};
 use crate::filter;
 use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
+use crate::lock;
 use crate::report::{Event, Mode, Reporter, TaskStatus};
 use crate::testing;
 use crate::workspace::{self, Workspace};
@@ -40,7 +43,7 @@ const RESOURCE_NOT_FOUND: i64 = -32002;
 pub struct Server {
     start: PathBuf,
     slot: Arc<WorkerSlot>,
-    out: Arc<Mutex<io::Stdout>>,
+    out: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Serializes calls that build or write the lock.
     build_lock: Mutex<()>,
     /// The build call in progress: its request id and cancellation flag.
@@ -53,11 +56,6 @@ pub struct Server {
 
 /// A request's progress token and its cancellation flag.
 type Progress = Option<(Value, Arc<AtomicBool>)>;
-
-/// Locks a mutex, recovering it if a panicking thread poisoned it.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 /// A tool failure, reported as `isError` content (the model can correct it).
 struct ToolError {
@@ -76,12 +74,21 @@ fn tool_error(message: impl Into<String>) -> ToolError {
     ToolError { message: message.into(), partial: None }
 }
 
+/// `scpm mcp`: serves stdin/stdout on a protected protocol channel.
+pub fn serve(start: PathBuf) -> io::Result<()> {
+    Server::with_output(start, crate::protocol_stdout()).serve()
+}
+
 impl Server {
     pub fn new(start: PathBuf) -> Server {
+        Self::with_output(start, Box::new(io::stdout()))
+    }
+
+    pub fn with_output(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
         Server {
             start,
             slot: Arc::new(WorkerSlot::default()),
-            out: Arc::new(Mutex::new(io::stdout())),
+            out: Arc::new(Mutex::new(out)),
             build_lock: Mutex::new(()),
             current: Mutex::new(None),
             cancelled_ids: Mutex::new(std::collections::HashSet::new()),
@@ -90,7 +97,7 @@ impl Server {
     }
 
     fn send(&self, msg: &Value) {
-        let mut out = self.out.lock().expect("stdout");
+        let mut out = lock(&self.out);
         let _ = writeln!(out, "{msg}");
         let _ = out.flush();
     }
@@ -366,7 +373,7 @@ impl Server {
                     let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
                         "progressToken": token, "progress": n, "message": format!("{task}: {}", status.as_str().unwrap_or("")),
                     }});
-                    let mut out = out.lock().expect("stdout");
+                    let mut out = crate::lock(&out);
                     let _ = writeln!(out, "{msg}");
                     let _ = out.flush();
                 }
@@ -801,5 +808,25 @@ mod tests {
             .handle(&json!({"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "scpm://nope"}}))
             .unwrap();
         assert_eq!(missing["error"]["code"], RESOURCE_NOT_FOUND);
+    }
+
+    #[test]
+    fn send_writes_to_custom_protocol_channel() {
+        #[derive(Clone, Default)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                lock(&self.0).extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let sink = Sink::default();
+        let server = Server::with_output(PathBuf::from("."), Box::new(sink.clone()));
+        server.send(&json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
+        let line = String::from_utf8(lock(&sink.0).clone()).unwrap();
+        assert_eq!(line, "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{}}\n");
     }
 }

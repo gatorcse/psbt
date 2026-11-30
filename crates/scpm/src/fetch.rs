@@ -354,7 +354,7 @@ async fn download_all(
     for t in tasks {
         out.push(t.await.expect("download task panicked"));
     }
-    let attempted = attempted.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let attempted = crate::lock(&attempted).clone();
     (out, attempted)
 }
 
@@ -386,7 +386,7 @@ async fn fetch_with_fallbacks(
         format!("{} was not asked: {why}", source.url)
     };
     let count = |source: &FetchItem| {
-        *attempted.lock().unwrap_or_else(|e| e.into_inner()).entry(host_of(&source.url)).or_default() += 1;
+        *crate::lock(attempted).entry(host_of(&source.url)).or_default() += 1;
     };
     let not_found = |r: &Result<Fetched, FetchError>| matches!(r, Err(FetchError::Http { status: 404 | 410, .. }));
     let mut skipped: Vec<String> = Vec::new();

@@ -208,23 +208,23 @@ impl Reporter {
 
     /// Calls `f` for every event emitted from now on.
     pub fn set_listener(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
-        *self.listener.lock().expect("listener") = Some(Box::new(f));
+        *crate::lock(&self.listener) = Some(Box::new(f));
     }
 
     /// Diagnostics reported so far for `task`.
     pub fn diagnostics_for(&self, task: &str) -> Vec<Diagnostic> {
-        self.state.lock().expect("state").diagnostics.iter().filter(|d| d.task == task).cloned().collect()
+        crate::lock(&self.state).diagnostics.iter().filter(|d| d.task == task).cloned().collect()
     }
 
     pub fn emit(&self, event: Event) {
-        if let Some(f) = self.listener.lock().expect("listener").as_ref() {
+        if let Some(f) = crate::lock(&self.listener).as_ref() {
             f(&event);
         }
-        if let Some(log) = self.log.lock().expect("log").as_mut() {
+        if let Some(log) = crate::lock(&self.log).as_mut() {
             let _ = serde_json::to_writer(&mut *log, &event);
             let _ = log.write_all(b"\n");
         }
-        let mut state = self.state.lock().expect("state");
+        let mut state = crate::lock(&self.state);
         match &event {
             Event::Diagnostic(d) => {
                 if self.prints_text() {
@@ -287,12 +287,12 @@ impl Reporter {
 
     /// How many test cases were recorded.
     pub fn test_count(&self) -> usize {
-        self.state.lock().expect("state").tests.len()
+        crate::lock(&self.state).tests.len()
     }
 
     /// Test cases that actually ran (passed or failed), excluding skipped/ignored ones.
     pub fn tests_run(&self) -> usize {
-        self.state.lock().expect("state").tests.iter().filter(|t| !t.is_skipped()).count()
+        crate::lock(&self.state).tests.iter().filter(|t| !t.is_skipped()).count()
     }
 
     /// Print task output as it arrives instead of buffering it per task (when only one task
@@ -303,7 +303,7 @@ impl Reporter {
 
     /// Whether every recorded test passed (or was skipped).
     pub fn tests_ok(&self) -> bool {
-        !self.state.lock().expect("state").tests.iter().any(TestCase::is_failure)
+        !crate::lock(&self.state).tests.iter().any(TestCase::is_failure)
     }
 
     fn render_text(&self, d: &Diagnostic) -> String {
@@ -331,11 +331,11 @@ impl Reporter {
     /// a single document.
     pub fn finish(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&str>) -> serde_json::Value {
         self.emit(Event::RunEnd { ok, duration_ms });
-        drop(self.log.lock().expect("log").take());
+        drop(crate::lock(&self.log).take());
         if let Some(path) = &self.log_path {
             let _ = fs::copy(path, path.with_file_name("latest.ndjson"));
         }
-        let state = self.state.lock().expect("state");
+        let state = crate::lock(&self.state);
         let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         let tests = TestCounts::of(&state.tests);
