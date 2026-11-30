@@ -5,8 +5,8 @@
 # downloads them has been distributed (design §5.2.1, "Release order"). docs/releasing.md has
 # the steps.
 #
-# On a pull request that changes this workflow or the release script, or when run by hand, it
-# does everything except create the release.
+# On a pull request that changes this workflow or the release scripts, or when run by hand, it
+# does everything except create the release: only a pushed tag does that.
 name: release
 on:
   push:
@@ -15,6 +15,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/prepare-release.sh
+      - scripts/helper-list.sh
   workflow_dispatch:
 
 permissions:
@@ -26,7 +27,12 @@ concurrency:
 
 env:
   # The tag on a release, `dev` otherwise: the version in the archives' names.
-  VERSION: ${{ github.ref_type == 'tag' && github.ref_name || 'dev' }}
+  VERSION: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'dev' }}
+
+defaults:
+  run:
+    # -eo pipefail: a failing command in a pipeline fails the step.
+    shell: bash
 
 jobs:
   helpers:
@@ -36,8 +42,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check the tag against the sources
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push' && github.ref_type == 'tag'
         run: |
           fail() { echo "::error::$1"; exit 1; }
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
@@ -50,14 +57,15 @@ jobs:
         with:
           install_args: java sbt
       # The jars must come out byte for byte as pinned: the release uploads these, and the
-      # binaries embed the committed list.
+      # binaries embed the committed list. A fresh runner makes this a clean build, as
+      # scripts/helper-list.sh does locally.
       - name: Rebuild the helper jars and check them against the pins
         working-directory: worker
         run: |
           release=$(sed -n 's/^release //p' helpers.txt)
           sbt -batch "helperList $release; helperAssets"
           if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::the rebuilt helper jars don't match helpers.txt"
+            echo "::error file=worker/helpers.txt::the rebuilt helper jars don't match helpers.txt: run scripts/helper-list.sh $release (or apply the diff above) and commit the result"
             exit 1
           fi
           cp helpers.txt target/helper-assets/
@@ -96,6 +104,8 @@ jobs:
       CC_aarch64_unknown_linux_musl: musl-gcc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install musl
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
@@ -117,13 +127,16 @@ jobs:
           bin="target/$TARGET/release/scpm"
           file "$bin"
           if [ "$RUNNER_OS" = Linux ]; then
-            file "$bin" | grep -q 'statically linked' || { echo "::error::$bin is not statically linked"; exit 1; }
+            # x86_64 musl binaries are static-pie: no interpreter, and no shared libraries.
+            ! readelf -lW "$bin" | grep -q INTERP || { echo "::error::$bin has a dynamic loader"; exit 1; }
+            ! readelf -dW "$bin" | grep -q NEEDED || { echo "::error::$bin needs shared libraries"; exit 1; }
           fi
           mkdir -p dist
           tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md
-      # A new project, built and tested by the binary as installed (outside the checkout, so
-      # it can't find the checkout's own jars), with the helper jars served the way a
-      # `helperMirror` serves them: by sha256, as the release will.
+      # A new project, locked by the resolver sidecar, then built, tested and run by the binary
+      # as installed (outside the checkout, so it can't find the checkout's own jars). Every
+      # helper jar it pins must come from a server laid out like a `helperMirror`
+      # (<sha256>.jar), as the release's assets will be.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: matrix.smoke
         with:
@@ -148,13 +161,21 @@ jobs:
           cd "$tmp"
           "$scpm" init hello
           cd hello
-          "$scpm" install
+          # GitHub sets CI=true, which makes every install frozen, and a new project has no
+          # lock yet. Only here: without CI, `run` would start the shared daemon.
+          CI=false SCPM_RESOLVER=sidecar "$scpm" install
           "$scpm" ci
           "$scpm" run | tee run.out
           grep -q 'Hello' run.out
-          # The compile worker and test runner came from the mirror, checked by sha256.
+          # Every pinned jar was downloaded from the mirror (and checked against its sha256).
           cat "$tmp/mirror.log"
-          [ "$(grep -c '"GET /[0-9a-f]\{64\}\.jar HTTP/1.[01]" 200' "$tmp/mirror.log")" -ge 2 ]
+          pinned=$(grep -oE '^[0-9a-f]{64}' "$RUNNER_TEMP/mirror/helpers.txt" | sort -u)
+          fetched=$(grep -oE '"GET /[0-9a-f]{64}\.jar HTTP/1\.[01]" 200' "$tmp/mirror.log" | grep -oE '[0-9a-f]{64}' | sort -u)
+          if [ "$pinned" != "$fetched" ]; then
+            echo "::error::the mirror served a different set of jars than helpers.txt pins"
+            diff <(echo "$pinned") <(echo "$fetched")
+            exit 1
+          fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scpm-${{ matrix.target }}
@@ -162,7 +183,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag'
     needs: [helpers, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -190,10 +211,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>/dev/null); then
+          if draft=$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>&1); then
             [ "$draft" = true ] || { echo "::error::$VERSION is already published; release a new version"; exit 1; }
-          else
+          elif [[ $draft == *"release not found"* ]]; then
             gh release create "$VERSION" --draft --verify-tag --title "scpm $VERSION" --generate-notes
+          else
+            echo "::error::$draft"
+            exit 1
           fi
           gh release upload "$VERSION" dist/* --clobber
           gh release view "$VERSION" --json url --jq .url

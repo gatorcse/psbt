@@ -80,7 +80,7 @@ jobs:
           release=$(sed -n 's/^release //p' helpers.txt)
           sbt -batch "package; resolver/stage; resolver/testFull; helperList $release"
           if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::helpers.txt is stale: run \`sbt helperList\` in worker/ and commit the result"
+            echo "::error file=worker/helpers.txt::helpers.txt doesn't match a clean build of worker/: run scripts/helper-list.sh $release (or apply the diff above) and commit the result"
             exit 1
           fi
           test -f target/out/jvm/resolver-stage/classpath.txt
