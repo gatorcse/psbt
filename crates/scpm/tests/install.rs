@@ -157,21 +157,31 @@ fn stale_lock_is_an_error_when_frozen_and_relocks_only_affected_variants() {
         return;
     }
     let ws = copy_fixture("deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let util = ws.path().join("modules/util/scpm.yaml");
     let text = fs::read_to_string(&util).unwrap();
     fs::write(&util, format!("{text}runtimeDependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")).unwrap();
 
-    let err =
-        scpm(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().code(1).get_output().stderr.clone();
+    let err = scpm_no_boot(ws.path(), &shared_cache())
+        .args(["install", "--frozen"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stderr
+        .clone();
     let err = String::from_utf8_lossy(&err);
     assert!(err.contains("scpm-lock.yaml is out of date for: core@jvm-3, util@jvm-2.13, util@jvm-3"), "{err}");
 
     // CI=true implies --frozen.
-    scpm(ws.path(), &shared_cache()).env("CI", "true").arg("install").assert().code(1);
+    scpm_no_boot(ws.path(), &shared_cache()).env("CI", "true").arg("install").assert().code(1);
 
-    let out =
-        scpm(ws.path(), &shared_cache()).args(["--json", "install"]).assert().success().get_output().stdout.clone();
+    let out = scpm_no_boot(ws.path(), &shared_cache())
+        .args(["--json", "install"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     let summary: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(summary["relocked"], serde_json::json!(["core@jvm-3", "util@jvm-2.13", "util@jvm-3"]));
     let l = lock(ws.path());
@@ -189,10 +199,10 @@ fn frozen_install_restores_into_an_empty_cache_without_poms() {
         return;
     }
     let ws = copy_fixture("java-deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
 
     let empty = tempfile::tempdir().unwrap();
-    let out = scpm(ws.path(), empty.path())
+    let out = scpm_no_boot(ws.path(), empty.path())
         .args(["--json", "install", "--frozen"])
         .assert()
         .success()
@@ -225,7 +235,7 @@ fn tampered_checksum_is_rejected() {
         return;
     }
     let ws = copy_fixture("java-deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
     let text = fs::read_to_string(&path).unwrap();
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
@@ -233,7 +243,13 @@ fn tampered_checksum_is_rejected() {
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
 
     let empty = tempfile::tempdir().unwrap();
-    let err = scpm(ws.path(), empty.path()).args(["install", "--frozen"]).assert().code(1).get_output().stderr.clone();
+    let err = scpm_no_boot(ws.path(), empty.path())
+        .args(["install", "--frozen"])
+        .assert()
+        .code(1)
+        .get_output()
+        .stderr
+        .clone();
     assert!(String::from_utf8_lossy(&err).contains("checksum mismatch"), "{}", String::from_utf8_lossy(&err));
     assert!(
         !walk(empty.path()).iter().any(|f| f.ends_with("slf4j-api-2.0.17.jar")),
@@ -247,7 +263,7 @@ fn why_and_classpath() {
         return;
     }
     let ws = copy_fixture("deps");
-    let why = scpm(ws.path(), &shared_cache())
+    let why = scpm_no_boot(ws.path(), &shared_cache())
         .args(["why", "cats-kernel", "-F", "util@jvm-3"])
         .assert()
         .success()
@@ -260,7 +276,7 @@ fn why_and_classpath() {
         String::from_utf8_lossy(&why)
     );
     // Coursier explains the chains, at the locked versions, including upstream declarations.
-    let out = scpm(ws.path(), &shared_cache())
+    let out = scpm_no_boot(ws.path(), &shared_cache())
         .args(["--json", "why", "org.typelevel::cats-kernel", "-F", "core@jvm-3"])
         .assert()
         .success()
@@ -293,7 +309,7 @@ fn why_and_classpath() {
     assert!(report.get("warnings").is_none(), "{report}");
     // Machine-settings warnings reach `why --json` too.
     let missing = ws.path().join("no-such-config.yaml");
-    let out = scpm(ws.path(), &shared_cache())
+    let out = scpm_no_boot(ws.path(), &shared_cache())
         .env("SCPM_CONFIG", &missing)
         .args(["--json", "why", "cats-kernel", "-F", "util@jvm-3"])
         .assert()
@@ -304,7 +320,7 @@ fn why_and_classpath() {
     let report: Value = serde_json::from_slice(&out).unwrap();
     assert!(report["warnings"][0].as_str().unwrap().contains("no-such-config.yaml"), "{report}");
 
-    let out = scpm(ws.path(), &shared_cache())
+    let out = scpm_no_boot(ws.path(), &shared_cache())
         .args(["--json", "classpath", "core", "--kind", "test-runtime"])
         .assert()
         .success()
@@ -346,6 +362,12 @@ fn json_install(dir: &Path, cache: &Path, extra: &[&str]) -> Value {
     serde_json::from_slice(&out).unwrap()
 }
 
+fn json_install_no_boot(dir: &Path, cache: &Path, extra: &[&str]) -> Value {
+    let out =
+        scpm_no_boot(dir, cache).args(["--json", "install"]).args(extra).assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
 fn stderr_of(cmd: &mut Command) -> String {
     String::from_utf8_lossy(&cmd.assert().code(1).get_output().stderr).into_owned()
 }
@@ -358,14 +380,14 @@ fn changing_repositories_rederives_repo_ids() {
     let ws = tempfile::tempdir().unwrap();
     let lib = "dependencies:\n  org.slf4j:slf4j-api: 2.0.17\n";
     java_workspace(ws.path(), "repositories:\n  - {id: apache, url: 'https://repo.maven.apache.org/maven2'}\n", lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(lock(ws.path())["artifacts"]["org.slf4j:slf4j-api:2.0.17"]["repo"], "apache");
 
     java_workspace(ws.path(), "repositories: [central]\n", lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(lock(ws.path())["artifacts"]["org.slf4j:slf4j-api:2.0.17"]["repo"], "central");
     let empty = tempfile::tempdir().unwrap();
-    scpm(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
     assert!(
         walk(empty.path())
             .iter()
@@ -379,7 +401,7 @@ fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
         return;
     }
     let ws = copy_fixture("deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     // Pretend the range was locked when 0.14.10 was the latest.
     let path = ws.path().join("scpm-lock.yaml");
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -389,7 +411,7 @@ fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
     // An unrelated edit re-locks core@jvm-3, but its unchanged range keeps its version.
     let core = ws.path().join("modules/core/scpm.yaml");
     fs::write(&core, format!("{}  org.slf4j:slf4j-api: 2.0.17\n", fs::read_to_string(&core).unwrap())).unwrap();
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
+    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
     assert_eq!(summary["relocked"], serde_json::json!(["core@jvm-3"]));
     let l = lock(ws.path());
     assert_eq!(l["variants"]["core@jvm-3"]["specifiers"]["io.circe::circe-core"]["version"], "0.14.10");
@@ -400,7 +422,7 @@ fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
     // Editing the spec selects again.
     let text = fs::read_to_string(&core).unwrap().replace("^0.14.10", "~0.14.11");
     fs::write(&core, text).unwrap();
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let selected = lock(ws.path())["variants"]["core@jvm-3"]["specifiers"]["io.circe::circe-core"]["version"].clone();
     assert_ne!(selected, "0.14.10");
 }
@@ -418,13 +440,13 @@ fn declared_classifiers_and_types_are_locked() {
            org.slf4j:slf4j-api: {version: 2.0.17, classifier: sources}\n  \
            com.jakewharton.timber:timber: {version: 4.7.1, type: aar, transitive: false}\n",
     );
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let compile = strings(&lock(ws.path())["variants"]["lib@jvm"]["compileClasspath"]);
     assert!(compile.contains(&"org.slf4j:slf4j-api:2.0.17:sources".to_string()), "{compile:?}");
     assert!(compile.contains(&"com.jakewharton.timber:timber:4.7.1@aar".to_string()), "{compile:?}");
 
     let empty = tempfile::tempdir().unwrap();
-    scpm(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
     let files = walk(empty.path());
     assert!(files.iter().any(|f| f.ends_with("slf4j-api-2.0.17-sources.jar")), "{files:?}");
     assert!(files.iter().any(|f| f.ends_with("timber-4.7.1.aar")), "{files:?}");
@@ -433,10 +455,10 @@ fn declared_classifiers_and_types_are_locked() {
     java_workspace(ws.path(), "", "dependencies:\n  org.junit:junit-bom: 5.11.4\n");
     // A plain coordinate with `<packaging>pom</packaging>` (here a BOM) is allowed to have no
     // jar of its own, as in Maven and sbt.
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     // A declared classifier that doesn't exist is an error.
     java_workspace(ws.path(), "", "dependencies:\n  org.slf4j:slf4j-api: {version: '2.0.17', classifier: nope}\n");
-    let err = stderr_of(scpm(ws.path(), &shared_cache()).arg("install"));
+    let err = stderr_of(scpm_no_boot(ws.path(), &shared_cache()).arg("install"));
     // (`cs` says "…-nope.jar: not found", the sidecar "not found: …-nope.jar".)
     assert!(err.contains("slf4j-api-2.0.17-nope.jar") && err.contains("not found"), "{err}");
     assert!(err.contains("classpath of lib@jvm"), "{err}");
@@ -466,7 +488,7 @@ fn configured_credentials_reach_cs_through_a_private_file() {
     let ws = tempfile::tempdir().unwrap();
     let manifest = |opt_in: &str| {
         format!(
-            "repositories:\n  - id: local\n    url: '{}'\n    credentials: {{user: 'env:REPO_USER', password: 'env:REPO_PASS'}}\n{opt_in}  - central\n",
+            "repositories:\n  - id: local\n    url: '{}'\n    credentials: {{user: 'env:REPO_USER', password: 'env:REPO_PASS'}}\n{opt_in}",
             server.url("/maven")
         )
     };
@@ -474,7 +496,7 @@ fn configured_credentials_reach_cs_through_a_private_file() {
     let (wrapper, log) = logging_cs(ws.path());
     let cache = tempfile::tempdir().unwrap();
     let with_creds = |cache: &Path| {
-        let mut cmd = scpm(ws.path(), cache);
+        let mut cmd = scpm_no_boot(ws.path(), cache);
         cmd.env("SCPM_CS", &wrapper).env("REPO_USER", "alice").env("REPO_PASS", "s3cret-pass");
         cmd
     };
@@ -499,14 +521,17 @@ fn configured_credentials_reach_cs_through_a_private_file() {
     assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
 
     // Missing variables only matter when the repository is contacted: everything is cached.
-    scpm(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
-    let out = scpm(ws.path(), empty.path()).args(["classpath", "lib", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), empty.path()).args(["install", "--frozen"]).assert().success();
+    let out = scpm_no_boot(ws.path(), empty.path()).args(["classpath", "lib", "--frozen"]).assert().success();
     assert!(String::from_utf8_lossy(&out.get_output().stdout).contains("alice%40127.0.0.1"));
     let other = tempfile::tempdir().unwrap();
-    let err = stderr_of(scpm(ws.path(), other.path()).args(["install", "--frozen"]));
+    let err = stderr_of(scpm_no_boot(ws.path(), other.path()).args(["install", "--frozen"]));
     assert!(err.contains("environment variable `REPO_USER` (user) is not set"), "{err}");
     let err = stderr_of(
-        scpm(ws.path(), other.path()).env("REPO_USER", "alice").env("REPO_PASS", "").args(["install", "--frozen"]),
+        scpm_no_boot(ws.path(), other.path())
+            .env("REPO_USER", "alice")
+            .env("REPO_PASS", "")
+            .args(["install", "--frozen"]),
     );
     assert!(err.contains("`REPO_PASS` (password) is empty"), "{err}");
 }
@@ -525,26 +550,26 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
     // Without the repository's opt-in, not even `cs` gets them over plain HTTP.
     java_workspace(
         ws.path(),
-        // Central serves the compiler and worker boot closures.
-        &format!("repositories:\n  - {{id: local, url: '{}'}}\n  - central\n", server.url("/maven")),
+        &format!("repositories:\n  - {{id: local, url: '{}'}}\n", server.url("/maven")),
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
-    let err = stderr_of(scpm(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install"));
+    let err = stderr_of(scpm_no_boot(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install"));
     assert!(err.contains("401") || err.contains("nauthorized"), "{err}");
     assert!(server.requests.lock().unwrap().iter().all(|r| r.authorization.is_none()));
 
     java_workspace(
         ws.path(),
-        &format!(
-            "repositories:\n  - {{id: local, url: '{}', allowInsecureCredentials: true}}\n  - central\n",
-            server.url("/maven")
-        ),
+        &format!("repositories:\n  - {{id: local, url: '{}', allowInsecureCredentials: true}}\n", server.url("/maven")),
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
-    scpm(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install").assert().success();
+    scpm_no_boot(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install").assert().success();
 
     let empty = tempfile::tempdir().unwrap();
-    scpm(ws.path(), empty.path()).env("COURSIER_CREDENTIALS", &props).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), empty.path())
+        .env("COURSIER_CREDENTIALS", &props)
+        .args(["install", "--frozen"])
+        .assert()
+        .success();
     let jar = empty
         .path()
         .join(format!("http/alice%40127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", server.port));
@@ -1039,6 +1064,7 @@ fn concurrent_installs_all_succeed() {
                 .arg(ws.path())
                 .arg("install")
                 .env("COURSIER_CACHE", shared_cache())
+                .env("SCPM_TEST_SKIP_BOOT", "1")
                 .env_remove("CI")
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
@@ -1061,11 +1087,11 @@ fn upstream_test_dependencies_do_not_relock_downstream_variants() {
         return;
     }
     let ws = copy_fixture("deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let util = ws.path().join("modules/util/scpm.yaml");
     let text = fs::read_to_string(&util).unwrap();
     fs::write(&util, format!("{text}testDependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")).unwrap();
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
+    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
     assert_eq!(summary["relocked"], serde_json::json!(["util@jvm-2.13", "util@jvm-3"]));
 }
 
@@ -1075,21 +1101,21 @@ fn corrupt_or_conflicted_locks() {
         return;
     }
     let ws = copy_fixture("java-deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
     let good = fs::read_to_string(&path).unwrap();
     fs::write(&path, format!("<<<<<<< HEAD\n{good}=======\n{good}>>>>>>> other\n")).unwrap();
 
-    let err = stderr_of(scpm(ws.path(), &shared_cache()).args(["install", "--frozen"]));
+    let err = stderr_of(scpm_no_boot(ws.path(), &shared_cache()).args(["install", "--frozen"]));
     assert!(err.contains("merge conflict markers"), "{err}");
     assert!(err.contains("help: resolve the merge conflict, or re-create scpm-lock.yaml locally"), "{err}");
 
-    let out = scpm(ws.path(), &shared_cache()).arg("install").assert().success().get_output().stderr.clone();
+    let out = scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success().get_output().stderr.clone();
     assert!(String::from_utf8_lossy(&out).contains("re-locking from scratch"));
     assert_eq!(fs::read_to_string(&path).unwrap(), good);
 
     fs::write(&path, "lockfileVersion: [1\n").unwrap();
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(fs::read_to_string(&path).unwrap(), good);
 }
 
@@ -1154,15 +1180,15 @@ fn verify_repairs_corrupted_cached_jars() {
         return;
     }
     let ws = copy_fixture("java-deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let cache = tempfile::tempdir().unwrap();
-    scpm(ws.path(), cache.path()).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), cache.path()).args(["install", "--frozen"]).assert().success();
     let jar = walk(cache.path()).into_iter().find(|f| f.ends_with("slf4j-api-2.0.17.jar")).unwrap();
     let mut bytes = fs::read(&jar).unwrap();
     bytes[100] ^= 0xff;
     fs::write(&jar, &bytes).unwrap();
 
-    let summary = json_install(ws.path(), cache.path(), &["--frozen", "--verify"]);
+    let summary = json_install_no_boot(ws.path(), cache.path(), &["--frozen", "--verify"]);
     assert_eq!(summary["fetch"]["repaired"], 1, "{summary}");
     let sha = lock(ws.path())["artifacts"]["org.slf4j:slf4j-api:2.0.17"]["sha256"].as_str().unwrap().to_string();
     assert_eq!(scpm::fetch::sha256_file(&jar).unwrap(), sha);
@@ -1174,16 +1200,16 @@ fn lock_is_identical_whether_built_incrementally_or_from_scratch() {
         return;
     }
     let scratch = copy_fixture("deps");
-    scpm(scratch.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(scratch.path(), &shared_cache()).arg("install").assert().success();
 
     let incremental = copy_fixture("deps");
     let core = incremental.path().join("modules/core");
     let saved = fs::read_to_string(core.join("scpm.yaml")).unwrap();
     fs::remove_dir_all(&core).unwrap();
-    scpm(incremental.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(incremental.path(), &shared_cache()).arg("install").assert().success();
     fs::create_dir_all(&core).unwrap();
     fs::write(core.join("scpm.yaml"), saved).unwrap();
-    scpm(incremental.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(incremental.path(), &shared_cache()).arg("install").assert().success();
 
     assert_eq!(
         fs::read_to_string(incremental.path().join("scpm-lock.yaml")).unwrap(),
@@ -1197,7 +1223,7 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
         return;
     }
     let ws = copy_fixture("java-deps");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let empty = tempfile::tempdir().unwrap();
     let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
     let cs_child = StdCommand::new(cs)
@@ -1213,6 +1239,7 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
         .arg(ws.path())
         .args(["install", "--frozen"])
         .env("COURSIER_CACHE", empty.path())
+        .env("SCPM_TEST_SKIP_BOOT", "1")
         .env_remove("CI")
         .output()
         .unwrap();
@@ -1240,14 +1267,14 @@ fn editing_an_exact_catalog_version_relocks_to_it() {
     let ws = tempfile::tempdir().unwrap();
     let lib = "dependencies:\n  org.slf4j:slf4j-api: catalog\n";
     java_workspace(ws.path(), "catalog:\n  org.slf4j:slf4j-api: 2.0.17\n", lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert!(
         strings(&lock(ws.path())["variants"]["lib@jvm"]["compileClasspath"])
             .contains(&"org.slf4j:slf4j-api:2.0.17".to_string())
     );
 
     java_workspace(ws.path(), "catalog:\n  org.slf4j:slf4j-api: 2.0.16\n", lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert!(
         strings(&l["variants"]["lib@jvm"]["compileClasspath"]).contains(&"org.slf4j:slf4j-api:2.0.16".to_string()),
@@ -1264,7 +1291,7 @@ fn pom_packaged_dependencies_resolve_to_their_dependencies() {
     let ws = tempfile::tempdir().unwrap();
     // groovy-all is a <packaging>pom</packaging> aggregator: no jar of its own.
     java_workspace(ws.path(), "", "dependencies:\n  org.apache.groovy:groovy-all: 4.0.24\n");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let cp = strings(&lock(ws.path())["variants"]["lib@jvm"]["compileClasspath"]);
     assert!(cp.iter().any(|k| k.starts_with("org.apache.groovy:groovy:4.0.24")), "{cp:?}");
 }
@@ -1316,19 +1343,32 @@ fn foreign_mirror_settings_do_not_redirect_cs() {
     let hostile = hostile_coursier_env(ws.path(), &server.url("/maven"), &elsewhere);
     // Each source on its own redirects a plain `cs`, so this test notices if one stops working.
     let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    for (var, value) in &hostile {
-        let cache = tempfile::tempdir().unwrap();
-        let out = StdCommand::new(&cs)
-            .args(["fetch", "--no-default", "-r", &server.url("/maven"), "com.example:hello:1.0", "--cache"])
-            .arg(cache.path())
-            .env_remove("COURSIER_MIRRORS")
-            .env_remove("COURSIER_MAVEN_SETTINGS")
-            .env(var, value)
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        assert!(stdout.contains("/elsewhere/"), "{var} should redirect a plain cs: {stdout}");
-    }
+    let repo_url = server.url("/maven");
+    let (cs_ref, repo_ref) = (&cs, &repo_url);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = hostile
+            .iter()
+            .map(|(var, value)| {
+                let (var, value) = (*var, value.as_path());
+                scope.spawn(move || {
+                    let cache = tempfile::tempdir().unwrap();
+                    let out = StdCommand::new(cs_ref)
+                        .args(["fetch", "--no-default", "-r", repo_ref, "com.example:hello:1.0", "--cache"])
+                        .arg(cache.path())
+                        .env_remove("COURSIER_MIRRORS")
+                        .env_remove("COURSIER_MAVEN_SETTINGS")
+                        .env(var, value)
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    assert!(stdout.contains("/elsewhere/"), "{var} should redirect a plain cs: {stdout}");
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 
     java_workspace(
         ws.path(),
@@ -1413,7 +1453,7 @@ fn bom_versions_come_from_catalogs_and_are_locked() {
     };
 
     java_workspace(ws.path(), &workspace("2.18.2"), lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert_eq!(core_of(&l), "com.fasterxml.jackson.core:jackson-core:2.18.2");
     assert_eq!(
@@ -1423,14 +1463,14 @@ fn bom_versions_come_from_catalogs_and_are_locked() {
 
     // A catalog range is selected once, recorded with the catalog selections, and applied.
     java_workspace(ws.path(), &workspace("~2.17.0"), lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     let selected =
         l["catalogs"]["json/com.fasterxml.jackson:jackson-bom@jvm-java"]["version"].as_str().unwrap().to_string();
     assert!(selected.starts_with("2.17."), "{l:#}");
     assert_eq!(l["variants"]["lib@jvm"]["specifiers"][bom_key]["version"], selected.as_str());
     assert_eq!(core_of(&l), format!("com.fasterxml.jackson.core:jackson-core:{selected}"));
-    scpm(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
 
     // A module BOM on the same coordinate replaces the workspace one.
     java_workspace(
@@ -1438,7 +1478,7 @@ fn bom_versions_come_from_catalogs_and_are_locked() {
         &workspace("~2.17.0"),
         &format!("{lib}boms:\n  com.fasterxml.jackson:jackson-bom: 2.18.1\n"),
     );
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert_eq!(core_of(&l), "com.fasterxml.jackson.core:jackson-core:2.18.1");
     assert!(l["catalogs"].get("json/com.fasterxml.jackson:jackson-bom@jvm-java").is_none(), "{l:#}");
@@ -1474,14 +1514,14 @@ fn joint_resolution_applies_one_version_per_bom() {
         a,
         "dependencies:\n  a: workspace:*\nboms:\n  com.fasterxml.jackson:jackson-bom: 2.18.2\n",
     );
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert_eq!(jackson_core(&l, "a@jvm"), "com.fasterxml.jackson.core:jackson-core:2.17.3");
     assert_eq!(jackson_core(&l, "b@jvm"), "com.fasterxml.jackson.core:jackson-core:2.18.2");
 
     // Without a BOM of its own, b gets its upstream's.
     two_java_modules(ws.path(), "", a, "dependencies:\n  a: workspace:*\n");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(jackson_core(&lock(ws.path()), "b@jvm"), "com.fasterxml.jackson.core:jackson-core:2.17.3");
 }
 
@@ -1494,7 +1534,7 @@ fn locked_bom_ranges_are_not_reselected_when_a_variant_relocks() {
     let bom_key = "bom:com.fasterxml.jackson:jackson-bom";
     let lib = "dependencies:\n  com.fasterxml.jackson.core:jackson-databind: 2.17.0\nboms:\n  com.fasterxml.jackson:jackson-bom: ~2.17.0\n";
     java_workspace(ws.path(), "", lib);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     // Pretend the range was locked when 2.17.1 was the latest.
     let path = ws.path().join("scpm-lock.yaml");
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1505,7 +1545,7 @@ fn locked_bom_ranges_are_not_reselected_when_a_variant_relocks() {
     let edited = lib.replace("2.17.0\nboms", "2.17.0\n  org.slf4j:slf4j-api: 2.0.17\nboms");
     assert_ne!(edited, lib);
     java_workspace(ws.path(), "", &edited);
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
+    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
     assert_eq!(summary["relocked"], serde_json::json!(["lib@jvm"]));
     let l = lock(ws.path());
     assert_eq!(l["variants"]["lib@jvm"]["specifiers"][bom_key]["version"], "2.17.1");
@@ -1532,7 +1572,7 @@ fn catalog_selections_under_the_pre_sharing_key_are_honoured() {
         .unwrap();
     };
     write("");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     // Rewrite the selection as a lock from before Java coordinates shared one: keyed by the
     // variant's Scala version, at an older version within the range.
     let path = ws.path().join("scpm-lock.yaml");
@@ -1546,13 +1586,13 @@ fn catalog_selections_under_the_pre_sharing_key_are_honoured() {
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
 
     // A no-op install rewrites the selection under the shared key instead of pruning it.
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(lock(ws.path())["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"], "2.0.16");
-    scpm(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
 
     // An unrelated edit re-locks m@jvm-3; the range keeps its version.
     write("  org.slf4j:slf4j-simple: 2.0.16\n");
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert_eq!(l["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"], "2.0.16", "{l:#}");
     assert!(l["catalogs"].get("default/org.slf4j:slf4j-api@jvm-3").is_none());
@@ -1576,7 +1616,7 @@ fn conflicting_pre_sharing_selections_are_reported() {
         "scala: ['3.9.0', '2.13.18']\ndependencies:\n  org.slf4j:slf4j-api: catalog\n",
     )
     .unwrap();
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     // A lock from before sharing: one selection per Scala version, and they disagree.
     let path = ws.path().join("scpm-lock.yaml");
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
@@ -1590,7 +1630,7 @@ fn conflicting_pre_sharing_selections_are_reported() {
     }
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
 
-    let out = scpm(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
+    let out = scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Java coordinates now share one selection"), "{err}");
     assert!(err.contains("2.0.15") && err.contains("2.0.16"), "{err}");
@@ -1620,13 +1660,13 @@ fn a_topology_change_that_reorders_bom_owners_relocks() {
     module("d", "dependencies:\n  c: workspace:*\n");
     module("a", &bom("2.17.3"));
     module("c", &bom("2.18.2"));
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     assert_eq!(jackson_core(&lock(ws.path()), "r@jvm"), "com.fasterxml.jackson.core:jackson-core:2.18.2");
 
     // b now depends on a directly: a and c are both 2 hops away and a wins the tie by id.
     // r's own config and its upstream set are unchanged.
     module("b", "dependencies:\n  e: workspace:*\n  a: workspace:*\n");
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
+    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
     assert!(summary["relocked"].as_array().unwrap().contains(&"r@jvm".into()), "{summary:#}");
     assert_eq!(jackson_core(&lock(ws.path()), "r@jvm"), "com.fasterxml.jackson.core:jackson-core:2.17.3");
 }
@@ -1651,7 +1691,7 @@ fn a_legacy_selection_conflicting_with_an_existing_shared_one_is_reported() {
         )
         .unwrap();
     }
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     let catalogs = l["catalogs"].as_mapping_mut().unwrap();
@@ -1665,7 +1705,7 @@ fn a_legacy_selection_conflicting_with_an_existing_shared_one_is_reported() {
     );
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
 
-    let out = scpm(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
+    let out = scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("Java coordinates now share one selection"), "{err}");
     assert!(err.contains("2.0.15") && err.contains("s@jvm-3"), "{err}");

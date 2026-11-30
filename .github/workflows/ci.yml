@@ -27,8 +27,8 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
 
   # The integration tests are dominated by JVM start-up, Scala compiles and downloads, on a
-  # 2-vCPU runner, so they are spread over parallel shards (nextest's partitioning splits by
-  # test, not by test binary).
+  # 2-vCPU runner, so they are spread over parallel shards (nextest's `count:` partitioning
+  # distributes each test binary evenly across shards).
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -89,6 +89,6 @@ jobs:
           done
           test -z "$(find target/out/jvm -type l)"
           find target/out/jvm -name '*.jar' | grep -q .
-      - run: cargo nextest run --no-fail-fast --partition hash:${{ matrix.shard }}/4
+      - run: cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
       - run: cargo test --doc
         if: matrix.shard == 1

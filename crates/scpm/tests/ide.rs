@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use serde_json::Value;
 
+mod fixture_lock;
 mod shared_daemon;
 
 /// The resolver sidecar, which locks the fixtures and fetches sources jars (no `cs` needed).
@@ -29,6 +30,16 @@ fn copy_fixture(name: &str) -> tempfile::TempDir {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&src, dir.path());
+    dir
+}
+
+/// Copies `name` and seeds a cached `scpm-lock.yaml` so tests that don't exercise initial
+/// locking skip starting a cold resolver JVM.
+fn locked_copy_fixture(name: &str) -> tempfile::TempDir {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+    let dir = tempfile::tempdir().unwrap();
+    copy_dir(&src, dir.path());
+    fixture_lock::seed_lock(name, &src, dir.path(), &shared_cache());
     dir
 }
 
@@ -184,7 +195,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
         return;
     }
     let basic = copy_fixture("basic");
-    scpm(basic.path()).args(["ide", "metals"]).assert().success();
+    scpm(basic.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(basic.path());
     check_mbt_shape(&m);
     let core213 = &m["namespaces"]["core@jvm-2.13"];
@@ -197,7 +208,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     assert_eq!(sorted(&m["namespaces"]["cli@jvm-3"]["dependsOn"]), ["core@jvm-3", "javalib@jvm", "util@jvm-3"]);
 
     let deps = copy_fixture("deps");
-    scpm(deps.path()).args(["ide", "metals"]).assert().success();
+    scpm(deps.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(deps.path());
     check_mbt_shape(&m);
     let core = strings(&m["namespaces"]["core@jvm-3"]["dependencyModules"]);
@@ -214,7 +225,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     assert_eq!(core, locked);
 
     let java = copy_fixture("java-deps");
-    scpm(java.path()).args(["ide", "metals"]).assert().success();
+    scpm(java.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(java.path());
     check_mbt_shape(&m);
     assert_eq!(strings(&m["namespaces"]["javadeps@jvm"]["sources"]), ["src/main/scala", "src/main/java"]);
@@ -225,8 +236,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     if !resolver_available() {
         return;
     }
-    let ws = copy_fixture("app");
-    scpm(ws.path()).args(["install"]).assert().success();
+    let ws = locked_copy_fixture("app");
     let lock = read(ws.path(), "scpm-lock.yaml");
     scpm(ws.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let path = ws.path().join(".metals/mbt.json");
@@ -283,7 +293,7 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     if !resolver_available() || cfg!(windows) {
         return;
     }
-    let ws = copy_fixture("app");
+    let ws = locked_copy_fixture("app");
     let dir = ws.path();
     scpm(dir).args(["ide", "metals", "--no-sources"]).assert().success();
     scpm(dir).args(["idea", "--no-sources"]).assert().success();
@@ -351,7 +361,7 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
     if !resolver_available() {
         return;
     }
-    let ws = copy_fixture("app");
+    let ws = locked_copy_fixture("app");
     let dir = ws.path();
     fs::create_dir_all(dir.join(".idea/modules")).unwrap();
     let compiler = "<project version=\"4\">\n  <component name=\"ScalaCompilerConfiguration\">\n    <option name=\"incrementalityType\" value=\"IDEA\" />\n  </component>\n</project>\n";
@@ -416,7 +426,7 @@ fn idea_project_files_for_the_app_fixture() {
     if !resolver_available() {
         return;
     }
-    let ws = copy_fixture("app");
+    let ws = locked_copy_fixture("app");
     let dir = ws.path();
     // Unrelated IntelliJ files and modules are left alone.
     fs::create_dir_all(dir.join(".idea")).unwrap();
@@ -503,7 +513,7 @@ fn idea_primary_variant_and_scopes() {
     if !resolver_available() {
         return;
     }
-    let ws = copy_fixture("app");
+    let ws = locked_copy_fixture("app");
     let dir = ws.path();
     let util = dir.join("modules/util/scpm.yaml");
     fs::write(&util, format!("{}ide:\n  primary: '2.13'\n", read(dir, "modules/util/scpm.yaml"))).unwrap();
