@@ -5,7 +5,7 @@
 A fast, package-manager-first workspace tool for Scala. It is shaped like pnpm and aube,
 uses coursier underneath, and is built for CI and agents.
 
-Status: design exploration. Nothing is implemented yet.
+Status: early implementation in progress (M1–M6 and M8–M9 landed on `main`; see below).
 
 - [docs/design.md](docs/design.md) covers the architecture, the config model, dependencies and lockfile, the daemon question, worktrees, reporting, and answers to the open questions.
 - [docs/roadmap.md](docs/roadmap.md) lays out phased delivery, each phase with an exit criterion.
@@ -67,7 +67,7 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
 - **M8:** IDE support, part 1.
   - `scpm ide metals [--output FILE] [--no-sources | --refresh-sources]` writes `.metals/mbt.json` for Metals v2.
   - `scpm idea [--force]` (or `scpm ide idea`) writes native IntelliJ project files into `.idea/`: one module per scpm module (`ide: {primary: <selector>}` picks the variant of a cross-built module), libraries, Scala SDKs and the project JDK. IntelliJ compiles into `.scpm/idea-out/`. Existing IntelliJ files scpm didn't generate are left alone unless you pass `--force`.
-  - Classpaths come from the lock. Sources jars are fetched by the `scpm ide …` commands with `cs` and are never locked.
+  - Classpaths come from the lock. Sources jars are fetched on demand by the `scpm ide …` commands through the resolver sidecar (or `cs` under `SCPM_RESOLVER=cs`) and are never locked.
   - A non-frozen `scpm install`, and the install step before `compile`, `test` and `run`, refresh the IDE files scpm still owns, or that are enabled with `ide: {metals: true, idea: true}`. Enabled files are still subject to the ownership checks: an `mbt.json` written by a Metals importer script and IntelliJ files scpm didn't generate are left alone. Refreshes use only cached sources jars and write only when the content changed.
 - **M9:** `scpm bsp`, a narrow Build Server Protocol 2.1 server for IntelliJ, Metals v1 and other BSP clients.
   - Run `scpm bsp --setup` once in the workspace. It writes `.bsp/scpm.json`, which starts scpm by the path you invoked it through (a shim stays a shim). Then import the directory as a BSP project. The file is replaced only if scpm wrote it (`--force` overrides that). A non-frozen install repairs it only when the recorded binary is gone.

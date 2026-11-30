@@ -36,7 +36,7 @@ pub fn reset_cancel() {
 
 /// Kills every running test JVM (and its process group).
 pub fn kill_running(reason: &str) {
-    let mut running = RUNNING.lock().expect("running");
+    let mut running = crate::lock(&RUNNING);
     running.retain(|w| w.strong_count() > 0);
     for w in running.iter().filter_map(std::sync::Weak::upgrade) {
         w.kill(reason);
@@ -175,20 +175,20 @@ pub fn run_tests(
             s.spawn(|| {
                 loop {
                     // Pop in its own statement: the guard must not live through the run.
-                    let next = queue.lock().expect("queue").pop();
+                    let next = crate::lock(&queue).pop();
                     let Some(v) = next else { break };
                     if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {
-                        *all_ok.lock().expect("ok") = false;
+                        *crate::lock(&all_ok) = false;
                         break;
                     }
                     if !run_variant_tests(tc, v, runner_cp, opts, reporter) {
-                        *all_ok.lock().expect("ok") = false;
+                        *crate::lock(&all_ok) = false;
                     }
                 }
             });
         }
     });
-    all_ok.into_inner().expect("ok")
+    all_ok.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Resolves a runner-reported failure file (relative to its source root) to a
@@ -224,7 +224,7 @@ fn run_variant_tests(
         Ok(outcome) => outcome,
         Err(e) => (TaskStatus::Crashed, Some(e.to_string())),
     };
-    let cases = cases.lock().expect("cases").clone();
+    let cases = crate::lock(&cases).clone();
     let report = opts.report_name.as_deref().unwrap_or("junit.xml");
     if let Err(e) = write_junit(&tc.ws.root, v, report, &cases, status, message.as_deref()) {
         reporter.emit(Event::Log { task: task.clone(), level: "warn".into(), message: format!("JUnit report: {e}") });
@@ -280,7 +280,7 @@ fn fork_runner(
                     duration_ms: e["durationMs"].as_u64().unwrap_or(0),
                     failure,
                 };
-                cases.lock().expect("cases").push(case.clone());
+                crate::lock(&cases).push(case.clone());
                 reporter.emit(Event::TestCase(case));
             }
             Some("log") => reporter.emit(Event::Log {
@@ -292,7 +292,7 @@ fn fork_runner(
         }
     };
     let runner = Arc::new(Worker::spawn(spec, on_event)?);
-    RUNNING.lock().expect("running").push(Arc::downgrade(&runner));
+    crate::lock(&RUNNING).push(Arc::downgrade(&runner));
     // A cancel between the queue's check and the registration above didn't see this runner;
     // re-checking after registering closes the gap (`cancel_all` sets the flag, then kills).
     if CANCELLED.load(std::sync::atomic::Ordering::SeqCst) {

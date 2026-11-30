@@ -948,7 +948,7 @@ enum JvmOptions {
 /// malformed one).
 fn launcher_jvm_options(bin: &OsStr) -> JvmOptions {
     static KNOWN: Mutex<Vec<(OsString, JvmOptions)>> = Mutex::new(Vec::new());
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    let mut known = crate::lock(&KNOWN);
     if let Some((_, style)) = known.iter().find(|(b, _)| b == bin) {
         return *style;
     }

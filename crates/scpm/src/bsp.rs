@@ -32,6 +32,7 @@ use crate::compile::{self, Toolchain, WorkerHandle, WorkerSlot, classes_dir};
 use crate::graph::Graph;
 use crate::ide::{self, bsp::BSP_VERSION, file_uri};
 use crate::install::{self, ClasspathKind};
+use crate::lock;
 use crate::lockfile::{ClasspathEntry, LOCK_FILE, Lockfile};
 use crate::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
 use crate::testing::{self, test_classes_dir};
@@ -91,11 +92,6 @@ type Rpc<T> = Result<T, (i64, String)>;
 /// Config and lock files with their modification time and size.
 type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 type Out = Arc<Mutex<Box<dyn Write + Send>>>;
-
-/// Locks a mutex, recovering it if a panicking thread poisoned it.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-}
 
 fn internal(e: impl std::fmt::Display) -> (i64, String) {
     (INTERNAL_ERROR, e.to_string())
@@ -2072,32 +2068,12 @@ fn read_message(r: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(body))
 }
 
-/// The protocol channel: the real stdout, moved to a private descriptor, with descriptor 1
-/// pointed at stderr so nothing else can write to the protocol stream (on Unix).
-fn protocol_stdout() -> Box<dyn Write + Send> {
-    #[cfg(unix)]
-    {
-        use std::os::fd::FromRawFd;
-        let _ = io::stdout().flush();
-        // SAFETY: dup/dup2/fcntl on this process's standard descriptors; the new descriptor is
-        // owned by the returned File alone.
-        unsafe {
-            let fd = libc::dup(1);
-            if fd >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-                if libc::dup2(2, 1) >= 0 {
-                    return Box::new(std::fs::File::from_raw_fd(fd));
-                }
-                libc::close(fd);
-            }
-        }
-    }
-    Box::new(io::stdout())
-}
-
-/// `scpm bsp`: serves stdin/stdout. Returns the process exit code.
+/// `scpm bsp`: serves stdin/stdout on a protected protocol channel. Returns the process exit code.
+///
+/// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
+/// stray writes cannot corrupt the BSP stream; it is intended for one-shot CLI entry.
 pub fn serve(start: PathBuf) -> io::Result<i32> {
-    let out = protocol_stdout();
+    let out = crate::protocol_stdout();
     Server::new(start, out).serve(io::stdin())
 }
 
