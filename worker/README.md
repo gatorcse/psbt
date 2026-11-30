@@ -11,9 +11,11 @@ The resolver sidecar (`resolver/`, design §5.2.1) is the third helper.
 
 Each ships as a plain jar. A release pins the three helpers' own jars (and the resolver's whole
 closure) by sha256 in [`helpers.txt`](helpers.txt), written by `sbt helperList`
-(`SCPM_RELEASE_TAG=v… sbt helperList` for a release) and built into the scpm binary, which
-downloads them from the GitHub release. The release workflow regenerates it with the release
-tag; between releases, regenerate it when `deps/resolver.txt` changes (a unit test checks that). The `deps/*.txt` files list each helper's third-party dependencies as
+(`sbt "helperList v…"` for a release, which `scripts/prepare-release.sh` runs) and built into
+the scpm binary, which downloads them from the GitHub release. `sbt helperAssets` copies the
+jars to `target/helper-assets/<sha256>.jar`, the release's asset names. The list must match the
+sources: after changing a helper, run `sbt helperList` and commit the result (CI rebuilds the
+jars and checks it; see [docs/releasing.md](../docs/releasing.md)). The `deps/*.txt` files list each helper's third-party dependencies as
 `org:name:version`, one per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The
 CLI resolves them with coursier. `build.sbt` reads the same files, so the build and the CLI cannot
 drift apart.
