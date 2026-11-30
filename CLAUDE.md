@@ -1,0 +1,24 @@
+# scpm
+
+A Scala build tool: a Rust CLI (`crates/scpm`) plus JVM helpers built with sbt 2 in `worker/`
+(compile worker, test runner, resolver sidecar). Design: `docs/design.md`; plan: `docs/roadmap.md`.
+
+Skills in `.claude/skills/` hold the details: `scpm-dev-loop` (building and testing),
+`scpm-helper-jars` (worker/ and helper jar pins), `scpm-change-checklist` (self-review before a
+PR) and `scpm-pr-workflow` (reviews, bots, merging).
+
+## Every session and subagent
+
+- **Shell:** zsh with `noclobber`. Overwrite with `>|`, and quote glob arguments
+  (`--include='*.rs'`, `'README*'`). macOS has no `timeout`, and `sed` is BSD (`sed -i ''`, no
+  `\s`). Pass multi-word arguments as arrays. For multi-line edits prefer the Edit tool; a
+  script that replaces text must re-read the file after `cargo fmt` has reflowed it.
+- **Tools:** never run `mise trust`. Prefix commands with
+  `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>`. Locally use `cargo test`
+  (cargo-nextest is installed on CI only).
+- **Worker jars:** after changing `worker/`, run `(cd worker && sbt -batch "package; resolver/stage")`
+  before the Rust tests, and re-pin with `scripts/helper-list.sh` in the same commit.
+- **Processes:** other agents run scpm daemons on this machine. Use a private
+  `SCPM_DAEMON_DIR`, kill only pids you started, and stop sbt servers you start.
+- **Git:** commit or push only when asked; never merge a PR without the user's say-so; never
+  push a `v*` tag or publish a release without the user's explicit yes.

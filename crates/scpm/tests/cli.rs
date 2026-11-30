@@ -481,7 +481,7 @@ fn committed_schemas_are_up_to_date() {
             .unwrap_or_default();
         assert!(
             generated == committed,
-            "schema/{file} is stale; regenerate with `cargo run -- schema {kind} > schema/{file}`"
+            "schema/{file} is stale; regenerate with `cargo run -q -- schema {kind} >| schema/{file}`"
         );
     }
 }
