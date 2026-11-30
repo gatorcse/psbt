@@ -1,0 +1,338 @@
+#[cfg(unix)]
+use std::collections::BTreeSet;
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+use serde::Serialize;
+#[cfg(unix)]
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::rpc::daemon::DaemonStatus;
+#[cfg(unix)]
+use crate::rpc::daemon::{StopParams, StopResult};
+#[cfg(unix)]
+use crate::rpc::envelope::Empty;
+#[cfg(unix)]
+use crate::worker;
+use crate::worker::{Worker, WorkerError};
+
+#[cfg(unix)]
+use super::lifecycle::{hold_unless_running, terminate, wait_gone};
+#[cfg(unix)]
+use super::{
+    NAME, Paths, RPC_TIMEOUT, START_TIMEOUT, STOP_WAIT, daemon_env, dir, jvm_options, key, lock_held, log_tail,
+    peer_is_us, ps, read_info, recent_failure, resolve_executable, setup, write_new,
+};
+
+#[cfg(unix)]
+enum Connect {
+    /// Nothing listening (or it went away while we connected): start one.
+    NotRunning,
+    /// Something is listening but doesn't answer.
+    Failed(WorkerError),
+}
+
+#[cfg(unix)]
+fn try_connect(sock: &Path, timeout: Duration, on_event: impl Fn(Value) + Send + 'static) -> Result<Worker, Connect> {
+    let stream = std::os::unix::net::UnixStream::connect(sock).map_err(|_| Connect::NotRunning)?;
+    if !peer_is_us(&stream) {
+        return Err(Connect::Failed(setup(sock, "served by another user")));
+    }
+    Worker::over_socket(NAME, stream, timeout, true, on_event).map_err(|e| match e {
+        WorkerError::Exited(_) => Connect::NotRunning,
+        e => Connect::Failed(e),
+    })
+}
+
+/// Connects to the daemon for `classpath`, starting it if needed. Events of requests sent on
+/// the returned connection go to `on_event`.
+#[cfg(unix)]
+pub fn connect_or_start(
+    classpath: &[PathBuf],
+    on_event: impl Fn(Value) + Send + Clone + 'static,
+) -> Result<Worker, WorkerError> {
+    use std::os::unix::process::CommandExt;
+
+    // The daemon runs in its own directory.
+    let classpath: Vec<PathBuf> =
+        classpath.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect();
+    let jvm_options = jvm_options()?;
+    let key = key(&classpath, &jvm_options)?;
+    let java = resolve_executable(&worker::java()?.path);
+    let java_home = java.parent().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+    let dir = dir()?;
+    let p = Paths::new(&dir, &key);
+    // A daemon whose worker is still starting answers `initialize` once it is up.
+    let info = read_info(&p.info);
+    let timeout = if info.pid.is_some() && !info.ready { START_TIMEOUT } else { RPC_TIMEOUT };
+    let first = Instant::now();
+    let connected = match try_connect(&p.sock, timeout, on_event.clone()) {
+        // It may have started after we read its info: if it is still starting, wait for it.
+        Err(Connect::Failed(WorkerError::Timeout(_)))
+            if timeout < START_TIMEOUT && {
+                let info = read_info(&p.info);
+                info.pid.is_some() && !info.ready
+            } =>
+        {
+            try_connect(&p.sock, START_TIMEOUT.saturating_sub(first.elapsed()), on_event.clone())
+        }
+        other => other,
+    };
+    match connected {
+        Ok(w) => return Ok(w),
+        Err(Connect::Failed(e)) => return Err(e),
+        Err(Connect::NotRunning) => {}
+    }
+    if let Some(reason) = recent_failure(&p.failed) {
+        return Err(WorkerError::Setup(reason));
+    }
+    let spawn = || -> Result<std::process::Child, WorkerError> {
+        let log = worker::open_log(&p.log).map_err(|e| setup(&p.log, e))?;
+        let exe = std::env::current_exe().map_err(|e| WorkerError::Setup(e.to_string()))?;
+        let mut cmd = std::process::Command::new(exe);
+        cmd.args(["daemon", "serve", "--key", &key]);
+        for entry in &classpath {
+            cmd.arg("--cp").arg(entry);
+        }
+        for o in &jvm_options {
+            cmd.arg(format!("--jvm-opt={o}"));
+        }
+        cmd.current_dir(&dir)
+            .env_clear()
+            .envs(daemon_env())
+            .env("SCPM_DAEMON_DIR", &dir)
+            // The exact executable the key was computed for: a relative home or a `bin/java`
+            // symlinked to a differently named launcher resolve the same way in the daemon.
+            .env("SCPM_JAVA", &java)
+            .env("SCPM_JAVA_HOME", &java_home)
+            .stdin(std::process::Stdio::null())
+            .stdout(log.try_clone().map_err(|e| setup(&p.log, e))?)
+            .stderr(log);
+        // SAFETY: setsid is async-signal-safe. Its own session: no controlling terminal, so a
+        // Ctrl-C or a closed terminal doesn't stop it.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn().map_err(|e| WorkerError::Setup(format!("cannot start the daemon: {e}")))
+    };
+    // Reap it when it exits (the MCP server outlives daemons). A slow start is left to
+    // finish for the next command.
+    let detach = |child: Option<std::process::Child>| {
+        if let Some(mut child) = child {
+            std::thread::spawn(move || child.wait());
+        }
+    };
+    let mut child = Some(spawn()?);
+    let started = Instant::now();
+    let mut respawned = false;
+    loop {
+        let remaining = START_TIMEOUT.saturating_sub(started.elapsed()).max(Duration::from_secs(1));
+        match try_connect(&p.sock, remaining, on_event.clone()) {
+            Ok(w) => {
+                detach(child);
+                return Ok(w);
+            }
+            Err(Connect::Failed(e)) => {
+                detach(child);
+                return Err(WorkerError::Setup(format!("the daemon started but did not answer: {e}")));
+            }
+            Err(Connect::NotRunning) => {}
+        }
+        if let Some(c) = child.as_mut()
+            && let Ok(Some(status)) = c.try_wait()
+        {
+            child = None;
+            if !status.success() {
+                // A real failure: don't retry it for a while.
+                let code = status.code().map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
+                let reason =
+                    format!("the daemon exited with {code}: {}\n  log: {}", log_tail(&p.log, 5), p.log.display());
+                let _ = fs::remove_file(&p.failed);
+                let _ = write_new(&p.failed, reason.as_bytes());
+                return Err(WorkerError::Setup(reason));
+            }
+            // Exit 0: it lost this key's lock to another daemon, starting or stopping. If
+            // that one is gone already, start once more.
+            if !respawned && !lock_held(&p.lock) && !p.sock.exists() {
+                child = Some(spawn()?);
+                respawned = true;
+            }
+        }
+        if child.is_none()
+            && let Some(reason) = recent_failure(&p.failed)
+        {
+            return Err(WorkerError::Setup(reason));
+        }
+        if started.elapsed() >= START_TIMEOUT {
+            detach(child);
+            return Err(WorkerError::Setup(format!(
+                "the daemon did not start within {}s; see `scpm daemon logs`",
+                START_TIMEOUT.as_secs()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(not(unix))]
+pub fn connect_or_start(_: &[PathBuf], _: impl Fn(Value) + Send + Clone + 'static) -> Result<Worker, WorkerError> {
+    Err(WorkerError::Setup("the shared daemon needs Unix sockets".into()))
+}
+
+#[cfg(unix)]
+fn request_typed<P: Serialize, R: DeserializeOwned>(sock: &Path, method: &str, params: &P) -> Result<R, WorkerError> {
+    // Without `initialize`: a status request doesn't count as activity.
+    let stream = std::os::unix::net::UnixStream::connect(sock).map_err(|e| setup(sock, e))?;
+    if !peer_is_us(&stream) {
+        return Err(setup(sock, "served by another user"));
+    }
+    let w = Worker::over_socket(NAME, stream, RPC_TIMEOUT, false, |_| {})?;
+    let r = w.request_typed_timeout(method, params, Some(RPC_TIMEOUT));
+    w.shutdown();
+    r
+}
+
+/// Status of every known daemon. Leftovers of daemons that are gone are removed; a daemon
+/// that holds its lock but doesn't answer (starting, or hung) is listed with its `state`.
+#[cfg(unix)]
+pub fn list() -> Vec<DaemonStatus> {
+    let mut out = Vec::new();
+    let Ok(dir) = dir() else { return out };
+    let keys: BTreeSet<String> = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let path = e.path();
+            let ext = path.extension()?.to_str()?;
+            matches!(ext, "json" | "sock" | "lock").then(|| path.file_stem()?.to_str().map(str::to_string)).flatten()
+        })
+        .collect();
+    for key in keys {
+        let p = Paths::new(&dir, &key);
+        match request_typed::<_, DaemonStatus>(&p.sock, "daemon/status", &Empty {}) {
+            Ok(mut status) => {
+                if let Some(rss) = status.worker_pid.and_then(|pid| ps(pid as u32, "rss")) {
+                    status.worker_rss_kb = rss.parse::<u64>().ok();
+                }
+                out.push(status);
+            }
+            Err(e) => {
+                let Some(_lock) = hold_unless_running(&p, |info| {
+                    let state = match (p.sock.exists(), info.ready) {
+                        (true, _) => "unresponsive",
+                        (false, true) => "stopping",
+                        (false, false) => "starting",
+                    };
+                    out.push(DaemonStatus {
+                        key: key.clone(),
+                        state: state.into(),
+                        pid: info.pid,
+                        scpm_version: None,
+                        uptime_seconds: None,
+                        idle_seconds: None,
+                        active_requests: None,
+                        requests: None,
+                        clients: None,
+                        clients_total: None,
+                        workspaces: None,
+                        heap: None,
+                        jvm_options: None,
+                        worker_pid: info.worker_pid.map(u64::from),
+                        worker_rss_kb: None,
+                        socket: None,
+                        log: None,
+                        worker: None,
+                        error: Some(e.to_string()),
+                    });
+                }) else {
+                    continue;
+                };
+                // No daemon: remove what it left behind (holding its lock, so none starts meanwhile).
+                let _ = fs::remove_file(&p.sock);
+                let _ = fs::remove_file(&p.info);
+                // Logs of daemons gone for a week (lock files stay: a starter may have one open).
+                let old = |f: &Path| {
+                    fs::metadata(f)
+                        .and_then(|m| m.modified())
+                        .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(7 * 24 * 3600)))
+                };
+                if old(&p.lock) && (old(&p.log) || !p.log.exists()) {
+                    for f in [&p.log, &p.log.with_extension("log.1"), &p.failed] {
+                        let _ = fs::remove_file(f);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(not(unix))]
+pub fn list() -> Vec<DaemonStatus> {
+    Vec::new()
+}
+
+/// Stops every daemon; returns how many were stopped and the keys of those that did not
+/// stop. A daemon with active requests gets up to 30 s to finish them unless `force`; one
+/// that doesn't answer is terminated.
+#[cfg(unix)]
+pub fn stop_all(force: bool, notify: impl Fn(&str)) -> (usize, Vec<String>) {
+    let Ok(dir) = dir() else { return (0, Vec::new()) };
+    let (mut stopped, mut failed) = (0, Vec::new());
+    for entry in list() {
+        let key = &entry.key;
+        let p = Paths::new(&dir, key);
+        // The instance we are stopping: a replacement that takes the key meanwhile is left alone.
+        let pid = entry.pid;
+        let done = if entry.state == "running" {
+            match request_typed::<_, StopResult>(&p.sock, "daemon/stop", &StopParams { force }) {
+                Ok(r) => {
+                    let active = r.active_requests;
+                    if active > 0 && !force {
+                        notify(&format!(
+                            "daemon {key}: waiting for {active} active request{} (--force cancels them)",
+                            if active == 1 { "" } else { "s" }
+                        ));
+                    }
+                    wait_gone(&p, key, pid, STOP_WAIT + Duration::from_secs(5)) || terminate(&p, key, pid)
+                }
+                Err(_) => terminate(&p, key, pid),
+            }
+        } else if entry.state == "stopping" {
+            // Already draining: `--force` escalates; otherwise wait for it as above.
+            if force {
+                terminate(&p, key, pid)
+            } else {
+                notify(&format!("daemon {key}: waiting for it to finish stopping (--force kills it)"));
+                wait_gone(&p, key, pid, STOP_WAIT + Duration::from_secs(5)) || terminate(&p, key, pid)
+            }
+        } else {
+            terminate(&p, key, pid)
+        };
+        if done {
+            stopped += 1;
+        } else {
+            notify(&format!("daemon {key} did not stop"));
+            failed.push(key.to_string());
+        }
+    }
+    (stopped, failed)
+}
+
+#[cfg(not(unix))]
+pub fn stop_all(_: bool, _: impl Fn(&str)) -> (usize, Vec<String>) {
+    (0, Vec::new())
+}
