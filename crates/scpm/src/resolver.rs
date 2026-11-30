@@ -365,10 +365,21 @@ impl Sidecar {
                 out.failed.insert(module.clone(), e.describe());
                 continue;
             }
-            let Ok(resolution) = result.resolution() else { continue };
+            // A request that succeeded resolved the sources jar (a missing one is `no_artifact`):
+            // a reply without it is a failure to report, not a module without sources.
             let want = format!("{module}:sources");
-            if let Some(a) = resolution.artifacts().into_iter().find(|a| a.key == want) {
-                out.found.insert(module.clone(), a.file.clone());
+            match result.resolution() {
+                Ok(resolution) => match resolution.artifacts().into_iter().find(|a| a.key == want) {
+                    Some(a) => {
+                        out.found.insert(module.clone(), a.file.clone());
+                    }
+                    None => {
+                        out.failed.insert(module.clone(), format!("the resolver sidecar's answer had no {want}"));
+                    }
+                },
+                Err(e) => {
+                    out.failed.insert(module.clone(), e);
+                }
             }
         }
         Ok(out)
@@ -416,6 +427,9 @@ impl DependencyGraph {
     /// the first of them.
     pub const MAX_CHAINS: usize = 50;
 
+    /// The most modules [`Self::chains_to`] visits for one module, whatever it found by then.
+    pub const MAX_STEPS: usize = 100_000;
+
     /// Every chain from a root (or a module nothing depends on) down to `module` (`org:name`),
     /// as `org:name:version` at the selected versions, root first, as `cs resolve
     /// --what-depends-on` gave them. Cycles are cut; at most [`Self::MAX_CHAINS`].
@@ -432,6 +446,9 @@ impl DependencyGraph {
         let coord = |m: &str| format!("{m}:{}", version.get(m).copied().unwrap_or("?"));
         let mut chains: Vec<Vec<String>> = Vec::new();
         // Upward from the module: `path` holds the module first.
+        // `budget` caps the steps as well as the chains: a cyclic graph can have exponentially
+        // many paths that end in a cycle and emit nothing.
+        #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             at: &'a str,
             path: &mut Vec<&'a str>,
@@ -439,10 +456,12 @@ impl DependencyGraph {
             parents: &BTreeMap<&'a str, Vec<&'a str>>,
             chains: &mut Vec<Vec<String>>,
             coord: &dyn Fn(&str) -> String,
+            budget: &mut usize,
         ) {
-            if chains.len() >= DependencyGraph::MAX_CHAINS {
+            if chains.len() >= DependencyGraph::MAX_CHAINS || *budget == 0 {
                 return;
             }
+            *budget -= 1;
             path.push(at);
             let all = parents.get(at).map(Vec::as_slice).unwrap_or_default();
             // A chain ends at a root, or at a module nothing depends on: not at one whose
@@ -457,12 +476,13 @@ impl DependencyGraph {
             let mut ups: Vec<&str> = all.iter().copied().filter(|p| !path.contains(p)).collect();
             ups.sort_by_key(|p| !graph.roots.iter().any(|r| r == p));
             for up in ups {
-                walk(up, path, graph, parents, chains, coord);
+                walk(up, path, graph, parents, chains, coord, budget);
             }
             path.pop();
         }
         if version.contains_key(module) {
-            walk(module, &mut Vec::new(), self, &parents, &mut chains, &coord);
+            let mut budget = Self::MAX_STEPS;
+            walk(module, &mut Vec::new(), self, &parents, &mut chains, &coord, &mut budget);
         }
         chains
     }
@@ -677,6 +697,28 @@ mod tests {
             g.chains_to("g:c"),
             vec![vec!["g:a:1", "g:c:2"], vec!["g:b:1", "g:a:1", "g:c:2"], vec!["g:b:1", "g:c:2"]]
         );
+        // A layered graph that cycles back to its target has about 2^30 paths that end in the
+        // cycle and emit nothing: the step budget stops the walk, with the root's chain found.
+        let mut nodes = vec![node("g:r", "1"), node("g:t", "1")];
+        let mut edges = vec![edge("g:r", "g:t", "1")];
+        let mut previous = vec!["g:t".to_string()];
+        for layer in 0..30 {
+            let here = vec![format!("g:l{layer}a"), format!("g:l{layer}b")];
+            for n in &here {
+                nodes.push(node(n, "1"));
+                for p in &previous {
+                    edges.push(edge(p, n, "1"));
+                }
+            }
+            previous = here;
+        }
+        for p in &previous {
+            edges.push(edge(p, "g:t", "1"));
+        }
+        let layered = DependencyGraph { roots: vec!["g:r".into()], nodes, edges };
+        let started = std::time::Instant::now();
+        assert_eq!(layered.chains_to("g:t"), vec![vec!["g:r:1", "g:t:1"]]);
+        assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
         // A root explains itself; a module not in the graph has no chain.
         assert_eq!(g.chains_to("g:b"), vec![vec!["g:b:1"]]);
         assert!(g.chains_to("g:missing").is_empty());
