@@ -25,11 +25,10 @@ through the `mise exec` prefix in CLAUDE.md.
   - Pass several commands as one quoted string. `sbt -batch package testFull` fails with
     "Expected whitespace character".
   - `test` is testQuick; use `testFull` or `resolver/testFull`.
-  - Tasks run in a long-lived server that doesn't see your environment variables: pass values
-    as task arguments (`sbt "helperList v0.2.0"`).
   - Always `sbt --server -batch "…"`: it runs in the foreground and leaves no server. Plain
-    `sbt -batch` starts a background server that outlives the command (stop one with
-    `sbt shutdown`, or by pid).
+    `sbt -batch` starts a background server that outlives the command and doesn't see your
+    environment variables (stop one with `sbt shutdown`, or by pid). Pass values as task
+    arguments anyway (`sbt --server -batch "helperList v0.2.0"`).
 - Changed a helper jar? Re-pin it in the same commit: see the scpm-helper-jars skill.
 
 ## Schemas
