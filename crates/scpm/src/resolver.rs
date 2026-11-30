@@ -158,22 +158,6 @@ impl Sidecar {
             format!("-Dcoursier.config-dir={}", config.display()),
             format!("-Dscala-cli.config={}", config.join("absent.json").display()),
         ];
-        let spec = Spawn {
-            name: "the resolver sidecar",
-            classpath: &classpath,
-            main: MAIN_CLASS,
-            jvm_options: &jvm_options,
-            env: allowed_env(std::env::vars_os()),
-            cwd: Some(&home),
-            log_file: None,
-            initialize: false,
-            own_process_group: false,
-            clear_env: true,
-            java: Some(java),
-        };
-        let worker = Worker::spawn(spec, |_| {})?;
-        // A scheme whose environment proxy is unusable goes to a host that never resolves, as
-        // for `cs` (requests that need it were refused before starting).
         let unusable = ProxyServer { host: crate::machine::UNUSABLE_PROXY_HOST.into(), port: 80 };
         let proxy = machine.proxy.as_ref().map(|p| {
             let pick = |scheme: &str, server: &Option<ProxyServer>| {
@@ -186,17 +170,45 @@ impl Sidecar {
                 no_proxy: p.no_proxy.clone(),
             }
         });
-        let sidecar = Sidecar { worker, notice, timeouts: Timeouts::get() };
-        let init: wire::InitializeResult = sidecar.call(
-            "initialize",
-            &wire::InitializeParams {
-                protocol_version: PROTOCOL_VERSION,
-                proxy,
-                trust: Some(wire::TrustSpec { pem_bundle: pem_bundle() }),
-                user_agent: Some(coursier::user_agent()),
-            },
-            sidecar.timeouts.initialize,
-        )?;
+        let init_params = wire::InitializeParams {
+            protocol_version: PROTOCOL_VERSION,
+            proxy,
+            trust: Some(wire::TrustSpec { pem_bundle: pem_bundle() }),
+            user_agent: Some(coursier::user_agent()),
+        };
+        let env = allowed_env(std::env::vars_os());
+        let timeouts = Timeouts::get();
+        let mut allow_aot = true;
+        let (sidecar, init) = loop {
+            let spec = Spawn {
+                name: "the resolver sidecar",
+                classpath: &classpath,
+                main: MAIN_CLASS,
+                jvm_options: &jvm_options,
+                env: env.clone(),
+                cwd: Some(&home),
+                log_file: None,
+                initialize: false,
+                own_process_group: false,
+                clear_env: true,
+                java: Some(java.clone()),
+                aot: allow_aot.then_some(Helper::Resolver),
+                cancel: None,
+            };
+            let worker = Worker::spawn(spec, |_| {})?;
+            let aot_cache = worker.aot_cache().cloned();
+            let sidecar = Sidecar { worker, notice: notice.clone(), timeouts };
+            match sidecar.call::<_, wire::InitializeResult>("initialize", &init_params, sidecar.timeouts.initialize) {
+                Ok(init) => break (sidecar, init),
+                Err(ResolverError::Worker(WorkerError::Exited(_))) if aot_cache.is_some() => {
+                    if let Some(archive) = &aot_cache {
+                        crate::aot::invalidate_cache(archive);
+                    }
+                    allow_aot = false;
+                }
+                Err(e) => return Err(e),
+            }
+        };
         if init.protocol_version != PROTOCOL_VERSION {
             return Err(ResolverError::Setup(format!(
                 "the resolver sidecar speaks protocol {}, expected {PROTOCOL_VERSION}",

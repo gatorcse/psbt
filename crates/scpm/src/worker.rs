@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -468,6 +468,10 @@ pub struct Spawn<'a> {
     pub clear_env: bool,
     /// The JDK to run instead of the one [`java`] detects (see [`java_in_home`]).
     pub java: Option<Java>,
+    /// Helper kind eligible for Project Leyden AOT caching (`Resolver` / `CompileWorker`), or `None`.
+    pub aot: Option<crate::helpers::Helper>,
+    /// Optional cancellation flag observed while preparing an AOT cache.
+    pub cancel: Option<&'a AtomicBool>,
 }
 
 /// Requests waiting for a reply; `None` once the worker's stdout has closed.
@@ -500,6 +504,8 @@ pub struct Worker {
     /// The connection, when connected to a daemon (to close it both ways).
     #[cfg(unix)]
     socket: Option<std::os::unix::net::UnixStream>,
+    /// The AOT archive identity passed to this worker on launch, if any (used to invalidate corrupt caches).
+    aot_cache: Option<crate::aot::AotArchive>,
 }
 
 fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
@@ -513,6 +519,39 @@ fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
 impl Worker {
     /// Starts `java <flags> <options> -cp <classpath> <main>`. Events go to `on_event`.
     pub fn spawn(spec: Spawn, on_event: impl Fn(Value) + Send + 'static) -> Result<Worker, WorkerError> {
+        if spec.initialize && spec.aot.is_some() {
+            let on_event = Arc::new(Mutex::new(on_event));
+            let forward = {
+                let on_event = on_event.clone();
+                move |v| crate::lock(&on_event)(v)
+            };
+            let worker = Self::spawn_inner(&spec, forward, true)?;
+            return match worker.initialize(None) {
+                Ok(_) => Ok(worker),
+                Err(WorkerError::Exited(_)) if worker.aot_cache().is_some() => {
+                    if let Some(archive) = worker.aot_cache() {
+                        crate::aot::invalidate_cache(archive);
+                    }
+                    drop(worker);
+                    let retry = Self::spawn_inner(&spec, move |v| crate::lock(&on_event)(v), false)?;
+                    retry.initialize(None)?;
+                    Ok(retry)
+                }
+                Err(e) => Err(e),
+            };
+        }
+        let worker = Self::spawn_inner(&spec, on_event, true)?;
+        if spec.initialize {
+            worker.initialize(None)?;
+        }
+        Ok(worker)
+    }
+
+    fn spawn_inner(
+        spec: &Spawn<'_>,
+        on_event: impl Fn(Value) + Send + 'static,
+        allow_aot: bool,
+    ) -> Result<Worker, WorkerError> {
         let java = match spec.java.clone() {
             Some(java) => java,
             None => java()?,
@@ -520,12 +559,19 @@ impl Worker {
         let sep = if cfg!(windows) { ";" } else { ":" };
         // Relative entries (e.g. a relative `SCPM_TEST_RUNNER_JAR`) must name files relative to
         // where scpm runs, not to the child's `cwd`.
-        let cp = spec.classpath.iter().map(|p| absolute(p).display().to_string()).collect::<Vec<_>>().join(sep);
+        let abs_cp: Vec<PathBuf> = spec.classpath.iter().map(|p| absolute(p)).collect();
+        let cp = abs_cp.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(sep);
+        let flags = helper_jvm_flags(&java);
+        let aot_cache = if allow_aot { crate::aot::prepare_cache(spec, &java, &flags, &abs_cp) } else { None };
         let mut cmd = Command::new(&java.path);
         if spec.clear_env {
             cmd.env_clear();
         }
-        cmd.args(helper_jvm_flags(&java)).args(spec.jvm_options).arg("-cp").arg(cp).arg(spec.main).envs(spec.env);
+        cmd.args(&flags).args(spec.jvm_options);
+        if let Some(archive) = &aot_cache {
+            cmd.args(crate::aot::aot_jvm_args(&archive.path));
+        }
+        cmd.arg("-cp").arg(cp).arg(spec.main).envs(spec.env.iter().map(|(k, v)| (k.as_os_str(), v.as_os_str())));
         if let Some(dir) = spec.cwd {
             cmd.current_dir(dir);
         }
@@ -573,9 +619,7 @@ impl Worker {
         }
         let mut worker = Worker::attach(spec.name, stdout, Box::new(stdin), Some(child), stderr_tail, on_event);
         worker.own_group = spec.own_process_group;
-        if spec.initialize {
-            worker.initialize(None)?;
-        }
+        worker.aot_cache = aot_cache;
         Ok(worker)
     }
 
@@ -606,6 +650,11 @@ impl Worker {
     /// The worker's `initialize` result (absent if it wasn't initialized).
     pub fn init_result(&self) -> Option<&Value> {
         self.init.get()
+    }
+
+    /// The Leyden AOT archive used when launching this worker, if any.
+    pub fn aot_cache(&self) -> Option<&crate::aot::AotArchive> {
+        self.aot_cache.as_ref()
     }
 
     /// Wires a worker around a transport: a thread reads responses and events from `reader`.
@@ -699,6 +748,7 @@ impl Worker {
             init: OnceLock::new(),
             #[cfg(unix)]
             socket: None,
+            aot_cache: None,
         }
     }
 

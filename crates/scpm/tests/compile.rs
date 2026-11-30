@@ -1738,6 +1738,75 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     assert_eq!(gets(&server), 4, "the worker jar again, nothing else");
 }
 
+#[test]
+fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
+    if !prerequisites() {
+        return;
+    }
+    let Ok(java) = scpm::worker::java() else { return };
+    if java.major < scpm::aot::MIN_JAVA {
+        eprintln!("skipping: JDK {} < {}", java.major, scpm::aot::MIN_JAVA);
+        return;
+    }
+
+    let ws = locked_workspace();
+    let aot_dir = tempfile::tempdir().unwrap();
+    let aot_files = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "aot"))
+            .collect()
+    };
+
+    // Run 1: compile trains compile-worker-<key>.aot and keeps stdout/stderr clean.
+    let out = cold_scpm(ws.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "compile"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("AOTCache") && !err.contains("AOTConfiguration"), "unexpected AOT noise on stderr: {err}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], true, "{doc:#}");
+
+    let files = aot_files(aot_dir.path());
+    assert_eq!(files.len(), 1, "expected one compile-worker .aot cache: {files:?}");
+    let aot_file = files[0].clone();
+    assert!(aot_file.file_name().unwrap().to_string_lossy().starts_with("compile-worker-"));
+
+    // Corrupt the .aot cache, touch a source file to force worker launch, and verify clean fallback.
+    fs::write(&aot_file, b"corrupt-worker-aot").unwrap();
+    fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
+    let out = cold_scpm(ws.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "compile"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], true, "{doc:#}");
+    assert!(!aot_file.exists(), "corrupt compile-worker AOT cache should have been removed");
+
+    // test-runner must never create an AOT cache.
+    let out = cold_scpm(ws.path())
+        .env("SCPM_AOT_DIR", aot_dir.path())
+        .env_remove("SCPM_NO_AOT")
+        .args(["--json", "test", "app"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        !aot_files(aot_dir.path()).iter().any(|p| p.file_name().unwrap().to_string_lossy().starts_with("test-runner-")),
+        "test-runner must never use AOT"
+    );
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

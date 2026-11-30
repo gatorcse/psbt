@@ -89,6 +89,20 @@ jobs:
           done
           test -z "$(find target/out/jvm -type l)"
           find target/out/jvm -name '*.jar' | grep -q .
+      # Project Leyden AOT caches for resolver and compile-worker (JDK 25+), keyed by runner
+      # OS/arch, resolved JDK release file, and worker inputs.
+      - id: jdk-id
+        run: |
+          java_bin="$(readlink -f "$(command -v java)")"
+          jdk_home="$(dirname "$(dirname "$java_bin")")"
+          echo "hash=$(sha256sum "$jdk_home/release" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/scpm/aot
+          key: aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-${{ hashFiles('mise.toml', 'worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
+          restore-keys: |
+            aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-
+            aot-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
       - run: cargo test --doc
         if: matrix.shard == 1

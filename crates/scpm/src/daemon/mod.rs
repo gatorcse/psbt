@@ -266,6 +266,9 @@ pub(super) fn key(classpath: &[PathBuf], jvm_options: &[String]) -> Result<Strin
     for p in classpath {
         h.update(format!("cp {}\n", stamp(p)));
     }
+    if !crate::aot::enabled() {
+        h.update("no-aot\n");
+    }
     Ok(fetch::hex(&h.finalize())[..KEY_LEN].to_string())
 }
 
