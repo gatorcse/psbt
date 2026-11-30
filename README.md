@@ -38,7 +38,8 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   Actions annotations plus a step summary (automatic under `GITHUB_ACTIONS`), or `--json`.
   A release binary downloads the worker from its GitHub release; a build from a checkout uses
   the checkout's own, so build it first: `cd worker && sbt "package; resolver/stage"` (the
-  resolver sidecar too), or set `SCPM_WORKER_JAR`.
+  resolver sidecar too), or set `SCPM_WORKER_JAR` and `SCPM_RESOLVER_CLASSPATH` (both are
+  needed to lock and compile a new project).
 - **M4:** `scpm test [targets] [--suite GLOB] [-t NAME]` runs each variant's tests in a forked
   JVM (sbt test-interface: munit, ScalaTest, weaver, ZIO Test, utest, specs2, JUnit), with
   a timeout, JUnit XML in `.scpm/out/<id>/test-reports/`, failures as GitHub annotations
