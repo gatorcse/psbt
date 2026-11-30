@@ -27,10 +27,11 @@ mod plan;
 mod upgrade;
 
 pub use fetch::{classpath_files, fetch_items};
-pub(crate) use plan::{
-    bridge_boot, classpath_request, compiler_scala, jdk_major, semanticdb_boot, semanticdb_enabled, specifier_key,
-    test_runner_boot, worker_boot,
+pub use plan::{
+    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled,
+    semanticdb_version, test_runner_boot, worker_boot,
 };
+pub(crate) use plan::{classpath_request, specifier_key};
 pub(crate) use upgrade::LazySidecar;
 
 use fetch::{fetch_items_of, restore_keys};

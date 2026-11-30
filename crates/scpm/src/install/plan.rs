@@ -31,10 +31,10 @@ pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
 }
 
 /// Scala version used to drive Zinc for Java-only modules when the workspace has no Scala.
-pub(crate) const JAVA_ONLY_SCALA: &str = "2.13.18";
+pub const JAVA_ONLY_SCALA: &str = "2.13.18";
 
 /// The Scala version that drives Zinc for a variant (Java-only variants borrow one).
-pub(crate) fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
+pub fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
     v.scala.as_ref().map(|s| s.full.clone()).unwrap_or_else(|| {
         ws.variants()
             .find_map(|o| o.scala.as_ref().map(|s| s.full.clone()))
@@ -44,7 +44,7 @@ pub(crate) fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
 
 /// Boot entry name of the compiler bridge for a Scala version. The Scala 2 bridge comes from
 /// Zinc, so its name carries the Zinc version and a Zinc upgrade re-resolves it.
-pub(crate) fn bridge_boot(scala: &str) -> String {
+pub fn bridge_boot(scala: &str) -> String {
     if crate::coord::scala_binary_version(scala) == "3" {
         format!("compiler-bridge@{scala}")
     } else {
@@ -53,7 +53,7 @@ pub(crate) fn bridge_boot(scala: &str) -> String {
 }
 
 /// `temurin:25.0.1` → `25`, `21` → `21`.
-pub(crate) fn jdk_major(id: &str) -> Option<String> {
+pub fn jdk_major(id: &str) -> Option<String> {
     let version = id.rsplit(':').next()?;
     let major: String = version.chars().take_while(char::is_ascii_digit).collect();
     (!major.is_empty()).then_some(major)
@@ -418,7 +418,7 @@ pub(super) fn boot_roots(full: &str) -> Vec<BootRoot> {
 /// plugin is published per full Scala version, each release for a window of them), from Maven
 /// Central as of 2026-11. `None` for versions without a 4.x plugin, and for versions newer
 /// than this table.
-pub(crate) fn semanticdb_version(scala: &str) -> Option<&'static str> {
+pub fn semanticdb_version(scala: &str) -> Option<&'static str> {
     let parts: Vec<u32> = scala.split(['.', '-']).take(3).filter_map(|p| p.parse().ok()).collect();
     let [2, minor, patch] = parts[..] else { return None };
     Some(match (minor, patch) {
@@ -445,13 +445,13 @@ pub(crate) fn semanticdb_version(scala: &str) -> Option<&'static str> {
 }
 
 /// Whether the workspace asks for SemanticDB output (`ide.semanticdb`).
-pub(crate) fn semanticdb_enabled(ws: &Workspace) -> bool {
+pub fn semanticdb_enabled(ws: &Workspace) -> bool {
     ws.config.ide.as_ref().and_then(|i| i.semanticdb).unwrap_or(false)
 }
 
 /// Boot entry name of the SemanticDB compiler plugin for a Scala 2 version (`None` if no
 /// plugin is published for it).
-pub(crate) fn semanticdb_boot(scala: &str) -> Option<String> {
+pub fn semanticdb_boot(scala: &str) -> Option<String> {
     semanticdb_version(scala).map(|v| format!("semanticdb@{scala}+{v}"))
 }
 
@@ -483,18 +483,18 @@ pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootRoot>, InstallE
 
 /// Boot entry name for a JVM helper: keyed by a hash of its dependency list, so changing the
 /// list (a new scpm version) re-locks it.
-pub(crate) fn helper_boot_name(helper: &str, deps: &str) -> String {
+pub fn helper_boot_name(helper: &str, deps: &str) -> String {
     let digest = Sha256::digest(deps.as_bytes());
     format!("{helper}@{}", &fetch::hex(&digest)[..12])
 }
 
 /// The compile worker's boot entry name.
-pub(crate) fn worker_boot() -> String {
+pub fn worker_boot() -> String {
     helper_boot_name("worker", crate::worker::COMPILE_WORKER_DEPS)
 }
 
 /// The test runner's boot entry name.
-pub(crate) fn test_runner_boot() -> String {
+pub fn test_runner_boot() -> String {
     helper_boot_name("test-runner", crate::worker::TEST_RUNNER_DEPS)
 }
 
