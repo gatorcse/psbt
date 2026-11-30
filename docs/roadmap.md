@@ -9,7 +9,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 
 **Spikes:**
 
-- [x] **Config.** Rust loader for `scpm-workspace.yaml` + `scpm.yaml` with JSON Schema validation, presets, catalogs and variants, following the resolution order in design §4.4. Target: under 20 ms for 500 modules.
+- [x] **Config.** Rust loader for `scpm-workspace.yaml` + `scpm.yaml` with JSON Schema validation, presets, catalogs and variants, following the resolution order in design §4.4. Target: under 20 ms for 500 modules. (Loader done; the 500-module timing target is not measured yet.)
 - [x] **Resolve.** Check which parts of the resolution context (JDK, OS, arch) the native `cs` CLI can apply. Drive native `cs fetch -j` from Rust and turn the report into a draft `scpm-lock.yaml`, computing sha256 values. (Superseded by the default JVM resolver sidecar.)
 - [x] **Lock restore.** Rust fetches locked artifacts into a coursier-layout cache, run concurrently with `cs` against the same cache. This proves the lock and `.part` files interoperate, and seeds the Phase 1 compatibility suite.
 - [x] **Worker.** A minimal Scala JVM worker embedding Zinc 2.1, compiling one module over JSON lines on stdio (docs/worker-protocol.md) and streaming diagnostics.

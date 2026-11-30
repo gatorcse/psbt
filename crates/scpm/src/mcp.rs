@@ -83,6 +83,16 @@ pub fn serve(start: PathBuf) -> io::Result<()> {
     Server::with_output(start, crate::protocol_stdout()).serve()
 }
 
+/// Serialises one JSON-RPC message and writes it as a single line so unbuffered protocol
+/// channels (a raw `File` from [`crate::protocol_stdout`]) don't issue a syscall per JSON token.
+fn send_message(out: &Mutex<Box<dyn Write + Send>>, msg: &Value) {
+    let mut line = msg.to_string();
+    line.push('\n');
+    let mut out = lock(out);
+    let _ = out.write_all(line.as_bytes());
+    let _ = out.flush();
+}
+
 impl Server {
     pub fn new(start: PathBuf) -> Server {
         Self::with_output(start, Box::new(io::stdout()))
@@ -101,9 +111,7 @@ impl Server {
     }
 
     fn send(&self, msg: &Value) {
-        let mut out = lock(&self.out);
-        let _ = writeln!(out, "{msg}");
-        let _ = out.flush();
+        send_message(&self.out, msg);
     }
 
     /// Serves messages, one per line, until stdin closes.
@@ -377,9 +385,7 @@ impl Server {
                     let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
                         "progressToken": token, "progress": n, "message": format!("{task}: {}", status.as_str().unwrap_or("")),
                     }});
-                    let mut out = crate::lock(&out);
-                    let _ = writeln!(out, "{msg}");
-                    let _ = out.flush();
+                    send_message(&out, &msg);
                 }
             });
         }
@@ -817,10 +823,14 @@ mod tests {
     #[test]
     fn send_writes_to_custom_protocol_channel() {
         #[derive(Clone, Default)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
+        struct Sink {
+            buf: Arc<Mutex<Vec<u8>>>,
+            writes: Arc<AtomicU64>,
+        }
         impl Write for Sink {
             fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-                lock(&self.0).extend_from_slice(buf);
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                lock(&self.buf).extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> io::Result<()> {
@@ -829,8 +839,9 @@ mod tests {
         }
         let sink = Sink::default();
         let server = Server::with_output(PathBuf::from("."), Box::new(sink.clone()));
-        server.send(&json!({"jsonrpc": "2.0", "id": 1, "result": {}}));
-        let line = String::from_utf8(lock(&sink.0).clone()).unwrap();
-        assert_eq!(line, "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{}}\n");
+        server.send(&json!({"jsonrpc": "2.0", "id": 1, "result": {"items": ["a", "b", "c"]}}));
+        let line = String::from_utf8(lock(&sink.buf).clone()).unwrap();
+        assert_eq!(line, "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"items\":[\"a\",\"b\",\"c\"]}}\n");
+        assert_eq!(sink.writes.load(Ordering::Relaxed), 1);
     }
 }
