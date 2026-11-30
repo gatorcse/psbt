@@ -4,11 +4,12 @@
 //!
 //! Neither generator resolves anything: classpaths are the lock's, and jars resolve into the
 //! coursier cache exactly as for `scpm compile`. Sources jars are not in the lock (design §5.4):
-//! the explicit `scpm ide …` commands fetch missing ones with `cs fetch --sources`, which
-//! verifies them against the repository's checksums. Nothing about them is recorded except a
+//! the explicit `scpm ide …` commands fetch missing ones through the resolver sidecar (or
+//! `cs fetch --sources` under `SCPM_RESOLVER=cs`), which verifies them against the
+//! repository's checksums. Nothing about them is recorded except a
 //! local list of modules that publish none (`.scpm/ide/no-sources`), tagged with a fingerprint
 //! of the repositories and credentials it was made with. The automatic refresh after installs
-//! ([`refresh`]) only uses sources jars that are already cached, so it never starts `cs`.
+//! ([`refresh`]) only uses sources jars that are already cached, so it never starts a resolver.
 
 pub mod bsp;
 pub mod idea;
@@ -157,7 +158,8 @@ fn sources_fingerprint(ws: &Workspace) -> String {
 }
 
 /// Sources jars for the artifacts `keys` (lock keys), by [`sources_module`]: jars already in the
-/// cache next to the artifact, plus (with `opts.fetch`) whatever one `cs` call downloads.
+/// cache next to the artifact, plus (with `opts.fetch`) whatever the resolver sidecar downloads
+/// (one intransitive `sources` request per module; `cs fetch --sources` under `SCPM_RESOLVER=cs`).
 /// Failures to fetch are warnings, never errors: sources are optional.
 pub fn sources_jars(
     tc: &Toolchain,
@@ -168,9 +170,20 @@ pub fn sources_jars(
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
     let fetch = |modules: &[String]| -> Result<BTreeMap<String, PathBuf>, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
-        let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-        coursier::fetch_sources(modules, &repos, &machine.proxy, &coursier::cache_dir(), scratch.path())
-            .map_err(|e| e.to_string())
+        let cache = coursier::cache_dir();
+        match crate::install::Resolver::from_env().map_err(|e| e.to_string())? {
+            crate::install::Resolver::Sidecar => {
+                let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
+                let found = sidecar.sources(modules, &crate::system::host().system, &repos, &cache);
+                sidecar.shutdown();
+                found.map_err(|e| e.to_string())
+            }
+            crate::install::Resolver::Cs => {
+                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
+                coursier::fetch_sources(modules, &repos, &machine.proxy, &cache, scratch.path())
+                    .map_err(|e| e.to_string())
+            }
+        }
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };
     find_sources(&tc.ws.root, &jars, &fingerprint, opts, fetch, warnings)
@@ -253,7 +266,7 @@ pub struct Refreshed {
 /// - The IntelliJ files when `scpm idea` ran before (or the workspace sets `ide.idea: true`).
 /// - `.bsp/scpm.json` when scpm wrote it (`scpm bsp --setup`), so it names the current binary.
 ///
-/// Only cached sources jars are used, so no `cs` process starts; failures become warnings and
+/// Only cached sources jars are used, so no resolver starts; failures become warnings and
 /// never fail the command. With no file in play, it returns after a few small reads.
 pub fn refresh(ws: &Workspace, lock: &Lockfile) -> Refreshed {
     refresh_with(ws, lock, RefreshOptions { idea: true })

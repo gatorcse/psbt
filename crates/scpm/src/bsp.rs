@@ -1402,7 +1402,7 @@ impl Server {
         let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
         let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
-        // Cached sources jars, plus one `cs` call for missing ones (as `scpm ide …`).
+        // Cached sources jars, plus one resolver call for missing ones (as `scpm ide …`).
         let mut warnings = Vec::new();
         let (sources, _) =
             ide::sources_jars(&tc, &all, ide::SourcesOptions { fetch: true, refresh: false }, &mut warnings);

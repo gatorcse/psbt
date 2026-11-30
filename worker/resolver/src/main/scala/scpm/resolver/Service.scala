@@ -18,6 +18,7 @@ import coursier.core.{
 }
 import coursier.credentials.{ DirectCredentials, Password }
 import coursier.error.{ CoursierError, FetchError, ResolutionError }
+import coursier.graph.DependencyTree
 import coursier.maven.MavenRepository
 import coursier.params.ResolutionParams
 import coursier.util.{ Artifact, EitherT, Task }
@@ -165,6 +166,43 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
     val repos = routed(params.repositories)
     val results = params.requests.map(r => Future(resolveRequest(params.cacheSpec, repos, r))(using requests))
     ResolveResult(results.map(Await.result(_, Duration.Inf)))
+
+  /** The dependency graph of one request on one system (design §5.2.1, `graph`): metadata only,
+    * no artifacts downloaded. Every edge the resolution kept (exclusions applied), with the
+    * version asked for; `why` computes chains from it. */
+  def graph(params: GraphParams): GraphResult =
+    val req = params.request
+    val system = req.systems.distinct match
+      case List(s) => s
+      case other   => throw ResolverError.plain("bad_request", s"${req.label}: `graph` takes one system, not ${other.size}")
+    val repos = routed(params.repositories)
+    val recording = Recording(fileCache(params.cacheSpec))
+    val resolution =
+      try await(resolveOf(recording, repos, req, system).io)
+      catch case e: CoursierError => throw Service.error(e, params.repositories, recording, params.offline)
+    def key(d: Dependency) = s"${d.module.organization.value}:${d.module.name.value}"
+    val nodes = scala.collection.mutable.LinkedHashMap[String, String]()
+    val edges = scala.collection.mutable.LinkedHashSet[GraphEdge]()
+    // A subtree depends on its module, version and the exclusions in force: each walked once.
+    val seen = scala.collection.mutable.HashSet[(String, String, MinimizedExclusions)]()
+    def visit(t: DependencyTree): Unit =
+      val m = key(t.dependency)
+      val version = t.retainedVersion0.asString
+      nodes.getOrElseUpdate(m, version)
+      if seen.add((m, version, t.dependency.minimizedExclusions)) then
+        for c <- t.children do
+          // `dependency` carries the version the POM asked for; its node, the one selected.
+          edges += GraphEdge(m, key(c.dependency), c.dependency.versionConstraint.asString)
+          visit(c)
+    // Without excluded dependencies: what an exclusion cut isn't on the classpath, and
+    // coursier can't name the version of a module it never reconciled.
+    val trees = DependencyTree(resolution, resolution.rootDependencies, false)
+    trees.foreach(visit)
+    GraphResult(
+      roots = req.roots.map(_.module).distinct,
+      nodes = nodes.toList.map(GraphNode(_, _)),
+      edges = edges.toList
+    )
 
   def listVersions(params: ListVersionsParams): ListVersionsResult =
     val (org, name) = Service.module(params.module)
@@ -320,6 +358,35 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
         e.printStackTrace()
         RequestResult(error = Some(ErrorBody("internal", e.toString)))
 
+  /** The resolution of `req` on `system`: its roots, BOMs and forced versions, with the system's
+    * OS and arch and the request's JDK. */
+  private def resolveOf(recording: Recording, repos: Seq[Routed], req: ResolveRequestSpec, system: String): Resolve[Task] =
+    val params = Service.resolutionParams(
+      osInfo = Systems.osInfo(system),
+      jdk = req.jdk,
+      forced = req.forced.map(Service.coordinate).map((o, n, v) => Service.mod(o, n) -> VersionConstraint(v)).toMap
+    )
+    Resolve[Task](
+      cache = recording,
+      dependencies = req.roots.map(Service.dependency),
+      repositories = repos,
+      mirrorConfFiles = Nil,
+      mirrors = Nil,
+      resolutionParams = params,
+      throughOpt = None,
+      transformFetcherOpt = None,
+      initialResolution = None,
+      confFiles = Nil,
+      preferConfFileDefaultRepositories = false,
+      mapDependenciesOpt = None,
+      bomDependencies = Nil,
+      bomModuleVersions = Nil,
+      boms = req.boms.map(Service.coordinate).map((o, n, v) =>
+        BomDependency(Service.mod(o, n), VersionConstraint(v), Configuration.empty, forceOverrideVersions = false)
+      ),
+      gradleModuleSupport = None
+    )(using Task.sync)
+
   /** One system's classpath for a request, in coursier's order, natives next to their module. */
   private def resolveSystem(
       spec: CacheSpec,
@@ -329,11 +396,6 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
       system: String
   ): List[Entry] =
     val recording = Recording(cache)
-    val params = Service.resolutionParams(
-      osInfo = Systems.osInfo(system),
-      jdk = req.jdk,
-      forced = req.forced.map(Service.coordinate).map((o, n, v) => Service.mod(o, n) -> VersionConstraint(v)).toMap
-    )
     val natives = req.natives.map(n => (Service.module(n.module), n.versions.map(Interval.parse), n.natives.get(system)))
     // Native jar URL → (the module's main jar URL, its classifier).
     val nativeOf = java.util.concurrent.ConcurrentHashMap[String, (String, String)]()
@@ -357,26 +419,7 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
           }
         case _ => Nil
       }
-    val resolve = Resolve[Task](
-      cache = recording,
-      dependencies = req.roots.map(Service.dependency),
-      repositories = repos,
-      mirrorConfFiles = Nil,
-      mirrors = Nil,
-      resolutionParams = params,
-      throughOpt = None,
-      transformFetcherOpt = None,
-      initialResolution = None,
-      confFiles = Nil,
-      preferConfFileDefaultRepositories = false,
-      mapDependenciesOpt = None,
-      bomDependencies = Nil,
-      bomModuleVersions = Nil,
-      boms = req.boms.map(Service.coordinate).map((o, n, v) =>
-        BomDependency(Service.mod(o, n), VersionConstraint(v), Configuration.empty, forceOverrideVersions = false)
-      ),
-      gradleModuleSupport = None
-    )(using Task.sync)
+    val resolve = resolveOf(recording, repos, req, system)
     val artifacts = Artifacts[Task](
       cache = cache,
       resolutions = Nil,

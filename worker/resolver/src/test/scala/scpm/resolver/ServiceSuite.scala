@@ -183,6 +183,38 @@ class ServiceSuite extends munit.FunSuite:
     assert(!seen.exists(_.startsWith("/public/com/acme")), s"public asked about an internal name: $seen")
   }
 
+  test("graph gives one system's edges and evictions, without excluded ones, and downloads no artifacts") {
+    // `old` asks for base 0.1 and app's tree selects 1.0; `cut` excludes base.
+    server.module("public", "org.fix", "old", "1.0", deps = Seq("org.fix:base:0.1"))
+    server.module("public", "org.fix", "base", "0.1")
+    val cache = Files.createTempDirectory("resolver-cache").toFile
+    server.requests.clear()
+    val req = request(List("windows-x86_64"), natives = Nil).copy(
+      roots = List(RootSpec("org.fix:app", "1.0"), RootSpec("org.fix:old", "1.0"))
+    )
+    val g = service.graph(GraphParams(repos, cache.getPath, request = req))
+    assertEquals(g.roots, List("org.fix:app", "org.fix:old"))
+    assertEquals(
+      g.nodes.map(n => s"${n.module}:${n.version}").sorted,
+      List("org.fix:app:1.0", "org.fix:base:1.0", "org.fix:nat:1.0", "org.fix:old:1.0", "org.fix:winonly:1.0")
+    )
+    // Windows' profile applies; base is requested at 0.1 by old and selected at 1.0.
+    assert(g.edges.contains(GraphEdge("org.fix:app", "org.fix:winonly", "1.0")), g.edges)
+    assert(g.edges.contains(GraphEdge("org.fix:old", "org.fix:base", "0.1")), g.edges)
+    assert(!server.requests.asScala.exists(_.endsWith(".jar")), s"no artifact downloaded: ${server.requests}")
+    // Another system: no Windows profile.
+    val linux = service.graph(GraphParams(repos, cache.getPath, request = req.copy(systems = List("linux-x86_64"))))
+    assert(!linux.nodes.exists(_.module == "org.fix:winonly"), linux.nodes)
+    // An exclusion cuts the edge, and base is gone with it.
+    val cut = req.copy(roots = List(RootSpec("org.fix:app", "1.0", exclusions = List("org.fix:base"))))
+    val c = service.graph(GraphParams(repos, cache.getPath, request = cut))
+    assert(!c.edges.exists(_.to == "org.fix:base"), c.edges)
+    assert(!c.nodes.exists(_.module == "org.fix:base"), c.nodes)
+    // One system only.
+    val e = intercept[ResolverError](service.graph(GraphParams(repos, cache.getPath, request = request(three))))
+    assertEquals(e.body.code, "bad_request")
+  }
+
   test("listVersions asks only the allowed repositories") {
     val cache = Files.createTempDirectory("resolver-cache").toFile
     server.requests.clear()

@@ -174,6 +174,35 @@ object ResolveResult:
   given JsonValueCodec[ResolveResult] = JsonCodecMaker.make
 
 // ---------------------------------------------------------------------------------------------
+// graph
+
+/** One `resolve` request, for a single system: its dependency graph, without artifacts. */
+final case class GraphParams(
+    repositories: List[RepoSpec],
+    cache: String,
+    ttl: Option[Long] = None,
+    refresh: Boolean = false,
+    offline: Boolean = false,
+    request: ResolveRequestSpec
+):
+  def cacheSpec: CacheSpec = CacheSpec(repositories, cache, ttl, refresh, offline)
+
+object GraphParams:
+  given JsonValueCodec[GraphParams] = JsonCodecMaker.make
+
+/** A module (`org:name`) at the version the resolution selected. */
+final case class GraphNode(module: String, version: String)
+
+/** `from` depends on `to`, asking for `requested` (the selected version is `to`'s node's).
+  * Dependencies an exclusion cut aren't edges. */
+final case class GraphEdge(from: String, to: String, requested: String)
+
+/** `roots`: the request's root modules, in order. */
+final case class GraphResult(roots: List[String], nodes: List[GraphNode], edges: List[GraphEdge])
+object GraphResult:
+  given JsonValueCodec[GraphResult] = JsonCodecMaker.make
+
+// ---------------------------------------------------------------------------------------------
 // listVersions
 
 final case class ListVersionsParams(

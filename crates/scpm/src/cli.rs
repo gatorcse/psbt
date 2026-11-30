@@ -844,22 +844,34 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Why { artifact, system } => {
             let (ws, graph) = load(&start)?;
-            // `why` runs `cs`, which resolves for the machine it runs on: it can explain only the
-            // host system's classpath (design §5.2.1, "M1 scope").
+            let host = crate::system::host().system.clone();
             if let Some(s) = &system {
                 check_system_name(s)?;
-                let host = &crate::system::host().system;
-                if s != host {
+                // `cs` resolves for the machine it runs on: it can explain only the host's
+                // classpath. The sidecar's `graph` explains any system's.
+                if s != &host && install::Resolver::from_env()? == install::Resolver::Cs {
                     return Err(Failure::Command(format!(
-                        "`scpm why --system {s}` needs the resolver sidecar's `graph` method, which isn't there yet \
-                         (design §5.2.1); this scpm explains only the host system's classpath ({host})"
+                        "`scpm why --system {s}` needs the resolver sidecar's `graph` method, and {}=cs explains \
+                         only the host system's classpath ({host})\n  help: unset {}",
+                        crate::resolver::RESOLVER_ENV,
+                        crate::resolver::RESOLVER_ENV
                     )));
                 }
             }
             let (lock, install_notices) = ensure_installed(&ws, &graph, false)?;
+            // Another system's projection of the same lock: `why` needs no files, only the graph.
+            let target = system.unwrap_or_else(|| host.clone());
+            let lock = if target == host {
+                lock
+            } else {
+                match crate::lockfile::Lockfile::read(&ws.root).map_err(install::InstallError::from)? {
+                    Some(raw) => install::projection(&raw, &target)?.0,
+                    None => lock,
+                }
+            };
             let selected: Vec<String> =
                 filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?.into_iter().collect();
-            let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected)?;
+            let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target)?;
             if cli.json {
                 // The install before `why` may have taken the notice (printed on stderr); keep it here too.
                 report.notices.splice(0..0, install_notices);

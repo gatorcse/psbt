@@ -300,10 +300,137 @@ impl Sidecar {
         Ok(result["versions"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
     }
 
+    /// The dependency graph of `req` on one system (design §5.2.1, `graph`): metadata only.
+    pub fn graph(
+        &self,
+        req: &ResolveRequest,
+        system: &str,
+        jdk: &str,
+        repos: &[Repo],
+        cache: &Path,
+    ) -> Result<DependencyGraph, ResolverError> {
+        let request = json!({
+            "label": "why",
+            "systems": [system],
+            "jdk": req.jdk_version.as_deref().unwrap_or(jdk),
+            "roots": roots(req),
+            "boms": req.boms,
+            "forced": req.forced,
+        });
+        let result = self.call(
+            "graph",
+            json!({"repositories": repository_params(repos)?, "cache": cache, "request": request}),
+            self.timeouts.request,
+        )?;
+        serde_json::from_value(result)
+            .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `graph` with {e}")))
+    }
+
+    /// Sources jars of `modules` (`org:name:version`) for `system`, as `org:name:version` →
+    /// file: one intransitive request per module for its `sources` classifier. A module without
+    /// one is left out (sources are optional); each request fails alone.
+    pub fn sources(
+        &self,
+        modules: &[String],
+        system: &str,
+        repos: &[Repo],
+        cache: &Path,
+    ) -> Result<BTreeMap<String, PathBuf>, ResolverError> {
+        let requests: Vec<ResolveRequest> = modules
+            .iter()
+            .map(|m| ResolveRequest { intransitive: vec![format!("{m},classifier=sources")], ..Default::default() })
+            .collect();
+        let refs: Vec<&ResolveRequest> = requests.iter().collect();
+        let results = self.resolve(&refs, &[system.to_string()], "25", repos, cache)?;
+        let mut found = BTreeMap::new();
+        for (module, result) in modules.iter().zip(results) {
+            let Ok(resolution) = result else { continue };
+            let want = format!("{module}:sources");
+            if let Some(a) = resolution.artifacts().into_iter().find(|a| a.key == want) {
+                found.insert(module.clone(), a.file.clone());
+            }
+        }
+        Ok(found)
+    }
+
     /// Asks the sidecar to exit, and kills it if it doesn't within the shutdown timeout.
     pub fn shutdown(self) {
         let _ = self.worker.request_timeout("shutdown", json!({}), Some(self.timeouts.shutdown));
         self.worker.close(Some(self.timeouts.shutdown));
+    }
+}
+
+/// A request's dependency graph on one system: its roots (`org:name`), each module's selected
+/// version, and every kept edge with the version it asked for.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+pub struct DependencyGraph {
+    pub roots: Vec<String>,
+    pub nodes: Vec<GraphNode>,
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GraphNode {
+    pub module: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
+    pub requested: String,
+}
+
+impl DependencyGraph {
+    /// The most chains [`Self::chains_to`] returns: a module many paths reach is explained by
+    /// the first of them.
+    pub const MAX_CHAINS: usize = 50;
+
+    /// Every chain from a root (or a module nothing depends on) down to `module` (`org:name`),
+    /// as `org:name:version` at the selected versions, root first, as `cs resolve
+    /// --what-depends-on` gave them. Cycles are cut; at most [`Self::MAX_CHAINS`].
+    pub fn chains_to(&self, module: &str) -> Vec<Vec<String>> {
+        let version: BTreeMap<&str, &str> =
+            self.nodes.iter().map(|n| (n.module.as_str(), n.version.as_str())).collect();
+        let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for e in &self.edges {
+            let list = parents.entry(e.to.as_str()).or_default();
+            if !list.contains(&e.from.as_str()) {
+                list.push(e.from.as_str());
+            }
+        }
+        let coord = |m: &str| format!("{m}:{}", version.get(m).copied().unwrap_or("?"));
+        let mut chains: Vec<Vec<String>> = Vec::new();
+        // Upward from the module: `path` holds the module first.
+        fn walk<'a>(
+            at: &'a str,
+            path: &mut Vec<&'a str>,
+            graph: &DependencyGraph,
+            parents: &BTreeMap<&'a str, Vec<&'a str>>,
+            chains: &mut Vec<Vec<String>>,
+            coord: &dyn Fn(&str) -> String,
+        ) {
+            if chains.len() >= DependencyGraph::MAX_CHAINS {
+                return;
+            }
+            path.push(at);
+            let ups: Vec<&str> = parents.get(at).into_iter().flatten().copied().filter(|p| !path.contains(p)).collect();
+            if graph.roots.iter().any(|r| r == at) || ups.is_empty() {
+                let chain: Vec<String> = path.iter().rev().map(|m| coord(m)).collect();
+                if !chains.contains(&chain) {
+                    chains.push(chain);
+                }
+            }
+            for up in ups {
+                walk(up, path, graph, parents, chains, coord);
+            }
+            path.pop();
+        }
+        if version.contains_key(module) {
+            walk(module, &mut Vec::new(), self, &parents, &mut chains, &coord);
+        }
+        chains
     }
 }
 
@@ -485,6 +612,36 @@ impl RequestResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn why_chains_come_from_the_graph() {
+        let node = |m: &str, v: &str| GraphNode { module: m.into(), version: v.into() };
+        let edge = |f: &str, t: &str, r: &str| GraphEdge { from: f.into(), to: t.into(), requested: r.into() };
+        // Roots a and b; both reach c (b asks for an older version), c reaches d, and d points
+        // back at c (a cycle). b also depends on a, so a is a root with a parent.
+        let g = DependencyGraph {
+            roots: vec!["g:a".into(), "g:b".into()],
+            nodes: vec![node("g:a", "1"), node("g:b", "1"), node("g:c", "2"), node("g:d", "3")],
+            edges: vec![
+                edge("g:a", "g:c", "2"),
+                edge("g:b", "g:c", "1"),
+                edge("g:b", "g:a", "1"),
+                edge("g:c", "g:d", "3"),
+                edge("g:d", "g:c", "2"),
+            ],
+        };
+        assert_eq!(
+            g.chains_to("g:d"),
+            vec![
+                vec!["g:a:1", "g:c:2", "g:d:3"],
+                vec!["g:b:1", "g:a:1", "g:c:2", "g:d:3"],
+                vec!["g:b:1", "g:c:2", "g:d:3"],
+            ]
+        );
+        // A root explains itself; a module not in the graph has no chain.
+        assert_eq!(g.chains_to("g:b"), vec![vec!["g:b:1"]]);
+        assert!(g.chains_to("g:missing").is_empty());
+    }
 
     #[test]
     fn the_sealed_environment_keeps_only_locale_variables() {

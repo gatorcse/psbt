@@ -1802,7 +1802,7 @@ pub enum Resolution {
 
 impl Resolution {
     /// Every resolved file, on any system.
-    fn artifacts(&self) -> Vec<&ResolvedArtifact> {
+    pub(crate) fn artifacts(&self) -> Vec<&ResolvedArtifact> {
         match self {
             Resolution::Merged(list) => list.iter().map(|(a, _)| a).collect(),
             Resolution::BySystem(m) => m.values().flatten().collect(),

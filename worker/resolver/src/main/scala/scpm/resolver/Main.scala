@@ -103,6 +103,8 @@ final class Server(out: Output, badEnvironment: Option[String]):
         }
       case "resolve" =>
         pool.execute(() => respond(id)(out.result(id, initialized.resolve(request.params.decode[ResolveParams]))))
+      case "graph" =>
+        pool.execute(() => respond(id)(out.result(id, initialized.graph(request.params.decode[GraphParams]))))
       case "listVersions" =>
         pool.execute(() =>
           respond(id)(out.result(id, initialized.listVersions(request.params.decode[ListVersionsParams])))
