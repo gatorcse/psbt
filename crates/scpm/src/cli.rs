@@ -537,7 +537,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let summary = install::install(
                 &ws,
                 &graph,
-                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, resolver: None },
             )?;
             if cli.json {
                 print_json(&summary)?;
@@ -851,8 +851,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 let host = &crate::system::host().system;
                 if s != host {
                     return Err(Failure::Command(format!(
-                        "`scpm why --system {s}` needs the resolver sidecar's `graph` method, which comes with M2 of \
-                         the sidecar (design §5.2.1); this scpm explains only the host system's classpath ({host})"
+                        "`scpm why --system {s}` needs the resolver sidecar's `graph` method, which isn't there yet \
+                         (design §5.2.1); this scpm explains only the host system's classpath ({host})"
                     )));
                 }
             }

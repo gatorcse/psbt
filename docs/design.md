@@ -715,7 +715,7 @@ This is what makes the **universal lock** (§5.4, "Systems") possible and cheap.
 |---|---|---|
 | M0 (done) | The spike below | Default |
 | M1 | The minimum: `worker/resolver`, the Rust client and the bootstrap list; `resolve` (with multi-system resolution) and `listVersions`; lockfile version 2 from both resolvers; `SCPM_RESOLVER=sidecar` opts in, and a project may then set several `lock.systems` | Default, single system only; also `why` |
-| M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first non-frozen install (§5.4, "Systems") | Fallback for one release, for single-system workspaces only |
+| M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first explicit non-frozen install (or the first re-lock of a lock `cs` wrote alone; §5.4, "Systems", and "As implemented (M2)" below) | Fallback for one release, for single-system workspaces only |
 | M3 | The `cs` resolve path is deleted | Gone, unless something else still calls it |
 
 - **M1 scope (decided): the minimum, except multi-system resolution.** M1 leaves out:
@@ -783,7 +783,7 @@ Read: AOT + C1 cuts a cold sidecar by 56% (Mac) to 62% (Linux), matching the wor
 7. **Naming:** an OS and arch pair is a *system* (`lock.systems`, `--system`, `--all-systems`, `natives:`, `lock.nativeClassifiers`); *platform* stays `jvm`/`js`/`native` (§5.4, "Systems").
 
 **As implemented (M2, the defaults).** The sidecar is the default resolver (`SCPM_RESOLVER=cs` selects the fallback; `sidecar` is still accepted). `system::DEFAULT_SYSTEMS` is the standard set, as default set version 2.
-- **The upgrade from default set 1 happens only at an explicit, non-frozen install**: `scpm install`, or the MCP `install` tool. The install that `compile`, `test` and `run` start first keeps the header's set, so running a program never re-locks every variant for five systems unasked (default; user may revisit). The summary's note names both sets and points at `lock.systems` for a set of one's own.
+- **The upgrade from default set 1 happens at an explicit, non-frozen install**: `scpm install`, or the MCP `install` tool. The install that `compile`, `test` and `run` start first keeps the header's set, so running a program doesn't re-lock every variant for five systems unasked (default; user may revisit), **except for a lock `cs` wrote alone** (no variant or boot section marked `fullContext`, no `nativeMappings`): the sidecar re-locks all of that anyway, so it moves the set in the same pass rather than re-locking twice, and says so as a warning (that install prints no notes). The note names both sets and points at `lock.systems` for a set of one's own. A re-lock that was moving the set and fails says so, and how to keep the old set.
 - **Under `SCPM_RESOLVER=cs`**, the current default is set 1: a new lock, `--reset-systems` and a lock whose `lock.systems` was removed all get `[linux-x86_64]`, and an explicit install leaves a set-1 header alone; a note says why, on a re-lock only.
 - **Not done yet** (the rest of M2): `why` on the sidecar's `graph` method and the IDE commands' sources download without `cs` (the next step, so no command needs `cs`); the suggestion to drop hand-declared native classifiers that a built-in mapping covers; the kept-alive sidecar for BSP and MCP; the AOT cache; `alsoServes`; release-age data and `size` in results.
 
@@ -943,6 +943,7 @@ dependencies:
 - **The system set.**
   - When `lock.systems` is unset and the header carries `defaultSystems: <set version>`, **the header governs** (default; user may revisit).
   - The binary's default set applies only to a new lock, to `scpm install --reset-systems`, and to a header without `defaultSystems`: one written from an explicit `lock.systems` that has since been removed falls back to the current default.
+  - A header from an older default set moves to the current one at an explicit `scpm install`, or when the sidecar re-locks a lock `cs` wrote alone (§5.2.1, "As implemented (M2)"); never frozen. Under `SCPM_RESOLVER=cs` the current default is set 1.
 - **`nativeMappings: <table version>`** in the header (N) is compared with the binary's table (M). The non-frozen rows apply to sidecar runs only: `cs` skips the table comparison, re-locks no variant because of mappings, and keeps the header.
 
   | Run | N vs M | What happens |

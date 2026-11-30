@@ -41,6 +41,8 @@ pub struct InstallOptions {
     /// Move a lock whose header came from an older default set to the current one (an explicit
     /// `scpm install`, not the install before `compile`, `test` or `run`); never when frozen.
     pub upgrade_systems: bool,
+    /// The resolver; `None` reads `SCPM_RESOLVER` (tests pick one, whatever the environment).
+    pub resolver: Option<Resolver>,
 }
 
 /// Which systems' files a restore downloads.
@@ -240,8 +242,8 @@ pub struct LockContext {
 /// `lock.systems` when set; else the set the previous lock's header recorded from a default set
 /// (`defaultSystems`), so a newer binary's default never makes a lock stale; else (a new lock, a
 /// header written from a `lock.systems` that has since been removed, or `reset_systems`)
-/// scpm's current default set. With `upgrade` (an explicit, non-frozen install), a header from
-/// an older default set moves to the current one. The current default is the standard set,
+/// scpm's current default set. A header from an older default set moves to the current one
+/// as [`Upgrade`] allows. The current default is the standard set,
 /// except under `cs`, which resolves one system: there it is default set 1. The note says what
 /// was chosen when it isn't what the user may expect; it is worth printing only on a re-lock.
 pub fn lock_context(
@@ -249,8 +251,8 @@ pub fn lock_context(
     previous: &Lockfile,
     reset_systems: bool,
     resolver: Resolver,
-    upgrade: bool,
-) -> (LockContext, Option<String>) {
+    upgrade: Upgrade,
+) -> ChosenSystems {
     use crate::system::{
         DEFAULT_SYSTEMS, DEFAULT_SYSTEMS_VERSION, SINGLE_SYSTEM_DEFAULT, SINGLE_SYSTEM_DEFAULT_VERSION,
     };
@@ -267,45 +269,72 @@ pub fn lock_context(
         Resolver::Cs => (SINGLE_SYSTEM_DEFAULT, SINGLE_SYSTEM_DEFAULT_VERSION),
     };
     let current_set = || crate::system::normalized(current.iter().copied());
-    let cs_note = || {
-        format!(
-            "{}=cs locks the single-system default set ({}); the standard set ({}) needs the resolver sidecar, \
-             the default",
-            crate::resolver::RESOLVER_ENV,
-            SINGLE_SYSTEM_DEFAULT.join(", "),
-            DEFAULT_SYSTEMS.join(", ")
-        )
+    // A lock `cs` wrote alone: the sidecar re-locks all of it anyway (no `fullContext`).
+    let cs_wrote_all = !previous.variants.is_empty()
+        && previous.variants.values().all(|v| !v.full_context)
+        && !previous.boot_full_context
+        && previous.native_mappings.is_none();
+    let may_upgrade = match upgrade {
+        Upgrade::Never => false,
+        Upgrade::WithFullRelock => resolver == Resolver::Sidecar && cs_wrote_all,
+        Upgrade::Explicit => true,
     };
     let mut note = None;
+    let mut moved = false;
     let (systems, default_systems) = match &ws.config.lock.systems {
         Some(list) => (crate::system::normalized(list.iter().cloned()), None),
         None => match previous.default_systems {
             Some(version) if !reset_systems && !previous.systems.is_empty() => {
                 let recorded = crate::system::normalized(previous.systems.iter().cloned());
-                if upgrade && version < current_version {
+                if may_upgrade && version < current_version {
                     note = Some(format!(
                         "moved the lock from default system set {version} ({}) to set {current_version} ({}): \
                          review and commit the lock; `lock.systems` in the workspace pins a set of your own",
                         recorded.join(", "),
                         current.join(", ")
                     ));
+                    moved = true;
                     (current_set(), Some(current_version))
                 } else {
-                    if upgrade && version < DEFAULT_SYSTEMS_VERSION && resolver == Resolver::Cs {
-                        note = Some(cs_note());
-                    }
                     (recorded, Some(version))
                 }
             }
             _ => {
                 if resolver == Resolver::Cs {
-                    note = Some(cs_note());
+                    note = Some(format!(
+                        "{}=cs locks the single-system default set ({}); the standard set ({}) needs the resolver \
+                         sidecar, the default",
+                        crate::resolver::RESOLVER_ENV,
+                        SINGLE_SYSTEM_DEFAULT.join(", "),
+                        DEFAULT_SYSTEMS.join(", ")
+                    ));
                 }
                 (current_set(), Some(current_version))
             }
         },
     };
-    (LockContext { systems, default_systems, jdk }, note)
+    ChosenSystems { ctx: LockContext { systems, default_systems, jdk }, note, moved }
+}
+
+/// When [`lock_context`] may move a lock from an older default system set to the current one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upgrade {
+    /// A frozen install: never.
+    Never,
+    /// The install before `compile`, `test`, `run` and the like: only a lock `cs` wrote alone,
+    /// which the sidecar re-locks whole anyway, so the move costs no second re-lock.
+    WithFullRelock,
+    /// `scpm install` (or the MCP `install` tool).
+    Explicit,
+}
+
+/// What [`lock_context`] chose, a note to give on a re-lock, and whether it moved the lock to
+/// the current default set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChosenSystems {
+    pub ctx: LockContext,
+    pub note: Option<String>,
+    pub moved: bool,
 }
 
 /// The resolution context as hashed into `inputsHash` and `bootInputs`. A single system hashes
@@ -603,7 +632,7 @@ impl Selector<'_> {
                         // The sidecar routes by `groups` itself, so it gets every repository.
                         Some(sidecar) => sidecar
                             .list_versions(&list_key, self.repos, self.cache)
-                            .map_err(|e| with_notice(e.into(), self.repos, true))?,
+                            .map_err(|e| with_notice(e.into(), self.repos, false))?,
                         None => coursier::list_versions(&dep.coord.org, &artifact, &allowed, self.proxy, self.cache)
                             .map_err(|e| with_notice(e.into(), self.repos, true))?,
                     };
@@ -1062,6 +1091,28 @@ fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String>) -> Resul
 /// Locks stale variants (unless frozen), writes the lockfile, and restores every locked
 /// artifact into the coursier cache.
 pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
+    let mut moved = None;
+    install_moving(ws, graph, opts, &mut moved).map_err(|e| match (e, moved) {
+        // A re-lock that moved the default set and then failed (a system that can't resolve,
+        // a mapping missing for a new system) says so, and how to keep the old set.
+        (InstallError::Resolve(msg), Some((to, from))) => InstallError::Resolve(format!(
+            "{msg}\n  note: this install was moving the lock to scpm's default system set ({}); to keep \
+             resolving for {} only, set `lock.systems: [{}]` in the workspace",
+            to.join(", "),
+            from.join(", "),
+            from.join(", ")
+        )),
+        (e, _) => e,
+    })
+}
+
+/// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
+fn install_moving(
+    ws: &Workspace,
+    graph: &Graph,
+    opts: InstallOptions,
+    moved_set: &mut Option<(Vec<String>, Vec<String>)>,
+) -> Result<InstallSummary, InstallError> {
     let unsupported: Vec<&str> = ws.variants().filter(|v| v.platform != Platform::Jvm).map(|v| v.id.as_str()).collect();
     if !unsupported.is_empty() {
         return Err(InstallError::Unsupported(format!(
@@ -1074,9 +1125,20 @@ pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<In
     let mut warnings = machine.warnings.clone();
     let mut notes: Vec<String> = Vec::new();
     let mut previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
-    let resolver = Resolver::from_env()?;
-    let (ctx, systems_note) =
-        lock_context(ws, &previous, opts.reset_systems, resolver, opts.upgrade_systems && !opts.frozen);
+    let resolver = match opts.resolver {
+        Some(r) => r,
+        None => Resolver::from_env()?,
+    };
+    let upgrade = if opts.frozen {
+        Upgrade::Never
+    } else if opts.upgrade_systems {
+        Upgrade::Explicit
+    } else {
+        Upgrade::WithFullRelock
+    };
+    let ChosenSystems { ctx, note: systems_note, moved } =
+        lock_context(ws, &previous, opts.reset_systems, resolver, upgrade);
+    *moved_set = moved.then(|| (ctx.systems.clone(), previous.systems.clone()));
     migrate_catalog_keys(ws, &mut previous.catalogs, &mut warnings);
 
     let table = &crate::natives::BUILT_IN;
@@ -1138,8 +1200,9 @@ pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<In
         return Err(InstallError::Stale(what));
     }
     let relocks = !stale.is_empty() || !missing_boot.is_empty();
-    if relocks {
-        notes.extend(systems_note);
+    if relocks && let Some(n) = systems_note {
+        // The install before another command prints no notes, and a moved set is worth seeing.
+        if moved && !opts.upgrade_systems { warnings.push(n) } else { notes.push(n) }
     }
     // `cs` resolves for the machine it runs on and takes only the JDK, so it can lock one
     // system only (design §5.4). A lock that already has several systems still restores.
@@ -1167,6 +1230,11 @@ pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<In
     }
     if opts.frozen {
         notes.extend(unmarked_note(&previous, resolver));
+    }
+    // Two repositories on one origin with different credentials are a configuration error,
+    // whichever resolver re-locks: checked here, before either contacts a repository.
+    if relocks {
+        coursier::shared_credentials(&repos, &|var| std::env::var(var).ok(), &mut Vec::new())?;
     }
 
     let started = Instant::now();
@@ -1286,7 +1354,7 @@ pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<In
     } else {
         resolve_concurrently(&all, &labels, &ctx, &repos, &machine.proxy, &cache, scratch.path())
     }
-    .map_err(|e| with_notice(e, &repos, true))?;
+    .map_err(|e| with_notice(e, &repos, resolver == Resolver::Cs))?;
 
     record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].artifacts()), &repos)?;
     // Systems a mapped module got no native jar on (design §5.4): unmapped ones are a note, a
@@ -1631,11 +1699,56 @@ fn resolve_with_sidecar<'a>(
         let resolution = result.map_err(|msg| {
             let what: Vec<&str> = labels.iter().filter(|(r, _)| r == req).map(|(_, l)| l.as_str()).collect();
             let what = if what.is_empty() { "a request".to_string() } else { what.join(", ") };
-            InstallError::Resolve(format!("resolving {what} failed:\n{msg}"))
+            InstallError::Resolve(format!("resolving {what} failed:\n{msg}{}", groups_hint(&msg, repos)))
         })?;
         out.insert(req, resolution);
     }
     Ok(out)
+}
+
+/// Why the sidecar didn't look where a module may be, when `groups` decided it (design §5.4):
+/// it routes inside resolution, so a module of a restricted group was asked only of its own
+/// repositories, and one no rule covers only of those without `groups`. `cs` finds such a copy
+/// elsewhere and scpm refuses it afterwards, with this explanation; the sidecar only reports
+/// what it didn't find. Empty when `groups` played no part.
+fn groups_hint(msg: &str, repos: &[Repo]) -> String {
+    if repos.iter().all(|r| r.groups.is_empty()) {
+        return String::new();
+    }
+    let mut groups: Vec<&str> = msg
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("Error downloading "))
+        .map(|coord| coursier::group_of(coord.trim()))
+        .collect();
+    groups.sort();
+    groups.dedup();
+    let ids = |group: &str| -> String {
+        coursier::allowed_repos(repos, group).iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", ")
+    };
+    let mut out = String::new();
+    for group in groups {
+        if coursier::allowed_repos(repos, group).is_empty() {
+            continue;
+        }
+        if coursier::group_is_restricted(repos, group) {
+            out.push_str(&format!(
+                "\n  note: group `{group}` may only come from {} (their `groups`), so no other repository was asked; a \
+                 copy of an internal name in another repository is never used, since it may be dependency confusion\n  \
+                 help: publish it there, or check the version; if another repository is meant to serve it, add the \
+                 group to that repository's `groups`",
+                ids(group)
+            ));
+        } else {
+            out.push_str(&format!(
+                "\n  note: group `{group}` is covered by no `groups` rule, so only the repositories without `groups` \
+                 ({}) were asked\n  help: if a repository with `groups` serves it through a combined URL that also \
+                 proxies Central, point that repository at its internal-only URL (such as \
+                 …/repository/acme-releases/), and reach Central through a mirror of `central` (in the user config)",
+                ids(group)
+            ));
+        }
+    }
+    out
 }
 
 /// The note a frozen run gives about variants (and a boot section) locked without the full
@@ -2161,8 +2274,10 @@ mod tests {
     #[test]
     fn the_system_set_comes_from_config_then_the_header_then_the_default() {
         let (dir, ws, _) = workspace(&[("a", "{}\n")]);
-        let ctx = |prev: &Lockfile, reset: bool, resolver: Resolver, upgrade: bool| {
-            lock_context(&ws, prev, reset, resolver, upgrade)
+        let ctx = |prev: &Lockfile, reset: bool, resolver: Resolver, explicit: bool| {
+            let chosen =
+                lock_context(&ws, prev, reset, resolver, if explicit { Upgrade::Explicit } else { Upgrade::Never });
+            (chosen.ctx, chosen.note)
         };
         let standard = crate::system::DEFAULT_SYSTEMS;
         // A new lock: the standard set (default set 2); under `cs`, default set 1, with a note.
@@ -2189,8 +2304,18 @@ mod tests {
         );
         assert!(note.unwrap().starts_with("moved the lock from default system set 1 (linux-x86_64) to set 2 ("));
         let (c, note) = ctx(&old, false, Resolver::Cs, true);
-        assert_eq!((c.systems, c.default_systems), (vec!["linux-x86_64".to_string()], Some(1)));
-        assert!(note.is_some());
+        assert_eq!((c.systems, c.default_systems, note), (vec!["linux-x86_64".to_string()], Some(1), None));
+        // The install before another command moves only a lock `cs` wrote alone, which the
+        // sidecar re-locks whole anyway; a lock the sidecar already marked stays.
+        let mut cs_wrote = old.clone();
+        cs_wrote.variants.insert("a@jvm".into(), VariantLock::default());
+        let chosen = lock_context(&ws, &cs_wrote, false, Resolver::Sidecar, Upgrade::WithFullRelock);
+        assert!(chosen.moved && chosen.ctx.systems == standard, "{chosen:?}");
+        assert!(!lock_context(&ws, &cs_wrote, false, Resolver::Cs, Upgrade::WithFullRelock).moved);
+        assert!(!lock_context(&ws, &cs_wrote, false, Resolver::Sidecar, Upgrade::Never).moved);
+        let mut marked = cs_wrote.clone();
+        marked.variants.get_mut("a@jvm").unwrap().full_context = true;
+        assert!(!lock_context(&ws, &marked, false, Resolver::Sidecar, Upgrade::WithFullRelock).moved);
         // `--reset-systems`, and a header written from a since-removed `lock.systems`: the default.
         assert_eq!(ctx(&newer, true, Resolver::Sidecar, false).0.systems, standard);
         assert_eq!(ctx(&header(&["macos-aarch64"], None), false, Resolver::Sidecar, false).0.systems, standard);
@@ -2202,7 +2327,7 @@ mod tests {
         )
         .unwrap();
         let ws = crate::workspace::load(dir.path()).unwrap();
-        let (ctx, note) = lock_context(&ws, &newer, false, Resolver::Sidecar, true);
+        let ChosenSystems { ctx, note, .. } = lock_context(&ws, &newer, false, Resolver::Sidecar, Upgrade::Explicit);
         assert_eq!(note, None);
         assert_eq!(
             ctx,
@@ -2388,7 +2513,7 @@ mod tests {
         let ws = crate::workspace::load(dir.path()).unwrap();
         let graph = Graph::build(&ws).unwrap();
         let (repos, _) = repositories(&ws).unwrap();
-        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, false).0;
+        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx;
         assert_eq!(ctx.systems.len(), 2);
         let mut lock = header(&["linux-x86_64", "macos-aarch64"], None);
         lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
@@ -2409,7 +2534,12 @@ mod tests {
         lock.write(dir.path()).unwrap();
         let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
         for frozen in [true, false] {
-            let summary = install(&ws, &graph, InstallOptions { frozen, ..Default::default() }).unwrap();
+            let summary = install(
+                &ws,
+                &graph,
+                InstallOptions { frozen, resolver: Some(Resolver::Sidecar), ..Default::default() },
+            )
+            .unwrap();
             assert!(summary.relocked.is_empty() && summary.boot_relocked.is_empty(), "{summary:?}");
             assert_eq!(summary.fetch.downloaded, 0);
         }
@@ -2421,7 +2551,7 @@ mod tests {
     fn a_refused_restore_writes_no_lock() {
         let (dir, ws2, graph) = workspace(&[("a", "scala: none\n")]);
         let (repos, _) = repositories(&ws2).unwrap();
-        let ctx = lock_context(&ws2, &Lockfile::default(), false, Resolver::Sidecar, false).0;
+        let ctx = lock_context(&ws2, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx;
         // An up-to-date lock whose header differs from what this install writes (no
         // `defaultSystems`), with a system-specific boot entry for another system.
         let mut lock = header(&["linux-x86_64"], None);
@@ -2449,8 +2579,11 @@ mod tests {
         );
         lock.write(dir.path()).unwrap();
         let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
-        let opts =
-            InstallOptions { restore: RestoreSystems::Also(vec!["windows-aarch64".into()]), ..Default::default() };
+        let opts = InstallOptions {
+            restore: RestoreSystems::Also(vec!["windows-aarch64".into()]),
+            resolver: Some(Resolver::Sidecar),
+            ..Default::default()
+        };
         let err = install(&ws2, &graph, opts).unwrap_err().to_string();
         assert!(err.contains("is not one of the lock's systems"), "{err}");
         assert_eq!(
@@ -2577,7 +2710,7 @@ mod tests {
 
     fn hash_of(modules: &[(&str, &str)], id: &str) -> String {
         let (_dir, ws, graph) = workspace(modules);
-        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, false).0;
+        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx;
         inputs_hash(&ws, &graph, ws.variant(id).unwrap(), &[], &ctx)
     }
 
@@ -2617,7 +2750,7 @@ mod tests {
                 &graph,
                 ws.variant("a@jvm-3").unwrap(),
                 &[],
-                &lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, false).0,
+                &lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx,
             )
         };
         assert_ne!(hash(plain), hash(via_catalog));
@@ -3026,7 +3159,7 @@ mod tests {
         let graph = Graph::build(&ws).unwrap();
         let repos = vec![Repo { id: "central".into(), url: coursier::CENTRAL_URL.into(), ..Default::default() }];
         // Default set 1 (as under `cs`): a single system hashes as v1's context did.
-        let (ctx, _) = lock_context(&ws, &Lockfile::default(), false, Resolver::Cs, false);
+        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Cs, Upgrade::Never).ctx;
         assert_eq!((ctx.systems.as_slice(), ctx.jdk.as_str()), (&["linux-x86_64".to_string()][..], "21"));
         assert_eq!(
             inputs_hash(&ws, &graph, ws.variant("a@jvm-3").unwrap(), &repos, &ctx),

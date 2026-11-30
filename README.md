@@ -28,16 +28,17 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in scpm's resolver sidecar
   (a JVM on the coursier API), which locks every standard system at once: `linux-aarch64`,
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
-  the set, or extends it, e.g. with `windows-aarch64`). `scpm why` and the
-  IDE commands' sources download still use the native coursier CLI (`cs`, or `SCPM_CS`), and
-  `SCPM_RESOLVER=cs` resolves with it for a single-system workspace; the network tests in
-  `tests/install.rs` cover that fallback, and skip without it.
+  the set, or extends it, e.g. with `windows-aarch64`). `scpm why` and downloading sources
+  jars (the IDE commands, BSP's `buildTarget/dependencySources`) still use the native coursier
+  CLI (`cs`, or `SCPM_CS`), and `SCPM_RESOLVER=cs` resolves with it, for a single-system
+  workspace, until M3; `tests/install.rs` runs on the sidecar, and on `cs` for the fallback.
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
   Actions annotations plus a step summary (automatic under `GITHUB_ACTIONS`), or `--json`.
   A release binary downloads the worker from its GitHub release; a build from a checkout uses
-  the checkout's own, so build it first: `cd worker && sbt package` (or set `SCPM_WORKER_JAR`).
+  the checkout's own, so build it first: `cd worker && sbt "package; resolver/stage"` (the
+  resolver sidecar too), or set `SCPM_WORKER_JAR`.
 - **M4:** `scpm test [targets] [--suite GLOB] [-t NAME]` runs each variant's tests in a forked
   JVM (sbt test-interface: munit, ScalaTest, weaver, ZIO Test, utest, specs2, JUnit), with
   a timeout, JUnit XML in `.scpm/out/<id>/test-reports/`, failures as GitHub annotations
@@ -89,8 +90,9 @@ tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/b
 ```
 
 A release binary downloads its JVM helper jars from the same release on first use, checked
-against the sha256 it has built in. It needs a JDK (17 or newer); only `scpm why` and the
-IDE commands' sources download still need coursier's `cs`. [docs/releasing.md](docs/releasing.md)
+against the sha256 it has built in. It needs a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
+`java` on `PATH` inside one); only `scpm why` and downloading sources jars (the IDE commands and
+BSP) still need coursier's `cs`. [docs/releasing.md](docs/releasing.md)
 describes how a release is made.
 
 ## Try it from a checkout
@@ -119,7 +121,9 @@ The lock covers the standard systems (`linux-aarch64`, `linux-x86_64`, `macos-aa
 `macos-x86_64` and `windows-x86_64`) unless `lock: {systems: [linux-x86_64, macos-aarch64]}` in
 `scpm-workspace.yaml` (or `scpm.yaml`) names a set of its own; Windows on arm64 has to be added
 there (`windows-aarch64`). A lock made before that default (one system) moves to it at the next
-`scpm install`, which says so; installs before `compile`, `test` and `run` leave it alone.
+non-frozen `scpm install` on the resolver sidecar, which says so. The installs before `compile`,
+`test` and `run` leave it alone, unless the lock was written by `cs` alone, which the sidecar
+re-locks whole anyway. Under `SCPM_RESOLVER=cs` a lock keeps one system.
 
 ## Development
 

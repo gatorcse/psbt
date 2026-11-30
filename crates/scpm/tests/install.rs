@@ -53,10 +53,24 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
         fs::write(&config, "").unwrap();
     }
     cmd.env("SCPM_CONFIG", config);
-    // These tests cover the `cs` fallback (until M3, design §5.2.1): its sealing, credentials
-    // and mirrors. The resolver sidecar, the default, has its own in tests/resolver.rs.
-    cmd.env("SCPM_RESOLVER", "cs");
+    cmd.env("SCPM_RESOLVER", RESOLVER.with(std::cell::Cell::get));
     cmd
+}
+
+thread_local! {
+    /// The resolver this test's commands use: the sidecar (the default), unless the test is
+    /// about the `cs` fallback (until M3, design §5.2.1) and calls [`on_cs`]. Each test runs on
+    /// a thread of its own.
+    static RESOLVER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("sidecar") };
+}
+
+/// The rest of this test runs on the `cs` fallback.
+fn on_cs() {
+    RESOLVER.with(|r| r.set("cs"));
+}
+
+fn on_sidecar() {
+    RESOLVER.with(|r| r.set("sidecar"));
 }
 
 /// `scpm` for tests whose repositories can't serve scpm's own compiler and worker jars: their
@@ -423,7 +437,8 @@ fn declared_classifiers_and_types_are_locked() {
     // A declared classifier that doesn't exist is an error.
     java_workspace(ws.path(), "", "dependencies:\n  org.slf4j:slf4j-api: {version: '2.0.17', classifier: nope}\n");
     let err = stderr_of(scpm(ws.path(), &shared_cache()).arg("install"));
-    assert!(err.contains("slf4j-api-2.0.17-nope.jar: not found"), "{err}");
+    // (`cs` says "…-nope.jar: not found", the sidecar "not found: …-nope.jar".)
+    assert!(err.contains("slf4j-api-2.0.17-nope.jar") && err.contains("not found"), "{err}");
     assert!(err.contains("classpath of lib@jvm"), "{err}");
 }
 
@@ -443,6 +458,7 @@ fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn configured_credentials_reach_cs_through_a_private_file() {
+    on_cs();
     if !cs_available() || cfg!(windows) {
         return;
     }
@@ -538,6 +554,7 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
 
 #[test]
 fn user_config_credentials_reach_cs_and_the_fetcher() {
+    on_cs();
     if !cs_available() || cfg!(windows) {
         return;
     }
@@ -762,10 +779,22 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
         acme.url("/maven")
     );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
+    // `cs` finds the copy, and scpm refuses it.
+    on_cs();
     let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
     assert!(err.contains("com.example:hello:1.0 was found in repository `public`"), "{err}");
     assert!(err.contains("may only come from `acme`") && err.contains("dependency confusion"), "{err}");
     assert!(acme.count("/maven/com/example/hello/1.0/hello-1.0.pom") >= 1, "acme was asked first");
+    assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
+    // The sidecar never asks `public`, and says why.
+    on_sidecar();
+    let asked = public.count("/maven/com/example/hello/1.0/hello-1.0.pom");
+    let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
+    assert!(
+        err.contains("group `com.example` may only come from `acme`") && err.contains("dependency confusion"),
+        "{err}"
+    );
+    assert_eq!(public.count("/maven/com/example/hello/1.0/hello-1.0.pom"), asked, "public was not asked");
     assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
 }
 
@@ -784,10 +813,18 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
         acme.url("/maven")
     );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
+    // `cs` gets it from acme, and scpm refuses it.
+    on_cs();
     let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
     assert!(err.contains("com.example:hello:1.0 was served by repository `acme`"), "{err}");
     assert!(err.contains("may only come from the repositories without `groups` (`public`)"), "{err}");
     assert!(err.contains("internal-only repository URL") && err.contains("mirror of `central`"), "{err}");
+    assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
+    // The sidecar asks only `public`, and says why.
+    on_sidecar();
+    let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
+    assert!(err.contains("only the repositories without `groups` (`public`) were asked"), "{err}");
+    assert!(err.contains("internal-only URL") && err.contains("mirror of `central`"), "{err}");
     assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
 }
 
@@ -1089,6 +1126,7 @@ fn boot_entries_follow_their_inputs() {
 
 #[test]
 fn removed_variants_and_resolved_on() {
+    on_cs();
     if !cs_available() {
         return;
     }
@@ -1268,6 +1306,7 @@ fn hostile_coursier_env(dir: &Path, from: &str, to: &str) -> Vec<(&'static str, 
 
 #[test]
 fn foreign_mirror_settings_do_not_redirect_cs() {
+    on_cs();
     if !cs_available() || cfg!(windows) {
         return;
     }
@@ -1652,6 +1691,7 @@ fn scpm_on(dir: &Path, cache: &Path, jdk: &Path) -> Command {
 
 #[test]
 fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
+    on_cs();
     if !cs_available() {
         return;
     }
@@ -1725,6 +1765,7 @@ fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
 /// boot entry unmarks the boot section.
 #[test]
 fn cs_keeps_the_sidecars_markers_on_what_it_does_not_relock() {
+    on_cs();
     if !cs_available() {
         return;
     }
@@ -1771,6 +1812,7 @@ fn cs_keeps_the_sidecars_markers_on_what_it_does_not_relock() {
 
 #[test]
 fn several_systems_need_the_sidecar_and_why_explains_only_the_host() {
+    on_cs();
     let ws = tempfile::tempdir().unwrap();
     let mac = fake_jdk(ws.path(), "Darwin", "aarch64");
     java_workspace(
@@ -1784,7 +1826,7 @@ fn several_systems_need_the_sidecar_and_why_explains_only_the_host() {
     assert!(!ws.path().join("scpm-lock.yaml").exists());
 
     let err = stderr_of(scpm_on(ws.path(), cache.path(), &mac).args(["why", "hello", "--system", "linux-x86_64"]));
-    assert!(err.contains("`graph` method") && err.contains("M2") && err.contains("(macos-aarch64)"), "{err}");
+    assert!(err.contains("`graph` method") && err.contains("(macos-aarch64)"), "{err}");
     let out = scpm_on(ws.path(), cache.path(), &mac).args(["install", "--system", "linux-amd64"]).assert().code(2);
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("unknown system `linux-amd64`"));
 }

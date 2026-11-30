@@ -436,6 +436,37 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
     assert!(!summary["notes"].to_string().contains("moved the lock"), "{summary}");
 }
 
+/// A lock `cs` wrote alone (M1's default) is re-locked whole by the sidecar anyway, so the first
+/// install that does it, even the one before another command, also moves it to the standard
+/// set, with a warning: one re-lock, not two.
+#[test]
+fn a_lock_cs_wrote_moves_to_the_standard_set_in_one_relock() {
+    if stage().is_none() || !cs_available() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, "  jdk: 25\n");
+    fs::remove_dir_all(ws.path().join("modules/a")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    scpm(ws.path(), cache.path()).env("SCPM_RESOLVER", "cs").arg("install").assert().success();
+    let l = lock(ws.path());
+    assert_eq!((l["defaultSystems"].as_u64(), l["systems"].as_array().unwrap().len()), (Some(1), 1), "{l:?}");
+    assert!(l["variants"]["b@jvm"].get("fullContext").is_none());
+    // The install before `classpath`, on the default resolver: one re-lock, for the standard set.
+    let out = scpm(ws.path(), cache.path()).env_remove("SCPM_RESOLVER").args(["classpath", "b"]).assert().success();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(err.contains("warning: moved the lock from default system set 1 (linux-x86_64) to set 2"), "{err}");
+    let l = lock(ws.path());
+    assert_eq!(l["defaultSystems"].as_u64(), Some(2));
+    assert_eq!(l["systems"].as_array().unwrap().len(), scpm::system::DEFAULT_SYSTEMS.len());
+    assert_eq!(l["variants"]["b@jvm"]["fullContext"], true);
+    // Nothing is left for an explicit install to do.
+    let out = scpm(ws.path(), cache.path()).env_remove("SCPM_RESOLVER").args(["--json", "install"]).assert().success();
+    let summary: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
+}
+
 /// Every golden single-system fixture gives the same lock from `cs` and the sidecar, but for
 /// what only the sidecar writes (design §5.2.1, "Compatibility test"). The fixture is resolved
 /// for the machine's own system, where `cs` applies the same profiles, and maps no natives.
