@@ -10,14 +10,17 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::coursier::{self, Auth, Repo, ResolveRequest, ResolvedArtifact};
 use crate::credentials::CoursierCredentials;
 use crate::fetch;
 use crate::helpers::{Helper, HelperError};
 use crate::machine::{Machine, ProxyServer};
+use crate::rpc::envelope::Empty;
+use crate::rpc::resolver as wire;
 use crate::worker::{Spawn, Worker, WorkerError};
 
 /// Replaces the pinned jars with a local classpath (development; prints a notice).
@@ -113,16 +116,6 @@ pub struct Sidecar {
     timeouts: Timeouts,
 }
 
-#[derive(Serialize)]
-struct ProxyParam<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    http: Option<&'a ProxyServer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    https: Option<&'a ProxyServer>,
-    #[serde(rename = "noProxy")]
-    no_proxy: &'a [String],
-}
-
 impl Sidecar {
     /// Starts the sidecar on the JDK `detect_java` finds (JDK 17 or newer) and initializes it.
     pub fn start(machine: &Machine) -> Result<Sidecar, ResolverError> {
@@ -184,30 +177,30 @@ impl Sidecar {
         let unusable = ProxyServer { host: crate::machine::UNUSABLE_PROXY_HOST.into(), port: 80 };
         let proxy = machine.proxy.as_ref().map(|p| {
             let pick = |scheme: &str, server: &Option<ProxyServer>| {
-                if p.errors.contains_key(scheme) { Some(unusable.clone()) } else { server.clone() }
+                let chosen = if p.errors.contains_key(scheme) { Some(&unusable) } else { server.as_ref() };
+                chosen.map(wire::ProxyServer::from)
             };
-            (pick("http", &p.http), pick("https", &p.https), p.no_proxy.clone())
-        });
-        let proxy = proxy.as_ref().map(|(http, https, no_proxy)| ProxyParam {
-            http: http.as_ref(),
-            https: https.as_ref(),
-            no_proxy,
+            wire::ProxySpec {
+                http: pick("http", &p.http),
+                https: pick("https", &p.https),
+                no_proxy: p.no_proxy.clone(),
+            }
         });
         let sidecar = Sidecar { worker, notice, timeouts: Timeouts::get() };
-        let init = sidecar.call(
+        let init: wire::InitializeResult = sidecar.call(
             "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "proxy": proxy,
-                "trust": {"pemBundle": pem_bundle()},
-                "userAgent": coursier::user_agent(),
-            }),
+            &wire::InitializeParams {
+                protocol_version: PROTOCOL_VERSION,
+                proxy,
+                trust: Some(wire::TrustSpec { pem_bundle: pem_bundle() }),
+                user_agent: Some(coursier::user_agent()),
+            },
             sidecar.timeouts.initialize,
         )?;
-        if init["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
+        if init.protocol_version != PROTOCOL_VERSION {
             return Err(ResolverError::Setup(format!(
                 "the resolver sidecar speaks protocol {}, expected {PROTOCOL_VERSION}",
-                init["protocolVersion"]
+                init.protocol_version
             )));
         }
         Ok(sidecar)
@@ -216,7 +209,12 @@ impl Sidecar {
     /// A request that must be answered within `limit`; otherwise the sidecar is killed.
     /// The deadline starts before the request is written, and a watchdog kills the process when
     /// it passes: a JVM that stops reading its input would otherwise block the write itself.
-    fn call(&self, method: &str, params: Value, limit: Duration) -> Result<Value, ResolverError> {
+    fn call<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        limit: Duration,
+    ) -> Result<R, ResolverError> {
         let (done, finished) = std::sync::mpsc::channel::<()>();
         // `(replied, expired)`, decided under one lock: a reply that lands right at the deadline
         // is either used (and the process lives on) or dropped (and the process killed), never
@@ -233,7 +231,7 @@ impl Sidecar {
                     }
                 }
             });
-            let result = self.worker.request(method, params);
+            let result = self.worker.request_typed(method, params);
             let mut st = crate::lock(state);
             if !st.1 {
                 st.0 = true;
@@ -276,40 +274,50 @@ impl Sidecar {
         repos: &[Repo],
         cache: &Path,
     ) -> Result<Vec<RequestResult>, ResolverError> {
+        #[derive(Deserialize)]
+        struct ResolveResponse {
+            results: Vec<RequestResult>,
+        }
+
         let repositories = repository_params(repos)?;
-        let requests: Vec<Value> = requests
+        let requests: Vec<wire::ResolveRequestSpec> = requests
             .iter()
             .enumerate()
-            .map(|(i, r)| {
-                json!({
-                    "label": format!("request {i}"),
-                    "systems": systems,
-                    "jdk": r.jdk_version.as_deref().unwrap_or(jdk),
-                    "natives": r.natives,
-                    "roots": roots(r),
-                    "boms": r.boms,
-                    "forced": r.forced,
-                    "artifactTypes": coursier::artifact_types(r),
-                })
+            .map(|(i, r)| wire::ResolveRequestSpec {
+                label: format!("request {i}"),
+                systems: systems.to_vec(),
+                jdk: r.jdk_version.as_deref().unwrap_or(jdk).to_string(),
+                natives: r.natives.iter().map(wire::NativeSpec::from).collect(),
+                roots: roots(r),
+                boms: r.boms.clone(),
+                forced: r.forced.clone(),
+                artifact_types: coursier::artifact_types(r),
             })
             .collect();
-        let result = self.call(
-            "resolve",
-            json!({"repositories": repositories, "cache": cache, "requests": requests}),
-            self.timeouts.request,
-        )?;
-        serde_json::from_value(result["results"].clone())
-            .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `resolve` with {e}")))
+        let params = wire::ResolveParams {
+            repositories,
+            cache: cache.to_path_buf(),
+            ttl: None,
+            refresh: false,
+            offline: false,
+            requests,
+        };
+        let response: ResolveResponse = self.call("resolve", &params, self.timeouts.request)?;
+        Ok(response.results)
     }
 
     /// The versions of `org:name` in the repositories its group may come from, ascending.
     pub fn list_versions(&self, module: &str, repos: &[Repo], cache: &Path) -> Result<Vec<String>, ResolverError> {
-        let result = self.call(
-            "listVersions",
-            json!({"repositories": repository_params(repos)?, "cache": cache, "module": module}),
-            self.timeouts.request,
-        )?;
-        Ok(result["versions"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        let params = wire::ListVersionsParams {
+            repositories: repository_params(repos)?,
+            cache: cache.to_path_buf(),
+            ttl: None,
+            refresh: false,
+            offline: false,
+            module: module.to_string(),
+        };
+        let result: wire::ListVersionsResult = self.call("listVersions", &params, self.timeouts.request)?;
+        Ok(result.versions)
     }
 
     /// The dependency graph of `req` on one system (design §5.2.1, `graph`): metadata only.
@@ -321,21 +329,24 @@ impl Sidecar {
         repos: &[Repo],
         cache: &Path,
     ) -> Result<DependencyGraph, ResolverError> {
-        let request = json!({
-            "label": "why",
-            "systems": [system],
-            "jdk": req.jdk_version.as_deref().unwrap_or(jdk),
-            "roots": roots(req),
-            "boms": req.boms,
-            "forced": req.forced,
-        });
-        let result = self.call(
-            "graph",
-            json!({"repositories": repository_params(repos)?, "cache": cache, "request": request}),
-            self.timeouts.request,
-        )?;
-        serde_json::from_value(result)
-            .map_err(|e| ResolverError::Setup(format!("the resolver sidecar answered `graph` with {e}")))
+        let params = wire::GraphParams {
+            repositories: repository_params(repos)?,
+            cache: cache.to_path_buf(),
+            ttl: None,
+            refresh: false,
+            offline: false,
+            request: wire::ResolveRequestSpec {
+                label: "why".into(),
+                systems: vec![system.to_string()],
+                jdk: req.jdk_version.as_deref().unwrap_or(jdk).to_string(),
+                natives: Vec::new(),
+                roots: roots(req),
+                boms: req.boms.clone(),
+                forced: req.forced.clone(),
+                artifact_types: Vec::new(),
+            },
+        };
+        self.call("graph", &params, self.timeouts.request)
     }
 
     /// Sources jars of `modules` (`org:name:version`) for `system`: one intransitive request
@@ -388,7 +399,8 @@ impl Sidecar {
 
     /// Asks the sidecar to exit, and kills it if it doesn't within the shutdown timeout.
     pub fn shutdown(self) {
-        let _ = self.worker.request_timeout("shutdown", json!({}), Some(self.timeouts.shutdown));
+        let _: Result<Value, _> =
+            self.worker.request_typed_timeout("shutdown", &Empty {}, Some(self.timeouts.shutdown));
         self.worker.close(Some(self.timeouts.shutdown));
     }
 }
@@ -519,11 +531,11 @@ impl Timeouts {
 /// the fetcher do (two repositories on one origin with different credentials are refused, as
 /// for `cs`). A bearer token goes as basic auth for the user `token`; an entry from coursier's
 /// own sources scoped to a realm keeps it.
-fn repository_params(repos: &[Repo]) -> Result<Vec<Value>, ResolverError> {
+fn repository_params(repos: &[Repo]) -> Result<Vec<wire::RepoSpec>, ResolverError> {
     repository_params_with(repos, &CoursierCredentials::load())
 }
 
-fn repository_params_with(repos: &[Repo], creds: &CoursierCredentials) -> Result<Vec<Value>, ResolverError> {
+fn repository_params_with(repos: &[Repo], creds: &CoursierCredentials) -> Result<Vec<wire::RepoSpec>, ResolverError> {
     let shared = coursier::shared_credentials(repos, &|var| std::env::var(var).ok(), &mut Vec::new())
         .map_err(|e| ResolverError::Setup(e.to_string()))?;
     let coursier_creds = creds.restricted(&coursier::insecure_credential_origins(repos));
@@ -533,59 +545,70 @@ fn repository_params_with(repos: &[Repo], creds: &CoursierCredentials) -> Result
         .map(|(r, shared)| {
             let url = r.fetch_url();
             let (auth, challenges) = match shared {
-                Some(a @ (Auth::Basic { .. } | Auth::Bearer(_))) => {
-                    (Some(json!({"user": a.user(), "password": a.password()})), Vec::new())
-                }
+                Some(a @ (Auth::Basic { .. } | Auth::Bearer(_))) => (
+                    Some(wire::AuthSpec {
+                        user: a.user().to_string(),
+                        password: a.password().to_string(),
+                        realm: None,
+                    }),
+                    Vec::new(),
+                ),
                 None => match coursier_creds.find(url) {
-                    Some(c) => (Some(json!({"user": c.user, "password": c.password})), Vec::new()),
+                    Some(c) => (
+                        Some(wire::AuthSpec { user: c.user.clone(), password: c.password.clone(), realm: None }),
+                        Vec::new(),
+                    ),
                     // Every realm-scoped entry: the challenge decides which one applies.
                     None => (
                         None,
                         coursier_creds
                             .challenge_candidates(url)
                             .iter()
-                            .map(|c| json!({"user": c.user, "password": c.password, "realm": c.realm}))
+                            .map(|c| wire::AuthSpec {
+                                user: c.user.clone(),
+                                password: c.password.clone(),
+                                realm: c.realm.clone(),
+                            })
                             .collect(),
                     ),
                 },
             };
-            let mut v = json!({"id": r.id, "url": url});
-            if !r.groups.is_empty() {
-                v["groups"] = json!(r.groups);
+            wire::RepoSpec {
+                id: r.id.clone(),
+                url: url.to_string(),
+                groups: (!r.groups.is_empty()).then(|| r.groups.clone()),
+                auth,
+                challenges,
             }
-            if let Some(a) = auth {
-                v["auth"] = a;
-            }
-            if !challenges.is_empty() {
-                v["challenges"] = json!(challenges);
-            }
-            v
         })
         .collect())
 }
 
 /// A request's roots from `cs`-syntax dependency strings (`org:name:version,exclude=o%n,…`).
-fn roots(req: &ResolveRequest) -> Vec<Value> {
+fn roots(req: &ResolveRequest) -> Vec<wire::RootSpec> {
     let root = |dep: &str, transitive: bool| {
         let mut parts = dep.split(',');
         let coord: Vec<&str> = parts.next().unwrap_or_default().split(':').collect();
-        let mut v = json!({
-            "module": format!("{}:{}", coord.first().unwrap_or(&""), coord.get(1).unwrap_or(&"")),
-            "version": coord.get(2).unwrap_or(&""),
-            "transitive": transitive,
-        });
+        let mut classifier = None;
+        let mut artifact_type = None;
         let mut exclusions = Vec::new();
         for p in parts {
             if let Some(e) = p.strip_prefix("exclude=") {
                 exclusions.push(e.replacen('%', ":", 1));
             } else if let Some(c) = p.strip_prefix("classifier=") {
-                v["classifier"] = json!(c);
+                classifier = Some(c.to_string());
             } else if let Some(t) = p.strip_prefix("type=") {
-                v["type"] = json!(t);
+                artifact_type = Some(t.to_string());
             }
         }
-        v["exclusions"] = json!(exclusions);
-        v
+        wire::RootSpec {
+            module: format!("{}:{}", coord.first().unwrap_or(&""), coord.get(1).unwrap_or(&"")),
+            version: coord.get(2).unwrap_or(&"").to_string(),
+            classifier,
+            artifact_type,
+            exclusions,
+            transitive,
+        }
     };
     req.dependencies.iter().map(|d| root(d, true)).chain(req.intransitive.iter().map(|d| root(d, false))).collect()
 }
@@ -758,11 +781,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            roots(&req),
-            [
-                json!({"module": "g:a", "version": "1", "transitive": true, "exclusions": ["x:y"], "classifier": "sources"}),
-                json!({"module": "g:b", "version": "2", "transitive": false, "exclusions": [], "type": "aar"}),
-            ]
+            serde_json::to_value(roots(&req)).unwrap(),
+            serde_json::json!([
+                {"module": "g:a", "version": "1", "transitive": true, "exclusions": ["x:y"], "classifier": "sources"},
+                {"module": "g:b", "version": "2", "transitive": false, "exclusions": [], "type": "aar"},
+            ])
         );
     }
 
@@ -773,10 +796,10 @@ mod tests {
         let creds = CoursierCredentials::from_env_value("repo.example(R1) alice:pw1\nrepo.example(R2) bob:pw2\n");
         let repos = vec![Repo { id: "r".into(), url: "https://repo.example/m/".into(), ..Default::default() }];
         let params = repository_params_with(&repos, &creds).unwrap();
-        assert_eq!(params[0].get("auth"), None);
+        assert_eq!(params[0].auth, None);
         assert_eq!(
-            params[0]["challenges"],
-            json!([
+            serde_json::to_value(&params[0].challenges).unwrap(),
+            serde_json::json!([
                 {"user": "alice", "password": "pw1", "realm": "R1"},
                 {"user": "bob", "password": "pw2", "realm": "R2"},
             ])

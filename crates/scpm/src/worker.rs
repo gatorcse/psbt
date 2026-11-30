@@ -12,7 +12,11 @@ use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+
+use crate::rpc;
 
 pub const PROTOCOL_VERSION: u64 = 1;
 
@@ -705,7 +709,8 @@ impl Worker {
 
     /// Sends `initialize` and checks the protocol version (for a worker spawned without it).
     pub fn initialize(&self, timeout: Option<Duration>) -> Result<Value, WorkerError> {
-        let init = self.request_timeout("initialize", json!({"protocolVersion": PROTOCOL_VERSION}), timeout)?;
+        let params = rpc::compile::InitializeParams { protocol_version: PROTOCOL_VERSION };
+        let init = self.send_request("initialize", &params, None, |_| {}, timeout)?;
         if init["protocolVersion"].as_u64() != Some(PROTOCOL_VERSION) {
             return Err(WorkerError::Setup(format!(
                 "worker speaks protocol {}, expected {PROTOCOL_VERSION}",
@@ -718,7 +723,7 @@ impl Worker {
 
     /// Sends a request and blocks until its response.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, WorkerError> {
-        self.send_request(method, params, None, |_| {}, None)
+        self.send_request(method, &params, None, |_| {}, None)
     }
 
     /// Like [`Worker::request`], but fails if there is no answer within `timeout`.
@@ -728,7 +733,24 @@ impl Worker {
         params: Value,
         timeout: Option<Duration>,
     ) -> Result<Value, WorkerError> {
-        self.send_request(method, params, None, |_| {}, timeout)
+        self.send_request(method, &params, None, |_| {}, timeout)
+    }
+
+    /// Sends a typed request and deserializes the response into `R`.
+    pub fn request_typed<P: Serialize, R: DeserializeOwned>(&self, method: &str, params: &P) -> Result<R, WorkerError> {
+        self.request_typed_timeout(method, params, None)
+    }
+
+    /// Like [`Worker::request_typed`], with an explicit response timeout.
+    pub fn request_typed_timeout<P: Serialize, R: DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+        timeout: Option<Duration>,
+    ) -> Result<R, WorkerError> {
+        let raw = self.send_request(method, params, None, |_| {}, timeout)?;
+        serde_json::from_value(raw)
+            .map_err(|e| WorkerError::Setup(format!("{} answered `{method}` with unexpected JSON: {e}", self.name)))
     }
 
     /// Sends a request whose events go to `sink` (instead of the worker-wide handler), and
@@ -741,13 +763,13 @@ impl Worker {
         sink: Option<EventSink>,
         on_id: impl FnOnce(u64),
     ) -> Result<Value, WorkerError> {
-        self.send_request(method, params, sink, on_id, None)
+        self.send_request(method, &params, sink, on_id, None)
     }
 
-    fn send_request(
+    fn send_request<P: Serialize>(
         &self,
         method: &str,
-        params: Value,
+        params: &P,
         sink: Option<EventSink>,
         on_id: impl FnOnce(u64),
         timeout: Option<Duration>,
@@ -769,7 +791,8 @@ impl Worker {
         if let Some(sink) = sink {
             crate::lock(&self.sinks).insert(id, sink);
         }
-        let reply = if self.write_line(&json!({"id": id, "method": method, "params": params})) {
+        let req = rpc::envelope::Request { id, method, params };
+        let reply = if self.write_line(&req) {
             on_id(id);
             let received = match timeout {
                 Some(t) => rx.recv_timeout(t),
@@ -804,11 +827,21 @@ impl Worker {
 
     /// Writes one message. A failed (possibly partial) write leaves the stream unusable: it
     /// is closed and everything waiting on it fails.
-    fn write_line(&self, msg: &Value) -> bool {
+    fn write_line<T: Serialize>(&self, msg: &T) -> bool {
+        let line = match serde_json::to_string(msg) {
+            Ok(line) => line,
+            Err(e) => {
+                let waiting = crate::lock(&self.pending).take().unwrap_or_default();
+                for (_, tx) in waiting {
+                    let _ = tx.send(Err(WorkerError::Setup(format!("{} failed to encode request: {e}", self.name))));
+                }
+                return false;
+            }
+        };
         let failed = {
             let mut writer = crate::lock(&self.writer);
             let Some(w) = writer.as_mut() else { return false };
-            match writeln!(w, "{msg}").and_then(|()| w.flush()) {
+            match writeln!(w, "{line}").and_then(|()| w.flush()) {
                 Ok(()) => return true,
                 Err(e) => {
                     writer.take();
@@ -827,7 +860,12 @@ impl Worker {
     /// Asks the worker to cancel request `id`, without waiting for the answer.
     pub fn send_cancel(&self, id: u64) {
         let own = self.next_id.fetch_add(1, Ordering::Relaxed);
-        self.write_line(&json!({"id": own, "method": "cancel", "params": {"requestId": id}}));
+        let req = rpc::envelope::Request {
+            id: own,
+            method: "cancel",
+            params: &rpc::compile::CancelParams { request_id: id },
+        };
+        self.write_line(&req);
     }
 
     /// Closes a daemon connection in both directions, so the reading thread ends and the
@@ -925,7 +963,7 @@ impl Worker {
     /// daemon is shared and stays up).
     pub fn shutdown(self) {
         if crate::lock(&self.child).is_some() {
-            let _ = self.request("shutdown", json!({}));
+            let _: Result<Value, _> = self.send_request("shutdown", &rpc::envelope::Empty {}, None, |_| {}, None);
         }
         self.close_socket();
         if let Some(c) = crate::lock(&self.child).as_mut() {

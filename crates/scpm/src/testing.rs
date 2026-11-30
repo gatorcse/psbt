@@ -8,12 +8,13 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::compile::{CompileError, Toolchain, classes_dir};
 use crate::install::{self, ClasspathKind};
 use crate::lockfile::ClasspathEntry;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
+use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
 use crate::worker::{self, Worker};
 use crate::workspace::Variant;
 
@@ -264,31 +265,30 @@ fn fork_runner(
         let task = task.to_string();
         let roots: Vec<PathBuf> = v.test_sources.iter().chain(&v.sources).cloned().collect();
         let ws_root = tc.ws.root.clone();
-        move |e: Value| match e["t"].as_str() {
-            Some("test.case") => {
-                let failure = e.get("failure").filter(|f| f.is_object()).map(|f| TestFailure {
-                    message: plain_text(f["message"].as_str().unwrap_or_default()),
-                    file: f["file"].as_str().and_then(|rel| resolve_failure_file(&ws_root, &roots, rel)),
-                    line: f["line"].as_u64(),
-                    stack_trace: f["stackTrace"].as_str().map(plain_text),
-                });
-                let case = TestCase {
-                    task: task.clone(),
-                    suite: e["suite"].as_str().unwrap_or_default().to_string(),
-                    name: e["name"].as_str().unwrap_or_default().to_string(),
-                    status: e["status"].as_str().unwrap_or("error").to_string(),
-                    duration_ms: e["durationMs"].as_u64().unwrap_or(0),
-                    failure,
-                };
-                crate::lock(&cases).push(case.clone());
-                reporter.emit(Event::TestCase(case));
+        move |e: Value| {
+            let Ok(event) = serde_json::from_value::<TestEvent>(e) else { return };
+            match event {
+                TestEvent::TestCase { suite, name, status, duration_ms, failure } => {
+                    let failure = failure.map(|f| TestFailure {
+                        message: plain_text(f.message.as_deref().unwrap_or_default()),
+                        file: f.file.as_deref().and_then(|rel| resolve_failure_file(&ws_root, &roots, rel)),
+                        line: f.line,
+                        stack_trace: f.stack_trace.as_deref().map(plain_text),
+                    });
+                    let case = TestCase {
+                        task: task.clone(),
+                        suite,
+                        name,
+                        status,
+                        duration_ms: duration_ms.unwrap_or(0),
+                        failure,
+                    };
+                    crate::lock(&cases).push(case.clone());
+                    reporter.emit(Event::TestCase(case));
+                }
+                TestEvent::Log { level, message } => reporter.emit(Event::Log { task: task.clone(), level, message }),
+                TestEvent::SuiteStart { .. } | TestEvent::SuiteEnd { .. } => {}
             }
-            Some("log") => reporter.emit(Event::Log {
-                task: task.clone(),
-                level: e["level"].as_str().unwrap_or("info").to_string(),
-                message: e["message"].as_str().unwrap_or_default().to_string(),
-            }),
-            _ => {}
         }
     };
     let runner = Arc::new(Worker::spawn(spec, on_event)?);
@@ -311,13 +311,14 @@ fn fork_runner(
             }
         })
     });
-    let params = json!({
-        "target": v.id,
-        "testClassesDirs": [test_classes_dir(&tc.ws.root, &v.id)],
-        "filters": opts.filters,
-        "testNames": opts.test_names,
-    });
-    let result = runner.request("run", params);
+    let params = RunParams {
+        target: v.id.clone(),
+        test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
+        frameworks: Vec::new(),
+        filters: opts.filters.clone(),
+        test_names: opts.test_names.clone(),
+    };
+    let result: Result<RunResult, _> = runner.request_typed("run", &params);
     let _ = done_tx.send(());
     if let Some(w) = watchdog {
         let _ = w.join();
@@ -325,20 +326,20 @@ fn fork_runner(
     let remaining = opts.timeout.map(|t| t.saturating_sub(started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
     let exit = Arc::try_unwrap(runner).ok().and_then(|r| r.wait_timeout(Some(remaining)));
     Ok(match result {
-        Ok(r) if r["status"] == "ok" && exit.is_none() => (
+        Ok(r) if r.status == RunStatus::Ok && exit.is_none() => (
             TaskStatus::Crashed,
             Some("the test JVM did not exit after reporting (non-daemon threads or shutdown hooks?)".into()),
         ),
-        Ok(r) if r["status"] == "ok" && exit.is_some_and(|s| !s.success()) => (
+        Ok(r) if r.status == RunStatus::Ok && exit.is_some_and(|s| !s.success()) => (
             TaskStatus::Crashed,
             Some(match exit.and_then(|s| s.code()) {
                 Some(code) => format!("the test JVM exited with code {code} after reporting (a shutdown hook?)"),
                 None => "the test JVM was killed by a signal after reporting".into(),
             }),
         ),
-        Ok(r) if r["status"] == "ok" => (TaskStatus::Ok, None),
-        Ok(r) if r["status"] == "failed" => (TaskStatus::Failed, None),
-        Ok(r) => (TaskStatus::Crashed, Some(r["message"].as_str().unwrap_or("the test runner crashed").to_string())),
+        Ok(r) if r.status == RunStatus::Ok => (TaskStatus::Ok, None),
+        Ok(r) if r.status == RunStatus::Failed => (TaskStatus::Failed, None),
+        Ok(r) => (TaskStatus::Crashed, Some(r.message.unwrap_or_else(|| "the test runner crashed".into()))),
         Err(e) => {
             let message = match exit.and_then(|s| s.code()) {
                 Some(code) => {
@@ -493,29 +494,21 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         java: None,
     };
     let runner = Worker::spawn(spec, |_| {})?;
-    let params = json!({"target": v.id, "testClassesDirs": [test_classes_dir(&tc.ws.root, &v.id)]});
-    let result = runner.request_timeout("discover", params, Some(DISCOVERY_TIMEOUT));
+    let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };
+    let result: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
     if result.is_err() {
         runner.kill("did not finish test discovery in time");
     }
     let _ = runner.wait_timeout(Some(EXIT_GRACE));
     let result = result?;
-    if result["status"] != "ok" {
+    if result.status != "ok" {
         return Err(CompileError::Setup(format!(
             "test discovery failed in {}: {}",
             v.id,
-            result["message"].as_str().unwrap_or("the test runner crashed")
+            result.message.as_deref().unwrap_or("the test runner crashed")
         )));
     }
-    Ok(result["suites"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|s| {
-            let classes = s["classes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
-            (s["framework"].as_str().unwrap_or_default().to_string(), classes.collect())
-        })
-        .collect())
+    Ok(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect())
 }
 
 #[cfg(test)]
