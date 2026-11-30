@@ -50,7 +50,7 @@ struct Expansion {
 
 impl Expansion {
     /// Applies `name` after its own `extends`, depth-first; each preset at most once. Unknown
-    /// presets and cycles are reported by [`validate_workspace`].
+    /// presets and cycles are reported by [`super::validate::validate_workspace`].
     fn apply_preset(&mut self, ctx: &Ctx, name: &str, stack: &mut Vec<String>) {
         if self.applied.contains(name) || stack.iter().any(|s| s == name) {
             return;
