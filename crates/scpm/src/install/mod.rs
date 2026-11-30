@@ -1,28 +1,45 @@
 //! `scpm install`: lock stale variants with coursier, then restore every locked artifact into
 //! the coursier cache (design §5.2, §5.4, §5.5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Mutex;
 use std::time::Instant;
 
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
-use crate::coord::{Coord, CrossKind};
-use crate::coursier::{self, Auth, Repo, ResolveRequest, ResolvedArtifact};
+use crate::coursier::{self, Repo, ResolveRequest, ResolvedArtifact};
 use crate::credentials::CoursierCredentials;
-use crate::fetch::{self, FetchItem, FetchOptions, FetchReport};
+use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::graph::Graph;
 use crate::lockfile::{
-    ArtifactLock, CatalogSelection, Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile,
-    Platform as HostPlatform, Specifier, VariantLock,
+    Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, Platform as HostPlatform, Specifier,
+    VariantLock,
 };
 use crate::machine::Machine;
 use crate::platform::Platform;
-use crate::semver::{Range, latest_release};
 use crate::version::VersionSpec;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
+
+mod fetch;
+mod lock;
+mod plan;
+mod upgrade;
+
+pub use fetch::{classpath_files, fetch_items};
+pub(crate) use plan::{
+    bridge_boot, classpath_request, compiler_scala, jdk_major, semanticdb_boot, semanticdb_enabled, specifier_key,
+    test_runner_boot, worker_boot,
+};
+pub(crate) use upgrade::LazySidecar;
+
+use fetch::{fetch_items_of, restore_keys};
+use lock::{native_notes, record_artifacts, resolve_concurrently, resolve_with_sidecar, unmarked_note};
+use plan::{
+    BootRoot, add_dependency, boot_inputs_hash, boot_roots, helper_roots, host_native_warnings, inputs_hash,
+    semanticdb_roots, versioned,
+};
+use upgrade::{Selector, catalog_key, migrate_catalog_keys};
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
 pub const ZINC_VERSION: &str = "2.1.0";
@@ -113,7 +130,7 @@ pub enum InstallError {
     #[error(transparent)]
     Sidecar(#[from] crate::resolver::ResolverError),
     #[error("{0}")]
-    Fetch(fetch::FetchFailure),
+    Fetch(net_fetch::FetchFailure),
     /// The user config is invalid (design §5.9).
     #[error("{0}")]
     MachineConfig(crate::diag::Diagnostics),
@@ -189,7 +206,7 @@ impl ClasspathKind {
 
 /// Upstream workspace variants on a classpath by dependency distance from `id` (direct ones
 /// first), ties broken by id.
-fn upstream_by_distance(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<String> {
+pub(super) fn upstream_by_distance(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<String> {
     let mut dist: BTreeMap<String, usize> = BTreeMap::new();
     let mut queue: std::collections::VecDeque<(String, usize)> =
         graph.dependencies_of(id).filter(|e| kind.own_scopes().contains(&e.scope)).map(|e| (e.to.clone(), 1)).collect();
@@ -337,684 +354,6 @@ pub struct ChosenSystems {
     pub moved: bool,
 }
 
-/// The resolution context as hashed into `inputsHash` and `bootInputs`. A single system hashes
-/// exactly as a version 1 lock's `resolutionContext` did (`{os, arch, jdk}`), so converting a
-/// v1 lock re-locks nothing (design §5.4).
-fn context_input(ctx: &LockContext) -> serde_json::Value {
-    #[derive(Serialize)]
-    struct Single<'a> {
-        os: &'a str,
-        arch: &'a str,
-        jdk: &'a str,
-    }
-    match ctx.systems.as_slice() {
-        [one] => {
-            let (os, arch) = one.split_once('-').unwrap_or((one.as_str(), ""));
-            serde_json::to_value(Single { os, arch, jdk: &ctx.jdk }).expect("context serializes")
-        }
-        systems => serde_json::json!({ "systems": systems, "jdk": ctx.jdk }),
-    }
-}
-
-/// Scala version used to drive Zinc for Java-only modules when the workspace has no Scala.
-pub const JAVA_ONLY_SCALA: &str = "2.13.18";
-
-/// The Scala version that drives Zinc for a variant (Java-only variants borrow one).
-pub fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
-    v.scala.as_ref().map(|s| s.full.clone()).unwrap_or_else(|| {
-        ws.variants()
-            .find_map(|o| o.scala.as_ref().map(|s| s.full.clone()))
-            .unwrap_or_else(|| JAVA_ONLY_SCALA.to_string())
-    })
-}
-
-/// Boot entry name of the compiler bridge for a Scala version. The Scala 2 bridge comes from
-/// Zinc, so its name carries the Zinc version and a Zinc upgrade re-resolves it.
-pub fn bridge_boot(scala: &str) -> String {
-    if crate::coord::scala_binary_version(scala) == "3" {
-        format!("compiler-bridge@{scala}")
-    } else {
-        format!("compiler-bridge@{scala}+zinc-{ZINC_VERSION}")
-    }
-}
-
-/// `temurin:25.0.1` → `25`, `21` → `21`.
-pub fn jdk_major(id: &str) -> Option<String> {
-    let version = id.rsplit(':').next()?;
-    let major: String = version.chars().take_while(char::is_ascii_digit).collect();
-    (!major.is_empty()).then_some(major)
-}
-
-/// The inputs that determine a variant's own resolution (design §5.4, `inputsHash`).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct VariantInputs<'a> {
-    id: &'a str,
-    platform: Platform,
-    scala: Option<&'a str>,
-    dependencies: Vec<DependencyInput<'a>>,
-    compiler_plugins: Vec<DependencyInput<'a>>,
-    boms: Vec<DependencyInput<'a>>,
-    workspace_dependencies: Vec<(&'a Scope, &'a str)>,
-}
-
-/// What a downstream variant's joint resolution consumes from an upstream variant: its compile
-/// and runtime dependencies, BOMs and Scala version (never test/provided deps or plugins).
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct UpstreamInputs<'a> {
-    id: &'a str,
-    platform: Platform,
-    scala: Option<&'a str>,
-    dependencies: Vec<DependencyInput<'a>>,
-    boms: Vec<DependencyInput<'a>>,
-}
-
-#[derive(Serialize)]
-struct DependencyInput<'a> {
-    scope: Scope,
-    coord: String,
-    /// The spec as written: it decides how the version is selected (a plain range reuses the
-    /// variant's selection, `catalog` the workspace's), even when the effective range is equal;
-    /// `catalog:a` and `catalog:b` may also hold the same range but have different locked
-    /// selections, so switching between them must re-lock.
-    spec: &'a str,
-    version: String,
-    exclude: &'a [String],
-    classifier: Option<&'a str>,
-    kind: Option<&'a str>,
-    transitive: bool,
-    /// `natives:`, left out when absent so hashes are what they were before the key existed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    natives: Option<&'a BTreeMap<String, String>>,
-}
-
-impl<'a> From<&'a Dependency> for DependencyInput<'a> {
-    fn from(d: &'a Dependency) -> Self {
-        DependencyInput {
-            scope: d.scope,
-            coord: d.coord.to_string(),
-            spec: &d.spec,
-            version: d.version.to_string(),
-            exclude: &d.exclude,
-            classifier: d.classifier.as_deref(),
-            kind: d.kind.as_deref(),
-            transitive: d.transitive,
-            natives: d.natives.as_ref(),
-        }
-    }
-}
-
-fn variant_inputs(v: &Variant) -> VariantInputs<'_> {
-    VariantInputs {
-        id: &v.id,
-        platform: v.platform,
-        scala: v.scala.as_ref().map(|s| s.full.as_str()),
-        dependencies: v.dependencies.iter().map(DependencyInput::from).collect(),
-        compiler_plugins: v.compiler_plugins.iter().map(DependencyInput::from).collect(),
-        boms: v.boms.iter().map(DependencyInput::from).collect(),
-        workspace_dependencies: v.workspace_dependencies.iter().map(|d| (&d.scope, d.module.as_str())).collect(),
-    }
-}
-
-fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
-    UpstreamInputs {
-        id: &v.id,
-        platform: v.platform,
-        scala: v.scala.as_ref().map(|s| s.full.as_str()),
-        dependencies: v
-            .dependencies
-            .iter()
-            .filter(|d| matches!(d.scope, Scope::Compile | Scope::Runtime))
-            .map(DependencyInput::from)
-            .collect(),
-        boms: v.boms.iter().map(DependencyInput::from).collect(),
-    }
-}
-
-/// Each repository's id and URL, and its `groups` when it has any (left out otherwise, so
-/// locks written before `groups` existed stay fresh).
-fn repo_inputs(repos: &[Repo]) -> Vec<serde_json::Value> {
-    repos
-        .iter()
-        .map(|r| match r.groups.as_slice() {
-            [] => serde_json::json!([r.id, r.url]),
-            groups => serde_json::json!([r.id, r.url, groups]),
-        })
-        .collect()
-}
-
-fn sha256_json(doc: &serde_json::Value) -> String {
-    let digest = Sha256::digest(serde_json::to_vec(doc).expect("inputs serialize"));
-    format!("sha256:{}", fetch::hex(&digest))
-}
-
-fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[Repo], ctx: &LockContext) -> String {
-    // Each classpath's upstream closure separately, in order: an upstream workspace edge that is
-    // added, removed or changes scope moves variants between closures without changing their union.
-    let upstream: BTreeMap<&str, Vec<UpstreamInputs<'_>>> = ClasspathKind::ALL
-        .iter()
-        .map(|k| {
-            let closure = upstream_variants(graph, &v.id, *k);
-            (k.name(), closure.iter().filter_map(|id| ws.variant(id)).map(upstream_inputs).collect())
-        })
-        .collect();
-    let overrides: Vec<String> = ws.config.overrides.iter().map(|(k, v)| format!("{k}:{v}")).collect();
-    // Which upstream BOM wins depends on dependency distance, so a topology change that
-    // reorders the BOM owners must re-lock even when the upstream set is the same.
-    let bom_owners: Vec<Vec<String>> = ClasspathKind::ALL
-        .iter()
-        .map(|k| {
-            upstream_by_distance(graph, &v.id, *k)
-                .into_iter()
-                .filter(|id| ws.variant(id).is_some_and(|u| !u.boms.is_empty()))
-                .collect()
-        })
-        .collect();
-    let mut inputs = serde_json::json!({
-        "variant": variant_inputs(v),
-        "upstream": upstream,
-        "bomOwners": bom_owners,
-        "overrides": overrides,
-        "repositories": repo_inputs(repos),
-        "context": context_input(ctx),
-        "minimumReleaseAge": ws.config.policy.minimum_release_age,
-        // Rejected as unsupported for now (so always empty), but part of the contract.
-        "minimumReleaseAgeExclude": ws.config.policy.minimum_release_age_exclude,
-    });
-    // The whole workspace list, in every JVM variant's hash; absent, it adds nothing, so hashes
-    // stay what they were before the key existed. Built-in mappings are never hashed: the
-    // header's `nativeMappings` versions them (design §5.4).
-    if v.platform == Platform::Jvm
-        && let Some(list) = &ws.config.lock.native_classifiers
-    {
-        inputs["nativeClassifiers"] = serde_json::to_value(list).expect("serializes");
-    }
-    sha256_json(&inputs)
-}
-
-/// What every boot resolution depends on besides its own root (design §5.4, `bootInputs`).
-fn boot_inputs_hash(repos: &[Repo], ctx: &LockContext) -> String {
-    sha256_json(&serde_json::json!({ "repositories": repo_inputs(repos), "context": context_input(ctx) }))
-}
-
-/// Picks exact versions for ranges, sharing catalog selections workspace-wide (design §5.4).
-struct Selector<'a> {
-    repos: &'a [Repo],
-    proxy: &'a crate::machine::ProxyChoice,
-    cache: &'a Path,
-    previous: &'a BTreeMap<String, CatalogSelection>,
-    catalogs: Mutex<BTreeMap<String, CatalogSelection>>,
-    listed: Mutex<HashMap<String, Vec<String>>>,
-    sidecar: &'a LazySidecar<'a>,
-}
-
-/// The resolver sidecar, started at the first request that needs it and used for the rest of
-/// the command (design §5.2.1, "Lifecycle"); never for `cs`.
-pub(crate) struct LazySidecar<'a> {
-    resolver: Resolver,
-    machine: &'a crate::machine::Machine,
-    repos: &'a [Repo],
-    cell: std::cell::OnceCell<crate::resolver::Sidecar>,
-}
-
-impl<'a> LazySidecar<'a> {
-    fn new(resolver: Resolver, machine: &'a crate::machine::Machine, repos: &'a [Repo]) -> Self {
-        LazySidecar { resolver, machine, repos, cell: std::cell::OnceCell::new() }
-    }
-
-    fn get(&self) -> Result<Option<&crate::resolver::Sidecar>, InstallError> {
-        if self.resolver != Resolver::Sidecar {
-            return Ok(None);
-        }
-        if let Some(s) = self.cell.get() {
-            return Ok(Some(s));
-        }
-        // As for `cs`: a repository that needs an unusable environment proxy fails up front.
-        if let Some(p) = &self.machine.proxy {
-            for r in self.repos {
-                p.route(r.fetch_url()).map_err(|e| InstallError::Coursier(coursier::CoursierError::Config(e)))?;
-            }
-        }
-        let started = crate::resolver::Sidecar::start(self.machine)?;
-        let _ = self.cell.set(started);
-        Ok(self.cell.get())
-    }
-
-    /// Stops the sidecar if it was started.
-    fn finish(self) {
-        if let Some(sidecar) = self.cell.into_inner() {
-            sidecar.shutdown();
-        }
-    }
-}
-
-impl Selector<'_> {
-    /// Returns the exact version to request for `dep` in `variant`.
-    fn select(&self, variant: &Variant, dep: &Dependency) -> Result<String, InstallError> {
-        let range = match &dep.version {
-            VersionSpec::Exact { version } => return Ok(version.clone()),
-            VersionSpec::Range { range } => range,
-            other => unreachable!("catalog and workspace specs are resolved when loading: {other}"),
-        };
-        let parsed =
-            Range::parse(range).map_err(|e| InstallError::Resolve(format!("{}: {}: {e}", variant.id, dep.coord)))?;
-        let catalog_key = catalog_key(variant, dep);
-        if let Some(key) = &catalog_key {
-            if let Some(sel) = crate::lock(&self.catalogs).get(key) {
-                return Ok(sel.version.clone());
-            }
-            if let Some(prev) = self.previous.get(key).filter(|p| &p.range == range) {
-                crate::lock(&self.catalogs).insert(key.clone(), prev.clone());
-                return Ok(prev.version.clone());
-            }
-        }
-        let artifact = artifact_name(variant, &dep.coord);
-        let list_key = format!("{}:{artifact}", dep.coord.org);
-        let versions = {
-            let cached = crate::lock(&self.listed).get(&list_key).cloned();
-            match cached {
-                Some(v) => v,
-                None => {
-                    // Only the repositories its group comes from are asked (design §5.4).
-                    let allowed: Vec<Repo> =
-                        coursier::allowed_repos(self.repos, &dep.coord.org).into_iter().cloned().collect();
-                    if allowed.is_empty() {
-                        return Err(InstallError::Resolve(format!(
-                            "{}: {}: {}",
-                            variant.id,
-                            dep.coord,
-                            coursier::no_repository_for(&dep.coord.org)
-                        )));
-                    }
-                    // Contacting the repositories: an ignored setting of another tool may be why it fails.
-                    let v = match self.sidecar.get()? {
-                        // The sidecar routes by `groups` itself, so it gets every repository.
-                        Some(sidecar) => sidecar
-                            .list_versions(&list_key, self.repos, self.cache)
-                            .map_err(|e| with_notice(e.into(), self.repos, false))?,
-                        None => coursier::list_versions(&dep.coord.org, &artifact, &allowed, self.proxy, self.cache)
-                            .map_err(|e| with_notice(e.into(), self.repos, true))?,
-                    };
-                    crate::lock(&self.listed).insert(list_key.clone(), v.clone());
-                    v
-                }
-            }
-        };
-        let chosen = parsed.select(versions.iter().map(String::as_str)).ok_or_else(|| {
-            InstallError::Resolve(format!(
-                "{}: no version of {}:{artifact} matches `{range}` (latest release: {})",
-                variant.id,
-                dep.coord.org,
-                latest_release(versions.iter().map(String::as_str)).unwrap_or("none found")
-            ))
-        })?;
-        if let Some(key) = catalog_key {
-            crate::lock(&self.catalogs)
-                .insert(key, CatalogSelection { range: range.clone(), version: chosen.to_string() });
-        }
-        Ok(chosen.to_string())
-    }
-}
-
-/// `<catalog>/<key>@<platform>-<scala binary>` for catalog references, else `None`. A Java
-/// coordinate (`org:name`) names the same artifact on every Scala version, so it gets one
-/// selection per platform (`@<platform>-java`).
-fn catalog_key(variant: &Variant, dep: &Dependency) -> Option<String> {
-    let VersionSpec::Catalog { catalog } = VersionSpec::parse(&dep.spec) else { return None };
-    let binary = match &variant.scala {
-        Some(s) if dep.coord.cross != CrossKind::Java => s.binary.as_str(),
-        _ => "java",
-    };
-    Some(format!("{}/{}@{}-{binary}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform))
-}
-
-/// Locks written before Java coordinates shared one catalog selection keyed them by the
-/// variant's Scala version. Moves such selections to the shared key (when it has none yet), so
-/// they survive pruning and are honoured: a range is never re-selected implicitly (§5.5).
-///
-/// Legacy selections of one coordinate for different Scala versions can disagree. They can't
-/// all survive under one shared key, so the first (in variant order) is kept and the others
-/// are named in a warning: those variants move to the shared version on their next re-lock.
-fn migrate_catalog_keys(ws: &Workspace, catalogs: &mut BTreeMap<String, CatalogSelection>, warnings: &mut Vec<String>) {
-    let mut migrated: BTreeMap<String, String> = BTreeMap::new();
-    for v in ws.variants() {
-        for dep in versioned(v) {
-            let (Some(key), Some(legacy)) = (catalog_key(v, dep), legacy_catalog_key(v, dep)) else { continue };
-            let Some(sel) = catalogs.get(&legacy).cloned() else { continue };
-            match catalogs.get(&key) {
-                None => {
-                    catalogs.insert(key.clone(), sel);
-                    migrated.insert(key, legacy);
-                }
-                // Also when the shared key came from elsewhere (e.g. a Java-only module): the
-                // legacy selection is about to be pruned either way.
-                Some(shared) if shared.version != sel.version => {
-                    let warning = format!(
-                        "{}: the lock selected {} for {} (`{legacy}`) and {} (`{}`); Java coordinates now share one selection, so {} moves to {} when it re-locks",
-                        dep.coord,
-                        sel.version,
-                        v.id,
-                        shared.version,
-                        migrated.get(&key).unwrap_or(&key),
-                        v.id,
-                        shared.version
-                    );
-                    if !warnings.contains(&warning) {
-                        warnings.push(warning);
-                    }
-                }
-                Some(_) => {}
-            }
-        }
-    }
-}
-
-/// The pre-sharing catalog key of a Java coordinate in a Scala variant, if it differs.
-fn legacy_catalog_key(variant: &Variant, dep: &Dependency) -> Option<String> {
-    let VersionSpec::Catalog { catalog } = VersionSpec::parse(&dep.spec) else { return None };
-    let scala = variant.scala.as_ref().filter(|_| dep.coord.cross == CrossKind::Java)?;
-    Some(format!("{}/{}@{}-{}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform, scala.binary))
-}
-
-fn artifact_name(variant: &Variant, coord: &Coord) -> String {
-    match &variant.scala {
-        Some(s) => coord.artifact_name(&s.full, variant.platform),
-        None => coord.name.clone(),
-    }
-}
-
-/// Adds a dependency at a chosen version to a request.
-fn add_dependency(req: &mut ResolveRequest, variant: &Variant, dep: &Dependency, version: &str) {
-    let s = cs_dependency(variant, dep, version);
-    if dep.transitive { req.dependencies.push(s) } else { req.intransitive.push(s) }
-}
-
-/// The coursier dependency string for a dependency at a chosen version.
-fn cs_dependency(variant: &Variant, dep: &Dependency, version: &str) -> String {
-    let mut s = format!("{}:{}:{version}", dep.coord.org, artifact_name(variant, &dep.coord));
-    for ex in &dep.exclude {
-        s.push_str(&format!(",exclude={}", ex.replacen(':', "%", 1)));
-    }
-    if let Some(c) = &dep.classifier {
-        s.push_str(&format!(",classifier={c}"));
-    }
-    if let Some(t) = &dep.kind {
-        s.push_str(&format!(",type={t}"));
-    }
-    s
-}
-
-/// The Scala library a variant compiles against; it is forced to the variant's version.
-fn scala_library(variant: &Variant) -> Option<String> {
-    let s = variant.scala.as_ref()?;
-    Some(if s.binary == "3" {
-        format!("org.scala-lang:scala3-library_3:{}", s.full)
-    } else {
-        format!("org.scala-lang:scala-library:{}", s.full)
-    })
-}
-
-/// Picks the exact version to request for a dependency declared by a variant.
-pub(crate) type VersionOf<'a> = dyn FnMut(&Variant, &Dependency) -> Result<String, InstallError> + 'a;
-
-/// The joint coursier request for one classpath of a variant: its own dependencies in the
-/// classpath's scopes plus what its upstream variants contribute (design §5.4).
-pub(crate) fn classpath_request(
-    ws: &Workspace,
-    graph: &Graph,
-    v: &Variant,
-    kind: ClasspathKind,
-    jdk: &str,
-    version_of: &mut VersionOf<'_>,
-) -> Result<ResolveRequest, InstallError> {
-    let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
-    for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
-        let version = version_of(v, dep)?;
-        add_dependency(&mut req, v, dep, &version);
-    }
-    let upstreams = upstream_variants(graph, &v.id, kind);
-    // One version per BOM coordinate (coursier applies the first `--bom` it is given): the
-    // variant's own BOM wins, then upstreams by dependency distance (nearest first).
-    let mut boms: Vec<String> = Vec::new();
-    let mut bom_coords = BTreeSet::new();
-    let nearest = upstream_by_distance(graph, &v.id, kind);
-    for owner in std::iter::once(v).chain(nearest.iter().map(|id| ws.variant(id).expect("graph ids are variants"))) {
-        for bom in &owner.boms {
-            if bom_coords.insert(format!("{}:{}", bom.coord.org, artifact_name(owner, &bom.coord))) {
-                boms.push(bom_string(owner, bom, &version_of(owner, bom)?));
-            }
-        }
-    }
-    for up_id in upstreams {
-        let up = ws.variant(&up_id).expect("graph ids are variants");
-        for dep in up.dependencies.iter().filter(|d| kind.upstream_scopes().contains(&d.scope)) {
-            let version = version_of(up, dep)?;
-            add_dependency(&mut req, up, dep, &version);
-        }
-    }
-    let mut forced: Vec<String> = ws
-        .config
-        .overrides
-        .iter()
-        .filter_map(|(k, ver)| Coord::parse(k).ok().map(|c| format!("{}:{}:{ver}", c.org, artifact_name(v, &c))))
-        .collect();
-    if let Some(lib) = scala_library(v) {
-        req.dependencies.insert(0, lib.clone());
-        forced.push(lib);
-    }
-    req.boms = boms;
-    req.forced = forced;
-    req.natives = native_specs(ws, graph, v, kind);
-    Ok(req)
-}
-
-/// Mapped modules on the host system's locked classpaths whose native jar for the host isn't
-/// there, read from the lock alone: for each variant the sidecar locked against this table
-/// (`fullContext`, and the header's `nativeMappings` equal to the table's version), each main
-/// jar whose mapping (built-in, or the manifest's override) names a classifier for the host.
-fn host_native_warnings(
-    ws: &Workspace,
-    graph: &Graph,
-    lock: &Lockfile,
-    host: &str,
-    table: &crate::natives::Table,
-) -> Vec<String> {
-    if lock.native_mappings != Some(table.version) || !lock.systems.iter().any(|s| s == host) {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for (id, vlock) in lock.variants.iter().filter(|(_, l)| l.full_context) {
-        let Some(v) = ws.variant(id) else { continue };
-        for kind in ClasspathKind::ALL {
-            let specs = native_specs(ws, graph, v, kind);
-            let entries = kind.classpath(vlock).project(host);
-            let keys: BTreeSet<&str> = entries
-                .iter()
-                .filter_map(|e| match e {
-                    ClasspathEntry::Artifact(k) => Some(k.as_str()),
-                    ClasspathEntry::Module { .. } => None,
-                })
-                .collect();
-            for key in keys.iter().filter(|k| k.split(':').count() == 3 && !k.contains('@')) {
-                let mut parts = key.split(':');
-                let (Some(g), Some(a), Some(ver)) = (parts.next(), parts.next(), parts.next()) else { continue };
-                let module = format!("{g}:{a}");
-                let classifier = specs
-                    .iter()
-                    .filter(|s| s.module == module)
-                    .filter(|s| s.versions.as_deref().is_none_or(|i| interval_contains(i, ver)))
-                    .find_map(|s| s.natives.get(host));
-                if let Some(c) = classifier
-                    && !keys.contains(format!("{key}:{c}").as_str())
-                {
-                    let w = format!(
-                        "{key} has no native jar for {host} (`{c}`) in {}: the repository didn't serve it when \
-                         {id} was locked, so {id} runs without it here\n  help: once the repository (or the mirror \
-                         you reach it through) serves it, remove {id} from {} and run `scpm install` with the \
-                         resolver sidecar, the default (`{}=cs` applies no native mappings)",
-                        crate::lockfile::LOCK_FILE,
-                        crate::lockfile::LOCK_FILE,
-                        crate::resolver::RESOLVER_ENV
-                    );
-                    if !out.contains(&w) {
-                        out.push(w);
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
-/// The native mappings for one classpath of a JVM variant (design §5.4): its dependencies'
-/// `natives:` (the variant's own, then upstream ones), then `lock.nativeClassifiers`, each
-/// replacing the built-in mapping for its module.
-fn native_specs(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind) -> Vec<crate::natives::NativeSpec> {
-    if v.platform != Platform::Jvm {
-        return Vec::new();
-    }
-    let mut overrides: Vec<(String, BTreeMap<String, String>)> = Vec::new();
-    let mut add = |owner: &Variant, dep: &Dependency| {
-        if let Some(natives) = &dep.natives {
-            overrides.push((format!("{}:{}", dep.coord.org, artifact_name(owner, &dep.coord)), natives.clone()));
-        }
-    };
-    for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
-        add(v, dep);
-    }
-    for up in upstream_variants(graph, &v.id, kind).iter().filter_map(|id| ws.variant(id)) {
-        for dep in up.dependencies.iter().filter(|d| kind.upstream_scopes().contains(&d.scope)) {
-            add(up, dep);
-        }
-    }
-    for n in ws.config.lock.native_classifiers.iter().flatten() {
-        overrides.push((n.module.clone(), n.natives.clone()));
-    }
-    crate::natives::specs(&crate::natives::BUILT_IN, &overrides)
-}
-
-/// A boot closure (design §5.4): its lock name, root dependencies, and whether they are fetched transitively.
-struct BootRoot {
-    name: String,
-    roots: Vec<String>,
-    transitive: bool,
-}
-
-/// Boot closures (compiler and bridge) for a Scala version. The Scala 2 bridge comes from Zinc,
-/// so its name carries the Zinc version and a Zinc upgrade re-resolves it.
-fn boot_roots(full: &str) -> Vec<BootRoot> {
-    let binary = crate::coord::scala_binary_version(full);
-    let root = |name: String, root: String, transitive: bool| BootRoot { name, roots: vec![root], transitive };
-    if binary == "3" {
-        vec![
-            root(format!("scala-compiler@{full}"), format!("org.scala-lang:scala3-compiler_3:{full}"), true),
-            root(bridge_boot(full), format!("org.scala-lang:scala3-sbt-bridge:{full}"), false),
-        ]
-    } else {
-        vec![
-            root(format!("scala-compiler@{full}"), format!("org.scala-lang:scala-compiler:{full}"), true),
-            root(bridge_boot(full), format!("org.scala-sbt:compiler-bridge_{binary}:{ZINC_VERSION}"), false),
-        ]
-    }
-}
-
-/// The newest scalameta release that publishes `semanticdb-scalac` for a Scala 2 version (the
-/// plugin is published per full Scala version, each release for a window of them), from Maven
-/// Central as of 2026-11. `None` for versions without a 4.x plugin, and for versions newer
-/// than this table.
-pub fn semanticdb_version(scala: &str) -> Option<&'static str> {
-    let parts: Vec<u32> = scala.split(['.', '-']).take(3).filter_map(|p| p.parse().ok()).collect();
-    let [2, minor, patch] = parts[..] else { return None };
-    Some(match (minor, patch) {
-        (13, 0) => "4.6.0",
-        (13, 1..=7) => "4.8.4",
-        (13, 8) => "4.8.10",
-        (13, 9) => "4.9.0",
-        (13, 10) => "4.9.3",
-        (13, 11) => "4.9.9",
-        (13, 12) => "4.12.3",
-        (13, 13) => "4.13.10",
-        (13, 14) => "4.14.1",
-        (13, 15..=18) => "4.17.4",
-        (12, 4..=6) => "4.1.9",
-        (12, 7) => "4.2.3",
-        (12, 8) => "4.5.13",
-        (12, 9..=14) => "4.8.4",
-        (12, 15) => "4.9.0",
-        (12, 16) => "4.9.9",
-        (12, 17) => "4.14.2",
-        (12, 18..=21) => "4.17.4",
-        _ => return None,
-    })
-}
-
-/// Whether the workspace asks for SemanticDB output (`ide.semanticdb`).
-pub fn semanticdb_enabled(ws: &Workspace) -> bool {
-    ws.config.ide.as_ref().and_then(|i| i.semanticdb).unwrap_or(false)
-}
-
-/// Boot entry name of the SemanticDB compiler plugin for a Scala 2 version (`None` if no
-/// plugin is published for it).
-pub fn semanticdb_boot(scala: &str) -> Option<String> {
-    semanticdb_version(scala).map(|v| format!("semanticdb@{scala}+{v}"))
-}
-
-/// The SemanticDB plugin closures (`ide.semanticdb`): one per Scala 2 version of a Scala
-/// variant (Scala 3 compilers write SemanticDB themselves). A Scala 2 version without a
-/// published plugin is an error naming it, rather than a resolution failure.
-fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootRoot>, InstallError> {
-    if !semanticdb_enabled(ws) {
-        return Ok(Vec::new());
-    }
-    let versions: BTreeSet<&str> =
-        ws.variants().filter_map(|v| v.scala.as_ref()).filter(|s| s.binary != "3").map(|s| s.full.as_str()).collect();
-    versions
-        .into_iter()
-        .map(|full| {
-            let version = semanticdb_version(full).ok_or_else(|| {
-                InstallError::Unsupported(format!(
-                    "`ide.semanticdb` needs the semanticdb-scalac plugin, which scpm knows for Scala 2.12.4–2.12.21 and 2.13.0–2.13.18, not Scala {full}\n  help: use a supported Scala version or turn `ide.semanticdb` off"
-                ))
-            })?;
-            Ok(BootRoot {
-                name: format!("semanticdb@{full}+{version}"),
-                roots: vec![format!("org.scalameta:semanticdb-scalac_{full}:{version}")],
-                transitive: false,
-            })
-        })
-        .collect()
-}
-
-/// Boot entry name for a JVM helper: keyed by a hash of its dependency list, so changing the
-/// list (a new scpm version) re-locks it.
-pub fn helper_boot_name(helper: &str, deps: &str) -> String {
-    let digest = Sha256::digest(deps.as_bytes());
-    format!("{helper}@{}", &fetch::hex(&digest)[..12])
-}
-
-/// The compile worker's boot entry name.
-pub fn worker_boot() -> String {
-    helper_boot_name("worker", crate::worker::COMPILE_WORKER_DEPS)
-}
-
-/// The test runner's boot entry name.
-pub fn test_runner_boot() -> String {
-    helper_boot_name("test-runner", crate::worker::TEST_RUNNER_DEPS)
-}
-
-fn helper_roots() -> Vec<BootRoot> {
-    let lines = |text: &str| -> Vec<String> {
-        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
-    };
-    vec![
-        BootRoot { name: worker_boot(), roots: lines(crate::worker::COMPILE_WORKER_DEPS), transitive: true },
-        BootRoot { name: test_runner_boot(), roots: lines(crate::worker::TEST_RUNNER_DEPS), transitive: true },
-    ]
-}
-
-/// Install-before-run (design §5.4): installs (frozen when asked or in CI), then reads the lock
-/// as the host system sees it ([`Lockfile::project`]).
 pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
     ensure_for(ws, graph, frozen, None)
 }
@@ -1074,7 +413,7 @@ pub fn in_ci() -> bool {
 
 /// Reads the previous lock. A corrupt or merge-conflicted lock is re-built from scratch
 /// (with a warning), except in frozen mode, where it is an error.
-fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String>) -> Result<Lockfile, InstallError> {
+pub(super) fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String>) -> Result<Lockfile, InstallError> {
     match Lockfile::read(root) {
         Ok(lock) => Ok(lock.unwrap_or_default()),
         Err(e) if e.is_corrupt() && frozen => Err(InstallError::CorruptLock(e)),
@@ -1476,7 +815,7 @@ fn install_moving(
     let ran_cs = resolved_any && resolver == Resolver::Cs;
     let fetch_started = Instant::now();
     let items = fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, &mut warnings)?;
-    let fetch = fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
+    let fetch = net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
         .map_err(|f| with_notice(InstallError::Fetch(f), &repos, ran_cs))?;
     let contacted = resolved_any || fetch.downloaded > 0;
     let notices: Vec<String> =
@@ -1506,38 +845,9 @@ fn install_moving(
     })
 }
 
-/// The artifacts a restore downloads (design §5.4, "Restores"): the host system's projection of
-/// every variant and boot entry, plus those of the systems `restore` asks for (or, for
-/// [`RestoreSystems::Only`], that system's alone). A host outside the lock's set is checked
-/// here, before anything is downloaded; its note goes to `notes`.
-fn restore_keys(
-    lock: &Lockfile,
-    host: &str,
-    restore: &RestoreSystems,
-    notes: &mut Vec<String>,
-) -> Result<BTreeSet<String>, InstallError> {
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    if !matches!(restore, RestoreSystems::Only(_)) {
-        let (view, outside) = projection(lock, host)?;
-        notes.extend(outside);
-        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
-    }
-    let others: Vec<&String> = match restore {
-        RestoreSystems::Host => Vec::new(),
-        RestoreSystems::Also(others) => others.iter().collect(),
-        RestoreSystems::All => lock.systems.iter().collect(),
-        RestoreSystems::Only(system) => vec![system],
-    };
-    for system in others {
-        let (view, _) = projection(lock, system)?;
-        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
-    }
-    Ok(keys)
-}
-
 /// Adds the notice about ignored settings of other tools to an error from contacting the
 /// repositories: one of them may be why it failed (design §5.9). `ran_cs`: whether the command ran `cs`.
-pub(crate) fn with_notice(e: InstallError, repos: &[Repo], ran_cs: bool) -> InstallError {
+pub(super) fn with_notice(e: InstallError, repos: &[Repo], ran_cs: bool) -> InstallError {
     // A configuration error was found before any repository was contacted.
     if matches!(e, InstallError::Coursier(coursier::CoursierError::CredentialClash(_))) {
         return e;
@@ -1578,215 +888,6 @@ impl Resolver {
             Resolver::Sidecar => true,
         }
     }
-}
-
-/// What a re-lock found about mapped modules' native jars (design §5.4).
-#[derive(Debug, Default, PartialEq, Eq)]
-struct NativeFindings {
-    /// No mapping row covers a system at the resolved version (a library that doesn't support
-    /// it, or a version older than its native jars): expected, so a note.
-    notes: Vec<String>,
-    /// A built-in row maps the system, but the repository answered 404 or 403 for the jar (the
-    /// sidecar leaves it out, as coursier skips an optional artifact on either). The table
-    /// follows Maven Central, so this is a proxy's negative cache, a mirror without the
-    /// classifiers, or the like: a warning.
-    warnings: Vec<String>,
-    /// The same for a mapping the user wrote (`natives:`, `lock.nativeClassifiers`), most
-    /// likely a typo in a classifier: an error.
-    errors: Vec<String>,
-}
-
-/// [`NativeFindings`] for one request's resolution. A module whose matching rows map nothing
-/// (`natives: {}`, which turns mapping off) is never mentioned.
-fn native_notes(req: &ResolveRequest, res: &Resolution, systems: &[String]) -> NativeFindings {
-    let mut found = NativeFindings::default();
-    if req.natives.is_empty() {
-        return found;
-    }
-    // Keys on each system.
-    let on: BTreeMap<&str, BTreeSet<&str>> = systems
-        .iter()
-        .map(|s| {
-            let keys: BTreeSet<&str> = match res {
-                Resolution::Merged(list) => list
-                    .iter()
-                    .filter(|(_, sys)| sys.as_ref().is_none_or(|l| l.contains(s)))
-                    .map(|(a, _)| a.key.as_str())
-                    .collect(),
-                Resolution::BySystem(m) => m.get(s).into_iter().flatten().map(|a| a.key.as_str()).collect(),
-            };
-            (s.as_str(), keys)
-        })
-        .collect();
-    let mains: BTreeSet<&str> =
-        on.values().flatten().copied().filter(|k| k.split(':').count() == 3 && !k.contains('@')).collect();
-    for key in mains {
-        let mut parts = key.split(':');
-        let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) else { continue };
-        let module = format!("{g}:{a}");
-        let rows: Vec<&crate::natives::NativeSpec> = req.natives.iter().filter(|n| n.module == module).collect();
-        if rows.iter().all(|r| r.natives.is_empty()) {
-            continue;
-        }
-        let mut unmapped = Vec::new();
-        let (mut absent_built_in, mut absent_written) = (Vec::new(), Vec::new());
-        for s in systems.iter().filter(|s| on[s.as_str()].contains(key)) {
-            let mapped = rows
-                .iter()
-                .filter(|r| r.versions.as_deref().is_none_or(|i| interval_contains(i, v)))
-                .find_map(|r| r.natives.get(s).map(|c| (c, r.written)));
-            match mapped {
-                None => unmapped.push(s.as_str()),
-                Some((c, written)) if !on[s.as_str()].contains(format!("{key}:{c}").as_str()) => {
-                    if written { &mut absent_written } else { &mut absent_built_in }.push(format!("{s} (`{c}`)"))
-                }
-                Some(_) => {}
-            }
-        }
-        if !unmapped.is_empty() {
-            found.notes.push(format!(
-                "{key} gets no native jar on {}: no native mapping covers {} at this version",
-                unmapped.join(", "),
-                if unmapped.len() == 1 { "that system" } else { "those systems" }
-            ));
-        }
-        if !absent_built_in.is_empty() {
-            found.warnings.push(format!(
-                "{key} gets no native jar on {}: scpm's mapping names that classifier, but the repository answered \
-                 404 or 403 for it (a proxy's negative cache, or a mirror without the classifier jars?)",
-                absent_built_in.join(", ")
-            ));
-        }
-        if !absent_written.is_empty() {
-            found.errors.push(format!(
-                "{key}: the repository has no native jar for {} (it answered 404 or 403)\n  help: check the \
-                 classifier in `natives:` or `lock.nativeClassifiers`; leave a system out for no native jar",
-                absent_written.join(", ")
-            ));
-        }
-    }
-    found
-}
-
-/// Whether a Maven interval (`[a,b)`, `[a,)`, …) contains `version`.
-fn interval_contains(interval: &str, version: &str) -> bool {
-    use crate::semver::MavenVersion;
-    let t = interval.trim();
-    let (Some(open), Some(close)) = (t.chars().next(), t.chars().last()) else { return false };
-    let Some((lo, hi)) = t.get(1..t.len() - 1).and_then(|inner| inner.split_once(',')) else { return false };
-    let v = MavenVersion::parse(version);
-    let lo_ok = lo.trim().is_empty() || {
-        let b = MavenVersion::parse(lo.trim());
-        if open == '[' { v >= b } else { v > b }
-    };
-    let hi_ok = hi.trim().is_empty() || {
-        let b = MavenVersion::parse(hi.trim());
-        if close == ']' { v <= b } else { v < b }
-    };
-    lo_ok && hi_ok
-}
-
-/// Resolves every request in one sidecar call (it runs them concurrently, each for every
-/// system of the lock). `labels` names what each request is for, in errors.
-fn resolve_with_sidecar<'a>(
-    sidecar: &crate::resolver::Sidecar,
-    requests: &[&'a ResolveRequest],
-    labels: &[(ResolveRequest, String)],
-    ctx: &LockContext,
-    repos: &[Repo],
-    cache: &Path,
-) -> Result<HashMap<&'a ResolveRequest, Resolution>, InstallError> {
-    let mut distinct: Vec<&ResolveRequest> = Vec::new();
-    for r in requests {
-        if !distinct.contains(r) {
-            distinct.push(r);
-        }
-    }
-    let results = sidecar.resolve(&distinct, &ctx.systems, &ctx.jdk, repos, cache)?;
-    let mut out = HashMap::new();
-    for (req, result) in distinct.into_iter().zip(results) {
-        let resolution = result.map_err(|msg| {
-            let what: Vec<&str> = labels.iter().filter(|(r, _)| r == req).map(|(_, l)| l.as_str()).collect();
-            let what = if what.is_empty() { "a request".to_string() } else { what.join(", ") };
-            InstallError::Resolve(format!("resolving {what} failed:\n{msg}{}", groups_hint(&msg, repos)))
-        })?;
-        out.insert(req, resolution);
-    }
-    Ok(out)
-}
-
-/// Why the sidecar didn't look where a module may be, when `groups` decided it (design §5.4):
-/// it routes inside resolution, so a module of a restricted group was asked only of its own
-/// repositories, and one no rule covers only of those without `groups`. `cs` finds such a copy
-/// elsewhere and scpm refuses it afterwards, with this explanation; the sidecar only reports
-/// what it didn't find. Empty when `groups` played no part.
-fn groups_hint(msg: &str, repos: &[Repo]) -> String {
-    if repos.iter().all(|r| r.groups.is_empty()) {
-        return String::new();
-    }
-    let mut groups: Vec<&str> = msg
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("Error downloading "))
-        .map(|coord| coursier::group_of(coord.trim()))
-        .collect();
-    groups.sort();
-    groups.dedup();
-    let ids = |group: &str| -> String {
-        coursier::allowed_repos(repos, group).iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", ")
-    };
-    let mut out = String::new();
-    for group in groups {
-        if coursier::allowed_repos(repos, group).is_empty() {
-            continue;
-        }
-        if coursier::group_is_restricted(repos, group) {
-            out.push_str(&format!(
-                "\n  note: group `{group}` may only come from {} (their `groups`), so no other repository was asked; a \
-                 copy of an internal name in another repository is never used, since it may be dependency confusion\n  \
-                 help: publish it there, or check the version; if another repository is meant to serve it, add the \
-                 group to that repository's `groups`",
-                ids(group)
-            ));
-        } else {
-            out.push_str(&format!(
-                "\n  note: group `{group}` is covered by no `groups` rule, so only the repositories without `groups` \
-                 ({}) were asked\n  help: check the coordinates; if a repository with `groups` serves it through a \
-                 combined URL that also proxies Central, point that repository at its internal-only URL (such as \
-                 …/repository/acme-releases/), and reach Central through a mirror of `central` (in the user config)",
-                ids(group)
-            ));
-        }
-    }
-    out
-}
-
-/// The note a frozen run gives about variants (and a boot section) locked without the full
-/// resolution context, which it uses as they are (design §5.4). Only for a lock that already
-/// mixes them with sidecar-written ones, or when the sidecar resolves: under `cs` every variant
-/// is unmarked, and a note on every frozen run would say nothing new.
-fn unmarked_note(lock: &Lockfile, resolver: Resolver) -> Option<String> {
-    let unmarked: Vec<&str> =
-        lock.variants.iter().filter(|(_, v)| !v.full_context).map(|(id, _)| id.as_str()).collect();
-    let boot = !lock.boot.is_empty() && !lock.boot_full_context;
-    let sidecar_wrote =
-        lock.native_mappings.is_some() || lock.boot_full_context || lock.variants.values().any(|v| v.full_context);
-    if (unmarked.is_empty() && !boot) || !(sidecar_wrote || resolver.full_context()) {
-        return None;
-    }
-    let mut what = Vec::new();
-    if !unmarked.is_empty() {
-        what.push(unmarked.join(", "));
-    }
-    if boot {
-        what.push("the boot section".to_string());
-    }
-    Some(format!(
-        "{} {} locked without the full resolution context (by `cs`, whose OS and arch profiles follow the machine it \
-         ran on); used as locked, and a non-frozen install with the resolver sidecar re-locks {}",
-        what.join(" and "),
-        if unmarked.len() + usize::from(boot) == 1 { "was" } else { "were" },
-        if unmarked.len() + usize::from(boot) == 1 { "it" } else { "them" },
-    ))
 }
 
 /// One request's result for every system of the lock (design §5.2.1): a single merged list
@@ -1834,420 +935,24 @@ impl Resolution {
     }
 }
 
-fn bom_string(v: &Variant, bom: &Dependency, version: &str) -> String {
-    format!("{}:{}:{version}", bom.coord.org, artifact_name(v, &bom.coord))
-}
-
-/// Everything in a variant whose version is selected and locked: dependencies, compiler plugins
-/// and BOMs.
-fn versioned(v: &Variant) -> impl Iterator<Item = &Dependency> {
-    v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms)
-}
-
-/// The key of `dep`'s entry in its variant's lock `specifiers`: the coordinate, or
-/// `bom:<coordinate>` for a BOM, so a BOM never shares an entry with a dependency.
-pub(crate) fn specifier_key(owner: &Variant, dep: &Dependency) -> String {
-    if owner.boms.iter().any(|b| std::ptr::eq(b, dep)) { format!("bom:{}", dep.coord) } else { dep.coord.to_string() }
-}
-
-pub(crate) fn tempfile_dir() -> Result<tempfile::TempDir, InstallError> {
+pub(super) fn tempfile_dir() -> Result<tempfile::TempDir, InstallError> {
     tempfile::Builder::new()
         .prefix("scpm-")
         .tempdir()
         .map_err(|e| InstallError::Resolve(format!("cannot create a temp dir: {e}")))
 }
 
-/// Runs distinct requests on a few threads (each is one `cs` process). `labels` names what
-/// each request is for, so failures say which variant and classpath they belong to.
-fn resolve_concurrently<'a>(
-    requests: &[&'a ResolveRequest],
-    labels: &[(ResolveRequest, String)],
-    ctx: &LockContext,
-    repos: &[Repo],
-    proxy: &crate::machine::ProxyChoice,
-    cache: &Path,
-    scratch: &Path,
-) -> Result<HashMap<&'a ResolveRequest, Resolution>, InstallError> {
-    // Nothing to resolve: a lock with several systems that is up to date only restores.
-    if requests.is_empty() {
-        return Ok(HashMap::new());
-    }
-    // Checked by the caller: `cs` resolves one system.
-    debug_assert!(ctx.systems.len() <= 1, "cs resolves a single system");
-    let mut distinct: Vec<&ResolveRequest> = Vec::new();
-    for r in requests {
-        if !distinct.contains(r) {
-            distinct.push(r);
-        }
-    }
-    let queue = Mutex::new(distinct.clone());
-    let results: Mutex<HashMap<&ResolveRequest, Result<Vec<ResolvedArtifact>, coursier::CoursierError>>> =
-        Mutex::new(HashMap::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let Some(req) = crate::lock(&queue).pop() else { break };
-                    let r = coursier::resolve(req, repos, proxy, cache, scratch);
-                    crate::lock(&results).insert(req, r);
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut out = HashMap::new();
-    // Report failures in a stable order (the order requests were built in).
-    for req in distinct {
-        let result = results.remove(req).expect("every request ran");
-        let resolved = result.map_err(|e| {
-            let what: Vec<&str> = labels.iter().filter(|(r, _)| r == req).map(|(_, l)| l.as_str()).collect();
-            let what = if what.is_empty() { "a request".to_string() } else { what.join(", ") };
-            match e {
-                coursier::CoursierError::Failed(msg) => {
-                    InstallError::Resolve(format!("resolving {what} failed:\n{msg}"))
-                }
-                coursier::CoursierError::NoArtifact(_) => InstallError::Resolve(format!("resolving {what}: {e}")),
-                other => other.into(),
-            }
-        })?;
-        out.insert(req, Resolution::Merged(resolved.into_iter().map(|a| (a, None)).collect()));
-    }
-    Ok(out)
-}
-
-/// Adds artifacts from this run's resolutions to the lock. An artifact's identity is its key and
-/// sha256; its `repo` is a hint for restores (design §5.4), derived from where coursier
-/// downloaded the file among the repositories allowed for its group: an existing entry keeps
-/// its id if that is still one of them (repositories sharing a mirror can't be told apart by
-/// URL), else the first of them in declared order. A file that came from a repository its group
-/// may not come from (either way `groups` route) is refused, and nothing is locked. An existing entry
-/// keeps its sha256 and size (artifacts are immutable) only if the resolved file has them: the
-/// lock doesn't record repository URLs, so a repository whose URL changed under the same id
-/// must be checked like one with a new id.
-fn record_artifacts<'a>(
-    lock: &mut Lockfile,
-    resolved: impl IntoIterator<Item = &'a ResolvedArtifact>,
-    repos: &[Repo],
-) -> Result<(), InstallError> {
-    let mut seen: HashSet<(&str, &str)> = HashSet::new();
-    for a in resolved {
-        if !seen.insert((&a.key, &a.url)) {
-            continue;
-        }
-        let by_url = repos_for_url(repos, &a.url);
-        let source = by_url.first().copied().ok_or_else(|| {
-            InstallError::Resolve(format!(
-                "{} was downloaded from {}, which matches no configured repository or mirror",
-                a.key, a.url
-            ))
-        })?;
-        let allowed = coursier::allowed_repos(repos, coursier::group_of(&a.key));
-        let candidates: Vec<&Repo> = by_url.iter().copied().filter(|r| allowed.iter().any(|x| x.id == r.id)).collect();
-        let group = coursier::group_of(&a.key);
-        // A group restricted by `groups` that `cs` found elsewhere (its own repository lacks it):
-        // locking those bytes would let a public repository supply an internal name.
-        // When the bytes came through a user config mirror, that mirror (one machine's setting) is
-        // what to fix, not the repository's URL in the workspace.
-        let via = source.mirror.as_ref().map(|m| format!(" through the user config mirror {}", m.url));
-        if candidates.is_empty() && coursier::group_is_restricted(repos, group) {
-            let ids: Vec<String> = allowed.iter().map(|r| format!("`{}`", r.id)).collect();
-            let help = match &source.mirror {
-                Some(m) => format!(
-                    "the copy came from the user config mirror {m_url}, which `{from}` is reached through on this \
-                     machine; if that URL serves more than `{from}` (a combined group), point the mirror at one that \
-                     serves only `{from}`, or don't mirror `{from}` with it; otherwise publish it to {ids}",
-                    m_url = m.url,
-                    from = source.id,
-                    ids = ids.join(", "),
-                ),
-                None => format!(
-                    "publish it to {ids}, or check the version; if `{from}` is meant to serve it, add the group to that \
-                     repository's `groups`",
-                    ids = ids.join(", "),
-                    from = source.id,
-                ),
-            };
-            return Err(InstallError::Resolve(format!(
-                "{key} was found in repository `{from}`{via} ({url}), but group `{group}` may only come from {ids}, \
-                 which didn't have it; it is not locked, since a copy of an internal name in another repository may be \
-                 dependency confusion\n  help: {help}",
-                key = a.key,
-                from = source.id,
-                via = via.as_deref().unwrap_or_default(),
-                url = a.url,
-                ids = ids.join(", "),
-            )));
-        }
-        if allowed.is_empty() {
-            return Err(InstallError::Resolve(format!("{}: {}", a.key, coursier::no_repository_for(group))));
-        }
-        // `groups` route both ways: a group no rule covers comes only from repositories without
-        // `groups`, so bytes a grouped repository served for it (a combined URL that also proxies
-        // Central) are not locked under another repository's name.
-        if candidates.is_empty() {
-            let ids: Vec<String> = allowed.iter().map(|r| format!("`{}`", r.id)).collect();
-            let help = match &source.mirror {
-                Some(m) => format!(
-                    "`{from}` is reached through the user config mirror {m_url} on this machine, and that URL also \
-                     serves public artifacts: point the mirror at an internal-only URL (such as \
-                     …/repository/acme-releases/), or don't mirror `{from}` with it; to reach Central through the \
-                     company server, mirror `central` instead",
-                    m_url = m.url,
-                    from = source.id,
-                ),
-                None => format!(
-                    "point `{from}` at the internal-only repository URL (such as …/repository/acme-releases/), not a \
-                     combined one that also proxies Central; to reach Central through the company server, add a mirror \
-                     of `central` (in the user config)",
-                    from = source.id,
-                ),
-            };
-            return Err(InstallError::Resolve(format!(
-                "{key} was served by repository `{from}`{via} ({url}), which has `groups`, but group `{group}` is \
-                 covered by no `groups` rule, so it may only come from the repositories without `groups` ({ids}); it is \
-                 not locked\n  help: {help}",
-                key = a.key,
-                from = source.id,
-                via = via.as_deref().unwrap_or_default(),
-                url = a.url,
-                ids = ids.join(", "),
-            )));
-        }
-        let kept = lock.artifacts.get(&a.key).and_then(|e| candidates.iter().find(|r| r.id == e.repo));
-        let repo = kept.or(candidates.first()).copied().expect("candidates is not empty");
-        let path = coursier::maven_path(&a.key)
-            .ok_or_else(|| InstallError::Resolve(format!("coursier resolved an invalid artifact key `{}`", a.key)))?;
-        let expected = format!("{}{path}", source.fetch_url());
-        if expected != a.url {
-            return Err(InstallError::Resolve(format!(
-                "{}: unexpected repository layout (got {}, expected {expected}); snapshots and non-Maven layouts are not supported yet",
-                a.key, a.url
-            )));
-        }
-        let file_err = |e: std::io::Error| InstallError::Resolve(format!("{}: {e}", a.file.display()));
-        let size = std::fs::metadata(&a.file).map_err(file_err)?.len();
-        let sha256 = fetch::sha256_file(&a.file).map_err(file_err)?;
-        match lock.artifacts.get_mut(&a.key) {
-            // The locked integrity stays only if the repository serves the same bytes;
-            // otherwise a restore could never pass the lock's checks.
-            Some(existing) => {
-                if (size, &sha256) != (existing.size, &existing.sha256) {
-                    return Err(InstallError::Resolve(format!(
-                        "{key}: {url} (repository `{new}`) serves different bytes than the copy locked from `{old}` \
-                         (sha256 {sha256}, locked {locked}); a published artifact must not change\n  \
-                         help: if the new bytes are expected, remove `{key}` from the `artifacts` of {lock_file} and run `scpm install`; \
-                         if the cached file {file} is damaged, delete it and run `scpm install` again",
-                        key = a.key,
-                        url = a.url,
-                        new = repo.id,
-                        old = existing.repo,
-                        locked = existing.sha256,
-                        lock_file = crate::lockfile::LOCK_FILE,
-                        file = a.file.display(),
-                    )));
-                }
-                existing.repo = repo.id.clone();
-            }
-            None => {
-                lock.artifacts.insert(a.key.clone(), ArtifactLock { repo: repo.id.clone(), sha256, size });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The configured repositories serving `url`, matched against where they are downloaded from
-/// (their mirror, if any), so a mirror maps back to repository ids. The longest prefix wins;
-/// repositories sharing a mirror all match, in resolution order.
-fn repos_for_url<'a>(repos: &'a [Repo], url: &str) -> Vec<&'a Repo> {
-    let matching = repos.iter().filter(|r| url.starts_with(r.fetch_url()));
-    let longest = matching.clone().map(|r| r.fetch_url().len()).max().unwrap_or(0);
-    matching.filter(|r| r.fetch_url().len() == longest).collect()
-}
-
-#[cfg(test)]
-fn repo_for_url<'a>(repos: &'a [Repo], url: &str) -> Option<&'a Repo> {
-    repos_for_url(repos, url).first().copied()
-}
-
-/// How the fetcher reaches a repository: its credentials (read lazily; an error only matters
-/// if something must be downloaded) and the `user@` segment coursier uses in cache paths.
-struct RepoAccess {
-    auth: Result<Option<Auth>, String>,
-    /// Coursier credentials sent only after a Basic challenge (see [`FetchItem::challenge`]).
-    challenge: Vec<(Option<String>, Auth)>,
-    cache_user: CacheUser,
-}
-
-enum CacheUser {
-    Anonymous,
-    Known(String),
-    /// Configured basic auth whose user variable is not set: find the file under any user.
-    Unknown,
-}
-
-/// `shared` is what `cs` would send too ([`coursier::shared_credentials`]): the repository's
-/// own credentials, or another repository's on its origin.
-fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCredentials) -> RepoAccess {
-    if let Some(auth) = shared {
-        let cache_user = CacheUser::Known(auth.user().to_string());
-        return RepoAccess { auth: Ok(Some(auth)), challenge: Vec::new(), cache_user };
-    }
-    if repo.credentials.is_some() {
-        let cache_user = match repo.configured_user() {
-            Some(user) => CacheUser::Known(user),
-            None => CacheUser::Unknown,
-        };
-        return RepoAccess { auth: repo.auth().map_err(|e| e.to_string()), challenge: Vec::new(), cache_user };
-    }
-    // No configured credentials: use coursier's own, as `cs` would (design §5.7). Entries
-    // scoped to a realm only apply after a challenge, so they don't name the cache directory.
-    let basic =
-        |c: &crate::credentials::CoursierCredential| Auth::Basic { user: c.user.clone(), password: c.password.clone() };
-    let url = repo.fetch_url();
-    let challenge = creds.challenge_candidates(url).into_iter().map(|c| (c.realm.clone(), basic(c))).collect();
-    match creds.find(url) {
-        Some(c) => RepoAccess { auth: Ok(Some(basic(c))), challenge, cache_user: CacheUser::Known(c.user.clone()) },
-        None => RepoAccess { auth: Ok(None), challenge, cache_user: CacheUser::Anonymous },
-    }
-}
-
-/// Every artifact the lock references, as download instructions. For a projection
-/// ([`Lockfile::project`]), that is one system's files.
-pub fn fetch_items(
-    lock: &Lockfile,
-    repos: &[Repo],
-    creds: &CoursierCredentials,
-    cache: &Path,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<FetchItem>, InstallError> {
-    let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-    fetch_items_of(lock, &keys, repos, creds, cache, warnings)
-}
-
-/// [`fetch_items`] for the artifacts `keys` names.
-fn fetch_items_of(
-    lock: &Lockfile,
-    keys: &BTreeSet<String>,
-    repos: &[Repo],
-    creds: &CoursierCredentials,
-    cache: &Path,
-    warnings: &mut Vec<String>,
-) -> Result<Vec<FetchItem>, InstallError> {
-    // Coursier's own credentials go over plain HTTP only to repositories that opt in.
-    let creds = creds.restricted(&coursier::insecure_credential_origins(repos));
-    // Origins with different credentials only stop `cs`; here each repository on such an origin
-    // keeps its own, and every other origin still shares its credentials.
-    let found = coursier::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
-    for clash in &found.clashes {
-        warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
-    }
-    let access: HashMap<&str, RepoAccess> = repos
-        .iter()
-        .zip(found.sources)
-        .map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth), &creds)))
-        .collect();
-    let mut items = Vec::new();
-    for key in keys.iter().map(String::as_str) {
-        let art = lock.artifacts.get(key).ok_or_else(|| {
-            InstallError::Resolve(format!(
-                "{} references {key}, which has no artifacts entry",
-                crate::lockfile::LOCK_FILE
-            ))
-        })?;
-        let path = coursier::maven_path(key).ok_or_else(|| {
-            InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", crate::lockfile::LOCK_FILE))
-        })?;
-        // The recorded repository is a hint (design §5.4): asked first if the artifact's group may
-        // come from it, then the others allowed for the group, in declared order; the sha256
-        // decides. An id that is no longer configured just isn't asked.
-        let group = coursier::group_of(key);
-        let allowed = coursier::allowed_repos(repos, group);
-        if allowed.is_empty() {
-            return Err(InstallError::Resolve(format!("{key}: {}", coursier::no_repository_for(group))));
-        }
-        let order = allowed.iter().filter(|r| r.id == art.repo).chain(allowed.iter().filter(|r| r.id != art.repo));
-        let mut sources: Vec<FetchItem> = Vec::new();
-        for repo in order {
-            // A mirror only changes where the bytes come from; repositories sharing one are one source.
-            let url = format!("{}{path}", repo.fetch_url());
-            if sources.iter().any(|s| s.url == url) {
-                continue;
-            }
-            let bad_url = || InstallError::Resolve(format!("{key}: {url} has no place in the coursier cache"));
-            let access = &access[repo.id.as_str()];
-            let mut verify_cached = false;
-            let dest = match &access.cache_user {
-                CacheUser::Anonymous => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
-                CacheUser::Known(user) => coursier::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
-                CacheUser::Unknown => match coursier::cached_with_any_user(cache, &url) {
-                    Some(found) => {
-                        verify_cached = true;
-                        found
-                    }
-                    None => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
-                },
-            };
-            sources.push(FetchItem {
-                key: key.to_string(),
-                url,
-                dest,
-                sha256: art.sha256.clone(),
-                size: art.size,
-                auth: access.auth.clone(),
-                challenge: access.challenge.clone(),
-                verify_cached,
-                fallbacks: Vec::new(),
-            });
-        }
-        // A copy already cached from any of them is the one used, and the one classpaths name.
-        // One from a repository other than the first is used only once its sha256 matches:
-        // another repository's file of the same name may differ, and a mismatching copy must
-        // not displace the first source (its repair would ask the wrong repository).
-        let usable = |i: usize, s: &FetchItem| {
-            std::fs::metadata(&s.dest).is_ok_and(|m| m.len() == art.size)
-                && (i == 0 || fetch::sha256_file(&s.dest).is_ok_and(|h| h == art.sha256))
-        };
-        if let Some(i) = sources.iter().enumerate().position(|(i, s)| usable(i, s)) {
-            let cached = sources.remove(i);
-            sources.insert(0, cached);
-        }
-        let mut item = sources.remove(0);
-        item.fallbacks = sources;
-        items.push(item);
-    }
-    Ok(items)
-}
-
-/// Absolute classpath for a variant from a projected lock ([`ensure`]): cached jars, and
-/// upstream modules' class directories (`.scpm/out/<id>/classes`).
-pub fn classpath_files(
-    ws: &Workspace,
-    lock: &Lockfile,
-    id: &str,
-    kind: ClasspathKind,
-) -> Result<Vec<PathBuf>, InstallError> {
-    let (repos, _) = repositories(ws)?;
-    let cache = coursier::cache_dir();
-    let variant = lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
-    let by_key: HashMap<String, FetchItem> =
-        fetch_items(lock, &repos, &CoursierCredentials::load(), &cache, &mut Vec::new())?
-            .into_iter()
-            .map(|i| (i.key.clone(), i))
-            .collect();
-    Ok(kind
-        .entries(variant)
-        .into_iter()
-        .map(|e| match e {
-            ClasspathEntry::Module { module } => ws.root.join(".scpm/out").join(module).join("classes"),
-            ClasspathEntry::Artifact(key) => by_key[key].dest.clone(),
-        })
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use super::fetch::repo_for_url;
+    use super::lock::NativeFindings;
+    use super::plan::{JAVA_ONLY_SCALA, boot_roots, repo_inputs, semanticdb_version};
+    use super::*;
+    use crate::coursier::Auth;
+    use crate::fetch::{self as net_fetch};
+    use crate::lockfile::ArtifactLock;
 
     #[test]
     fn upstreams_by_distance_not_global_order() {
@@ -2264,7 +969,6 @@ mod tests {
         let rev: Vec<String> = upstream_variants(&graph, "R", ClasspathKind::Compile).into_iter().rev().collect();
         assert_eq!(rev, vec!["B", "C", "A"]);
     }
-    use super::*;
 
     fn boot_list(keys: &[&str]) -> Classpath {
         Classpath::plain(keys.iter().map(|k| ClasspathEntry::Artifact(k.to_string())))
@@ -2877,7 +1581,7 @@ mod tests {
         lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
         lock.artifacts.insert(
             "g:x:1".into(),
-            ArtifactLock { repo: "central".into(), sha256: fetch::sha256_file(&good).unwrap(), size: 5 },
+            ArtifactLock { repo: "central".into(), sha256: net_fetch::sha256_file(&good).unwrap(), size: 5 },
         );
         let other_copy = coursier::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
         std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
@@ -3105,8 +1809,8 @@ mod tests {
 
     #[test]
     fn a_notice_keeps_the_error_it_is_added_to() {
-        let failure = fetch::FetchFailure {
-            errors: vec![fetch::FetchError::Proxy("HTTPS_PROXY: bad".into())],
+        let failure = net_fetch::FetchFailure {
+            errors: vec![net_fetch::FetchError::Proxy("HTTPS_PROXY: bad".into())],
             attempted: BTreeMap::new(),
         };
         let e = InstallError::WithNotice {
@@ -3132,7 +1836,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("x-1.jar");
         std::fs::write(&file, b"jar").unwrap();
-        let (size, sha256) = (3, fetch::sha256_file(&file).unwrap());
+        let (size, sha256) = (3, net_fetch::sha256_file(&file).unwrap());
         // Locked without the mirror: `g:x:1` exists only in acme.
         let mut lock = Lockfile::default();
         lock.artifacts.insert("g:x:1".into(), ArtifactLock { repo: "acme".into(), sha256: sha256.clone(), size });
