@@ -1,0 +1,224 @@
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use crate::coursier::{self, Auth, Repo};
+use crate::credentials::CoursierCredentials;
+use crate::fetch::{self, FetchItem};
+use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::workspace::Workspace;
+
+use super::{ClasspathKind, InstallError, RestoreSystems, projection, repositories};
+
+pub(super) fn restore_keys(
+    lock: &Lockfile,
+    host: &str,
+    restore: &RestoreSystems,
+    notes: &mut Vec<String>,
+) -> Result<BTreeSet<String>, InstallError> {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    if !matches!(restore, RestoreSystems::Only(_)) {
+        let (view, outside) = projection(lock, host)?;
+        notes.extend(outside);
+        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
+    }
+    let others: Vec<&String> = match restore {
+        RestoreSystems::Host => Vec::new(),
+        RestoreSystems::Also(others) => others.iter().collect(),
+        RestoreSystems::All => lock.systems.iter().collect(),
+        RestoreSystems::Only(system) => vec![system],
+    };
+    for system in others {
+        let (view, _) = projection(lock, system)?;
+        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
+    }
+    Ok(keys)
+}
+
+/// The configured repositories serving `url`, matched against where they are downloaded from
+/// (their mirror, if any), so a mirror maps back to repository ids. The longest prefix wins;
+/// repositories sharing a mirror all match, in resolution order.
+pub(super) fn repos_for_url<'a>(repos: &'a [Repo], url: &str) -> Vec<&'a Repo> {
+    let matching = repos.iter().filter(|r| url.starts_with(r.fetch_url()));
+    let longest = matching.clone().map(|r| r.fetch_url().len()).max().unwrap_or(0);
+    matching.filter(|r| r.fetch_url().len() == longest).collect()
+}
+
+#[cfg(test)]
+pub(super) fn repo_for_url<'a>(repos: &'a [Repo], url: &str) -> Option<&'a Repo> {
+    repos_for_url(repos, url).first().copied()
+}
+
+/// How the fetcher reaches a repository: its credentials (read lazily; an error only matters
+/// if something must be downloaded) and the `user@` segment coursier uses in cache paths.
+pub(super) struct RepoAccess {
+    auth: Result<Option<Auth>, String>,
+    /// Coursier credentials sent only after a Basic challenge (see [`FetchItem::challenge`]).
+    challenge: Vec<(Option<String>, Auth)>,
+    cache_user: CacheUser,
+}
+
+enum CacheUser {
+    Anonymous,
+    Known(String),
+    /// Configured basic auth whose user variable is not set: find the file under any user.
+    Unknown,
+}
+
+/// `shared` is what `cs` would send too ([`coursier::shared_credentials`]): the repository's
+/// own credentials, or another repository's on its origin.
+pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCredentials) -> RepoAccess {
+    if let Some(auth) = shared {
+        let cache_user = CacheUser::Known(auth.user().to_string());
+        return RepoAccess { auth: Ok(Some(auth)), challenge: Vec::new(), cache_user };
+    }
+    if repo.credentials.is_some() {
+        let cache_user = match repo.configured_user() {
+            Some(user) => CacheUser::Known(user),
+            None => CacheUser::Unknown,
+        };
+        return RepoAccess { auth: repo.auth().map_err(|e| e.to_string()), challenge: Vec::new(), cache_user };
+    }
+    // No configured credentials: use coursier's own, as `cs` would (design §5.7). Entries
+    // scoped to a realm only apply after a challenge, so they don't name the cache directory.
+    let basic =
+        |c: &crate::credentials::CoursierCredential| Auth::Basic { user: c.user.clone(), password: c.password.clone() };
+    let url = repo.fetch_url();
+    let challenge = creds.challenge_candidates(url).into_iter().map(|c| (c.realm.clone(), basic(c))).collect();
+    match creds.find(url) {
+        Some(c) => RepoAccess { auth: Ok(Some(basic(c))), challenge, cache_user: CacheUser::Known(c.user.clone()) },
+        None => RepoAccess { auth: Ok(None), challenge, cache_user: CacheUser::Anonymous },
+    }
+}
+
+/// Every artifact the lock references, as download instructions. For a projection
+/// ([`Lockfile::project`]), that is one system's files.
+pub fn fetch_items(
+    lock: &Lockfile,
+    repos: &[Repo],
+    creds: &CoursierCredentials,
+    cache: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<FetchItem>, InstallError> {
+    let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
+    fetch_items_of(lock, &keys, repos, creds, cache, warnings)
+}
+
+/// [`fetch_items`] for the artifacts `keys` names.
+pub(super) fn fetch_items_of(
+    lock: &Lockfile,
+    keys: &BTreeSet<String>,
+    repos: &[Repo],
+    creds: &CoursierCredentials,
+    cache: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<FetchItem>, InstallError> {
+    // Coursier's own credentials go over plain HTTP only to repositories that opt in.
+    let creds = creds.restricted(&coursier::insecure_credential_origins(repos));
+    // Origins with different credentials only stop `cs`; here each repository on such an origin
+    // keeps its own, and every other origin still shares its credentials.
+    let found = coursier::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
+    for clash in &found.clashes {
+        warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
+    }
+    let access: HashMap<&str, RepoAccess> = repos
+        .iter()
+        .zip(found.sources)
+        .map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth), &creds)))
+        .collect();
+    let mut items = Vec::new();
+    for key in keys.iter().map(String::as_str) {
+        let art = lock.artifacts.get(key).ok_or_else(|| {
+            InstallError::Resolve(format!(
+                "{} references {key}, which has no artifacts entry",
+                crate::lockfile::LOCK_FILE
+            ))
+        })?;
+        let path = coursier::maven_path(key).ok_or_else(|| {
+            InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", crate::lockfile::LOCK_FILE))
+        })?;
+        // The recorded repository is a hint (design §5.4): asked first if the artifact's group may
+        // come from it, then the others allowed for the group, in declared order; the sha256
+        // decides. An id that is no longer configured just isn't asked.
+        let group = coursier::group_of(key);
+        let allowed = coursier::allowed_repos(repos, group);
+        if allowed.is_empty() {
+            return Err(InstallError::Resolve(format!("{key}: {}", coursier::no_repository_for(group))));
+        }
+        let order = allowed.iter().filter(|r| r.id == art.repo).chain(allowed.iter().filter(|r| r.id != art.repo));
+        let mut sources: Vec<FetchItem> = Vec::new();
+        for repo in order {
+            // A mirror only changes where the bytes come from; repositories sharing one are one source.
+            let url = format!("{}{path}", repo.fetch_url());
+            if sources.iter().any(|s| s.url == url) {
+                continue;
+            }
+            let bad_url = || InstallError::Resolve(format!("{key}: {url} has no place in the coursier cache"));
+            let access = &access[repo.id.as_str()];
+            let mut verify_cached = false;
+            let dest = match &access.cache_user {
+                CacheUser::Anonymous => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+                CacheUser::Known(user) => coursier::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
+                CacheUser::Unknown => match coursier::cached_with_any_user(cache, &url) {
+                    Some(found) => {
+                        verify_cached = true;
+                        found
+                    }
+                    None => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+                },
+            };
+            sources.push(FetchItem {
+                key: key.to_string(),
+                url,
+                dest,
+                sha256: art.sha256.clone(),
+                size: art.size,
+                auth: access.auth.clone(),
+                challenge: access.challenge.clone(),
+                verify_cached,
+                fallbacks: Vec::new(),
+            });
+        }
+        // A copy already cached from any of them is the one used, and the one classpaths name.
+        // One from a repository other than the first is used only once its sha256 matches:
+        // another repository's file of the same name may differ, and a mismatching copy must
+        // not displace the first source (its repair would ask the wrong repository).
+        let usable = |i: usize, s: &FetchItem| {
+            std::fs::metadata(&s.dest).is_ok_and(|m| m.len() == art.size)
+                && (i == 0 || fetch::sha256_file(&s.dest).is_ok_and(|h| h == art.sha256))
+        };
+        if let Some(i) = sources.iter().enumerate().position(|(i, s)| usable(i, s)) {
+            let cached = sources.remove(i);
+            sources.insert(0, cached);
+        }
+        let mut item = sources.remove(0);
+        item.fallbacks = sources;
+        items.push(item);
+    }
+    Ok(items)
+}
+
+/// Absolute classpath for a variant from a projected lock ([`ensure`]): cached jars, and
+/// upstream modules' class directories (`.scpm/out/<id>/classes`).
+pub fn classpath_files(
+    ws: &Workspace,
+    lock: &Lockfile,
+    id: &str,
+    kind: ClasspathKind,
+) -> Result<Vec<PathBuf>, InstallError> {
+    let (repos, _) = repositories(ws)?;
+    let cache = coursier::cache_dir();
+    let variant = lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
+    let by_key: HashMap<String, FetchItem> =
+        fetch_items(lock, &repos, &CoursierCredentials::load(), &cache, &mut Vec::new())?
+            .into_iter()
+            .map(|i| (i.key.clone(), i))
+            .collect();
+    Ok(kind
+        .entries(variant)
+        .into_iter()
+        .map(|e| match e {
+            ClasspathEntry::Module { module } => ws.root.join(".scpm/out").join(module).join("classes"),
+            ClasspathEntry::Artifact(key) => by_key[key].dest.clone(),
+        })
+        .collect())
+}
