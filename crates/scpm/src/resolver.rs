@@ -359,10 +359,11 @@ impl Sidecar {
         let results = self.resolve_raw(&refs, &[system.to_string()], jdk, repos, cache)?;
         let mut out = SourcesFetch::default();
         for (module, result) in modules.iter().zip(results) {
-            if let Some(e) = &result.error
-                && !matches!(e.code.as_str(), "not_found" | "no_artifact")
-            {
-                out.failed.insert(module.clone(), e.describe());
+            if let Some(e) = &result.error {
+                // No sources jar: in neither map. Anything else failed.
+                if !matches!(e.code.as_str(), "not_found" | "no_artifact") {
+                    out.failed.insert(module.clone(), e.describe());
+                }
                 continue;
             }
             // A request that succeeded resolved the sources jar (a missing one is `no_artifact`):

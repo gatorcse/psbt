@@ -427,12 +427,18 @@ fn sources_jars_come_through_the_sidecar() {
     workspace(ws.path(), &server, "  jdk: 25\n");
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
-    scpm(ws.path(), cache.path())
+    let out = scpm(ws.path(), cache.path())
         .env_remove("SCPM_RESOLVER")
         .env("SCPM_CS", "/nonexistent/cs")
         .args(["ide", "metals"])
         .assert()
         .success();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    // A module the repository has no sources jar for is remembered quietly, not retried.
+    assert!(!err.contains("could not fetch"), "{err}");
+    let no_sources = fs::read_to_string(ws.path().join(".scpm/ide/no-sources")).unwrap();
+    assert!(no_sources.lines().any(|l| l == "org.fix:app:1.0"), "{no_sources}");
+    assert!(!no_sources.contains("org.fix:base"), "{no_sources}");
     let mbt: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".metals/mbt.json")).unwrap()).unwrap();
     let module = |suffix: &str| -> Value {
         mbt["dependencyModules"]
