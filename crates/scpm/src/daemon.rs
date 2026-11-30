@@ -1180,13 +1180,14 @@ fn write_loop(client: Arc<Client>, mut stream: std::os::unix::net::UnixStream, r
     }
 }
 
-/// Serves one client connection until it closes; then cancels what still runs for it.
-#[cfg(unix)]
 /// Decodes `params` into `T` only when it is a JSON object (rejecting positional arrays).
+#[cfg(unix)]
 fn decode_object<T: DeserializeOwned>(params: Value) -> Option<T> {
     params.is_object().then(|| serde_json::from_value(params).ok()).flatten()
 }
 
+/// Serves one client connection until it closes; then cancels what still runs for it.
+#[cfg(unix)]
 fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
     use std::io::{BufRead, BufReader, Read};
 
@@ -1390,6 +1391,7 @@ mod tests {
         assert_eq!(parse_size("4gb"), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn decode_object_rejects_positional_arrays() {
         assert_eq!(decode_object::<StopParams>(serde_json::json!([true])), None);
