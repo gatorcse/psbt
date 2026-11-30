@@ -1,22 +1,37 @@
+#[cfg(unix)]
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use serde::Serialize;
+#[cfg(unix)]
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use crate::rpc::daemon::{DaemonStatus, StopParams, StopResult};
+use crate::rpc::daemon::DaemonStatus;
+#[cfg(unix)]
+use crate::rpc::daemon::{StopParams, StopResult};
+#[cfg(unix)]
 use crate::rpc::envelope::Empty;
-use crate::worker::{self, Worker, WorkerError};
+#[cfg(unix)]
+use crate::worker;
+use crate::worker::{Worker, WorkerError};
 
+#[cfg(unix)]
 use super::lifecycle::{hold_unless_running, terminate, wait_gone};
+#[cfg(unix)]
 use super::{
     NAME, Paths, RPC_TIMEOUT, START_TIMEOUT, STOP_WAIT, daemon_env, dir, jvm_options, key, lock_held, log_tail,
     peer_is_us, ps, read_info, recent_failure, resolve_executable, setup, write_new,
 };
 
+#[cfg(unix)]
 enum Connect {
     /// Nothing listening (or it went away while we connected): start one.
     NotRunning,

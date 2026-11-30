@@ -1,20 +1,37 @@
+#[cfg(unix)]
 use std::collections::{HashMap, HashSet, VecDeque};
+#[cfg(unix)]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, Mutex};
+#[cfg(unix)]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(unix)]
 use serde::Serialize;
+#[cfg(unix)]
 use serde::de::DeserializeOwned;
+#[cfg(unix)]
 use serde_json::Value;
 
+#[cfg(unix)]
 use crate::rpc::compile::{CancelParams, InitializeParams};
+#[cfg(unix)]
 use crate::rpc::daemon::{DaemonStatus, StopParams, StopResult};
+#[cfg(unix)]
 use crate::rpc::envelope::{Empty, ErrorBody, ErrorResponse, Notification, ResultResponse};
-use crate::worker::{self, Worker, WorkerError};
+use crate::worker::WorkerError;
+#[cfg(unix)]
+use crate::worker::{self, Worker};
 
+#[cfg(unix)]
 use super::lifecycle::redirect_output;
+#[cfg(unix)]
 use super::{
     CLIENT_QUEUE, CLIENT_WRITE_TIMEOUT, DEFAULT_IDLE, DaemonInfo, MAX_LINE, MAX_WORKSPACES, Paths, STOP_WAIT, dir,
     peer_is_us, read_info, setup, spawn, try_lock, write_info,
@@ -29,6 +46,7 @@ pub struct ServeArgs {
 
 /// Requests of one client: client id → worker id (once sent), and cancels that arrived
 /// before the worker id was known.
+#[cfg(unix)]
 #[derive(Default)]
 struct Requests {
     ids: HashMap<u64, Option<u64>>,
@@ -67,6 +85,7 @@ impl Client {
 }
 
 /// Shared state of a running daemon.
+#[cfg(unix)]
 struct State {
     key: String,
     worker: Worker,
@@ -88,6 +107,7 @@ struct State {
     bound: (u64, u64),
 }
 
+#[cfg(unix)]
 impl State {
     fn touch(&self) {
         *crate::lock(&self.last_activity) = Instant::now();
