@@ -10,6 +10,7 @@ use assert_cmd::Command;
 use serde_json::Value;
 
 mod shared_daemon;
+mod support;
 
 /// Prerequisites of the daemon tests: also a platform the daemon runs on.
 fn daemon_prerequisites() -> bool {
@@ -19,7 +20,7 @@ fn daemon_prerequisites() -> bool {
 fn prerequisites() -> bool {
     let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
     let has_cs = StdCommand::new(cs).arg("version").output().is_ok_and(|o| o.status.success());
-    let has_worker = scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker").is_ok();
+    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok();
     if !(has_cs && has_worker) {
         eprintln!("skipping: needs `cs` and the worker jar (run `sbt package` in worker/)");
     }
@@ -47,7 +48,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn worker_jar() -> PathBuf {
-    scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker").expect("checked by prerequisites()")
+    scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).expect("checked by prerequisites()")
 }
 
 fn scpm(dir: &Path) -> Command {
@@ -1488,4 +1489,92 @@ fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
     let out = scpm(&root).args(["--json", "test"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["tests"]["passed"], 1);
+}
+
+/// Without `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, and outside a checkout's own build, the
+/// compile worker's and test runner's jars are downloaded from the helper list's release (here a
+/// `helperMirror`) into `<cache>/scpm/helpers`, once, and checked against their sha256.
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
+// user cache directory the test isolates.
+#[cfg(all(debug_assertions, unix))]
+#[test]
+fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
+    if !prerequisites() {
+        return;
+    }
+    let Ok(runner) = scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner) else {
+        eprintln!("skipping: needs the test runner jar (run `sbt package` in worker/)");
+        return;
+    };
+    let mut files = std::collections::HashMap::new();
+    let mut list = String::from("release none\n");
+    for (section, jar) in [("compile-worker", worker_jar()), ("test-runner", runner)] {
+        let bytes = fs::read(&jar).unwrap();
+        let sha = scpm::fetch::sha256_file(&jar).unwrap();
+        let name = jar.file_name().unwrap().to_string_lossy();
+        list.push_str(&format!("[{section}]\n{sha} {} {name}\n", bytes.len()));
+        files.insert(format!("/jars/{sha}.jar"), bytes);
+    }
+    let server = support::Server::maven(files, None);
+    let ws = workspace();
+    let home = tempfile::tempdir().unwrap();
+    fs::write(home.path().join("list.txt"), &list).unwrap();
+    fs::write(home.path().join("config.yaml"), format!("helperMirror: {}\n", server.url("/jars/"))).unwrap();
+    let run = |args: &[&str]| {
+        let mut cmd = cold_scpm(ws.path());
+        cmd.env_remove("SCPM_WORKER_JAR")
+            .env_remove("SCPM_TEST_RUNNER_JAR")
+            .env("SCPM_TEST_HELPER_LIST", home.path().join("list.txt"))
+            .env("SCPM_CONFIG", home.path().join("config.yaml"))
+            .env("HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path().join(".cache"));
+        let out = cmd.args(args).output().unwrap();
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        out
+    };
+    let out = run(&["--json", "test", "app"]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tests"]["passed"], 2, "{doc:#}");
+    let gets = |s: &support::Server| s.requests.lock().unwrap().iter().filter(|r| r.method == "GET").count();
+    assert_eq!(gets(&server), 2, "one download per jar");
+    // Cached by sha256: a second run downloads nothing.
+    fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
+    run(&["--json", "test", "app"]);
+    assert_eq!(gets(&server), 2, "the cached jars are reused");
+    // A cached jar is checked on every use: one corrupted in place (same size) is downloaded
+    // again rather than run.
+    let cached = |home: &Path| {
+        walk(home).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers"))).collect::<Vec<_>>()
+    };
+    let victim = cached(home.path()).into_iter().next().expect("cached jars");
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes.reverse();
+    fs::write(&victim, bytes).unwrap();
+    run(&["--json", "test", "app"]);
+    assert_eq!(gets(&server), 3, "the corrupted jar, and only it, is fetched again");
+    // A pinned jar is fingerprinted by its sha256, not when it was downloaded: with the cache
+    // cleared (a fresh CI runner), unchanged variants stay up to date, and only the compile
+    // worker's jar is fetched again (for the fingerprint), with no worker started.
+    for p in cached(home.path()) {
+        fs::remove_file(p).unwrap();
+    }
+    let out = run(&["--json", "compile", "--tests", "app"]);
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tasks = statuses(&doc);
+    assert!(!tasks.is_empty() && tasks.iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
+    assert_eq!(gets(&server), 4, "the worker jar again, nothing else");
+}
+
+#[cfg(all(debug_assertions, unix))]
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            out.extend(walk(&p));
+        } else {
+            out.push(p);
+        }
+    }
+    out
 }

@@ -27,8 +27,8 @@ enum Daemon<'a> {
 fn prerequisites() -> bool {
     let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
     let has_cs = StdCommand::new(cs).arg("version").output().is_ok_and(|o| o.status.success());
-    let has_worker = scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker").is_ok()
-        && scpm::worker::helper_jar("SCPM_TEST_RUNNER_JAR", "scpm-test-runner").is_ok();
+    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
+        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
     let has_java = scpm::worker::java().is_ok();
     if !(has_cs && has_worker && has_java) {
         eprintln!("skipping: needs `cs`, a JDK and the worker jars (run `sbt package` in worker/)");
@@ -91,7 +91,7 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&stderr).unwrap());
-        if let Ok(jar) = scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker") {
+        if let Ok(jar) = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker) {
             cmd.env("SCPM_WORKER_JAR", jar);
         }
         match daemons {
@@ -901,7 +901,7 @@ fn semanticdb_for_metals() {
         .args(["--json", "compile", "app", "util@jvm-2.13"])
         .current_dir(ws.path())
         .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
-        .env("SCPM_WORKER_JAR", scpm::worker::helper_jar("SCPM_WORKER_JAR", "scpm-compile-worker").unwrap())
+        .env("SCPM_WORKER_JAR", scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).unwrap())
         .env("SCPM_NO_DAEMON", "1")
         .env_remove("CI")
         .output()

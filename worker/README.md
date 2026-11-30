@@ -1,13 +1,19 @@
 # scpm JVM helpers
 
-The two JVM processes the Rust CLI drives over the [worker protocol](../docs/worker-protocol.md):
+The JVM processes the Rust CLI drives over the [worker protocol](../docs/worker-protocol.md):
 
 | Helper | Main class | Language | Runtime dependencies |
 |---|---|---|---|
 | `scpmd`, the compile worker | `scpm.worker.Main` | Scala 3.9 | [`deps/compile-worker.txt`](deps/compile-worker.txt): Zinc 2.1.0, jsoniter-scala-core, scala3-library |
 | test runner | `scpm.testrunner.Main` | Java 17 | [`deps/test-runner.txt`](deps/test-runner.txt): `org.scala-sbt:test-interface:1.0` |
 
-Both ship as plain jars. The `deps/*.txt` files list each helper's third-party dependencies as
+The resolver sidecar (`resolver/`, design §5.2.1) is the third helper.
+
+Each ships as a plain jar. A release pins the three helpers' own jars (and the resolver's whole
+closure) by sha256 in [`helpers.txt`](helpers.txt), written by `sbt helperList`
+(`SCPM_RELEASE_TAG=v… sbt helperList` for a release) and built into the scpm binary, which
+downloads them from the GitHub release. The release workflow regenerates it with the release
+tag; between releases, regenerate it when `deps/resolver.txt` changes (a unit test checks that). The `deps/*.txt` files list each helper's third-party dependencies as
 `org:name:version`, one per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The
 CLI resolves them with coursier. `build.sbt` reads the same files, so the build and the CLI cannot
 drift apart.
