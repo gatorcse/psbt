@@ -53,9 +53,14 @@ posts gets the same line in its brief.
   committing, and resolve conflicts keeping both sides' intent.
 - Stacked PRs: keep a lower PR's fixes on its own branch until it merges; don't carry them into
   the upper branches first. Then restack each upper PR as one commit onto the new lower head,
-  diffing from where the upper branch left the lower one (the lower branch may have had fixes
-  since, which a diff from its head would revert):
-  `git diff --binary "$(git merge-base <old lower head> <old upper head>)" <old upper head> | git apply -3`.
+  diffing from where the upper branch left the lower one: the newest commit on the lower
+  branch's first-parent history that the upper branch contains. (A diff from the lower head
+  would revert fixes the upper branch never got; `git merge-base` can pick an older base when
+  main was merged into both.)
+  `base=$(git rev-list --first-parent <old lower head> | while read c; do git merge-base --is-ancestor "$c" <old upper head> && { echo "$c"; break; }; done)`,
+  then `git diff --binary "$base" <old upper head> | git apply -3`. If the upper branch merged
+  main since, main's changes are in that diff too; where they clash with the same change
+  already on the new lower head, keep the lower head's.
   Push with `git push --atomic --force-with-lease=<branch>:<old sha> …` (in zsh, build the lease
   arguments as an array). Force-with-lease only during a restack. `gh stack rebase` replays this
   repo's merge history badly.
