@@ -70,9 +70,26 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   - The run and test environments (`jvmRunEnvironment`, `jvmTestEnvironment`) let IntelliJ and Metals start their own runners.
   - The supported methods and the deviations from the spec are listed in [design §10.3](docs/design.md#103-bsp-scope).
 
+## Install a release
+
+There are no releases yet. Each release will attach a `scpm` binary for Linux (x86_64 and
+arm64, static) and macOS (arm64 and Intel), with `SHA256SUMS` and build provenance
+attestations:
+
+```bash
+curl -fsSLO https://github.com/gatorcse/scpm/releases/download/vX.Y.Z/scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz
+gh attestation verify scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz --repo gatorcse/scpm
+mkdir -p ~/.local/bin
+tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/bin/
+```
+
+A release binary downloads its JVM helper jars from the same release on first use, checked
+against the sha256 it has built in. It needs a JDK (17 or newer) and, for `scpm install`,
+coursier's `cs`. [docs/releasing.md](docs/releasing.md) describes how a release is made.
+
 ## Try it from a checkout
 
-There are no releases yet. A development build finds its JVM helpers (compile worker, test
+A development build finds its JVM helpers (compile worker, test
 runner, resolver) in the checkout's `worker/` build output, so build both:
 
 ```bash
