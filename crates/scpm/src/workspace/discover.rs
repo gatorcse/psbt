@@ -151,10 +151,14 @@ pub(super) fn discover_modules(
                 match fs::metadata(entry.path()) {
                     Ok(meta) if meta.is_dir() => match fs::canonicalize(entry.path()) {
                         Ok(canon) => {
-                            let is_loop = entry.path().parent().is_some_and(|p| p.starts_with(&canon))
+                            let parent = entry.path().parent();
+                            let is_loop = parent.is_some_and(|p| p.starts_with(&canon))
                                 || ancestors.iter().any(|a| a.starts_with(&canon));
                             if !is_loop {
                                 let mut next = ancestors.clone();
+                                if let Some(p) = parent {
+                                    next.insert(p.to_path_buf());
+                                }
                                 next.insert(canon.clone());
                                 pending.push_back((canon, rel_entry, next));
                             }

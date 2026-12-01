@@ -967,5 +967,19 @@ mod tests {
         let ws = load(root).unwrap();
         assert_eq!(ws.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a"]);
         assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+
+        // Multi-hop symlink loop through an external directory back to a nested subdirectory.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = tmp2.path();
+        fs::write(root2.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/a/**']\n").unwrap();
+        fs::create_dir_all(root2.join("modules/a/sub")).unwrap();
+        fs::write(root2.join("modules/a/sub/scpm.yaml"), "name: sub\n").unwrap();
+        fs::create_dir_all(root2.join("elsewhere/b")).unwrap();
+        std::os::unix::fs::symlink(root2.join("elsewhere/b"), root2.join("modules/a/sub/out")).unwrap();
+        std::os::unix::fs::symlink(root2.join("modules/a/sub"), root2.join("elsewhere/b/back")).unwrap();
+
+        let ws2 = load(root2).unwrap();
+        assert_eq!(ws2.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a/sub"]);
+        assert!(ws2.warnings.is_empty(), "{:?}", ws2.warnings);
     }
 }
