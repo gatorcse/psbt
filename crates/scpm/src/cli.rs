@@ -384,7 +384,9 @@ enum Failure {
 impl From<install::InstallError> for Failure {
     fn from(e: install::InstallError) -> Self {
         match e {
-            install::InstallError::MachineConfig(diags) => Failure::Config(diags),
+            install::InstallError::MachineConfig(diags) | install::InstallError::Workspace(diags) => {
+                Failure::Config(diags)
+            }
             install::InstallError::Coursier(crate::coursier::CoursierError::CredentialClash(d)) => {
                 Failure::Config(d.into())
             }

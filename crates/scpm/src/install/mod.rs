@@ -135,6 +135,9 @@ pub enum InstallError {
     /// The user config is invalid (design §5.9).
     #[error("{0}")]
     MachineConfig(crate::diag::Diagnostics),
+    /// Reloading the workspace or module graph under the install lock failed.
+    #[error("{0}")]
+    Workspace(crate::diag::Diagnostics),
     /// An error from contacting the repositories, with the notice about ignored settings of
     /// other tools that may be why (design §5.9).
     #[error("{error}\n  note: {notice}")]
@@ -489,6 +492,17 @@ fn install_moving(
     opts: InstallOptions,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
 ) -> Result<InstallSummary, InstallError> {
+    let _install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
+    // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
+    // never marks the newer entry stale and overwrites it.
+    let (reloaded_ws, reloaded_graph);
+    let (ws, graph) = if _install_lock.is_some() {
+        reloaded_ws = crate::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
+        reloaded_graph = Graph::build(&reloaded_ws).map_err(InstallError::Workspace)?;
+        (&reloaded_ws, &reloaded_graph)
+    } else {
+        (ws, graph)
+    };
     let unsupported: Vec<&str> = ws.variants().filter(|v| v.platform != Platform::Jvm).map(|v| v.id.as_str()).collect();
     if !unsupported.is_empty() {
         return Err(InstallError::Unsupported(format!(
@@ -500,7 +514,6 @@ fn install_moving(
     let cache = coursier::cache_dir();
     let mut warnings = machine.warnings.clone();
     let mut notes: Vec<String> = Vec::new();
-    let _install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
     let mut previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
     let resolver = match opts.resolver {
         Some(r) => r,
@@ -1997,5 +2010,80 @@ mod tests {
         });
         done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() {
+        let (dir, ws_old, graph_old) = workspace(&[("a", "scala: none\n"), ("b", "scala: none\n")]);
+        let (repos, _) = repositories(&ws_old).unwrap();
+        let ctx = lock_context(&ws_old, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx;
+        let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
+        let mut lock = header(&sys, ctx.default_systems);
+        lock.native_mappings = Some(crate::natives::BUILT_IN.version);
+        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
+        for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
+            lock.boot.insert(b.name, Classpath::default());
+        }
+        lock.boot_full_context = true;
+        for id in ["a@jvm", "b@jvm"] {
+            let v = ws_old.variant(id).unwrap();
+            lock.variants.insert(
+                id.into(),
+                VariantLock {
+                    inputs_hash: inputs_hash(&ws_old, &graph_old, v, &repos, &ctx),
+                    full_context: true,
+                    ..Default::default()
+                },
+            );
+        }
+        lock.write(dir.path()).unwrap();
+
+        // Install A loaded `(ws_old, graph_old)` before a manifest edit, then waited for `.scpm/install.lock`.
+        let guard = acquire_install_lock(dir.path()).unwrap();
+        std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n")
+            .unwrap();
+        let ws_new = crate::workspace::load(dir.path()).unwrap();
+        let graph_new = Graph::build(&ws_new).unwrap();
+        let b_new = ws_new.variant("b@jvm").unwrap();
+        let new_hash = inputs_hash(&ws_new, &graph_new, b_new, &repos, &ctx);
+        lock.variants.insert(
+            "b@jvm".into(),
+            VariantLock {
+                specifiers: [("a".into(), Specifier { spec: "workspace:*".into(), version: None })].into(),
+                inputs_hash: new_hash.clone(),
+                full_context: true,
+                compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
+                runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
+                test_compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
+                test_runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
+                ..Default::default()
+            },
+        );
+        lock.write(dir.path()).unwrap();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let res = install(
+                &ws_old,
+                &graph_old,
+                InstallOptions { frozen: false, resolver: Some(Resolver::Sidecar), ..Default::default() },
+            );
+            done_tx.send(res).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "stale-snapshot install must wait on the install lock"
+        );
+        drop(guard);
+
+        let summary = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        handle.join().unwrap();
+        assert!(summary.relocked.is_empty(), "reloaded workspace already matches the lock: {summary:?}");
+        let final_lock = Lockfile::read(dir.path()).unwrap().unwrap();
+        assert_eq!(final_lock.variants["b@jvm"].inputs_hash, new_hash);
+        assert!(final_lock.variants["b@jvm"].specifiers.contains_key("a"));
     }
 }
