@@ -495,7 +495,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Command::Config { action: Some(ConfigCommand::Explain), .. } => {
-            let (ws, _) = load(&start)?;
+            let (ws, _) = load_quiet(&start)?;
             let explanation = crate::explain::explain(&ws)?;
             if cli.json {
                 print_json(&explanation)?;
@@ -522,7 +522,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Command::Install { frozen, verify, systems, all_systems, reset_systems } => {
-            let (ws, graph) = load(&start)?;
+            let (ws, graph) = load_quiet(&start)?;
             let frozen = frozen || in_ci();
             for s in &systems {
                 check_system_name(s)?;
@@ -534,11 +534,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } else {
                 install::RestoreSystems::Also(systems)
             };
-            let summary = install::install(
+            let mut summary = install::install(
                 &ws,
                 &graph,
                 InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, resolver: None },
             )?;
+            summary.warnings.splice(0..0, ws.warnings.iter().cloned());
             if cli.json {
                 print_json(&summary)?;
             } else {
@@ -551,11 +552,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Command::Ide { target: IdeTarget::Metals { output, sources, frozen } } => {
-            let (ws, graph) = load(&start)?;
+            let (ws, graph) = load_quiet(&start)?;
             let lock = install_quietly(&ws, &graph, frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
             let opts = ide::metals::Options { output: output.map(|o| start.join(o)), sources: sources.options() };
-            let s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::Command(e.to_string()))?;
+            let mut s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::Command(e.to_string()))?;
+            s.warnings.splice(0..0, ws.warnings);
             if cli.json {
                 print_json(&s)?;
             } else {
@@ -576,7 +578,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Command::Ide { target: IdeTarget::Idea(args) } | Command::Idea(args) => {
-            let (ws, graph) = load(&start)?;
+            let (ws, graph) = load_quiet(&start)?;
             let lock = install_quietly(&ws, &graph, args.frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
             let mut s =
@@ -585,6 +587,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if let Some(w) = s.skipped_warning() {
                 s.warnings.insert(0, w);
             }
+            s.warnings.splice(0..0, ws.warnings);
             if cli.json {
                 print_json(&s)?;
             } else {
@@ -879,6 +882,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if cli.json {
                 // The install before `why` may have taken the notice (printed on stderr); keep it here too.
                 report.notices.splice(0..0, install_notices);
+                report.warnings.splice(0..0, ws.warnings);
                 print_json(&report)?;
             } else {
                 // `report.warnings` were printed by `ensure_installed` already.
@@ -1058,6 +1062,14 @@ fn invocation_dir(start: &std::path::Path) -> Result<PathBuf, Failure> {
 }
 
 fn load(start: &std::path::Path) -> Result<(Workspace, Graph), Failure> {
+    let (ws, graph) = load_quiet(start)?;
+    for w in &ws.warnings {
+        eprintln!("warning: {w}");
+    }
+    Ok((ws, graph))
+}
+
+fn load_quiet(start: &std::path::Path) -> Result<(Workspace, Graph), Failure> {
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     Ok((ws, graph))
@@ -1191,6 +1203,9 @@ fn print_install_summary(s: &InstallSummary) -> io::Result<()> {
 /// What `scpm init` wrote, and what to run next (with `-C` when the root isn't the current
 /// directory).
 fn print_init(report: &crate::init::InitReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
     let mut out = io::stdout().lock();
     let what = match report.kind {
         "single-module" => format!("Created project `{}`", report.module),
@@ -1229,6 +1244,9 @@ fn shell_word(s: &str) -> String {
 }
 
 fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
     let mut out = io::stdout().lock();
     writeln!(
         out,

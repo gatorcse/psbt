@@ -997,32 +997,78 @@ fn module_discovery_needs_a_manifest_file() {
 
 #[cfg(unix)]
 #[test]
-fn module_discovery_reports_unreadable_directories() {
+fn module_discovery_skips_unreadable_directories_with_warning_unless_named_directly() {
     use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() == 0 } {
+        return;
+    }
+    struct Restore(Vec<PathBuf>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
     let dir =
         workspace(&[("scpm-workspace.yaml", WS), ("modules/a/scpm.yaml", "{}\n"), ("modules/b/c/scpm.yaml", "{}\n")]);
-    let locked = dir.path().join("modules/b");
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root can read it anyway; only check when the permission bites.
-    if fs::read_dir(&locked).is_err() {
-        let err = config_error(dir.path(), &["ls"]);
-        assert!(err.contains("cannot search for modules"), "{err}");
-        // `!modules/b` alone leaves `modules/b/c` included, so the error still matters.
-        let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b']\n";
-        fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
-        let err = config_error(dir.path(), &["ls"]);
-        assert!(err.contains("cannot search for modules"), "{err}");
-        // Finite-depth exclusions leave deeper module directories included.
-        let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b', '!modules/b/*', '!modules/b/*/*', '!modules/b/*/*/*']\n";
-        fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
-        let err = config_error(dir.path(), &["ls"]);
-        assert!(err.contains("cannot search for modules"), "{err}");
-        // A fully excluded subtree's errors don't matter.
-        let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b', '!modules/b/**']\n";
-        fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
-        assert_eq!(ls_ids(dir.path(), &[]), vec!["a@jvm-3"]);
+    fs::create_dir_all(dir.path().join("modules/a/sub")).unwrap();
+    let locked_sub = dir.path().join("modules/a/sub");
+    let locked_b = dir.path().join("modules/b");
+    let _guard = Restore(vec![locked_sub.clone(), locked_b.clone()]);
+    fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&locked_b, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root or sandboxes may ignore permissions; only check when the permission bites.
+    if fs::read_dir(&locked_b).is_ok() {
+        return;
     }
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Globs skip unreadable nested directories with a warning and still discover valid modules.
+    let out = scpm(dir.path()).args(["--json", "ls"]).assert().success().get_output().clone();
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"id": "a@jvm-3", "module": "a", "dir": "modules/a"}]));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("warning:") && stderr.contains("modules/b"), "{stderr}");
+    assert!(stderr.contains("warning:") && stderr.contains("modules/a/sub"), "{stderr}");
+
+    // `config explain --json` carries the discovery warnings in its JSON `warnings` field.
+    let explain = json(dir.path(), &["config", "explain"]);
+    let warnings = explain["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("modules/b"))), "{explain:#}");
+
+    // `!modules/b` alone leaves `modules/b/c` included, so the warning still appears.
+    let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b']\n";
+    fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
+    let out = scpm(dir.path()).args(["--json", "ls"]).assert().success().get_output().clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("modules/b"), "{stderr}");
+
+    // Finite-depth exclusions leave deeper module directories included.
+    let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b', '!modules/b/*', '!modules/b/*/*', '!modules/b/*/*/*']\n";
+    fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
+    let out = scpm(dir.path()).args(["--json", "ls"]).assert().success().get_output().clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("modules/b"), "{stderr}");
+
+    // A fully excluded subtree's errors don't matter and produce no warning for it.
+    let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b', '!modules/b/**']\n";
+    fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
+    let out = scpm(dir.path()).args(["--json", "ls"]).assert().success().get_output().clone();
+    let rows: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(rows, serde_json::json!([{"id": "a@jvm-3", "module": "a", "dir": "modules/a"}]));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!stderr.contains("modules/b"), "{stderr}");
+
+    // A `modules:` entry naming an unreadable directory directly fails with a clear error.
+    let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/a', 'modules/b']\n";
+    fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();
+    let err = config_error(dir.path(), &["ls"]);
+    assert!(err.contains("modules/b"), "{err}");
+    let out = scpm(dir.path()).args(["--json", "ls"]).assert().code(2).get_output().stdout.clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["kind"], "config");
+    assert!(doc["error"]["diagnostics"].to_string().contains("modules/b"), "{doc:#}");
 }
 
 #[test]

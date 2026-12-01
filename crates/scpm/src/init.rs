@@ -55,6 +55,8 @@ pub struct InitReport {
     pub created: Vec<String>,
     /// Files changed (only `.gitignore`), relative to `root`.
     pub updated: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -153,6 +155,7 @@ fn init_in(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<InitReport,
         variants: m.variants.iter().map(|v| v.id.clone()).collect(),
         created: w.created_files().iter().map(|p| rel(&root, p)).collect(),
         updated: w.appended().iter().map(|p| rel(&root, p)).collect(),
+        warnings: ws.warnings,
     })
 }
 

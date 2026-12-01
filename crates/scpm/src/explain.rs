@@ -143,6 +143,7 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
             }
         }
     }
+    e.warnings.splice(0..0, ws.warnings.iter().cloned());
     Ok(e)
 }
 
