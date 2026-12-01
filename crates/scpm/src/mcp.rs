@@ -522,7 +522,12 @@ impl Server {
                 d
             })
             .collect();
-        Ok(json!({"diagnostics": page, "total": total, "nextOffset": (offset + max < total).then_some(offset + max)}))
+        let mut doc =
+            json!({"diagnostics": page, "total": total, "nextOffset": (offset + max < total).then_some(offset + max)});
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn why(&self, args: &Value) -> Result<Value, ToolError> {

@@ -857,6 +857,16 @@ mod tests {
         assert!(ws.warnings.iter().any(|w| w.contains("modules/linked_secret")), "{:?}", ws.warnings);
         assert!(!ws.warnings.iter().any(|w| w.contains("dangling")), "{:?}", ws.warnings);
 
+        // Excluded literal entry whose descendants are still included warns on unreadable walk.
+        fs::write(
+            root.join(WORKSPACE_FILE),
+            "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', 'modules/b', '!modules/b']\n",
+        )
+        .unwrap();
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/b")), "{:?}", ws.warnings);
+
         // `modules/**` with a fully excluded unreadable subtree omits its warning.
         fs::write(
             root.join(WORKSPACE_FILE),
@@ -941,6 +951,21 @@ mod tests {
         .unwrap();
         let ws = load(root).unwrap();
         assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_into_a_nested_module_does_not_duplicate_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**']\n").unwrap();
+        fs::create_dir_all(root.join("modules/a/sub")).unwrap();
+        fs::write(root.join("modules/a/scpm.yaml"), "name: a\n").unwrap();
+        std::os::unix::fs::symlink(root.join("modules/a"), root.join("modules/a/sub/back")).unwrap();
+
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a"]);
         assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
     }
 }

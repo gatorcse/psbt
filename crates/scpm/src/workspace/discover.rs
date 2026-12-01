@@ -87,7 +87,7 @@ pub(super) fn discover_modules(
             && (exclude_all || dir.ancestors().any(|a| !a.as_os_str().is_empty() && recursive.is_match(a)))
     };
 
-    check_literal_dirs(root, &literal_dirs, &include, &exclude, ws_file, &mut dirs, diags);
+    let errored_literals = check_literal_dirs(root, &literal_dirs, &include, &exclude, ws_file, &mut dirs, diags);
 
     // A root nested in another is walked as part of it.
     let mut pending: VecDeque<(PathBuf, PathBuf, BTreeSet<PathBuf>)> = VecDeque::new();
@@ -133,9 +133,10 @@ pub(super) fn discover_modules(
                 Err(e) => {
                     let (path, reason) = walk_error_detail(&e);
                     let rel_p = path.map(|p| rel_in_walk(&walk_real, &walk_rel, p));
-                    // Errors inside a fully excluded subtree or on a literal entry (checked above)
-                    // don't need a warning.
-                    if rel_p.as_ref().is_some_and(|r| r.ancestors().any(fully_excluded) || literal_dirs.contains(r)) {
+                    // Errors inside a fully excluded subtree or on a literal entry that already
+                    // produced an error don't need a warning.
+                    if rel_p.as_ref().is_some_and(|r| r.ancestors().any(fully_excluded) || errored_literals.contains(r))
+                    {
                         continue;
                     }
                     warn_unreadable_dir(warnings, rel_p.as_deref(), reason);
@@ -150,7 +151,8 @@ pub(super) fn discover_modules(
                 match fs::metadata(entry.path()) {
                     Ok(meta) if meta.is_dir() => match fs::canonicalize(entry.path()) {
                         Ok(canon) => {
-                            let is_loop = walk_real.starts_with(&canon) || ancestors.contains(&canon);
+                            let is_loop = entry.path().parent().is_some_and(|p| p.starts_with(&canon))
+                                || ancestors.iter().any(|a| a.starts_with(&canon));
                             if !is_loop {
                                 let mut next = ancestors.clone();
                                 next.insert(canon.clone());
@@ -158,7 +160,7 @@ pub(super) fn discover_modules(
                             }
                         }
                         Err(e) if is_skippable_io_error(&e) => {}
-                        Err(e) if !literal_dirs.contains(&rel_entry) => {
+                        Err(e) if !errored_literals.contains(&rel_entry) => {
                             warn_unreadable_dir(warnings, Some(&rel_entry), e);
                         }
                         Err(_) => {}
@@ -168,7 +170,7 @@ pub(super) fn discover_modules(
                     }
                     Ok(_) => {}
                     Err(e) if is_skippable_io_error(&e) => {}
-                    Err(e) if !literal_dirs.contains(&rel_entry) => {
+                    Err(e) if !errored_literals.contains(&rel_entry) => {
                         warn_unreadable_dir(warnings, Some(&rel_entry), e);
                     }
                     Err(_) => {}
@@ -189,7 +191,7 @@ pub(super) fn discover_modules(
                 Err(e) => {
                     if !exclude.is_match(rel_dir)
                         && !rel_dir.ancestors().any(fully_excluded)
-                        && !literal_dirs.contains(rel_dir)
+                        && !errored_literals.contains(rel_dir)
                     {
                         push_warning(
                             warnings,
@@ -214,7 +216,8 @@ fn check_literal_dirs(
     ws_file: Option<&Path>,
     dirs: &mut BTreeSet<PathBuf>,
     diags: &mut Diagnostics,
-) {
+) -> BTreeSet<PathBuf> {
+    let mut errored = BTreeSet::new();
     let push_err = |diags: &mut Diagnostics, msg: String, help: &str| {
         let d = Diagnostic::new(msg).at_key("modules").with_help(help);
         diags.push(match ws_file {
@@ -231,6 +234,7 @@ fn check_literal_dirs(
             Ok(meta) if meta.is_dir() => {
                 if let Err(e) = fs::read_dir(&abs) {
                     if !is_skippable_io_error(&e) {
+                        errored.insert(lit.clone());
                         push_err(
                             diags,
                             format!("cannot read module directory `{}`: {e}", slash_path(lit)),
@@ -245,22 +249,29 @@ fn check_literal_dirs(
                     }
                     Ok(_) => {}
                     Err(e) if is_skippable_io_error(&e) => {}
-                    Err(e) => push_err(
-                        diags,
-                        format!("cannot access `{}`: {e}", slash_path(&lit.join(MODULE_FILE))),
-                        "make the module manifest accessible, or exclude it with a `!` pattern",
-                    ),
+                    Err(e) => {
+                        errored.insert(lit.clone());
+                        push_err(
+                            diags,
+                            format!("cannot access `{}`: {e}", slash_path(&lit.join(MODULE_FILE))),
+                            "make the module manifest accessible, or exclude it with a `!` pattern",
+                        );
+                    }
                 }
             }
             Ok(_) => {}
             Err(e) if is_skippable_io_error(&e) => {}
-            Err(e) => push_err(
-                diags,
-                format!("cannot access module directory `{}`: {e}", slash_path(lit)),
-                "make the directory accessible, or exclude it with a `!` pattern",
-            ),
+            Err(e) => {
+                errored.insert(lit.clone());
+                push_err(
+                    diags,
+                    format!("cannot access module directory `{}`: {e}", slash_path(lit)),
+                    "make the directory accessible, or exclude it with a `!` pattern",
+                );
+            }
         }
     }
+    errored
 }
 
 fn record_module(rel_entry: &Path, include: &GlobSet, exclude: &GlobSet, dirs: &mut BTreeSet<PathBuf>) {
