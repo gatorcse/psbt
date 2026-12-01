@@ -735,6 +735,36 @@ mod tests {
             future,
         );
 
+        // A dangling symlink at `src/test/scala` whose target is created later invalidates
+        // `source_dirs` immediately even though `src/test`'s lexical mtime does not change.
+        #[cfg(unix)]
+        {
+            let target_dir = root.join("elsewhere/test-scala");
+            let link_path = root.join("modules/app/src/test/scala");
+            std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
+            let before_link = stats();
+            let symlink_stamp = server.current_stamp(&ws, model::Freshness::Fresh);
+            assert_eq!(symlink_stamp, lock(&server.model).as_ref().unwrap().stamp);
+            lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                future,
+            );
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let after_target = server.current_stamp(&ws, model::Freshness::Cached);
+            assert_eq!(stats().module_files_scans, before_link.module_files_scans + 1);
+            assert_eq!(stats().source_dir_scans, before_link.source_dir_scans + 2);
+            assert_ne!(after_target, lock(&server.model).as_ref().unwrap().stamp);
+            std::fs::remove_file(&link_path).unwrap();
+            std::fs::remove_dir_all(root.join("elsewhere")).unwrap();
+            assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+            lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                future,
+            );
+        }
+
         // Adding a brand new module is skipped within TTL for `Cached`, but immediately seen by `Fresh`
         // (`workspace/buildTargets` and build commands).
         let before_mod = stats();

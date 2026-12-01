@@ -138,7 +138,16 @@ fn source_dir_paths(ws: &Workspace) -> Vec<PathBuf> {
 fn source_parent_paths(ws: &Workspace, source_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut parents: Vec<PathBuf> = source_paths
         .iter()
-        .map(|p| if p == &ws.root { p.clone() } else { p.parent().map_or_else(|| p.clone(), Path::to_path_buf) })
+        .map(|p| {
+            // Symlinked source directories (including dangling ones whose target doesn't exist
+            // yet) must be watched directly: creating their target leaves the lexical parent
+            // directory's mtime unchanged.
+            if std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) || p == &ws.root {
+                p.clone()
+            } else {
+                p.parent().map_or_else(|| p.clone(), Path::to_path_buf)
+            }
+        })
         .collect();
     parents.sort();
     parents.dedup();
