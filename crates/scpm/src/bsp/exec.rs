@@ -376,7 +376,7 @@ impl Server {
             if flag.load(Ordering::SeqCst) {
                 return Ok(STATUS_CANCELLED);
             }
-            let model = self.model()?;
+            let model = self.model_fresh()?;
             let Some(_ws_lock) = compile::workspace_lock_unless(&model.ws.root, flag).map_err(internal)? else {
                 return Ok(STATUS_CANCELLED);
             };
@@ -448,7 +448,7 @@ impl Server {
 
     pub(super) fn compile(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
-        let refs = Self::refs(&*self.model()?, &params["targets"], true)?;
+        let refs = Self::refs(&*self.model_fresh()?, &params["targets"], true)?;
         // Nothing to compile (Metals pings with an empty compile): no need to wait for a build.
         if refs.is_empty() {
             return Ok(json!({"originId": origin, "statusCode": STATUS_OK}));
@@ -474,7 +474,7 @@ impl Server {
 
     pub(super) fn test(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
-        let model = self.model()?;
+        let model = self.model_fresh()?;
         let refs = Self::refs(&model, &params["targets"], true)?;
         // Which suites (and cases) to run, per variant; absent = all. Test names apply to every
         // suite of a runner request, so whole suites share one run and each suite with chosen
@@ -578,7 +578,7 @@ impl Server {
     pub(super) fn run(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         // Checked now for a quick answer, and again against the build's own model.
-        run_spec(&*self.model()?, params)?;
+        run_spec(&*self.model_fresh()?, params)?;
         let status = self.build(key, flag, &origin, "run", |b| {
             let spec = run_spec(b.model, params).map_err(|(_, m)| m)?;
             let v = &spec.variant;
@@ -680,7 +680,7 @@ impl Server {
     }
 
     pub(super) fn clean_cache(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
-        let model = self.model()?;
+        let model = self.model_fresh()?;
         let refs = Self::refs(&model, &params["targets"], true)?;
         let _guard = lock(&self.build_lock);
         if flag.load(Ordering::SeqCst) {

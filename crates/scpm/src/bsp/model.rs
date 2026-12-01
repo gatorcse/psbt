@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -50,11 +50,75 @@ impl Model {
     }
 }
 
-pub(super) fn stamp(ws: &Workspace) -> Stamp {
-    let mut files = config_files(ws);
+/// How long cached `workspace::module_files` and unchanged source-dir metadata are reused for
+/// read-only BSP queries before re-checking the filesystem.
+pub(super) const STAMP_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Freshness {
+    /// Reuse cached `module_files` and unchanged `source_dirs` within [`STAMP_TTL`].
+    Cached,
+    /// Re-run full `workspace::module_files` discovery and `source_dirs` metadata checks now.
+    Fresh,
+}
+
+#[derive(Clone)]
+pub(super) struct StampCache {
+    root: PathBuf,
+    module_files: Vec<PathBuf>,
+    source_dirs: Stamp,
+    source_parents: Stamp,
+    module_files_at: Instant,
+    source_dirs_at: Instant,
+    captured_sys: SystemTime,
+}
+
+#[cfg(test)]
+impl StampCache {
+    pub(super) fn backdate_for_test(
+        &mut self,
+        module_files_age: Duration,
+        source_dirs_age: Duration,
+        captured_sys: SystemTime,
+    ) {
+        let now = Instant::now();
+        self.module_files_at = now.checked_sub(module_files_age).unwrap_or(now);
+        self.source_dirs_at = now.checked_sub(source_dirs_age).unwrap_or(now);
+        self.captured_sys = captured_sys;
+    }
+}
+
+#[cfg(test)]
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct StampStats {
+    pub(super) module_files_scans: u64,
+    pub(super) source_dir_scans: u64,
+    pub(super) load_calls: u64,
+}
+
+fn stat_meta(path: &Path) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()))
+}
+
+fn stat_all(paths: &[PathBuf]) -> Stamp {
+    paths.iter().map(|f| (f.clone(), stat_meta(f))).collect()
+}
+
+/// The config and lock files: the workspace file, the module files (discovered plus loaded),
+/// and `scpm-lock.yaml`.
+fn manifest_and_lock_paths(ws: &Workspace, module_files: &[PathBuf]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = ws.workspace_file.iter().map(|f| ws.root.join(f)).collect();
+    files.extend(module_files.iter().cloned());
+    files.extend(ws.modules.iter().map(|m| ws.root.join(workspace::module_file(m))));
     files.push(ws.root.join(LOCK_FILE));
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn source_dir_paths(ws: &Workspace) -> Vec<PathBuf> {
     // A test target exists only while its test source directories do (`has_test_target`).
-    files.extend(ws.variants().flat_map(|v| v.test_sources.iter().map(|d| ws.root.join(d))));
+    let mut files: Vec<PathBuf> = ws.variants().flat_map(|v| v.test_sources.iter().map(|d| ws.root.join(d))).collect();
     // Version- and platform-specific source directories (`src/main/scala-3`, …) are only
     // included while they exist, so watch every candidate: creating one must reload.
     for m in &ws.modules {
@@ -69,28 +133,30 @@ pub(super) fn stamp(ws: &Workspace) -> Stamp {
     files.sort();
     files.dedup();
     files
-        .into_iter()
-        .map(|f| {
-            let meta = std::fs::metadata(&f).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));
-            (f, meta)
-        })
-        .collect()
 }
 
-/// The config files: the workspace file and the module files the `modules` globs match now
-/// (so an added or removed module changes the list), plus those of the loaded modules.
-fn config_files(ws: &Workspace) -> Vec<PathBuf> {
-    let mut files: Vec<PathBuf> = ws.workspace_file.iter().map(|f| ws.root.join(f)).collect();
-    files.extend(workspace::module_files(ws));
-    files.extend(ws.modules.iter().map(|m| ws.root.join(workspace::module_file(m))));
-    files
+fn source_parent_paths(ws: &Workspace, source_paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut parents: Vec<PathBuf> = source_paths
+        .iter()
+        .map(|p| if p == &ws.root { p.clone() } else { p.parent().map_or_else(|| p.clone(), Path::to_path_buf) })
+        .collect();
+    parents.sort();
+    parents.dedup();
+    parents
 }
 
-/// The stamp of a model loaded starting at `started`. Any watched file or directory modified
-/// since then (less a second, for coarse file timestamps) may have changed after the load
-/// looked at it, and a test source directory whose existence differs from what the load saw
-/// (`observed`) certainly did: those entries are marked unknown, so the next request reloads.
-/// The lock is exempt: the load itself writes it.
+fn assemble_stamp(mut manifests: Stamp, source_dirs: Stamp) -> Stamp {
+    manifests.extend(source_dirs);
+    manifests.sort_by(|a, b| a.0.cmp(&b.0));
+    manifests.dedup_by(|a, b| a.0 == b.0);
+    manifests
+}
+
+/// The stamp of a model loaded starting at `started`, together with a warm [`StampCache`].
+/// Any watched file or directory modified since then (less a second, for coarse file timestamps)
+/// may have changed after the load looked at it, and a test source directory whose existence
+/// differs from what the load saw (`observed`) certainly did: those entries are marked unknown,
+/// so the next request reloads. The lock is exempt: the load itself writes it.
 ///
 /// The lock's entry is the revision the load used: its metadata as stat'ed right after
 /// `install::ensure` wrote it (`lock_seen`), so a lock another process replaces later still
@@ -101,14 +167,32 @@ fn stamp_after_load(
     started: SystemTime,
     observed: &HashMap<PathBuf, bool>,
     lock_seen: Option<(SystemTime, u64)>,
-) -> Stamp {
+) -> (Stamp, StampCache) {
     let lock_file = ws.root.join(LOCK_FILE);
     let loaded: std::collections::HashSet<PathBuf> =
         ws.modules.iter().map(|m| ws.root.join(workspace::module_file(m))).collect();
+    let discovered = workspace::module_files(ws);
     let missed: std::collections::HashSet<PathBuf> =
-        workspace::module_files(ws).into_iter().filter(|f| !loaded.contains(f)).collect();
-    let since = started - std::time::Duration::from_secs(1);
-    mark_unseen(stamp(ws), &lock_file, lock_seen, since, observed, &missed)
+        discovered.iter().filter(|f| !loaded.contains(*f)).cloned().collect();
+    let since = started - Duration::from_secs(1);
+    let captured_sys = SystemTime::now();
+    let now_instant = Instant::now();
+    let manifests = stat_all(&manifest_and_lock_paths(ws, &discovered));
+    let src_paths = source_dir_paths(ws);
+    let parent_paths = source_parent_paths(ws, &src_paths);
+    let source_dirs = stat_all(&src_paths);
+    let source_parents = stat_all(&parent_paths);
+    let raw = assemble_stamp(manifests, source_dirs.clone());
+    let cache = StampCache {
+        root: ws.root.clone(),
+        module_files: discovered,
+        source_dirs,
+        source_parents,
+        module_files_at: now_instant,
+        source_dirs_at: now_instant,
+        captured_sys,
+    };
+    (mark_unseen(raw, &lock_file, lock_seen, since, observed, &missed), cache)
 }
 
 /// Marks entries as unknown when they were modified at or after `since`, when a directory's
@@ -170,7 +254,7 @@ const TRANSIENT_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Loads the workspace, installs (re-locking a stale lock, as every CLI command does) and
 /// derives the build targets. Warnings go to `warn`.
-fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<Model, LoadError> {
+fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<(Model, StampCache), LoadError> {
     let config = |d: crate::diag::Diagnostics| LoadError { message: d.to_string(), transient: false };
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
@@ -274,18 +358,89 @@ fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<Model, LoadError> {
         targets.push(target);
     }
     drop(tc);
-    let stamp = stamp_after_load(&ws, started, &observed, lock_seen);
-    Ok(Model { ws, graph, lock, stamp, targets, by_uri, uris, signatures })
+    let (stamp, cache) = stamp_after_load(&ws, started, &observed, lock_seen);
+    Ok((Model { ws, graph, lock, stamp, targets, by_uri, uris, signatures }, cache))
 }
 
 impl Server {
-    /// The current model, reloaded first if a config file or the lock changed since it was
-    /// loaded (then `buildTarget/didChange` tells the client).
+    /// Computes the workspace stamp, reusing cached `module_files` and unchanged source-dir
+    /// metadata within [`STAMP_TTL`] when `freshness` is [`Freshness::Cached`]. Known
+    /// manifest/lock files and source parent directories are always checked directly.
+    pub(super) fn current_stamp(&self, ws: &Workspace, freshness: Freshness) -> Stamp {
+        let now_instant = Instant::now();
+        let mut cache_guard = lock(&self.stamp_cache);
+        let cache = cache_guard.as_ref().filter(|c| c.root == ws.root);
+
+        let (module_files, module_files_at) = match (freshness, cache) {
+            (Freshness::Cached, Some(c)) if now_instant.saturating_duration_since(c.module_files_at) < STAMP_TTL => {
+                (c.module_files.clone(), c.module_files_at)
+            }
+            _ => {
+                #[cfg(test)]
+                {
+                    lock(&self.stamp_stats).module_files_scans += 1;
+                }
+                (workspace::module_files(ws), now_instant)
+            }
+        };
+
+        let manifests = stat_all(&manifest_and_lock_paths(ws, &module_files));
+
+        let can_reuse_sources = freshness == Freshness::Cached
+            && cache.is_some_and(|c| {
+                if now_instant.saturating_duration_since(c.source_dirs_at) >= STAMP_TTL {
+                    return false;
+                }
+                let since = c.captured_sys.checked_sub(Duration::from_secs(1)).unwrap_or(UNIX_EPOCH);
+                c.source_parents.iter().all(|(p, prev)| {
+                    let cur = stat_meta(p);
+                    cur == *prev && !cur.is_some_and(|(mtime, _)| mtime >= since)
+                })
+            });
+
+        let (source_dirs, source_parents, source_dirs_at, captured_sys) = if can_reuse_sources {
+            let c = cache.expect("checked");
+            (c.source_dirs.clone(), c.source_parents.clone(), c.source_dirs_at, c.captured_sys)
+        } else {
+            #[cfg(test)]
+            {
+                lock(&self.stamp_stats).source_dir_scans += 1;
+            }
+            let captured = SystemTime::now();
+            let paths = source_dir_paths(ws);
+            let parents = source_parent_paths(ws, &paths);
+            (stat_all(&paths), stat_all(&parents), now_instant, captured)
+        };
+
+        *cache_guard = Some(StampCache {
+            root: ws.root.clone(),
+            module_files,
+            source_dirs: source_dirs.clone(),
+            source_parents,
+            module_files_at,
+            source_dirs_at,
+            captured_sys,
+        });
+
+        assemble_stamp(manifests, source_dirs)
+    }
+
+    /// The current model for read-only BSP queries, using the short-TTL stamp cache.
     pub(super) fn model(&self) -> Rpc<Arc<Model>> {
+        self.model_with(Freshness::Cached)
+    }
+
+    /// The current model after a fresh full workspace discovery and source-dir check (used by
+    /// `workspace/buildTargets` and build commands).
+    pub(super) fn model_fresh(&self) -> Rpc<Arc<Model>> {
+        self.model_with(Freshness::Fresh)
+    }
+
+    fn model_with(&self, freshness: Freshness) -> Rpc<Arc<Model>> {
         let _guard = lock(&self.load_lock);
         let current = lock(&self.model).clone();
         if let Some(m) = &current {
-            let now = stamp(&m.ws);
+            let now = self.current_stamp(&m.ws, freshness);
             // Unchanged, or changed into a config that already failed to load: keep the model.
             let suppressed = lock(&self.failed)
                 .as_ref()
@@ -300,14 +455,18 @@ impl Server {
     /// Loads the workspace. On failure the last good model (if any) stays in use, and the
     /// client is told once per distinct error with `build/showMessage`.
     fn load(&self, previous: Option<Arc<Model>>, explicit: bool) -> Rpc<Arc<Model>> {
+        #[cfg(test)]
+        {
+            lock(&self.stamp_stats).load_calls += 1;
+        }
         let start = lock(&self.start).clone();
-        let before = previous.as_ref().map(|m| stamp(&m.ws));
-        let model = match load_model(&start, &|w| self.log_message(MSG_WARNING, w, None)) {
-            Ok(m) => Arc::new(m),
+        let before = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
+        let (model, cache) = match load_model(&start, &|w| self.log_message(MSG_WARNING, w, None)) {
+            Ok((m, cache)) => (Arc::new(m), cache),
             Err(LoadError { message: e, transient }) => {
                 // The revision that failed: if the files changed during the attempt, the new
                 // revision stays eligible for the next request.
-                let after = previous.as_ref().map(|m| stamp(&m.ws));
+                let after = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
                 let stamp = before.filter(|b| Some(b) == after.as_ref());
                 let mut failed = lock(&self.failed);
                 if explicit || failed.as_ref().is_none_or(|f| f.error != e) {
@@ -323,9 +482,16 @@ impl Server {
                 };
             }
         };
+        #[cfg(test)]
+        {
+            let mut stats = lock(&self.stamp_stats);
+            stats.module_files_scans += 1;
+            stats.source_dir_scans += 1;
+        }
         if lock(&self.failed).take().is_some() {
             self.log_message(MSG_INFO, "the workspace loads again".into(), None);
         }
+        *lock(&self.stamp_cache) = Some(cache);
         *lock(&self.model) = Some(model.clone());
         self.semanticdb_hint(&model);
         if let Some(old) = previous {
@@ -359,4 +525,37 @@ impl Server {
         lock(&self.test_classes).clear();
         Ok(Value::Null)
     }
+}
+
+#[cfg(test)]
+pub(super) fn test_model(start: &Path) -> (Model, StampCache) {
+    // Pretend the load happened after the test tempdir's initial mtimes settled (> 1s old)
+    // so `stamp_after_load` records exact mtimes instead of marking newly created dirs unknown.
+    let started = SystemTime::now() + Duration::from_secs(5);
+    let ws = workspace::load(start).unwrap();
+    let graph = Graph::build(&ws).unwrap();
+    let mut lock = Lockfile::default();
+    let mut targets = Vec::new();
+    let mut by_uri = HashMap::new();
+    let mut uris = HashMap::new();
+    let mut observed = HashMap::new();
+    for m in &ws.modules {
+        let base = ws.root.join(&m.dir);
+        for v in &m.variants {
+            lock.variants.insert(v.id.clone(), crate::lockfile::VariantLock::default());
+            for test in [false, true] {
+                if test && !has_test_target(&ws, v, &mut observed) {
+                    continue;
+                }
+                let id = if test { format!("{}:test", v.id) } else { v.id.clone() };
+                let uri = format!("{}?id={}", dir_uri(&base), query_escape(&id));
+                uris.insert((v.id.clone(), test), uri.clone());
+                by_uri.insert(uri.clone(), TargetRef { uri: uri.clone(), variant: v.id.clone(), test });
+                targets.push(json!({"id": {"uri": uri}, "displayName": id}));
+            }
+        }
+    }
+    let lock_seen = stat_meta(&ws.root.join(LOCK_FILE));
+    let (stamp, cache) = stamp_after_load(&ws, started, &observed, lock_seen);
+    (Model { ws, graph, lock, stamp, targets, by_uri, uris, signatures: BTreeMap::new() }, cache)
 }

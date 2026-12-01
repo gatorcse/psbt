@@ -1012,3 +1012,93 @@ fn new_modules_and_symlinked_sources_are_seen() {
     );
     c.shutdown();
 }
+
+#[test]
+fn read_only_queries_reuse_discovery_cache_while_edits_and_builds_invalidate() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    // Let copied manifest mtimes age past the 1s `stamp_after_load` guard so the initial load settles.
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+    let t_util = c.target("util@jvm-3");
+    c.ok("workspace/buildTargets", json!({}));
+    c.take_notifications();
+
+    // A new module added on disk is not re-globbed during a burst of read-only queries within TTL.
+    let extra = ws.path().join("modules/extra");
+    fs::create_dir_all(extra.join("src/main/java")).unwrap();
+    fs::write(extra.join("src/main/java/Extra.java"), "public class Extra {}\n").unwrap();
+    fs::write(extra.join("scpm.yaml"), "scala: none\n").unwrap();
+    for (method, params) in [
+        ("buildTarget/sources", json!({"targets": [t_app]})),
+        ("buildTarget/resources", json!({"targets": [t_app]})),
+        ("buildTarget/outputPaths", json!({"targets": [t_app]})),
+        ("buildTarget/scalacOptions", json!({"targets": [t_app]})),
+        ("buildTarget/javacOptions", json!({"targets": [t_app]})),
+        ("buildTarget/dependencyModules", json!({"targets": [t_util]})),
+        ("buildTarget/jvmRunEnvironment", json!({"targets": [t_app]})),
+        ("buildTarget/jvmTestEnvironment", json!({"targets": [t_app]})),
+        ("buildTarget/scalaMainClasses", json!({"targets": [t_app]})),
+        ("buildTarget/scalaTestClasses", json!({"targets": [t_app]})),
+        (
+            "buildTarget/inverseSources",
+            json!({"textDocument": {"uri": c.uri("modules/app/src/main/scala/app/Main.scala")}}),
+        ),
+    ] {
+        c.ok(method, params);
+    }
+    assert!(
+        !c.take_notifications().iter().any(|n| n["method"] == "buildTarget/didChange"),
+        "read-only burst should reuse cached module discovery"
+    );
+
+    // `workspace/buildTargets` runs a fresh check and sees the new module immediately.
+    let targets = c.ok("workspace/buildTargets", json!({}))["targets"].as_array().unwrap().clone();
+    assert!(targets.iter().any(|t| t["displayName"] == "extra@jvm"), "{targets:#?}");
+    let changed = c.wait_notification(Duration::from_secs(5), |n| n["method"] == "buildTarget/didChange");
+    assert!(
+        changed["params"]["changes"].as_array().unwrap().contains(&json!({"target": c.target("extra@jvm"), "kind": 1}))
+    );
+    c.take_notifications();
+
+    // Build commands (`buildTarget/compile`) also bypass the cache and see new modules immediately.
+    let extra2 = ws.path().join("modules/extra2");
+    fs::create_dir_all(extra2.join("src/main/java")).unwrap();
+    fs::write(extra2.join("src/main/java/Extra2.java"), "public class Extra2 {}\n").unwrap();
+    fs::write(extra2.join("scpm.yaml"), "scala: none\n").unwrap();
+    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_app]}))["statusCode"], 1);
+    let changed = c.wait_notification(Duration::from_secs(5), |n| n["method"] == "buildTarget/didChange");
+    assert!(
+        changed["params"]["changes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"target": c.target("extra2@jvm"), "kind": 1}))
+    );
+    c.take_notifications();
+
+    // Known manifest edits are still detected immediately by read-only queries.
+    let app_yaml = ws.path().join("modules/app/scpm.yaml");
+    fs::write(&app_yaml, fs::read_to_string(&app_yaml).unwrap() + "scalacOptions: [-deprecation]\n").unwrap();
+    let scalac = c.ok("buildTarget/scalacOptions", json!({"targets": [t_app]}));
+    assert!(strings(&items(&scalac)[0]["options"]).contains(&"-deprecation".to_string()), "{scalac:#}");
+    c.wait_notification(Duration::from_secs(5), |n| n["method"] == "buildTarget/didChange");
+    c.take_notifications();
+
+    // `workspace/reload` unconditionally reloads and sees new modules.
+    let extra3 = ws.path().join("modules/extra3");
+    fs::create_dir_all(extra3.join("src/main/java")).unwrap();
+    fs::write(extra3.join("src/main/java/Extra3.java"), "public class Extra3 {}\n").unwrap();
+    fs::write(extra3.join("scpm.yaml"), "scala: none\n").unwrap();
+    assert_eq!(c.ok("workspace/reload", json!({})), Value::Null);
+    let changed = c.wait_notification(Duration::from_secs(5), |n| n["method"] == "buildTarget/didChange");
+    assert!(
+        changed["params"]["changes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"target": c.target("extra3@jvm"), "kind": 1}))
+    );
+    c.shutdown();
+}
