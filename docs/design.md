@@ -3,6 +3,8 @@
 > Status: **exploration / RFC**. Written 2026-11-24. Name: `scpm` ("Scala package manager"), chosen after the collision check in
 > [§13](#13-things-you-didnt-ask-about).
 >
+> **Scope update (2026-12-01):** As implemented post-M1, `scpm` sharpens its positioning to **"`cargo` for Scala," paired with `mise` as the outer toolchain manager and repo-wide task runner**. Rather than rebuilding `mise`'s general `tasks:`/`scpm pipeline` orchestrator, JDK provisioning, or `scalafmt`/`scalafix` runners inside `scpm`, those repo-wide workflows belong in `mise`, while `scpm` owns the Scala workspace graph, universal lockfile, shared Zinc compilation daemon (with JDK 25 Leyden AOT), forked tests, declarative per-module `generators:`, publishing/MiMa, IDE/agent bridges, and `--json` metadata. See [docs/roadmap.md](roadmap.md).
+>
 > Research inputs: pnpm 11/12 and aube docs, coursier 2.1.27 source and docs, bleep
 > 1.0.0-M16, Metals v2.0.0-RC1, sbt 2.1, Mill 1.x, Zinc 2.1, JDK 25 Leyden JEPs, plus local
 > measurements (marked *measured*). Claims we could not verify are marked **[unverified]**.
