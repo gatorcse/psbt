@@ -857,7 +857,7 @@ fn install_moving(
     let resolved_any = !stale.is_empty() || !missing_boot.is_empty();
     let ran_cs = resolved_any && resolver == Resolver::Cs;
     let fetch_started = Instant::now();
-    let items = fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, &mut warnings)?;
+    let items = fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, opts.verify, &mut warnings)?;
     let fetch = net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
         .map_err(|f| with_notice(InstallError::Fetch(f), &repos, ran_cs))?;
     let contacted = resolved_any || fetch.downloaded > 0;
@@ -1638,6 +1638,100 @@ mod tests {
         assert_eq!(first_url(&lock), "https://central.example/g/x/1/x-1.jar");
         std::fs::write(&other_copy, b"right").unwrap();
         assert_eq!(first_url(&lock), "https://other.example/g/x/1/x-1.jar");
+    }
+
+    #[test]
+    fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
+        use std::cell::Cell;
+        use std::time::Duration;
+
+        let repos: Vec<Repo> = ["central", "other"]
+            .iter()
+            .map(|id| Repo { id: id.to_string(), url: format!("https://{id}.example/"), ..Default::default() })
+            .collect();
+        let cache = tempfile::tempdir().unwrap();
+        let good = cache.path().join("good");
+        std::fs::write(&good, b"right").unwrap();
+        let expected_sha = net_fetch::sha256_file(&good).unwrap();
+        let mut lock = Lockfile::default();
+        lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
+        lock.artifacts
+            .insert("g:x:1".into(), ArtifactLock { repo: "central".into(), sha256: expected_sha.clone(), size: 5 });
+        let other_copy = coursier::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
+        std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
+        std::fs::write(&other_copy, b"right").unwrap();
+
+        let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
+        let creds = CoursierCredentials::default();
+        let probe = |verify: bool| -> (net_fetch::FetchItem, usize) {
+            let calls = Cell::new(0usize);
+            let items = fetch::fetch_items_with_hasher(
+                &lock,
+                &keys,
+                &repos,
+                &creds,
+                cache.path(),
+                verify,
+                &mut Vec::new(),
+                |p| {
+                    calls.set(calls.get() + 1);
+                    net_fetch::sha256_file(p)
+                },
+            )
+            .unwrap();
+            (items.into_iter().next().unwrap(), calls.get())
+        };
+
+        // First restore hashes the fallback copy once and persists the verdict.
+        let (item, calls) = probe(false);
+        assert_eq!(item.url, "https://other.example/g/x/1/x-1.jar");
+        assert_eq!(calls, 1);
+        assert!(net_fetch::has_verdict(&other_copy));
+
+        // Second restore skips hashing completely.
+        let (item, calls) = probe(false);
+        assert_eq!(item.url, "https://other.example/g/x/1/x-1.jar");
+        assert_eq!(calls, 0);
+
+        // Changing mtime with corrupt content invalidates the verdict, hashes once, rejects
+        // promotion, marks the fallback copy for verification, and removes the stale verdict.
+        let t0 = std::fs::metadata(&other_copy).unwrap().modified().unwrap();
+        std::fs::write(&other_copy, b"wrong").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&other_copy)
+            .unwrap()
+            .set_modified(t0 + Duration::from_secs(2))
+            .unwrap();
+        let (item, calls) = probe(false);
+        assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
+        assert_eq!(calls, 1);
+        assert!(item.fallbacks[0].verify_cached);
+        assert!(!net_fetch::has_verdict(&other_copy));
+
+        // Restore valid content and verify once; changing size invalidates and clears the verdict.
+        std::fs::write(&other_copy, b"right").unwrap();
+        let (item, calls) = probe(false);
+        assert_eq!((item.url.as_str(), calls), ("https://other.example/g/x/1/x-1.jar", 1));
+        assert!(net_fetch::has_verdict(&other_copy));
+        std::fs::write(&other_copy, b"tiny").unwrap();
+        let (item, calls) = probe(false);
+        assert_eq!((item.url.as_str(), calls), ("https://central.example/g/x/1/x-1.jar", 0));
+        assert!(!net_fetch::has_verdict(&other_copy));
+
+        // Restore valid content, seed verdict, then simulate silent corruption keeping `(len, mtime)`.
+        std::fs::write(&other_copy, b"right").unwrap();
+        let (_, calls) = probe(false);
+        assert_eq!(calls, 1);
+        let stamp_time = std::fs::metadata(&other_copy).unwrap().modified().unwrap();
+        std::fs::write(&other_copy, b"wrong").unwrap();
+        std::fs::OpenOptions::new().write(true).open(&other_copy).unwrap().set_modified(stamp_time).unwrap();
+        // `--verify` bypasses the cached verdict, detects corruption, and clears the verdict.
+        let (item, calls) = probe(true);
+        assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
+        assert_eq!(calls, 1);
+        assert!(item.fallbacks[0].verify_cached);
+        assert!(!net_fetch::has_verdict(&other_copy));
     }
 
     #[test]

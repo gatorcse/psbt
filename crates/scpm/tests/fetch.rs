@@ -332,3 +332,108 @@ fn https_only_coursier_credentials_are_not_sent_over_http() {
     let attempted: BTreeMap<_, _> = BTreeMap::from([("dest", items[0].dest.clone())]);
     assert!(!attempted["dest"].to_string_lossy().contains("alice"));
 }
+
+#[cfg(unix)]
+struct RestoreMode(std::path::PathBuf, u32);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[cfg(unix)]
+fn make_unreadable(path: &Path) -> Option<RestoreMode> {
+    use std::os::unix::fs::PermissionsExt;
+    let prev = fs::metadata(path).ok()?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).ok()?;
+    let guard = RestoreMode(path.to_path_buf(), prev);
+    if fs::File::open(path).is_err() {
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    }
+}
+
+#[test]
+fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
+    let hint = Server::maven(Default::default(), None);
+    let fallback = Server::maven(hello_repo_files(JAR), None);
+    let repos = vec![
+        Repo { id: "local".into(), url: hint.url("/maven/"), ..Default::default() },
+        Repo { id: "mirror".into(), url: fallback.url("/maven/"), ..Default::default() },
+    ];
+    let creds = CoursierCredentials::default();
+    let cache = tempfile::tempdir().unwrap();
+    let lock = hello_lock();
+    let fallback_jar =
+        cache.path().join(format!("http/127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", fallback.port));
+
+    // First restore misses on `local` (404) and downloads from `mirror` (fallback).
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH));
+    let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (1, 0));
+    assert_eq!(hint.count(HELLO_JAR_PATH), 1);
+    assert_eq!(fallback.count(HELLO_JAR_PATH), 1);
+    assert_eq!(fs::read(&fallback_jar).unwrap(), JAR);
+
+    // Second restore must trust the cached verdict without opening/reading `fallback_jar`.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&fallback_jar);
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    assert_eq!(items[0].dest, fallback_jar);
+    let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (0, 1));
+    assert_eq!(hint.count(HELLO_JAR_PATH), 1);
+    assert_eq!(fallback.count(HELLO_JAR_PATH), 1);
+    #[cfg(unix)]
+    drop(_guard);
+
+    // Changing mtime with corrupt same-size bytes invalidates the verdict and repairs from fallback.
+    let mtime = fs::metadata(&fallback_jar).unwrap().modified().unwrap();
+    let mut corrupt = JAR.to_vec();
+    corrupt[0] ^= 0xff;
+    fs::write(&fallback_jar, &corrupt).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&fallback_jar)
+        .unwrap()
+        .set_modified(mtime + Duration::from_secs(2))
+        .unwrap();
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH), "corrupt fallback copy must not displace the hint");
+    assert!(items[0].fallbacks[0].verify_cached);
+    let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.repaired), (1, 1));
+    assert_eq!(fs::read(&fallback_jar).unwrap(), JAR);
+    assert_eq!(fallback.count(HELLO_JAR_PATH), 2);
+
+    // Changing size invalidates the verdict and repairs.
+    fs::write(&fallback_jar, &JAR[..10]).unwrap();
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH));
+    let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (1, 0));
+    assert_eq!(fs::read(&fallback_jar).unwrap(), JAR);
+
+    // Even with `(len, mtime)` preserved after corruption, `--verify` detects and repairs it.
+    let stamp_time = fs::metadata(&fallback_jar).unwrap().modified().unwrap();
+    fs::write(&fallback_jar, &corrupt).unwrap();
+    fs::OpenOptions::new().write(true).open(&fallback_jar).unwrap().set_modified(stamp_time).unwrap();
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let report = fetch_all(items, FetchOptions { verify: true, ..Default::default() }).unwrap();
+    assert_eq!((report.verified, report.repaired, report.downloaded), (1, 1, 1));
+    assert_eq!(fs::read(&fallback_jar).unwrap(), JAR);
+
+    // After `--verify` repair, the refreshed verdict works without re-reading the file.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&fallback_jar);
+    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    assert_eq!(items[0].dest, fallback_jar);
+    let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (0, 1));
+}

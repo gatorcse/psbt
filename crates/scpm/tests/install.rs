@@ -2015,3 +2015,119 @@ fn several_systems_need_the_sidecar_and_why_explains_only_the_host() {
     let out = scpm_on(ws.path(), cache.path(), &mac).args(["install", "--system", "linux-amd64"]).assert().code(2);
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("unknown system `linux-amd64`"));
 }
+
+#[cfg(unix)]
+struct RestoreMode(PathBuf, u32);
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[cfg(unix)]
+fn make_unreadable(path: &Path) -> Option<RestoreMode> {
+    use std::os::unix::fs::PermissionsExt;
+    let prev = fs::metadata(path).ok()?.permissions().mode();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).ok()?;
+    let guard = RestoreMode(path.to_path_buf(), prev);
+    if fs::File::open(path).is_err() {
+        Some(guard)
+    } else {
+        drop(guard);
+        None
+    }
+}
+
+#[test]
+fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
+    if !cs_available() {
+        return;
+    }
+    let main = Server::maven(Default::default(), None);
+    let acme = Server::maven(hello_repo_files(b"hello jar"), None);
+    let ws = tempfile::tempdir().unwrap();
+    let repos = format!(
+        "repositories:\n  - {{id: main, url: '{}'}}\n  - {{id: acme, url: '{}'}}\n",
+        main.url("/maven"),
+        acme.url("/maven")
+    );
+    java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
+
+    // Lock against `acme`, then change the lock hint to `main` so restores fall back to `acme`.
+    let lock_cache = tempfile::tempdir().unwrap();
+    scpm_no_boot(ws.path(), lock_cache.path()).arg("install").assert().success();
+    let lock_path = ws.path().join("scpm-lock.yaml");
+    let text = fs::read_to_string(&lock_path).unwrap();
+    assert!(text.contains("repo: acme"), "{text}");
+    fs::write(&lock_path, text.replace("repo: acme", "repo: main")).unwrap();
+
+    // First frozen restore into an empty cache asks `main` (404) and downloads from `acme`.
+    let cache = tempfile::tempdir().unwrap();
+    let first = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
+    assert_eq!(first["fetch"]["downloaded"], 1, "{first}");
+    let jar = cache.path().join(format!("http/127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", acme.port));
+    assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
+    let main_reqs = main.count(HELLO_JAR_PATH);
+    let acme_reqs = acme.count(HELLO_JAR_PATH);
+
+    // Second frozen restore and `classpath` must not open/read the cached fallback jar.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&jar);
+    let second = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
+    assert_eq!(
+        (&second["fetch"]["present"], &second["fetch"]["downloaded"]),
+        (&serde_json::json!(1), &serde_json::json!(0)),
+        "{second}"
+    );
+    let cp = scpm_no_boot(ws.path(), cache.path()).args(["classpath", "lib", "--frozen"]).assert().success();
+    assert!(String::from_utf8_lossy(&cp.get_output().stdout).contains("hello-1.0.jar"));
+    assert_eq!(main.count(HELLO_JAR_PATH), main_reqs);
+    assert_eq!(acme.count(HELLO_JAR_PATH), acme_reqs);
+    #[cfg(unix)]
+    drop(_guard);
+
+    // Modifying the fallback copy (same size, newer mtime) invalidates the verdict and repairs it.
+    let t0 = fs::metadata(&jar).unwrap().modified().unwrap();
+    fs::write(&jar, b"corrupted").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&jar)
+        .unwrap()
+        .set_modified(t0 + std::time::Duration::from_secs(2))
+        .unwrap();
+    let repaired = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
+    assert_eq!(
+        (&repaired["fetch"]["downloaded"], &repaired["fetch"]["repaired"]),
+        (&serde_json::json!(1), &serde_json::json!(1)),
+        "{repaired}"
+    );
+    assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
+
+    // Even when `(len, mtime)` matches after corruption, `--verify` bypasses the cached verdict,
+    // re-asks `main` first, repairs from `acme`, and updates the verdict.
+    let stamp_time = fs::metadata(&jar).unwrap().modified().unwrap();
+    fs::write(&jar, b"corrupted").unwrap();
+    fs::OpenOptions::new().write(true).open(&jar).unwrap().set_modified(stamp_time).unwrap();
+    let main_before_verify = main.count(HELLO_JAR_PATH);
+    let verified = json_install_no_boot(ws.path(), cache.path(), &["--frozen", "--verify"]);
+    assert_eq!(
+        (&verified["fetch"]["verified"], &verified["fetch"]["repaired"], &verified["fetch"]["downloaded"]),
+        (&serde_json::json!(1), &serde_json::json!(1), &serde_json::json!(1)),
+        "{verified}"
+    );
+    assert_eq!(main.count(HELLO_JAR_PATH), main_before_verify + 1, "corrupt fallback copy did not displace hint");
+    assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
+
+    // Subsequent restore skips reading the repaired fallback copy again.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&jar);
+    let after = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
+    assert_eq!(
+        (&after["fetch"]["present"], &after["fetch"]["downloaded"]),
+        (&serde_json::json!(1), &serde_json::json!(0)),
+        "{after}"
+    );
+}

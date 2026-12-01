@@ -100,17 +100,33 @@ pub fn fetch_items(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
     let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-    fetch_items_of(lock, &keys, repos, creds, cache, warnings)
+    fetch_items_of(lock, &keys, repos, creds, cache, false, warnings)
 }
 
-/// [`fetch_items`] for the artifacts `keys` names.
+/// [`fetch_items`] for the artifacts `keys` names. When `verify` is true, cached fallback
+/// copies are re-hashed instead of trusting a cached sha256 verdict.
 pub(super) fn fetch_items_of(
     lock: &Lockfile,
     keys: &BTreeSet<String>,
     repos: &[Repo],
     creds: &CoursierCredentials,
     cache: &Path,
+    verify: bool,
     warnings: &mut Vec<String>,
+) -> Result<Vec<FetchItem>, InstallError> {
+    fetch_items_with_hasher(lock, keys, repos, creds, cache, verify, warnings, fetch::sha256_file)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fetch_items_with_hasher(
+    lock: &Lockfile,
+    keys: &BTreeSet<String>,
+    repos: &[Repo],
+    creds: &CoursierCredentials,
+    cache: &Path,
+    verify: bool,
+    warnings: &mut Vec<String>,
+    mut hash_file: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
     // Coursier's own credentials go over plain HTTP only to repositories that opt in.
     let creds = creds.restricted(&coursier::insecure_credential_origins(repos));
@@ -179,14 +195,29 @@ pub(super) fn fetch_items_of(
             });
         }
         // A copy already cached from any of them is the one used, and the one classpaths name.
-        // One from a repository other than the first is used only once its sha256 matches:
-        // another repository's file of the same name may differ, and a mismatching copy must
-        // not displace the first source (its repair would ask the wrong repository).
-        let usable = |i: usize, s: &FetchItem| {
-            std::fs::metadata(&s.dest).is_ok_and(|m| m.len() == art.size)
-                && (i == 0 || fetch::sha256_file(&s.dest).is_ok_and(|h| h == art.sha256))
-        };
-        if let Some(i) = sources.iter().enumerate().position(|(i, s)| usable(i, s)) {
+        // One from a repository other than the first is used only once its sha256 matches (or
+        // has a matching cached verdict for its current path, size and mtime): another
+        // repository's file of the same name may differ, and a mismatching copy must not
+        // displace the first source (its repair would ask the wrong repository).
+        let mut chosen = None;
+        for (i, s) in sources.iter_mut().enumerate() {
+            let Ok(meta) = std::fs::metadata(&s.dest) else {
+                continue;
+            };
+            if meta.len() != art.size {
+                if i > 0 && fetch::has_verdict(&s.dest) {
+                    fetch::remove_verdict(&s.dest);
+                }
+                continue;
+            }
+            if i == 0 || fetch::verify_cached_sha256_with(&s.dest, &meta, &art.sha256, verify, &mut hash_file) {
+                chosen = Some(i);
+                break;
+            }
+            // A same-size copy at a fallback path did not match: never trust it by size alone.
+            s.verify_cached = true;
+        }
+        if let Some(i) = chosen {
             let cached = sources.remove(i);
             sources.insert(0, cached);
         }

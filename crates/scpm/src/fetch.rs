@@ -13,7 +13,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
@@ -171,7 +171,8 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
         if fs::metadata(&item.dest).is_ok_and(|m| m.len() == item.size) {
             present.push(item);
         } else {
-            missing.push((item, false));
+            let had_verdict = take_verdict_flag(&item.dest);
+            missing.push((item, false, had_verdict));
         }
     }
     if !opts.verify {
@@ -183,18 +184,23 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
                 present.push(item);
             } else {
-                missing.push((item, true));
+                let had_verdict = take_verdict_flag(&item.dest);
+                missing.push((item, true, had_verdict));
             }
         }
     }
     if opts.verify {
         report.verified = present.len();
+        let before_stamps: Vec<Option<FileStamp>> =
+            present.iter().map(|i| has_verdict(&i.dest).then(|| file_stamp(&i.dest)).flatten()).collect();
         let hashes = hash_files(present.iter().map(|i| i.dest.as_path()).collect());
-        for (item, hash) in present.into_iter().zip(hashes) {
+        for ((item, before), hash) in present.into_iter().zip(before_stamps).zip(hashes) {
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
+                write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
                 report.present += 1;
             } else {
-                missing.push((item, true));
+                let had_verdict = take_verdict_flag(&item.dest);
+                missing.push((item, true, had_verdict));
             }
         }
     } else {
@@ -207,11 +213,11 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
     let mut proxy_errors: Vec<String> = Vec::new();
     let mut downloads = Vec::new();
     let proxy = opts.proxy.as_ref();
-    for (item, repair) in missing {
+    for (item, repair, record_verdict) in missing {
         // With fallbacks, a source that can't be asked is skipped like one answering 404
         // ([`fetch_with_fallbacks`]); its problem is reported only if no source has the file.
         if !item.fallbacks.is_empty() {
-            downloads.push((item, repair));
+            downloads.push((item, repair, record_verdict));
         } else if let Err(message) = &item.auth {
             errors.push(FetchError::Credentials { key: item.key.clone(), message: message.clone() });
         } else if let Some(Err(message)) = proxy.map(|p| p.route(&item.url)) {
@@ -220,7 +226,7 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
                 proxy_errors.push(message);
             }
         } else {
-            downloads.push((item, repair));
+            downloads.push((item, repair, record_verdict));
         }
     }
     errors.extend(proxy_errors.into_iter().map(FetchError::Proxy));
@@ -331,7 +337,7 @@ type Attempted = std::sync::Mutex<BTreeMap<String, usize>>;
 
 async fn download_all(
     client: &reqwest::Client,
-    items: Vec<(FetchItem, bool)>,
+    items: Vec<(FetchItem, bool, bool)>,
     verify: bool,
     proxy: Option<&ProxySettings>,
 ) -> (Vec<(Result<Fetched, FetchError>, bool)>, BTreeMap<String, usize>) {
@@ -339,14 +345,18 @@ async fn download_all(
     let attempted = Arc::new(Attempted::default());
     let tasks: Vec<_> = items
         .into_iter()
-        .map(|(item, repair)| {
+        .map(|(item, repair, record_verdict)| {
             let client = client.clone();
             let permits = permits.clone();
             let attempted = attempted.clone();
             let proxy = proxy.cloned();
             tokio::spawn(async move {
                 let _permit = permits.acquire().await.expect("semaphore open");
-                (fetch_with_fallbacks(&client, &item, repair, verify, proxy.as_ref(), &attempted).await, repair)
+                (
+                    fetch_with_fallbacks(&client, &item, repair, verify, record_verdict, proxy.as_ref(), &attempted)
+                        .await,
+                    repair,
+                )
             })
         })
         .collect();
@@ -369,6 +379,7 @@ async fn fetch_with_fallbacks(
     item: &FetchItem,
     repair: bool,
     verify: bool,
+    record_verdict: bool,
     proxy: Option<&ProxySettings>,
     attempted: &Attempted,
 ) -> Result<Fetched, FetchError> {
@@ -399,7 +410,7 @@ async fn fetch_with_fallbacks(
         }
         None => {
             count(item);
-            let first = fetch_one(client, item, repair, verify).await;
+            let first = fetch_one(client, item, repair, verify, record_verdict).await;
             if !not_found(&first) {
                 return first;
             }
@@ -413,7 +424,8 @@ async fn fetch_with_fallbacks(
             continue;
         }
         count(fallback);
-        let mut next = fetch_one(client, fallback, repair, verify).await;
+        // Copies fetched from a fallback remember their sha256 verdict so later restores skip re-hashing.
+        let mut next = fetch_one(client, fallback, repair, verify, true).await;
         if let Ok(fetched) = &mut next
             && first_skipped
         {
@@ -453,6 +465,7 @@ async fn fetch_one(
     item: &FetchItem,
     replace: bool,
     verify: bool,
+    record_verdict: bool,
 ) -> Result<Fetched, FetchError> {
     let io_err =
         |path: &Path, source: io::Error| FetchError::Io { key: item.key.clone(), path: path.to_path_buf(), source };
@@ -466,19 +479,28 @@ async fn fetch_one(
     };
     // Under the lock, look again: another process may have written (or repaired) the file.
     let mut rehashed = false;
-    if fs::metadata(&item.dest).is_ok_and(|m| m.len() == item.size) {
-        if !(replace || verify || item.verify_cached) {
+    if let Ok(meta) = fs::metadata(&item.dest)
+        && meta.len() == item.size
+    {
+        let verdict_ok =
+            !verify && !replace && record_verdict && read_verdict(&item.dest, &meta).is_some_and(|h| h == item.sha256);
+        if verdict_ok || !(replace || verify || item.verify_cached || record_verdict) {
             release(lock, &lock_path);
             return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
         }
         // A queued repair was already counted as verified; a new file wasn't.
         rehashed = !replace;
+        let before = file_stamp_from_meta(&item.dest, &meta);
         let dest = item.dest.clone();
         let hash = tokio::task::spawn_blocking(move || sha256_file(&dest)).await.expect("hash task");
         if hash.is_ok_and(|h| h == item.sha256) {
+            if record_verdict || has_verdict(&item.dest) {
+                write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
+            }
             release(lock, &lock_path);
             return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
         }
+        remove_verdict(&item.dest);
     }
     let auth = item.auth.as_ref().ok().cloned().flatten();
     let part = part_path(&item.dest);
@@ -495,6 +517,15 @@ async fn fetch_one(
         match download(client, item, auth.as_ref(), &part).await {
             Ok(bytes) => {
                 let renamed = fs::rename(&part, &item.dest).map_err(|e| io_err(&item.dest, e));
+                if renamed.is_ok() {
+                    if record_verdict {
+                        if let Some(stamp) = file_stamp(&item.dest) {
+                            write_verdict(&item.dest, &stamp, &item.sha256);
+                        }
+                    } else {
+                        remove_verdict(&item.dest);
+                    }
+                }
                 release(lock, &lock_path);
                 return renamed.map(|()| Fetched { downloaded: Some(bytes), rehashed, warnings: Vec::new() });
             }
@@ -732,6 +763,174 @@ fn lock_path(dest: &Path) -> PathBuf {
     dest.with_file_name(format!("{name}.lock"))
 }
 
+/// `<dir>/.<name>.scpm-sha256`: cached sha256 verdict for a verified artifact copy. Kept out
+/// of coursier's `.part`, `.lock` and `.sha1` naming so `cs` never touches or mistakes it.
+pub(crate) fn verdict_path(dest: &Path) -> PathBuf {
+    match dest.file_name() {
+        Some(name) => {
+            let mut file_name = std::ffi::OsString::from(".");
+            file_name.push(name);
+            file_name.push(".scpm-sha256");
+            dest.with_file_name(file_name)
+        }
+        None => dest.with_file_name(".download.scpm-sha256"),
+    }
+}
+
+const VERDICT_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Sha256Verdict {
+    version: u32,
+    path: PathBuf,
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified_secs: i64,
+    modified_nanos: u32,
+}
+
+fn system_time_parts(t: SystemTime) -> Option<(i64, u32)> {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => Some((i64::try_from(d.as_secs()).ok()?, d.subsec_nanos())),
+        Err(e) => {
+            let d = e.duration();
+            let secs = i64::try_from(d.as_secs()).ok()?;
+            if d.subsec_nanos() == 0 { Some((-secs, 0)) } else { Some((-secs - 1, 1_000_000_000 - d.subsec_nanos())) }
+        }
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    file_stamp_from_meta(path, &meta)
+}
+
+fn file_stamp_from_meta(path: &Path, meta: &fs::Metadata) -> Option<FileStamp> {
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let (modified_secs, modified_nanos) = system_time_parts(modified)?;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    Some(FileStamp { path: abs, len: meta.len(), modified_secs, modified_nanos })
+}
+
+pub(crate) fn has_verdict(path: &Path) -> bool {
+    verdict_path(path).is_file()
+}
+
+pub(crate) fn remove_verdict(path: &Path) {
+    let _ = fs::remove_file(verdict_path(path));
+}
+
+fn take_verdict_flag(path: &Path) -> bool {
+    let had = has_verdict(path);
+    if had {
+        remove_verdict(path);
+    }
+    had
+}
+
+fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
+    let vpath = verdict_path(path);
+    let stamp = file_stamp_from_meta(path, meta)?;
+    let Ok(bytes) = fs::read(&vpath) else {
+        return None;
+    };
+    let Ok(verdict) = serde_json::from_slice::<Sha256Verdict>(&bytes) else {
+        let _ = fs::remove_file(&vpath);
+        return None;
+    };
+    if verdict.version == VERDICT_VERSION
+        && verdict.path == stamp.path
+        && verdict.len == stamp.len
+        && verdict.modified_secs == stamp.modified_secs
+        && verdict.modified_nanos == stamp.modified_nanos
+    {
+        Some(verdict.sha256)
+    } else {
+        let _ = fs::remove_file(&vpath);
+        None
+    }
+}
+
+fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
+    use std::io::Write;
+    let vpath = verdict_path(path);
+    let dir = vpath.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let prefix = match path.file_name().and_then(|n| n.to_str()) {
+        Some(name) => format!(".{name}."),
+        None => ".download.".to_string(),
+    };
+    let Ok(mut tmp) = tempfile::Builder::new().prefix(&prefix).suffix(".scpm-tmp").tempfile_in(dir) else {
+        return;
+    };
+    let verdict = Sha256Verdict {
+        version: VERDICT_VERSION,
+        path: stamp.path.clone(),
+        len: stamp.len,
+        modified_secs: stamp.modified_secs,
+        modified_nanos: stamp.modified_nanos,
+        sha256: sha256.to_string(),
+    };
+    let Ok(json) = serde_json::to_vec(&verdict) else {
+        return;
+    };
+    if tmp.write_all(&json).is_err() || tmp.flush().is_err() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o644));
+    }
+    let _ = tmp.persist(&vpath);
+}
+
+fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
+    if let Some(stamp) = before
+        && file_stamp(path).as_ref() == Some(stamp)
+    {
+        write_verdict(path, stamp, sha256);
+    }
+}
+
+/// Checks whether `path` (whose `meta` already matched the expected size) has sha256 `expected`.
+/// Trusts a cached `(path, len, modified)` verdict when `verify` is false; bypasses it when
+/// `verify` is true, updating or removing stale verdicts on completion.
+pub(crate) fn verify_cached_sha256_with(
+    path: &Path,
+    meta: &fs::Metadata,
+    expected: &str,
+    verify: bool,
+    hash_file: impl FnOnce(&Path) -> io::Result<String>,
+) -> bool {
+    if !verify && let Some(cached) = read_verdict(path, meta) {
+        return cached == expected;
+    }
+    let before = file_stamp_from_meta(path, meta);
+    let Ok(actual) = hash_file(path) else {
+        if verify {
+            remove_verdict(path);
+        }
+        return false;
+    };
+    if actual != expected {
+        remove_verdict(path);
+        return false;
+    }
+    write_verdict_if_unchanged(path, before.as_ref(), &actual);
+    true
+}
+
 /// Takes the per-file lock, waiting (polling, like coursier's retries) while another process
 /// holds it.
 fn acquire(lock_path: &Path, key: &str) -> Result<File, FetchError> {
@@ -946,5 +1145,68 @@ mod tests {
         let p = dir.path().join("f");
         fs::write(&p, b"abc").unwrap();
         assert_eq!(sha256_file(&p).unwrap(), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn cached_sha256_verdict_hits_and_invalidates_on_change_or_verify() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a-1.0.jar");
+        assert_eq!(verdict_path(&p), dir.path().join(".a-1.0.jar.scpm-sha256"));
+        fs::write(&p, b"right").unwrap();
+        let expected = sha256_file(&p).unwrap();
+
+        let count_hash = |p: &Path, expected: &str, verify: bool| -> (bool, usize) {
+            let meta = fs::metadata(p).unwrap();
+            let mut calls = 0usize;
+            let ok = verify_cached_sha256_with(p, &meta, expected, verify, |path| {
+                calls += 1;
+                sha256_file(path)
+            });
+            (ok, calls)
+        };
+
+        // First verification hashes once and persists the verdict cleanly.
+        assert_eq!(count_hash(&p, &expected, false), (true, 1));
+        assert!(has_verdict(&p));
+        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+        assert!(!entries.iter().any(|n| n.to_string_lossy().ends_with(".scpm-tmp")), "{entries:?}");
+
+        // Second verification trusts the persisted verdict without hashing.
+        assert_eq!(count_hash(&p, &expected, false), (true, 0));
+
+        // Corrupting the verdict file falls back to re-hashing and heals the verdict.
+        fs::write(verdict_path(&p), b"{not json").unwrap();
+        assert_eq!(count_hash(&p, &expected, false), (true, 1));
+        assert_eq!(count_hash(&p, &expected, false), (true, 0));
+
+        // Moving the verdict to another path invalidates because the stored path differs.
+        let moved = dir.path().join("other-1.0.jar");
+        fs::write(&moved, b"right").unwrap();
+        let t = fs::metadata(&p).unwrap().modified().unwrap();
+        OpenOptions::new().write(true).open(&moved).unwrap().set_modified(t).unwrap();
+        fs::copy(verdict_path(&p), verdict_path(&moved)).unwrap();
+        assert_eq!(count_hash(&moved, &expected, false), (true, 1));
+
+        // Changing mtime invalidates; a mismatching file removes the stale verdict.
+        let bumped = t + Duration::from_secs(2);
+        fs::write(&p, b"wrong").unwrap();
+        OpenOptions::new().write(true).open(&p).unwrap().set_modified(bumped).unwrap();
+        assert_eq!(count_hash(&p, &expected, false), (false, 1));
+        assert!(!has_verdict(&p));
+
+        // Re-verify valid content, then test `--verify` bypassing a matching stamp.
+        fs::write(&p, b"right").unwrap();
+        assert_eq!(count_hash(&p, &expected, false), (true, 1));
+        assert_eq!(count_hash(&p, &expected, false), (true, 0));
+        assert_eq!(count_hash(&p, &expected, true), (true, 1));
+        assert!(has_verdict(&p));
+
+        // Even if size and mtime match after silent corruption, `verify = true` detects and clears it.
+        let stamp_time = fs::metadata(&p).unwrap().modified().unwrap();
+        fs::write(&p, b"wrong").unwrap();
+        OpenOptions::new().write(true).open(&p).unwrap().set_modified(stamp_time).unwrap();
+        assert_eq!(count_hash(&p, &expected, false), (true, 0));
+        assert_eq!(count_hash(&p, &expected, true), (false, 1));
+        assert!(!has_verdict(&p));
     }
 }
