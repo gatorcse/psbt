@@ -12,14 +12,17 @@ use serde_json::Value;
 
 mod fixture_lock;
 mod shared_daemon;
+mod support;
 
-/// The resolver sidecar, which locks the fixtures and fetches sources jars (no `cs` needed).
+/// The resolver sidecar and a JDK, which lock the fixtures and fetch sources jars (no `cs` needed).
 fn resolver_available() -> bool {
-    let ok = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
-    if !ok {
-        eprintln!("skipping: needs the resolver (run `sbt resolver/stage` in worker/)");
+    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
+    let has_java = scpm::worker::java().is_ok();
+    if !(has_resolver && has_java) {
+        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
+        return false;
     }
-    ok
+    true
 }
 
 fn shared_cache() -> PathBuf {
@@ -57,10 +60,14 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn scpm(dir: &Path) -> Command {
+    scpm_with_cache(dir, &shared_cache())
+}
+
+fn scpm_with_cache(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     cmd.arg("-C")
         .arg(dir)
-        .env("COURSIER_CACHE", shared_cache())
+        .env("COURSIER_CACHE", cache)
         .env("SCPM_CS", "/nonexistent/cs")
         .env_remove("SCPM_RESOLVER")
         .env_remove("CI")
@@ -68,13 +75,65 @@ fn scpm(dir: &Path) -> Command {
     cmd
 }
 
+/// An isolated coursier cache seeded with binary artifacts from [`shared_cache`] (skipping
+/// `*-sources.jar` and in-flight temp files), so concurrent tests fetching sources jars into the
+/// shared cache cannot alter what `--no-sources` or `install` sees mid-test.
+fn isolated_cache_without_sources() -> tempfile::TempDir {
+    let cache = tempfile::tempdir().unwrap();
+    let shared = shared_cache();
+    if shared.is_dir() {
+        copy_non_sources(&shared, cache.path());
+    }
+    cache
+}
+
+fn copy_non_sources(from: &Path, to: &Path) {
+    let entries = match fs::read_dir(from) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+        Err(e) => panic!("{}: {e}", from.display()),
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if name_str.starts_with('.')
+            || name_str.ends_with(".part")
+            || name_str.ends_with(".lock")
+            || name_str.ends_with(".tmp")
+            || name_str.contains("-sources.jar")
+        {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        let src = entry.path();
+        let dst = to.join(name);
+        if ft.is_dir() {
+            fs::create_dir_all(&dst).unwrap();
+            copy_non_sources(&src, &dst);
+        } else if ft.is_file()
+            && let Err(e) = fs::hard_link(&src, &dst).or_else(|_| fs::copy(&src, &dst).map(|_| ()))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            panic!("copy {} -> {}: {e}", src.display(), dst.display());
+        }
+    }
+}
+
 fn run_json(dir: &Path, args: &[&str]) -> Value {
-    let out = scpm(dir).arg("--json").args(args).assert().success().get_output().stdout.clone();
+    run_json_with(scpm(dir), args)
+}
+
+fn run_json_with(mut cmd: Command, args: &[&str]) -> Value {
+    let out = cmd.arg("--json").args(args).assert().success().get_output().stdout.clone();
     serde_json::from_slice(&out).unwrap()
 }
 
 fn stderr(dir: &Path, args: &[&str]) -> String {
-    let out = scpm(dir).args(args).assert().success().get_output().stderr.clone();
+    stderr_with(scpm(dir), args)
+}
+
+fn stderr_with(mut cmd: Command, args: &[&str]) -> String {
+    let out = cmd.args(args).assert().success().get_output().stderr.clone();
     String::from_utf8(out).unwrap()
 }
 
@@ -237,8 +296,9 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
         return;
     }
     let ws = locked_copy_fixture("app");
+    let cache = isolated_cache_without_sources();
     let lock = read(ws.path(), "scpm-lock.yaml");
-    scpm(ws.path()).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm_with_cache(ws.path(), cache.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let path = ws.path().join(".metals/mbt.json");
     let before = fs::read_to_string(&path).unwrap();
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -249,14 +309,17 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     }
     std::thread::sleep(std::time::Duration::from_millis(20));
 
-    assert_eq!(run_json(ws.path(), &["ide", "metals", "--no-sources"])["written"], false);
+    assert_eq!(
+        run_json_with(scpm_with_cache(ws.path(), cache.path()), &["ide", "metals", "--no-sources"])["written"],
+        false
+    );
     // A non-frozen install regenerates scpm's mbt.json, but skips the write when unchanged.
-    let err = stderr(ws.path(), &["install"]);
+    let err = stderr_with(scpm_with_cache(ws.path(), cache.path()), &["install"]);
     assert!(!err.contains("mbt.json"), "{err}");
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified, "the file is not rewritten");
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
-    scpm(ws.path()).args(["idea", "--no-sources"]).assert().success();
-    scpm(ws.path()).arg("install").assert().success();
+    scpm_with_cache(ws.path(), cache.path()).args(["idea", "--no-sources"]).assert().success();
+    scpm_with_cache(ws.path(), cache.path()).arg("install").assert().success();
     assert_eq!(read(ws.path(), "scpm-lock.yaml"), lock, "IDE generation never changes the lock");
 
     // A config change that doesn't re-lock anything still reaches mbt.json on install.
@@ -264,13 +327,13 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     let mut text = fs::read_to_string(&util).unwrap();
     text.push_str("scalacOptions: [-deprecation]\n");
     fs::write(&util, text).unwrap();
-    let err = stderr(ws.path(), &["install"]);
+    let err = stderr_with(scpm_with_cache(ws.path(), cache.path()), &["install"]);
     assert!(err.contains("updated .metals/mbt.json"), "{err}");
     assert_eq!(strings(&mbt(ws.path())["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
     // Frozen installs never touch IDE files.
     fs::remove_file(&path).unwrap();
     fs::write(&path, "{}").unwrap();
-    scpm(ws.path()).args(["install", "--frozen"]).assert().success();
+    scpm_with_cache(ws.path(), cache.path()).args(["install", "--frozen"]).assert().success();
     assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
 }
 
@@ -290,7 +353,7 @@ fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
 
 #[test]
 fn compile_refreshes_ide_files_without_fetching_sources() {
-    if !resolver_available() || cfg!(windows) {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -362,13 +425,14 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
         return;
     }
     let ws = locked_copy_fixture("app");
+    let cache = isolated_cache_without_sources();
     let dir = ws.path();
     fs::create_dir_all(dir.join(".idea/modules")).unwrap();
     let compiler = "<project version=\"4\">\n  <component name=\"ScalaCompilerConfiguration\">\n    <option name=\"incrementalityType\" value=\"IDEA\" />\n  </component>\n</project>\n";
     fs::write(dir.join(".idea/scala_compiler.xml"), compiler).unwrap();
     let util = "<module type=\"JAVA_MODULE\" version=\"4\" />\n";
     fs::write(dir.join(".idea/modules/util.iml"), util).unwrap();
-    let out = scpm(dir).args(["idea", "--no-sources"]).assert().success().get_output().clone();
+    let out = scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources"]).assert().success().get_output().clone();
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("left 2 IntelliJ files that scpm didn't generate alone"), "{err}");
     assert!(err.contains(".idea/modules/util.iml") && err.contains("--force"), "{err}");
@@ -378,17 +442,17 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
     let manifest = read(dir, ".scpm/idea-out/generated");
     assert!(!manifest.contains("util.iml") && !manifest.contains("scala_compiler.xml"), "{manifest}");
     // The refresh after a no-op install rewrites nothing, so it doesn't repeat the warning.
-    let out = scpm(dir).arg("install").assert().success().get_output().clone();
+    let out = scpm_with_cache(dir, cache.path()).arg("install").assert().success().get_output().clone();
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(!err.contains("didn't generate alone"), "{err}");
 
     // A file scpm wrote stays scpm's even after IntelliJ re-saves it without the comment.
     let app = dir.join(".idea/modules/app.iml");
     fs::write(&app, read(dir, ".idea/modules/app.iml").replace("Generated by scpm", "x")).unwrap();
-    scpm(dir).args(["idea", "--no-sources"]).assert().success();
+    scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources"]).assert().success();
     assert!(read(dir, ".idea/modules/app.iml").contains("Generated by scpm"));
 
-    scpm(dir).args(["idea", "--no-sources", "--force"]).assert().success();
+    scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources", "--force"]).assert().success();
     assert!(read(dir, ".idea/scala_compiler.xml").contains("Generated by scpm"));
     assert!(read(dir, ".idea/modules/util.iml").contains("Generated by scpm"));
 }

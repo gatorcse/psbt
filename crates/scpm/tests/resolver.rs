@@ -11,15 +11,7 @@ use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::Server;
-
-/// Skips a test whose tools are missing, except in CI, where they must be there.
-fn skip(why: &str) {
-    if std::env::var_os("CI").is_some() {
-        panic!("{why}, and CI must run this test");
-    }
-    eprintln!("skipping: {why}");
-}
+use support::{Server, skip};
 
 fn stage() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");

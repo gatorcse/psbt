@@ -13,6 +13,7 @@ use serde_json::{Value, json};
 
 mod fixture_lock;
 mod shared_daemon;
+mod support;
 
 /// Which compile daemon a test's server uses.
 #[derive(Clone, Copy)]
@@ -34,11 +35,12 @@ fn prerequisites() -> bool {
     // The resolver sidecar locks the fixtures; `cs` still fetches sources (dependencySources).
     let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
     if !(has_cs && has_worker && has_java && has_resolver) {
-        eprintln!(
-            "skipping: needs `cs`, a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)"
+        support::skip(
+            "needs `cs`, a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
         );
+        return false;
     }
-    has_cs && has_worker && has_java && has_resolver
+    true
 }
 
 fn workspace(fixture: &str) -> tempfile::TempDir {

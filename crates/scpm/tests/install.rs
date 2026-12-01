@@ -9,11 +9,15 @@ use std::process::Command as StdCommand;
 use assert_cmd::Command;
 use serde_json::Value;
 
+mod support;
+
+use support::{HELLO_JAR_PATH, Server, hello_repo_files};
+
 fn cs_available() -> bool {
     let bin = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
     let ok = StdCommand::new(bin).arg("version").output().is_ok_and(|o| o.status.success());
     if !ok {
-        eprintln!("skipping: coursier CLI `cs` not found");
+        support::skip("coursier CLI `cs` not found");
     }
     ok
 }
@@ -346,10 +350,6 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-mod support;
-
-use support::{HELLO_JAR_PATH, Server, hello_repo_files};
-
 /// Writes a workspace with one Java-only module `lib` (variant `lib@jvm`).
 fn java_workspace(dir: &Path, workspace_extra: &str, lib: &str) {
     fs::write(dir.join("scpm-workspace.yaml"), format!("modules: ['modules/*']\n{workspace_extra}")).unwrap();
@@ -481,7 +481,7 @@ fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
 #[test]
 fn configured_credentials_reach_cs_through_a_private_file() {
     on_cs();
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -580,7 +580,7 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
 #[test]
 fn user_config_credentials_reach_cs_and_the_fetcher() {
     on_cs();
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -640,7 +640,7 @@ fn moved(files: std::collections::HashMap<String, Vec<u8>>, dir: &str) -> std::c
 
 #[test]
 fn one_origin_shares_its_credentials_on_both_paths() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     // Only the mirror path holds the artifact, behind the same login as the private repository.
@@ -735,7 +735,7 @@ fn one_origin_shares_its_credentials_on_both_paths() {
 
 #[test]
 fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     let renamed = |name: &str| -> std::collections::HashMap<String, Vec<u8>> {
@@ -791,7 +791,7 @@ fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
 
 #[test]
 fn an_internal_name_found_in_a_public_repository_is_not_locked() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     // Dependency confusion: com.example belongs to acme, which lacks hello; public has a copy.
@@ -825,7 +825,7 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
 
 #[test]
 fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     // acme is for com.acme, but its URL is a combined one that also proxies public artifacts.
@@ -855,7 +855,7 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
 
 #[test]
 fn groups_keep_internal_artifacts_away_from_other_repositories() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     // `public` is declared first and has nothing; `com.example` belongs to `acme` alone.
@@ -891,7 +891,7 @@ fn groups_keep_internal_artifacts_away_from_other_repositories() {
 
 #[test]
 fn mirrors_serve_both_paths_and_never_reach_the_lock() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     let real = Server::maven(hello_repo_files(b"hello jar"), None);
@@ -943,7 +943,7 @@ fn mirrors_serve_both_paths_and_never_reach_the_lock() {
 
 #[test]
 fn both_paths_use_exactly_the_resolved_proxy() {
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     // A forward proxy for a repository whose host doesn't resolve: requests arrive in absolute form.
@@ -1334,7 +1334,7 @@ fn hostile_coursier_env(dir: &Path, from: &str, to: &str) -> Vec<(&'static str, 
 #[test]
 fn foreign_mirror_settings_do_not_redirect_cs() {
     on_cs();
-    if !cs_available() || cfg!(windows) {
+    if cfg!(windows) || !cs_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"the real jar"), None);
