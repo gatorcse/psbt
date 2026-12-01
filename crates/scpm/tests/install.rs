@@ -1082,6 +1082,151 @@ fn concurrent_installs_all_succeed() {
 }
 
 #[test]
+fn concurrent_installs_with_different_edits_both_land() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+    use support::Reply;
+
+    let stage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage/classpath.txt");
+    if !stage.is_file() {
+        if std::env::var_os("CI").is_some() {
+            panic!("the resolver's jars are not built, and CI must run this test");
+        }
+        eprintln!("skipping: resolver-stage is not built (run `sbt resolver/stage` in worker/)");
+        return;
+    }
+
+    let pom = |artifact: &str| -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>{artifact}</artifactId>
+  <version>1.0</version>
+</project>
+"#
+        )
+        .into_bytes()
+    };
+    let files = std::collections::HashMap::from([
+        ("/maven/com/example/alpha/1.0/alpha-1.0.pom".to_string(), pom("alpha")),
+        ("/maven/com/example/alpha/1.0/alpha-1.0.jar".to_string(), b"alpha jar".to_vec()),
+        ("/maven/com/example/beta/1.0/beta-1.0.pom".to_string(), pom("beta")),
+        ("/maven/com/example/beta/1.0/beta-1.0.jar".to_string(), b"beta jar".to_vec()),
+    ]);
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let (in_resolve_tx, in_resolve_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let in_resolve_tx = Arc::new(Mutex::new(Some(in_resolve_tx)));
+    let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+
+    let server = Server::start({
+        let paused = paused.clone();
+        let in_resolve_tx = in_resolve_tx.clone();
+        let release_rx = release_rx.clone();
+        move |req, _| {
+            if req.path == "/maven/com/example/alpha/1.0/alpha-1.0.pom" && !paused.swap(true, Ordering::SeqCst) {
+                if let Some(tx) = in_resolve_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(30));
+                }
+            }
+            match files.get(&req.path) {
+                Some(body) => Reply::Ok(body.clone()),
+                None => Reply::Status(404, vec![]),
+            }
+        }
+    });
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = ws.path().join(".user-config.yaml");
+    fs::write(&config, "").unwrap();
+    let repos = format!("repositories:\n  - {{id: local, url: '{}'}}\n", server.url("/maven"));
+    two_java_modules(ws.path(), &repos, "", "");
+
+    // Seed an initial lock with both variants empty.
+    scpm_no_boot(ws.path(), cache.path()).env("SCPM_CONFIG", &config).arg("install").assert().success();
+
+    let spawn_install = || {
+        StdCommand::new(env!("CARGO_BIN_EXE_scpm"))
+            .arg("-C")
+            .arg(ws.path())
+            .args(["--json", "install"])
+            .env("COURSIER_CACHE", cache.path())
+            .env("SCPM_CONFIG", &config)
+            .env("SCPM_RESOLVER", "sidecar")
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env_remove("CI")
+            .env_remove("COURSIER_CREDENTIALS")
+            .env_remove("SCPM_RESOLVER_CLASSPATH")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    // Edit module `a` and start the first install; pause it mid-resolve (holding the install lock).
+    fs::write(ws.path().join("modules/a/scpm.yaml"), "scala: none\ndependencies:\n  com.example:alpha: '1.0'\n")
+        .unwrap();
+    let child1 = spawn_install();
+    in_resolve_rx.recv_timeout(Duration::from_secs(30)).expect("first install never reached HTTP resolve");
+
+    // Edit module `b` and start the second install; wait until it contends on the install lock.
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  com.example:beta: '1.0'\n")
+        .unwrap();
+    let mut child2 = spawn_install();
+    let stderr2 = child2.stderr.take().unwrap();
+    let (waiting_tx, waiting_rx) = mpsc::channel::<()>();
+    let stderr2_handle = std::thread::spawn(move || {
+        let mut reader = BufReader::new(stderr2);
+        let mut all = String::new();
+        let mut notified = false;
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !notified && line.contains("waiting for another scpm install") {
+                notified = true;
+                let _ = waiting_tx.send(());
+            }
+            all.push_str(&line);
+            line.clear();
+        }
+        all
+    });
+
+    waiting_rx.recv_timeout(Duration::from_secs(30)).expect("second install did not block on the install lock");
+
+    // Let the first install finish writing `scpm-lock.yaml`, then wait for both.
+    release_tx.send(()).unwrap();
+    let out1 = child1.wait_with_output().unwrap();
+    let out2 = child2.wait_with_output().unwrap();
+    let err2 = stderr2_handle.join().unwrap();
+    assert!(out1.status.success(), "first install failed: {}", String::from_utf8_lossy(&out1.stderr));
+    assert!(out2.status.success(), "second install failed: {err2}");
+
+    let summary1: Value = serde_json::from_slice(&out1.stdout).unwrap();
+    let summary2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(summary1["relocked"], serde_json::json!(["a@jvm"]), "{summary1}");
+    assert_eq!(summary2["relocked"], serde_json::json!(["b@jvm"]), "{summary2}");
+
+    let l = lock(ws.path());
+    assert!(l["artifacts"]["com.example:alpha:1.0"]["sha256"].is_string(), "{l}");
+    assert!(l["artifacts"]["com.example:beta:1.0"]["sha256"].is_string(), "{l}");
+    assert!(strings(&l["variants"]["a@jvm"]["compileClasspath"]).contains(&"com.example:alpha:1.0".to_string()), "{l}");
+    assert!(strings(&l["variants"]["b@jvm"]["compileClasspath"]).contains(&"com.example:beta:1.0".to_string()), "{l}");
+    let leftovers: Vec<_> = fs::read_dir(ws.path()).unwrap().flatten().map(|e| e.file_name()).collect();
+    assert!(!leftovers.iter().any(|n| n.to_string_lossy().ends_with(".tmp")), "{leftovers:?}");
+
+    scpm_no_boot(ws.path(), cache.path()).env("SCPM_CONFIG", &config).args(["install", "--frozen"]).assert().success();
+}
+
+#[test]
 fn upstream_test_dependencies_do_not_relock_downstream_variants() {
     if !cs_available() {
         return;

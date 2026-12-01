@@ -455,6 +455,33 @@ fn with_moved_set(e: InstallError, to: &[String], from: &[String]) -> InstallErr
     }
 }
 
+/// Serializes non-frozen `install` runs across processes and threads in one workspace
+/// (`read -> resolve -> write`), using `.scpm/install.lock` rather than `.scpm/out/.lock` so
+/// concurrent builds and installs never block or deadlock against each other.
+fn acquire_install_lock(root: &Path) -> Result<std::fs::File, InstallError> {
+    let dir = root.join(".scpm");
+    std::fs::create_dir_all(&dir).map_err(|source| LockError::Write { path: dir.clone(), source })?;
+    let path = dir.join("install.lock");
+    let err = |source: std::io::Error| LockError::Write { path: path.clone(), source };
+    let file =
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("waiting for another scpm install in this workspace to finish…");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+        Err(std::fs::TryLockError::Error(source)) => return Err(err(source).into()),
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => return Err(err(source).into()),
+        }
+    }
+}
+
 /// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
 fn install_moving(
     ws: &Workspace,
@@ -473,6 +500,7 @@ fn install_moving(
     let cache = coursier::cache_dir();
     let mut warnings = machine.warnings.clone();
     let mut notes: Vec<String> = Vec::new();
+    let _install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
     let mut previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
     let resolver = match opts.resolver {
         Some(r) => r,
@@ -797,6 +825,7 @@ fn install_moving(
         lock.native_mappings = Some(table.version);
     }
     let lockfile_written = if opts.frozen { false } else { lock.write(&ws.root)? };
+    drop(_install_lock);
     sidecar.finish();
     // `cs` applies only the JDK part of the context (design §5.4, "Phase 1 limit").
     let resolved_on =
@@ -1903,5 +1932,70 @@ mod tests {
         // Another system set is another context.
         let two = LockContext { systems: vec!["linux-x86_64".into(), "macos-aarch64".into()], ..ctx.clone() };
         assert_ne!(boot_inputs_hash(&repos, &two), boot_inputs_hash(&repos, &ctx));
+    }
+
+    #[test]
+    fn install_lock_serializes_same_process_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let guard = acquire_install_lock(dir.path()).unwrap();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
+        let root = dir.path().to_path_buf();
+        let handle = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            let _g = acquire_install_lock(&root).unwrap();
+            acquired_tx.send(()).unwrap();
+        });
+        started_rx.recv().unwrap();
+        assert!(
+            acquired_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
+            "second thread must wait while first thread holds the install lock"
+        );
+        drop(guard);
+        acquired_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn frozen_install_does_not_take_or_block_on_install_lock() {
+        let (dir, ws, graph) = workspace(&[("a", "scala: none\n")]);
+        let (repos, _) = repositories(&ws).unwrap();
+        let ctx = lock_context(&ws, &Lockfile::default(), false, Resolver::Sidecar, Upgrade::Never).ctx;
+        let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
+        let mut lock = header(&sys, ctx.default_systems);
+        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
+        for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
+            lock.boot.insert(b.name, Classpath::default());
+        }
+        lock.boot_full_context = true;
+        let v = ws.variant("a@jvm").unwrap();
+        lock.variants.insert(
+            v.id.clone(),
+            VariantLock {
+                inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx),
+                full_context: true,
+                ..Default::default()
+            },
+        );
+        lock.write(dir.path()).unwrap();
+
+        // A frozen install without an existing `.scpm` dir must not create `.scpm/install.lock`.
+        install(&ws, &graph, InstallOptions { frozen: true, resolver: Some(Resolver::Sidecar), ..Default::default() })
+            .unwrap();
+        assert!(!dir.path().join(".scpm/install.lock").exists());
+
+        // Even while a non-frozen install holds `.scpm/install.lock`, `--frozen` does not block.
+        let _guard = acquire_install_lock(dir.path()).unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = install(
+                &ws,
+                &graph,
+                InstallOptions { frozen: true, resolver: Some(Resolver::Sidecar), ..Default::default() },
+            );
+            done_tx.send(res).unwrap();
+        });
+        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
+        handle.join().unwrap();
     }
 }
