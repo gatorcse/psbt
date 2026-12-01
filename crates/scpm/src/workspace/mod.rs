@@ -43,6 +43,9 @@ pub struct Workspace {
     pub config: WorkspaceFile,
     /// Sorted by name.
     pub modules: Vec<Module>,
+    /// Warnings emitted while discovering modules (for example, unreadable directories skipped).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -293,7 +296,8 @@ fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Di
     let mut modules = Vec::new();
     // Modules that failed to load: dependents get no extra "unknown workspace module" error.
     let mut failed = BTreeSet::new();
-    for dir in discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags) {
+    let mut warnings = Vec::new();
+    for dir in discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags, &mut warnings) {
         match load_module(&ctx, &dir) {
             Ok(m) => modules.push(m),
             Err((name, d)) => {
@@ -314,7 +318,7 @@ fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Di
             );
         }
     }
-    let ws = Workspace { root: root.to_path_buf(), workspace_file, config, modules };
+    let ws = Workspace { root: root.to_path_buf(), workspace_file, config, modules, warnings };
     validate_workspace_deps(&ws, &failed, &mut diags);
     diags.dedup();
     diags.into_result(ws)
@@ -589,7 +593,7 @@ pub(super) fn rel(root: &Path, path: &Path) -> PathBuf {
 /// notice modules that were added or removed.
 pub fn module_files(ws: &Workspace) -> Vec<PathBuf> {
     let ws_file = ws.workspace_file.as_ref().map(|p| rel(&ws.root, p));
-    discover_modules(&ws.root, &ws.config, ws_file.as_deref(), &mut Diagnostics::default())
+    discover_modules(&ws.root, &ws.config, ws_file.as_deref(), &mut Diagnostics::default(), &mut Vec::new())
         .into_iter()
         .map(|dir| ws.root.join(dir).join(MODULE_FILE))
         .collect()
@@ -802,5 +806,180 @@ mod tests {
         for rel in ["src", "C", "ab:/x", "1:/x"] {
             assert!(!is_absolute(rel), "{rel}");
         }
+    }
+
+    #[cfg(unix)]
+    struct RestorePermissions(Vec<PathBuf>);
+
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            for p in self.0.iter().rev() {
+                let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_nested_directories_are_skipped_with_a_warning() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/*']\n").unwrap();
+        fs::create_dir_all(root.join("modules/a/src/private")).unwrap();
+        fs::write(root.join("modules/a/scpm.yaml"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("modules/b/c")).unwrap();
+        fs::write(root.join("modules/b/c/scpm.yaml"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("elsewhere/secret")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/secret"), root.join("modules/linked_secret")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/missing"), root.join("modules/dangling")).unwrap();
+
+        let locked_a = root.join("modules/a/src/private");
+        let locked_b = root.join("modules/b");
+        let locked_elsewhere = root.join("elsewhere/secret");
+        let _guard = RestorePermissions(vec![locked_a.clone(), locked_b.clone(), locked_elsewhere.clone()]);
+        for p in [&locked_a, &locked_b, &locked_elsewhere] {
+            fs::set_permissions(p, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        if fs::read_dir(&locked_b).is_ok() {
+            return;
+        }
+
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/a/src/private")), "{:?}", ws.warnings);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/b")), "{:?}", ws.warnings);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/linked_secret")), "{:?}", ws.warnings);
+        assert!(!ws.warnings.iter().any(|w| w.contains("dangling")), "{:?}", ws.warnings);
+
+        // Excluded literal entry whose descendants are still included warns on unreadable walk.
+        fs::write(
+            root.join(WORKSPACE_FILE),
+            "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', 'modules/b', '!modules/b']\n",
+        )
+        .unwrap();
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/b")), "{:?}", ws.warnings);
+
+        // `modules/**` with a fully excluded unreadable subtree omits its warning.
+        fs::write(
+            root.join(WORKSPACE_FILE),
+            "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b', '!modules/b/**']\n",
+        )
+        .unwrap();
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(!ws.warnings.iter().any(|w| w.contains("modules/b")), "{:?}", ws.warnings);
+        assert!(ws.warnings.iter().any(|w| w.contains("modules/a/src/private")), "{:?}", ws.warnings);
+
+        // A single-module project with an unreadable subdirectory loads cleanly without warnings.
+        let single_tmp = tempfile::tempdir().unwrap();
+        let sroot = single_tmp.path().join("app");
+        fs::create_dir_all(sroot.join("src/private")).unwrap();
+        fs::write(sroot.join(MODULE_FILE), "scala: 3.9.0\n").unwrap();
+        let s_locked = sroot.join("src/private");
+        let _s_guard = RestorePermissions(vec![s_locked.clone()]);
+        fs::set_permissions(&s_locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let sws = load(&sroot).unwrap();
+        assert_eq!(sws.modules.len(), 1);
+        assert!(sws.warnings.is_empty(), "{:?}", sws.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_direct_modules_entry_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() == 0 } {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("modules/a")).unwrap();
+        fs::write(root.join("modules/a/scpm.yaml"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("modules/secret/nested")).unwrap();
+        fs::write(root.join("modules/secret/scpm.yaml"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("modules/locked_manifest")).unwrap();
+        fs::write(root.join("modules/locked_manifest/scpm.yaml"), "{}\n").unwrap();
+        fs::create_dir_all(root.join("elsewhere/missing_target")).unwrap();
+        fs::remove_dir(root.join("elsewhere/missing_target")).unwrap();
+        std::os::unix::fs::symlink(root.join("elsewhere/missing_target"), root.join("modules/dangling")).unwrap();
+
+        let locked = root.join("modules/secret");
+        let locked_file = root.join("modules/locked_manifest/scpm.yaml");
+        let _guard = RestorePermissions(vec![locked.clone(), locked_file.clone()]);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&locked).is_ok() {
+            return;
+        }
+
+        // Direct literal entry fails with a clear error naming it.
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/a', 'modules/secret']\n")
+            .unwrap();
+        let err = load(root).unwrap_err().to_string();
+        assert!(err.contains("modules/secret"), "{err}");
+
+        // Direct literal entry combined with a glob still fails on the direct entry.
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/*', 'modules/secret']\n")
+            .unwrap();
+        let err = load(root).unwrap_err().to_string();
+        assert!(err.contains("modules/secret"), "{err}");
+
+        // Direct literal entry under an unreadable parent fails clearly too.
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/secret/nested']\n")
+            .unwrap();
+        let err = load(root).unwrap_err().to_string();
+        assert!(err.contains("modules/secret/nested"), "{err}");
+
+        // Readable directory with unreadable manifest fails naming the manifest.
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/locked_manifest']\n")
+            .unwrap();
+        let err = load(root).unwrap_err().to_string();
+        assert!(err.contains("modules/locked_manifest/scpm.yaml"), "{err}");
+
+        // Missing literal directory and dangling symlink literal entry are not errors.
+        fs::write(
+            root.join(WORKSPACE_FILE),
+            "toolchain: {scala: '3.9.0'}\nmodules: ['modules/a', 'modules/missing', 'modules/dangling']\n",
+        )
+        .unwrap();
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.name.as_str()).collect::<Vec<_>>(), ["a"]);
+        assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_loop_into_a_nested_module_does_not_duplicate_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**']\n").unwrap();
+        fs::create_dir_all(root.join("modules/a/sub")).unwrap();
+        fs::write(root.join("modules/a/scpm.yaml"), "name: a\n").unwrap();
+        std::os::unix::fs::symlink(root.join("modules/a"), root.join("modules/a/sub/back")).unwrap();
+
+        let ws = load(root).unwrap();
+        assert_eq!(ws.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a"]);
+        assert!(ws.warnings.is_empty(), "{:?}", ws.warnings);
+
+        // Multi-hop symlink loop through an external directory back to a nested subdirectory.
+        let tmp2 = tempfile::tempdir().unwrap();
+        let root2 = tmp2.path();
+        fs::write(root2.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/a/**']\n").unwrap();
+        fs::create_dir_all(root2.join("modules/a/sub")).unwrap();
+        fs::write(root2.join("modules/a/sub/scpm.yaml"), "name: sub\n").unwrap();
+        fs::create_dir_all(root2.join("elsewhere/b")).unwrap();
+        std::os::unix::fs::symlink(root2.join("elsewhere/b"), root2.join("modules/a/sub/out")).unwrap();
+        std::os::unix::fs::symlink(root2.join("modules/a/sub"), root2.join("elsewhere/b/back")).unwrap();
+
+        let ws2 = load(root2).unwrap();
+        assert_eq!(ws2.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a/sub"]);
+        assert!(ws2.warnings.is_empty(), "{:?}", ws2.warnings);
     }
 }

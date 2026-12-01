@@ -56,6 +56,8 @@ pub struct ConvertReport {
     /// converted module's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub new_module_scala: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -141,6 +143,7 @@ pub fn to_workspace(start: &Path, opts: &ConvertOptions) -> Result<ConvertReport
             .is_none()
             .then(|| module.variants.iter().find_map(|v| v.scala.as_ref().map(|s| s.full.clone())))
             .flatten(),
+        warnings: loaded.warnings,
     })
 }
 
@@ -782,24 +785,32 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn an_unreadable_directory_is_put_back_when_the_workspace_cannot_search_it() {
+    fn an_unreadable_directory_moves_with_a_warning() {
         use std::os::unix::fs::PermissionsExt;
-        let (_tmp, root) = project("");
-        let private = root.join("src/private");
-        fs::create_dir(&private).unwrap();
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
-        let readable = fs::read_dir(&private).is_ok(); // root ignores permissions
-        let result = to_workspace(&root, &ConvertOptions::default());
-        let moved = root.join("modules/proj/src/private");
-        let _ = fs::set_permissions(if moved.exists() { &moved } else { &private }, fs::Permissions::from_mode(0o755));
-        if readable {
+        // Root ignores mode 000 permissions.
+        if unsafe { libc::geteuid() == 0 } {
             return;
         }
-        // The link check skips it, but module discovery in the new workspace can't search it:
-        // the conversion is taken back.
-        let err = result.unwrap_err();
-        assert!(matches!(err, ConvertError::Invalid(_)), "{err}");
-        assert!(private.is_dir() && root.join(MODULE_FILE).is_file() && !root.join("modules").exists());
+        struct Restore(Vec<PathBuf>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o755));
+                }
+            }
+        }
+        let (_tmp, root) = project("");
+        let private = root.join("src/private");
+        let moved = root.join("modules/proj/src/private");
+        fs::create_dir(&private).unwrap();
+        let _guard = Restore(vec![private.clone(), moved.clone()]);
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&private).is_ok() {
+            return;
+        }
+        let report = to_workspace(&root, &ConvertOptions::default()).unwrap();
+        assert!(moved.is_dir(), "moved unreadable directory");
+        assert!(report.warnings.iter().any(|w| w.contains("modules/proj/src/private")), "{:?}", report.warnings);
     }
 
     #[test]

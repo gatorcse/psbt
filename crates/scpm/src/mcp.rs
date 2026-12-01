@@ -338,7 +338,11 @@ impl Server {
                 m.variants.iter().filter(|v| selected.contains(&v.id)).map(move |v| json!({"id": v.id, "dir": m.dir}))
             })
             .collect();
-        Ok(json!({ "variants": variants }))
+        let mut doc = json!({ "variants": variants });
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn graph(&self, args: &Value) -> Result<Value, ToolError> {
@@ -347,25 +351,34 @@ impl Server {
         let order: Vec<&String> = graph.order.iter().filter(|id| selected.contains(*id)).collect();
         let edges: Vec<_> =
             graph.edges.iter().filter(|e| selected.contains(&e.from) && selected.contains(&e.to)).collect();
-        Ok(json!({"order": order, "edges": edges}))
+        let mut doc = json!({"order": order, "edges": edges});
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn config(&self, args: &Value) -> Result<Value, ToolError> {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
-        Ok(json!({ "variants": ws.variants().filter(|v| selected.contains(&v.id)).collect::<Vec<_>>() }))
+        let mut doc = json!({ "variants": ws.variants().filter(|v| selected.contains(&v.id)).collect::<Vec<_>>() });
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
         let (ws, graph) = self.load()?;
         let frozen = args["frozen"].as_bool().unwrap_or(false);
-        let summary = install::install(
+        let mut summary = install::install(
             &ws,
             &graph,
             // An explicit install, as `scpm install` is: it may move the lock to the current
             // default system set.
             install::InstallOptions { frozen: frozen || install::in_ci(), upgrade_systems: true, ..Default::default() },
         )?;
+        summary.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(summary)?)
     }
 
@@ -399,6 +412,9 @@ impl Server {
             });
         }
         reporter.emit(Event::RunStart { run, command: command.into() });
+        for w in &ws.warnings {
+            reporter.emit(Event::Log { task: "workspace".into(), level: "warn".into(), message: w.clone() });
+        }
         let started = Instant::now();
         // Like the CLI, hold the workspace lock while building, so another scpm command (or
         // server) doesn't write the same outputs; released before the next call.
@@ -413,7 +429,11 @@ impl Server {
             Ok(ok) => (*ok, None),
             Err(e) => (false, Some(e.as_str())),
         };
-        let doc = compact(reporter.finish(command, ok, started.elapsed().as_millis() as u64, error), max_items(args));
+        let mut doc =
+            compact(reporter.finish(command, ok, started.elapsed().as_millis() as u64, error), max_items(args));
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
         match result {
             Ok(_) => Ok(doc),
             Err(message) => Err(ToolError { message, partial: Some(doc) }),
@@ -502,7 +522,12 @@ impl Server {
                 d
             })
             .collect();
-        Ok(json!({"diagnostics": page, "total": total, "nextOffset": (offset + max < total).then_some(offset + max)}))
+        let mut doc =
+            json!({"diagnostics": page, "total": total, "nextOffset": (offset + max < total).then_some(offset + max)});
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn why(&self, args: &Value) -> Result<Value, ToolError> {
@@ -511,7 +536,9 @@ impl Server {
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
         let (lock, _) = install::ensure(&ws, &graph, false)?;
         let host = &crate::system::host().system;
-        Ok(serde_json::to_value(crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?)?)
+        let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
+        report.warnings.splice(0..0, ws.warnings);
+        Ok(serde_json::to_value(report)?)
     }
 
     fn classpath(&self, args: &Value) -> Result<Value, ToolError> {
@@ -528,7 +555,11 @@ impl Server {
             _ => ClasspathKind::Compile,
         };
         let (lock, _) = install::ensure(&ws, &graph, false)?;
-        Ok(json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? }))
+        let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
+        if !ws.warnings.is_empty() {
+            doc["warnings"] = json!(ws.warnings);
+        }
+        Ok(doc)
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {

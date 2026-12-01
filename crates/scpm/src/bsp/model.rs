@@ -175,6 +175,7 @@ fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<Model, LoadError> {
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
+    ws.warnings.iter().for_each(|w| warn(w.clone()));
     let graph = Graph::build(&ws).map_err(config)?;
     let (lock, summary) = install::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
     // The lock revision this model is built from (`ensure` may just have written it).
