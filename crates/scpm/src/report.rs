@@ -594,7 +594,7 @@ pub mod github {
         for (task, status, _, message) in tasks {
             if *status == TaskStatus::Crashed
                 && let Some(msg) = message.as_deref().filter(|m| !m.is_empty())
-                && !all.iter().any(|d| d.task == *task)
+                && !all.iter().any(|d| d.task == *task && d.severity == Severity::Error)
             {
                 all.push(Diagnostic {
                     task: task.clone(),
@@ -608,10 +608,12 @@ pub mod github {
                 });
             }
         }
+        let mut annotation_diags = Vec::with_capacity(all.len() + usize::from(error.is_some()));
         if let Some(e) = error {
-            let _ = writeln!(out, "{}", format_annotation("error", &run_error_diagnostic(command, e)));
+            annotation_diags.push(run_error_diagnostic(command, e));
         }
-        for line in annotations(&all) {
+        annotation_diags.extend(all.iter().cloned());
+        for line in annotations(&annotation_diags) {
             let _ = writeln!(out, "{line}");
         }
         if let Some(path) = summary_path
@@ -890,5 +892,38 @@ mod tests {
                 "::error file=packages/app/scpm.yaml,line=3,col=1,endLine=3,endColumn=1,title=scpm ci::unknown key `scal` (help: did you mean `scala`?)"
             ]
         );
+    }
+
+    #[test]
+    fn crashed_task_with_warning_still_emits_crash_error_and_respects_cap() {
+        let mut diags: Vec<Diagnostic> = (1..=10).map(|n| diag(Severity::Error, n)).collect();
+        diags.push(Diagnostic {
+            task: "crashed@jvm-3#compile".into(),
+            severity: Severity::Warning,
+            file: None,
+            range: None,
+            code: None,
+            message: "unused import".into(),
+            rendered: None,
+            actions: vec![],
+        });
+        let tasks = vec![("crashed@jvm-3#compile".into(), TaskStatus::Crashed, 5, Some("worker died".into()))];
+        let mut out = Vec::new();
+        let err = RunError::new("setup failed");
+        emit_to(&mut out, None, &diags, &[], &tasks, "ci", false, Some(&err));
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        // Run error + 10 task errors + 1 crash error = 12 errors -> capped at 10 ::error + 1 notice + 1 warning.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("::error ")).count(), PER_TYPE_CAP, "{out}");
+        assert!(lines[0].starts_with("::error title=scpm ci::setup failed"), "{out}");
+        assert!(lines.iter().any(|l| l.starts_with("::notice title=scpm::2 more errors")), "{out}");
+        assert!(lines.iter().any(|l| l.starts_with("::warning ")), "{out}");
+
+        // Without the 10 extra errors, the crashed task with an existing warning still emits its crash error.
+        let mut out2 = Vec::new();
+        emit_to(&mut out2, None, &diags[10..], &[], &tasks, "ci", false, None);
+        let out2 = String::from_utf8(out2).unwrap();
+        assert!(out2.contains("::error title=crashed@jvm-3#compile::worker died"), "{out2}");
+        assert!(out2.contains("::warning title=crashed@jvm-3#compile::unused import"), "{out2}");
     }
 }
