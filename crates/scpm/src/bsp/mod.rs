@@ -113,6 +113,9 @@ pub struct Server {
     out: Out,
     slot: Arc<WorkerSlot>,
     model: Mutex<Option<Arc<Model>>>,
+    stamp_cache: Mutex<Option<model::StampCache>>,
+    #[cfg(test)]
+    stamp_stats: Mutex<model::StampStats>,
     load_lock: Mutex<()>,
     /// Serializes builds.
     build_lock: Mutex<()>,
@@ -145,6 +148,9 @@ impl Server {
             out: Arc::new(Mutex::new(out)),
             slot: Arc::new(WorkerSlot::default()),
             model: Mutex::new(None),
+            stamp_cache: Mutex::new(None),
+            #[cfg(test)]
+            stamp_stats: Mutex::new(model::StampStats::default()),
             load_lock: Mutex::new(()),
             build_lock: Mutex::new(()),
             requests: Mutex::new(HashMap::new()),
@@ -366,7 +372,7 @@ impl Server {
 
     fn route(self: &Arc<Self>, method: &str, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         match method {
-            "workspace/buildTargets" => Ok(json!({"targets": self.model()?.targets})),
+            "workspace/buildTargets" => Ok(json!({"targets": self.model_fresh()?.targets})),
             "workspace/reload" => self.reload(flag),
             "buildTarget/sources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
@@ -635,5 +641,175 @@ mod tests {
         let sink = Sink::default();
         let server = Server::new(PathBuf::from("."), Box::new(sink));
         assert_eq!(server.serve(&frame(&json!({"jsonrpc": "2.0", "method": "build/exit"}))[..]).unwrap(), 1);
+    }
+
+    #[test]
+    fn stamp_cache_reuses_discovery_for_read_only_queries_and_invalidates_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let past = SystemTime::now() - std::time::Duration::from_secs(10);
+        let write_settled = |path: &Path, content: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+            std::fs::File::open(path).unwrap().set_modified(past).unwrap();
+        };
+        write_settled(&root.join("scpm-workspace.yaml"), "modules:\n  - modules/*\n");
+        write_settled(&root.join("modules/app/scpm.yaml"), "scala: none\n");
+        write_settled(&root.join("modules/app/src/main/java/App.java"), "public class App {}\n");
+        write_settled(&root.join("modules/app/src/test/java/AppTest.java"), "public class AppTest {}\n");
+        write_settled(&root.join("scpm-lock.yaml"), "version: 1\n");
+
+        let sink = Sink::default();
+        let server = Arc::new(Server::new(root.to_path_buf(), Box::new(sink)));
+        let (initial_model, initial_cache) = model::test_model(root);
+        let ws = initial_model.ws.clone();
+        *lock(&server.model) = Some(Arc::new(initial_model));
+        *lock(&server.stamp_cache) = Some(initial_cache);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        let stats = || *lock(&server.stamp_stats);
+
+        // Set `captured_sys` ahead of the freshly-created test dirs so `source_parents` are
+        // considered settled without sleeping 1s.
+        let future = SystemTime::now() + std::time::Duration::from_secs(10);
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            future,
+        );
+
+        let targets = server.route("workspace/buildTargets", &Value::Null, "1", &flag).unwrap();
+        let target_list = targets["targets"].as_array().unwrap();
+        assert_eq!(target_list.len(), 2);
+        let app_uri = target_list[0]["id"]["uri"].as_str().unwrap().to_string();
+        assert_eq!(stats(), model::StampStats { module_files_scans: 1, source_dir_scans: 1, load_calls: 0 });
+
+        // Capture `captured_sys` in the future again after `workspace/buildTargets` refreshed it.
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            future,
+        );
+
+        // Rapid burst of read-only queries: zero extra `module_files` glob walks, zero extra
+        // `source_dirs` walks, and zero reloads.
+        let target_params = json!({"targets": [{"uri": app_uri}]});
+        for (method, params) in [
+            ("buildTarget/sources", target_params.clone()),
+            ("buildTarget/resources", target_params.clone()),
+            ("buildTarget/outputPaths", target_params.clone()),
+            ("buildTarget/scalacOptions", target_params.clone()),
+            ("buildTarget/javacOptions", target_params.clone()),
+            ("buildTarget/dependencySources", target_params.clone()),
+            ("buildTarget/dependencyModules", target_params.clone()),
+            ("buildTarget/jvmRunEnvironment", target_params.clone()),
+            ("buildTarget/jvmTestEnvironment", target_params.clone()),
+            ("buildTarget/scalaMainClasses", target_params.clone()),
+            ("buildTarget/scalaTestClasses", target_params.clone()),
+            (
+                "buildTarget/inverseSources",
+                json!({"textDocument": {"uri": file_uri(&root.join("modules/app/src/main/java/App.java"))}}),
+            ),
+        ] {
+            server.route(method, &params, "q", &flag).unwrap();
+        }
+        assert_eq!(stats(), model::StampStats { module_files_scans: 1, source_dir_scans: 1, load_calls: 0 });
+
+        // Creating a new source dir under a watched parent (`src/test/scala`) invalidates `source_dirs`
+        // immediately on read-only queries without re-running `module_files`.
+        std::fs::create_dir_all(root.join("modules/app/src/test/scala")).unwrap();
+        let stamp_after_dir = server.current_stamp(&ws, model::Freshness::Cached);
+        assert_eq!(stats(), model::StampStats { module_files_scans: 1, source_dir_scans: 2, load_calls: 0 });
+        assert_ne!(stamp_after_dir, lock(&server.model).as_ref().unwrap().stamp);
+        std::fs::remove_dir(root.join("modules/app/src/test/scala")).unwrap();
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            future,
+        );
+        // Reset source_dirs back to settled state without `src/test/scala`.
+        assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            future,
+        );
+
+        // A dangling symlink at `src/test/scala` whose target is created later invalidates
+        // `source_dirs` immediately even though `src/test`'s lexical mtime does not change.
+        #[cfg(unix)]
+        {
+            let target_dir = root.join("elsewhere/test-scala");
+            let link_path = root.join("modules/app/src/test/scala");
+            std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
+            let before_link = stats();
+            let symlink_stamp = server.current_stamp(&ws, model::Freshness::Fresh);
+            assert_eq!(symlink_stamp, lock(&server.model).as_ref().unwrap().stamp);
+            lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                future,
+            );
+            std::fs::create_dir_all(&target_dir).unwrap();
+            let after_target = server.current_stamp(&ws, model::Freshness::Cached);
+            assert_eq!(stats().module_files_scans, before_link.module_files_scans + 1);
+            assert_eq!(stats().source_dir_scans, before_link.source_dir_scans + 2);
+            assert_ne!(after_target, lock(&server.model).as_ref().unwrap().stamp);
+            std::fs::remove_file(&link_path).unwrap();
+            std::fs::remove_dir_all(root.join("elsewhere")).unwrap();
+            assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+            lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                future,
+            );
+        }
+
+        // Adding a brand new module is skipped within TTL for `Cached`, but immediately seen by `Fresh`
+        // (`workspace/buildTargets` and build commands).
+        let before_mod = stats();
+        write_settled(&root.join("modules/extra/scpm.yaml"), "scala: none\n");
+        let cached_stamp = server.current_stamp(&ws, model::Freshness::Cached);
+        assert_eq!(stats(), before_mod);
+        assert_eq!(cached_stamp, lock(&server.model).as_ref().unwrap().stamp);
+
+        let fresh_stamp = server.current_stamp(&ws, model::Freshness::Fresh);
+        assert_eq!(stats().module_files_scans, before_mod.module_files_scans + 1);
+        assert_eq!(stats().source_dir_scans, before_mod.source_dir_scans + 1);
+        assert_ne!(fresh_stamp, lock(&server.model).as_ref().unwrap().stamp);
+        std::fs::remove_dir_all(root.join("modules/extra")).unwrap();
+        assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            std::time::Duration::ZERO,
+            std::time::Duration::ZERO,
+            future,
+        );
+
+        // Empty `buildTarget/compile` and `buildTarget/cleanCache` always perform a fresh check.
+        let before_cmds = stats();
+        server.route("buildTarget/compile", &json!({"targets": []}), "c", &flag).unwrap();
+        server.route("buildTarget/cleanCache", &json!({"targets": []}), "cc", &flag).unwrap();
+        assert_eq!(stats().module_files_scans, before_cmds.module_files_scans + 2);
+        assert_eq!(stats().source_dir_scans, before_cmds.source_dir_scans + 2);
+
+        // Expiring TTL forces a single refresh on the next read-only query.
+        let before_ttl = stats();
+        lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
+            model::STAMP_TTL + std::time::Duration::from_millis(10),
+            model::STAMP_TTL + std::time::Duration::from_millis(10),
+            future,
+        );
+        server.route("buildTarget/sources", &target_params, "q", &flag).unwrap();
+        assert_eq!(stats().module_files_scans, before_ttl.module_files_scans + 1);
+        assert_eq!(stats().source_dir_scans, before_ttl.source_dir_scans + 1);
+
+        // Editing a known `scpm.yaml` triggers reload immediately on a read-only query without
+        // waiting for `STAMP_TTL`.
+        let before_edit = stats();
+        std::fs::write(root.join("modules/app/scpm.yaml"), "scala: none\njavacOptions: [-Xlint]\n").unwrap();
+        let _ = server.route("buildTarget/javacOptions", &target_params, "q", &flag);
+        assert_eq!(stats().load_calls, before_edit.load_calls + 1);
+        // `load()` runs `before` and `after` fresh checks on failure (+2).
+        assert_eq!(stats().module_files_scans, before_edit.module_files_scans + 2);
     }
 }
