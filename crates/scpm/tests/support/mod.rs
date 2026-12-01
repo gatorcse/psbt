@@ -9,6 +9,14 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Skips a test whose prerequisite tools are missing, except in CI, where they must be there.
+pub fn skip(why: &str) {
+    if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {
+        panic!("{why}, and CI must run this test");
+    }
+    eprintln!("skipping: {why}");
+}
+
 #[derive(Debug, Clone)]
 pub struct Request {
     pub method: String,

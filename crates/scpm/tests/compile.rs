@@ -15,18 +15,22 @@ mod support;
 
 /// Prerequisites of the daemon tests: also a platform the daemon runs on.
 fn daemon_prerequisites() -> bool {
-    prerequisites() && scpm::daemon::SUPPORTED
+    scpm::daemon::SUPPORTED && prerequisites()
 }
 
-/// The compile worker, and the resolver sidecar that locks the fixtures (no `cs` needed).
+/// The compile worker, the resolver sidecar that locks the fixtures, and a JDK (no `cs` needed).
 fn prerequisites() -> bool {
     use scpm::helpers::Helper;
     let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
     let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
-    if !(has_worker && has_resolver) {
-        eprintln!("skipping: needs the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)");
+    let has_java = scpm::worker::java().is_ok();
+    if !(has_worker && has_resolver && has_java) {
+        support::skip(
+            "needs a JDK, the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
+        );
+        return false;
     }
-    has_worker && has_resolver
+    true
 }
 
 fn workspace() -> tempfile::TempDir {
@@ -1668,7 +1672,7 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
         return;
     }
     let Ok(runner) = scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner) else {
-        eprintln!("skipping: needs the test runner jar (run `sbt package` in worker/)");
+        support::skip("needs the test runner jar (run `sbt package` in worker/)");
         return;
     };
     let mut files = std::collections::HashMap::new();
@@ -1743,9 +1747,12 @@ fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
     if !prerequisites() {
         return;
     }
-    let Ok(java) = scpm::worker::java() else { return };
+    let Ok(java) = scpm::worker::java() else {
+        support::skip("no JDK available");
+        return;
+    };
     if java.major < scpm::aot::MIN_JAVA {
-        eprintln!("skipping: JDK {} < {}", java.major, scpm::aot::MIN_JAVA);
+        support::skip(&format!("JDK {} < {}", java.major, scpm::aot::MIN_JAVA));
         return;
     }
 
