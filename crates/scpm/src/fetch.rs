@@ -191,14 +191,12 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
     }
     if opts.verify {
         report.verified = present.len();
+        let before_stamps: Vec<Option<FileStamp>> =
+            present.iter().map(|i| has_verdict(&i.dest).then(|| file_stamp(&i.dest)).flatten()).collect();
         let hashes = hash_files(present.iter().map(|i| i.dest.as_path()).collect());
-        for (item, hash) in present.into_iter().zip(hashes) {
+        for ((item, before), hash) in present.into_iter().zip(before_stamps).zip(hashes) {
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
-                if has_verdict(&item.dest)
-                    && let Some(stamp) = file_stamp(&item.dest)
-                {
-                    write_verdict(&item.dest, &stamp, &item.sha256);
-                }
+                write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
                 report.present += 1;
             } else {
                 let had_verdict = take_verdict_flag(&item.dest);
@@ -492,13 +490,12 @@ async fn fetch_one(
         }
         // A queued repair was already counted as verified; a new file wasn't.
         rehashed = !replace;
+        let before = file_stamp_from_meta(&item.dest, &meta);
         let dest = item.dest.clone();
         let hash = tokio::task::spawn_blocking(move || sha256_file(&dest)).await.expect("hash task");
         if hash.is_ok_and(|h| h == item.sha256) {
-            if (record_verdict || has_verdict(&item.dest))
-                && let Some(stamp) = file_stamp(&item.dest)
-            {
-                write_verdict(&item.dest, &stamp, &item.sha256);
+            if record_verdict || has_verdict(&item.dest) {
+                write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
             }
             release(lock, &lock_path);
             return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
@@ -898,6 +895,14 @@ fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let _ = tmp.persist(&vpath);
 }
 
+fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
+    if let Some(stamp) = before
+        && file_stamp(path).as_ref() == Some(stamp)
+    {
+        write_verdict(path, stamp, sha256);
+    }
+}
+
 /// Checks whether `path` (whose `meta` already matched the expected size) has sha256 `expected`.
 /// Trusts a cached `(path, len, modified)` verdict when `verify` is false; bypasses it when
 /// `verify` is true, updating or removing stale verdicts on completion.
@@ -922,11 +927,7 @@ pub(crate) fn verify_cached_sha256_with(
         remove_verdict(path);
         return false;
     }
-    if let Some(stamp) = before
-        && file_stamp(path).as_ref() == Some(&stamp)
-    {
-        write_verdict(path, &stamp, &actual);
-    }
+    write_verdict_if_unchanged(path, before.as_ref(), &actual);
     true
 }
 
