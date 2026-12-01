@@ -422,7 +422,8 @@ impl Server {
                 Ok(ok) => (*ok, None),
                 Err(e) => (false, Some(e.as_str())),
             };
-            reporter.finish(title, ok, started.elapsed().as_millis() as u64, error);
+            let run_error = error.map(crate::report::RunError::new);
+            reporter.finish(title, ok, started.elapsed().as_millis() as u64, run_error.as_ref());
             if let Some(e) = error.filter(|_| !cancelled) {
                 self.log_message(MSG_ERROR, e.to_string(), Some(origin));
                 self.notify("build/showMessage", json!({"type": MSG_ERROR, "originId": origin, "message": e}));
