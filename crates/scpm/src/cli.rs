@@ -15,7 +15,7 @@ use crate::graph::Graph;
 use crate::ide;
 use crate::install::{self, ClasspathKind, InstallOptions, InstallSummary};
 use crate::lockfile::Lockfile;
-use crate::report::{Event, Mode, Reporter};
+use crate::report::{Event, Mode, Reporter, RunError};
 use crate::testing;
 use crate::workspace::{self, Workspace};
 
@@ -321,6 +321,8 @@ pub enum SchemaFile {
 pub fn main() -> ExitCode {
     let cli = Cli::parse();
     let json = cli.json;
+    let is_ci = matches!(cli.command, Command::Ci { .. });
+    let dir = cli.dir.clone();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Config(diags)) => {
@@ -329,6 +331,11 @@ pub fn main() -> ExitCode {
                 print_json(&error).unwrap_or_else(report_write_error);
             } else {
                 eprintln!("{diags}");
+                if is_ci && Mode::detect(json) == Mode::Github {
+                    let prefix = ci_repo_prefix(dir.as_deref());
+                    let report_diags = crate::report::github::from_config_diagnostics(&diags, "ci", &prefix);
+                    crate::report::github::emit(&report_diags, &[], &[], "ci", false, None);
+                }
             }
             ExitCode::from(2)
         }
@@ -338,6 +345,10 @@ pub fn main() -> ExitCode {
                 print_json(&error).unwrap_or_else(report_write_error);
             } else {
                 eprintln!("error: {message}");
+                if is_ci && Mode::detect(json) == Mode::Github {
+                    let err = RunError::new(message);
+                    crate::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
+                }
             }
             ExitCode::from(2)
         }
@@ -354,6 +365,10 @@ pub fn main() -> ExitCode {
                 let _ = print_json(&serde_json::json!({"ok": false, "error": {"kind": "command", "message": message}}));
             } else {
                 eprintln!("error: {message}");
+                if is_ci && Mode::detect(json) == Mode::Github {
+                    let err = RunError::new(message);
+                    crate::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
+                }
             }
             ExitCode::FAILURE
         }
@@ -637,7 +652,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
                 // The reporter includes the error, so JSON output stays one document.
                 Err(e) => {
-                    reporter.finish("compile", false, elapsed, Some(&e.to_string()));
+                    let err = run_error_from_compile(&e);
+                    reporter.finish("compile", false, elapsed, Some(&err));
                     Err(Failure::Silent)
                 }
             }
@@ -659,7 +675,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 report_name: None,
             };
             let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter);
-            reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_deref());
+            reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_ref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
         Command::Ci { timeout } => {
@@ -673,11 +689,19 @@ fn run(cli: Cli) -> Result<(), Failure> {
             // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock
             // this only restores from the lock, so it never runs `cs` or the resolver. Frozen
             // also leaves IDE files alone.
-            let installed = match ensure_installed(&ws, &graph, true) {
-                Ok((lock, _)) => Ok(lock),
+            let installed = match install::ensure(&ws, &graph, true) {
+                Ok((lock, summary)) => {
+                    report_ensure(&summary);
+                    Ok(lock)
+                }
+                Err(install::InstallError::MachineConfig(diags)) | Err(install::InstallError::Workspace(diags)) => {
+                    return Err(Failure::Config(diags));
+                }
+                Err(install::InstallError::Coursier(crate::coursier::CoursierError::CredentialClash(d))) => {
+                    return Err(Failure::Config(d.into()));
+                }
                 // A stale lock, a failed download, …: part of the run's one summary.
-                Err(Failure::Command(message)) => Err(message),
-                Err(other) => return Err(other),
+                Err(e) => Err(run_error_from_install(&e)),
             };
             // Held until the run's log is written, as for `compile` and `test`, so another
             // command in this checkout never builds or writes `.scpm/runs` at the same time; a
@@ -693,13 +717,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             };
             let (ok, error) = match installed {
                 Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
-                Err(message) => {
+                Err(err) => {
                     // As a run that gets as far as testing does: no report is left from before.
                     testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-                    (false, Some(message))
+                    (false, Some(err))
                 }
             };
-            reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_deref());
+            reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_ref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
         Command::Run { target, main, frozen, args } => {
@@ -1015,7 +1039,7 @@ fn compile_and_test(
     selected: &std::collections::BTreeSet<String>,
     opts: &testing::TestOptions,
     reporter: &std::sync::Arc<Reporter>,
-) -> (bool, Option<String>) {
+) -> (bool, Option<RunError>) {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
     // Clear every selected variant's report first, including ones that no longer have tests,
     // so no failure after this point (a missing JDK included) leaves the last run's reports.
@@ -1046,8 +1070,43 @@ fn compile_and_test(
     });
     match result {
         Ok(Ok(ok)) => (ok, None),
-        Ok(Err(message)) => (false, Some(message)),
-        Err(e) => (false, Some(e.to_string())),
+        Ok(Err(message)) => (false, Some(RunError::new(message))),
+        Err(e) => (false, Some(run_error_from_compile(&e))),
+    }
+}
+
+fn ci_repo_prefix(dir: Option<&std::path::Path>) -> String {
+    let Ok(cwd) = std::env::current_dir() else { return String::new() };
+    let start = match dir {
+        Some(d) => cwd.join(d),
+        None => cwd,
+    };
+    let root = workspace::find_root(&start).map(|(r, _)| r).unwrap_or_else(|_| start.canonicalize().unwrap_or(start));
+    crate::report::repo_prefix(&root)
+}
+
+fn install_error_is_lockfile(e: &install::InstallError) -> bool {
+    match e {
+        install::InstallError::Stale(_) | install::InstallError::CorruptLock(_) | install::InstallError::Lock(_) => {
+            true
+        }
+        install::InstallError::Systems(msg) | install::InstallError::Resolve(msg) => {
+            msg.starts_with(crate::lockfile::LOCK_FILE)
+        }
+        install::InstallError::WithNotice { error, .. } => install_error_is_lockfile(error),
+        _ => false,
+    }
+}
+
+fn run_error_from_install(e: &install::InstallError) -> RunError {
+    let err = RunError::new(e.to_string());
+    if install_error_is_lockfile(e) { err.in_file(crate::lockfile::LOCK_FILE) } else { err }
+}
+
+fn run_error_from_compile(e: &compile::CompileError) -> RunError {
+    match e {
+        compile::CompileError::Install(ie) => run_error_from_install(ie),
+        other => RunError::new(other.to_string()),
     }
 }
 

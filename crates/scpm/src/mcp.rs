@@ -427,10 +427,12 @@ impl Server {
         });
         let (ok, error) = match &result {
             Ok(ok) => (*ok, None),
-            Err(e) => (false, Some(e.as_str())),
+            Err(e) => (false, Some(crate::report::RunError::new(e.as_str()))),
         };
-        let mut doc =
-            compact(reporter.finish(command, ok, started.elapsed().as_millis() as u64, error), max_items(args));
+        let mut doc = compact(
+            reporter.finish(command, ok, started.elapsed().as_millis() as u64, error.as_ref()),
+            max_items(args),
+        );
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);
         }

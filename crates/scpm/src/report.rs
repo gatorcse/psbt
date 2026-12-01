@@ -158,6 +158,25 @@ type Listener = Box<dyn Fn(&Event) + Send + Sync>;
 /// view; the event log keeps everything).
 const MAX_BUFFERED_LINES: usize = 5_000;
 
+/// A run-level error that stopped the command outside any single task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunError {
+    pub message: String,
+    /// Workspace-relative (or absolute) file to anchor a GitHub annotation to, if any.
+    pub file: Option<String>,
+}
+
+impl RunError {
+    pub fn new(message: impl Into<String>) -> Self {
+        RunError { message: message.into(), file: None }
+    }
+
+    pub fn in_file(mut self, file: impl Into<String>) -> Self {
+        self.file = Some(file.into());
+        self
+    }
+}
+
 /// Collects events, writes the event log, and renders output.
 pub struct Reporter {
     mode: Mode,
@@ -329,7 +348,7 @@ impl Reporter {
     /// Finishes the run: writes `latest.ndjson`, then the mode-specific summary. An `error`
     /// (a command failure that isn't a task result) is part of the summary, so JSON output stays
     /// a single document.
-    pub fn finish(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&str>) -> serde_json::Value {
+    pub fn finish(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&RunError>) -> serde_json::Value {
         self.emit(Event::RunEnd { ok, duration_ms });
         drop(crate::lock(&self.log).take());
         if let Some(path) = &self.log_path {
@@ -339,10 +358,11 @@ impl Reporter {
         let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         let tests = TestCounts::of(&state.tests);
-        let doc = summary_doc(&state, command, ok, duration_ms, error);
+        let error_msg = error.map(|e| e.message.as_str());
+        let doc = summary_doc(&state, command, ok, duration_ms, error_msg);
         match self.mode {
             Mode::Text | Mode::Github => {
-                if let Some(e) = error {
+                if let Some(e) = error_msg {
                     eprintln!("error: {e}");
                 }
                 let failed =
@@ -394,7 +414,8 @@ impl Reporter {
                         t
                     })
                     .collect();
-                github::emit(&diags, &tests, &state.tasks, command, ok, error)
+                let run_error = error.map(|e| RunError { message: e.message.clone(), file: prefix(e.file.clone()) });
+                github::emit(&diags, &tests, &state.tasks, command, ok, run_error.as_ref())
             }
             Mode::Json => println!("{}", serde_json::to_string_pretty(&doc).expect("json")),
             Mode::Text | Mode::Quiet => {}
@@ -527,7 +548,7 @@ pub fn plain_text(s: &str) -> String {
 
 /// `<path of the workspace inside the repository>/` when running under GitHub Actions with the
 /// workspace in a subdirectory of `GITHUB_WORKSPACE`, so annotations attach to the right file.
-fn repo_prefix(root: &Path) -> String {
+pub fn repo_prefix(root: &Path) -> String {
     let Some(repo) = std::env::var_os("GITHUB_WORKSPACE") else { return String::new() };
     let repo = Path::new(&repo).canonicalize().unwrap_or_else(|_| PathBuf::from(&repo));
     match root.strip_prefix(&repo) {
@@ -550,20 +571,57 @@ pub mod github {
         tasks: &[(String, TaskStatus, u64, Option<String>)],
         command: &str,
         ok: bool,
-        error: Option<&str>,
+        error: Option<&RunError>,
     ) {
         let mut out = io::stdout().lock();
+        let summary_path = std::env::var_os("GITHUB_STEP_SUMMARY").map(PathBuf::from);
+        emit_to(&mut out, summary_path.as_deref(), diags, tests, tasks, command, ok, error);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_to(
+        out: &mut dyn Write,
+        summary_path: Option<&Path>,
+        diags: &[Diagnostic],
+        tests: &[TestCase],
+        tasks: &[(String, TaskStatus, u64, Option<String>)],
+        command: &str,
+        ok: bool,
+        error: Option<&RunError>,
+    ) {
         let mut all = diags.to_vec();
         all.extend(tests.iter().filter(|t| t.is_failure()).map(test_failure_diagnostic));
-        for line in annotations(&all) {
+        for (task, status, _, message) in tasks {
+            if *status == TaskStatus::Crashed
+                && let Some(msg) = message.as_deref().filter(|m| !m.is_empty())
+                && !all.iter().any(|d| d.task == *task && d.severity == Severity::Error)
+            {
+                all.push(Diagnostic {
+                    task: task.clone(),
+                    severity: Severity::Error,
+                    file: None,
+                    range: None,
+                    code: None,
+                    message: plain_text(msg),
+                    rendered: None,
+                    actions: Vec::new(),
+                });
+            }
+        }
+        let mut annotation_diags = Vec::with_capacity(all.len() + usize::from(error.is_some()));
+        if let Some(e) = error {
+            annotation_diags.push(run_error_diagnostic(command, e));
+        }
+        annotation_diags.extend(all.iter().cloned());
+        for line in annotations(&annotation_diags) {
             let _ = writeln!(out, "{line}");
         }
-        if let Some(path) = std::env::var_os("GITHUB_STEP_SUMMARY")
+        if let Some(path) = summary_path
             && let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path)
         {
             let mut text = summary(&all, tasks, command, ok);
             if let Some(e) = error {
-                text.push_str(&format!("**Error:** {}\n\n", escape_md(e)));
+                text.push_str(&format!("**Error:** {}\n\n", escape_md(&plain_text(&e.message))));
             }
             let _ = f.write_all(text.as_bytes());
             let counts = TestCounts::of(tests);
@@ -577,6 +635,57 @@ pub mod github {
                 );
             }
         }
+    }
+
+    fn run_error_diagnostic(command: &str, e: &RunError) -> Diagnostic {
+        Diagnostic {
+            task: format!("scpm {command}"),
+            severity: Severity::Error,
+            file: e.file.clone(),
+            range: None,
+            code: None,
+            message: plain_text(&e.message),
+            rendered: None,
+            actions: Vec::new(),
+        }
+    }
+
+    /// Converts configuration diagnostics (`crate::diag::Diagnostics`) into GitHub-ready diagnostics.
+    pub fn from_config_diagnostics(
+        diags: &crate::diag::Diagnostics,
+        command: &str,
+        repo_prefix: &str,
+    ) -> Vec<Diagnostic> {
+        let task = format!("scpm {command}");
+        diags
+            .0
+            .iter()
+            .map(|d| {
+                let file = d.file.as_ref().map(|p| {
+                    let s = crate::diag::slash_path(p);
+                    if Path::new(&s).is_absolute() { s } else { format!("{repo_prefix}{s}") }
+                });
+                let range = d.line.map(|l| {
+                    let c = d.column.unwrap_or(1) as u64;
+                    Range { start: Position { line: l as u64, col: c }, end: Position { line: l as u64, col: c } }
+                });
+                let body = d.with_help_inline();
+                let message = match &d.key {
+                    Some(k) => format!("{k}: {body}"),
+                    None => body,
+                };
+                Diagnostic {
+                    task: task.clone(),
+                    severity: Severity::Error,
+                    file,
+                    range,
+                    code: None,
+                    message: plain_text(&message),
+                    rendered: None,
+                    actions: Vec::new(),
+                }
+            })
+            .collect()
     }
 
     /// A failed test as an error annotation at its source location.
@@ -596,28 +705,32 @@ pub mod github {
         }
     }
 
+    fn format_annotation(kind: &str, d: &Diagnostic) -> String {
+        let mut props = Vec::new();
+        if let Some(f) = &d.file {
+            props.push(format!("file={}", escape_property(f)));
+        }
+        if let Some(r) = &d.range {
+            props.push(format!("line={}", r.start.line));
+            props.push(format!("col={}", r.start.col));
+            props.push(format!("endLine={}", r.end.line));
+            props.push(format!("endColumn={}", r.end.col));
+        }
+        let title = match &d.code {
+            Some(c) => format!("{} [{c}]", d.task),
+            None => d.task.clone(),
+        };
+        props.push(format!("title={}", escape_property(&title)));
+        format!("::{kind} {}::{}", props.join(","), escape_data(&d.message))
+    }
+
     /// Errors first, then warnings, each capped; files in the same order as reported.
     pub fn annotations(diags: &[Diagnostic]) -> Vec<String> {
         let mut out = Vec::new();
         for (severity, kind) in [(Severity::Error, "error"), (Severity::Warning, "warning")] {
             let matching: Vec<&Diagnostic> = diags.iter().filter(|d| d.severity == severity).collect();
             for d in matching.iter().take(PER_TYPE_CAP) {
-                let mut props = Vec::new();
-                if let Some(f) = &d.file {
-                    props.push(format!("file={}", escape_property(f)));
-                }
-                if let Some(r) = &d.range {
-                    props.push(format!("line={}", r.start.line));
-                    props.push(format!("col={}", r.start.col));
-                    props.push(format!("endLine={}", r.end.line));
-                    props.push(format!("endColumn={}", r.end.col));
-                }
-                let title = match &d.code {
-                    Some(c) => format!("{} [{c}]", d.task),
-                    None => d.task.clone(),
-                };
-                props.push(format!("title={}", escape_property(&title)));
-                out.push(format!("::{kind} {}::{}", props.join(","), escape_data(&d.message)));
+                out.push(format_annotation(kind, d));
             }
             if matching.len() > PER_TYPE_CAP {
                 out.push(format!(
@@ -743,5 +856,74 @@ mod tests {
             Event::TaskEnd { task: "a#compile".into(), status: TaskStatus::UpToDate, duration_ms: 3, message: None };
         let s = serde_json::to_string(&e).unwrap();
         assert_eq!(s, r#"{"t":"task.end","task":"a#compile","status":"upToDate","durationMs":3}"#);
+    }
+
+    #[test]
+    fn run_errors_emit_escaped_annotations_and_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let summary_file = dir.path().join("summary.md");
+        let mut out = Vec::new();
+        let err = RunError::new("scpm-lock.yaml is out of date for: a@jvm\n  help: run 100% `scpm install`")
+            .in_file("sub/scpm-lock.yaml");
+        emit_to(&mut out, Some(&summary_file), &[], &[], &[], "ci", false, Some(&err));
+        let out = String::from_utf8(out).unwrap();
+        assert_eq!(
+            out,
+            "::error file=sub/scpm-lock.yaml,title=scpm ci::scpm-lock.yaml is out of date for: a@jvm%0A  help: run 100%25 `scpm install`\n"
+        );
+        let md = fs::read_to_string(&summary_file).unwrap();
+        assert!(md.contains("### scpm ci: ❌ failed"), "{md}");
+        assert!(md.contains("**Error:** scpm-lock.yaml is out of date for: a@jvm"), "{md}");
+    }
+
+    #[test]
+    fn config_diagnostics_convert_to_file_anchored_annotations() {
+        let mut diags = crate::diag::Diagnostics::default();
+        let mut d =
+            crate::diag::Diagnostic::new("unknown key `scal`").in_file("scpm.yaml").with_help("did you mean `scala`?");
+        d.line = Some(3);
+        d.column = Some(1);
+        diags.push(d);
+        let converted = from_config_diagnostics(&diags, "ci", "packages/app/");
+        let lines = annotations(&converted);
+        assert_eq!(
+            lines,
+            vec![
+                "::error file=packages/app/scpm.yaml,line=3,col=1,endLine=3,endColumn=1,title=scpm ci::unknown key `scal` (help: did you mean `scala`?)"
+            ]
+        );
+    }
+
+    #[test]
+    fn crashed_task_with_warning_still_emits_crash_error_and_respects_cap() {
+        let mut diags: Vec<Diagnostic> = (1..=10).map(|n| diag(Severity::Error, n)).collect();
+        diags.push(Diagnostic {
+            task: "crashed@jvm-3#compile".into(),
+            severity: Severity::Warning,
+            file: None,
+            range: None,
+            code: None,
+            message: "unused import".into(),
+            rendered: None,
+            actions: vec![],
+        });
+        let tasks = vec![("crashed@jvm-3#compile".into(), TaskStatus::Crashed, 5, Some("worker died".into()))];
+        let mut out = Vec::new();
+        let err = RunError::new("setup failed");
+        emit_to(&mut out, None, &diags, &[], &tasks, "ci", false, Some(&err));
+        let out = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        // Run error + 10 task errors + 1 crash error = 12 errors -> capped at 10 ::error + 1 notice + 1 warning.
+        assert_eq!(lines.iter().filter(|l| l.starts_with("::error ")).count(), PER_TYPE_CAP, "{out}");
+        assert!(lines[0].starts_with("::error title=scpm ci::setup failed"), "{out}");
+        assert!(lines.iter().any(|l| l.starts_with("::notice title=scpm::2 more errors")), "{out}");
+        assert!(lines.iter().any(|l| l.starts_with("::warning ")), "{out}");
+
+        // Without the 10 extra errors, the crashed task with an existing warning still emits its crash error.
+        let mut out2 = Vec::new();
+        emit_to(&mut out2, None, &diags[10..], &[], &tasks, "ci", false, None);
+        let out2 = String::from_utf8(out2).unwrap();
+        assert!(out2.contains("::error title=crashed@jvm-3#compile::worker died"), "{out2}");
+        assert!(out2.contains("::warning title=crashed@jvm-3#compile::unused import"), "{out2}");
     }
 }

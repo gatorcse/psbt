@@ -320,6 +320,185 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     assert!(!old_report.exists(), "a run that fails after the install leaves no report from before");
 }
 
+#[cfg(unix)]
+#[test]
+fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
+    let dir = workspace(&[
+        ("scpm-workspace.yaml", "modules: ['modules/*']\n"),
+        ("modules/a/scpm.yaml", "scala: none\n"),
+        ("modules/b/scpm.yaml", "scala: none\n"),
+    ]);
+    let bin = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let ci_scpm = |cs: &Path, summary: &Path| {
+        let mut cmd = scpm(dir.path());
+        cmd.env("SCPM_CS", cs)
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env("COURSIER_CACHE", cache.path())
+            .env("GITHUB_ACTIONS", "true")
+            .env("GITHUB_STEP_SUMMARY", summary)
+            .env_remove("GITHUB_WORKSPACE")
+            .env_remove("CI");
+        cmd
+    };
+    let failing = fake_cs(bin.path(), true);
+
+    // 1. Missing lockfile: file-anchored ::error and mirrored summary.
+    let missing_summary = dir.path().join("missing-summary.md");
+    let out = ci_scpm(&failing, &missing_summary).arg("ci").assert().code(1).get_output().stdout.clone();
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        out.contains("::error file=scpm-lock.yaml,title=scpm ci::scpm-lock.yaml is out of date for: a@jvm, b@jvm%0A"),
+        "{out}"
+    );
+    let md = fs::read_to_string(&missing_summary).unwrap();
+    assert!(md.contains("### scpm ci: ❌ failed"), "{md}");
+    assert!(md.contains("**Error:** scpm-lock.yaml is out of date for: a@jvm, b@jvm"), "{md}");
+
+    // 2. Stale lockfile: file-anchored ::error and mirrored summary.
+    scpm(dir.path())
+        .args(["install"])
+        .env("SCPM_CS", fake_cs(bin.path(), false))
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .assert()
+        .success();
+    fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
+        .unwrap();
+    let stale_summary = dir.path().join("stale-summary.md");
+    let out = ci_scpm(&failing, &stale_summary).arg("ci").assert().code(1).get_output().stdout.clone();
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        out.contains("::error file=scpm-lock.yaml,title=scpm ci::scpm-lock.yaml is out of date for: b@jvm%0A"),
+        "{out}"
+    );
+    let md = fs::read_to_string(&stale_summary).unwrap();
+    assert!(md.contains("### scpm ci: ❌ failed"), "{md}");
+    assert!(md.contains("**Error:** scpm-lock.yaml is out of date for: b@jvm"), "{md}");
+
+    // 3. --json stays clean JSON on stdout even with GITHUB_ACTIONS=true.
+    let json_summary = dir.path().join("json-summary.md");
+    let json_out = ci_scpm(&failing, &json_summary).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
+    let doc: Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert!(!String::from_utf8_lossy(&json_out).contains("::error"));
+    assert!(!json_summary.exists(), "--json must not write GITHUB_STEP_SUMMARY");
+}
+
+#[test]
+fn ci_github_actions_emits_error_annotations_for_config_diagnostics() {
+    let repo = tempfile::tempdir().unwrap();
+    let ws_dir = repo.path().join("packages/app");
+    fs::create_dir_all(ws_dir.join("modules/a")).unwrap();
+    fs::write(ws_dir.join("scpm-workspace.yaml"), "modules: ['modules/*']\n").unwrap();
+    fs::write(ws_dir.join("modules/a/scpm.yaml"), "scala: 3.9.0\nscal: true\n").unwrap();
+
+    let summary = repo.path().join("config-summary.md");
+    let out = scpm(&ws_dir)
+        .arg("ci")
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_WORKSPACE", repo.path())
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("modules/a/scpm.yaml:2:1: unknown key `scal`"))
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8_lossy(&out);
+    assert!(
+        out.contains("::error file=packages/app/modules/a/scpm.yaml,line=2,col=1,endLine=2,endColumn=1,title=scpm ci::unknown key `scal`"),
+        "{out}"
+    );
+    let md = fs::read_to_string(&summary).unwrap();
+    assert!(md.contains("### scpm ci: ❌ failed"), "{md}");
+    assert!(md.contains("`packages/app/modules/a/scpm.yaml:2:1`"), "{md}");
+    assert!(md.contains("unknown key `scal`"), "{md}");
+
+    // --json stays clean JSON on stdout even with GITHUB_ACTIONS=true.
+    let json_summary = repo.path().join("config-json-summary.md");
+    let json_out = scpm(&ws_dir)
+        .args(["--json", "ci"])
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_WORKSPACE", repo.path())
+        .env("GITHUB_STEP_SUMMARY", &json_summary)
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["kind"], "config");
+    assert!(!json_summary.exists(), "--json must not write GITHUB_STEP_SUMMARY");
+}
+
+#[cfg(unix)]
+#[test]
+fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
+    let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\n")]);
+    let bin = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    scpm(dir.path())
+        .args(["install"])
+        .env("SCPM_CS", fake_cs(bin.path(), false))
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .assert()
+        .success();
+
+    // Missing explicit SCPM_JAVA.
+    let summary = dir.path().join("jdk-summary.md");
+    let missing = bin.path().join("no-such-java");
+    let out = scpm(dir.path())
+        .arg("ci")
+        .env("SCPM_CS", fake_cs(bin.path(), true))
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_JAVA", &missing)
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .env_remove("CI")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.contains("::error title=scpm ci::") && out.contains("no-such-java"), "{out}");
+    let md = fs::read_to_string(&summary).unwrap();
+    assert!(md.contains("### scpm ci: ❌ failed"), "{md}");
+    assert!(md.contains("**Error:**") && md.contains("no-such-java"), "{md}");
+
+    // Cleared PATH (with JAVA_HOME/SCPM_JAVA* unset): also emits ::error title=scpm ci::.
+    let path_summary = dir.path().join("path-summary.md");
+    let out = scpm(dir.path())
+        .arg("ci")
+        .env("SCPM_CS", fake_cs(bin.path(), true))
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env("PATH", "")
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_STEP_SUMMARY", &path_summary)
+        .env_remove("SCPM_JAVA")
+        .env_remove("SCPM_JAVA_HOME")
+        .env_remove("JAVA_HOME")
+        .env_remove("CI")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8_lossy(&out);
+    assert!(out.contains("::error title=scpm ci::"), "{out}");
+    let md = fs::read_to_string(&path_summary).unwrap();
+    assert!(md.contains("### scpm ci: ❌ failed") && md.contains("**Error:**"), "{md}");
+}
+
 #[test]
 fn run_target_must_also_pass_the_global_filter() {
     // An include filter that doesn't cover the target excludes it (no union with the target).
