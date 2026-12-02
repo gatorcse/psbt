@@ -19,7 +19,7 @@ catalog:
 mainClass: hello.Main
 
 testDependencies:
-  org.scalameta::munit: catalog:
+  org.scalameta::munit: catalog
 ```
 
 When the project outgrows one module, convert it in place:

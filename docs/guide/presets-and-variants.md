@@ -15,7 +15,7 @@ presets:
       - -encoding
       - UTF-8
     testDependencies:
-      org.scalameta::munit: catalog:
+      org.scalameta::munit: catalog
 
   strict-lib:
     extends: [common]

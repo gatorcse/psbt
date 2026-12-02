@@ -77,7 +77,7 @@ Options:
 
 ## `--json` error envelope
 
-When `--json` is set, stdout always holds exactly one JSON document:
+When `--json` is set, stdout holds a single JSON document (except on a successful `scpm run`, which hands stdout directly to the launched JVM program; pre-launch config, usage, or compile errors still emit the JSON error envelope):
 - Config error (exit `2`): `{"ok": false, "error": {"kind": "config", "diagnostics": [...]}}`
 - Usage error (exit `2`): `{"ok": false, "error": {"kind": "usage", "message": "..."}}`
 - Command error (exit `1`): `{"ok": false, "error": {"kind": "command", "message": "..."}}`

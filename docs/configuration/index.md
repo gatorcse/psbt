@@ -24,6 +24,7 @@ Print any schema to a file or point your YAML language server (`yaml-language-se
 Or dump any schema from the CLI:
 
 ```bash
+mkdir -p schema
 scpm schema workspace > schema/workspace.json
 ```
 

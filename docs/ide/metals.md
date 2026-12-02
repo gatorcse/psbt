@@ -24,9 +24,9 @@ Sources JARs are never stored in `scpm-lock.yaml`. Running `scpm ide metals` fet
 
 ### Automatic refresh & ownership
 
-`scpm` records a SHA-256 hash of its generated `.metals/mbt.json` in `.scpm/ide/mbt.json.sha256`. On non-frozen `scpm install`, `scpm` refreshes `.metals/mbt.json` using cached sources JARs if:
-1. `scpm` already owns `.metals/mbt.json` (or `ide.metals: true` is set in workspace config), **and**
-2. No custom Metals importer script (`*.mbt.sh`, `*.mbt.scala`, `*.mbt.java`, `*.mbt.bat`) exists in the workspace root.
+`scpm` records a SHA-256 hash of its generated `.metals/mbt.json` in `.scpm/ide/mbt.json.sha256`. On non-frozen `scpm install`, `scpm` refreshes `.metals/mbt.json` using cached sources JARs when **no** custom Metals importer script (`*.mbt.sh`, `*.mbt.scala`, `*.mbt.java`, `*.mbt.bat`) exists in the workspace root and either:
+1. `scpm` still owns `.metals/mbt.json` (its SHA-256 matches `.scpm/ide/mbt.json.sha256`), **or**
+2. `ide.metals: true` is set in workspace config (note that setting `ide.metals: true` overwrites manual edits to `.metals/mbt.json` whenever no importer script is present).
 
 ## Metals v1 (over BSP)
 

@@ -25,7 +25,7 @@ Whenever you run a non-frozen `scpm install` (or a local `compile`, `test`, or `
     idea: true       # keep .idea/ updated
     semanticdb: true # emit SemanticDB (for Metals v1 over BSP)
   ```
-- Ownership checks protect hand-edited files or files written by another tool (such as a Metals `*.mbt.sh` importer script or an existing `.bsp/scpm.json` / `.idea/` directory).
+- Ownership checks protect hand-edited `.bsp/scpm.json` and `.idea/` files, as well as `.metals/mbt.json` when no explicit `ide.metals: true` is set or when a Metals `*.mbt.*` importer script exists. Note that setting `ide.metals: true` explicitly overwrites `.metals/mbt.json` on non-frozen installs even if it was hand-edited (unless an importer script is present).
 
 ## AI Agents & MCP
 

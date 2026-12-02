@@ -39,6 +39,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # needed if using -F '...[origin/main]'
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -52,6 +54,8 @@ jobs:
           key: scpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scpm-lock.yaml') }}
           restore-keys: |
             scpm-${{ runner.os }}-${{ runner.arch }}-
+      # scpm is not installed by this workflow yet: no release is published.
+      # Build it from a git checkout first, or add an install step once it is packaged.
       - run: scpm ci
 ```
 

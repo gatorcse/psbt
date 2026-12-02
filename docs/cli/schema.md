@@ -5,6 +5,7 @@ Print the JSON Schema (draft `2020-12`) for one of `scpm`'s configuration files 
 ## Examples
 
 ```bash
+mkdir -p schema
 scpm schema workspace > schema/workspace.json
 scpm schema module > schema/module.json
 scpm schema single-module > schema/single-module.json

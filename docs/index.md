@@ -61,10 +61,10 @@ presets:
 extends: [lib]
 
 dependencies:
-  org.typelevel::cats-effect: catalog:
+  org.typelevel::cats-effect: catalog
 
 testDependencies:
-  org.scalameta::munit: catalog:
+  org.scalameta::munit: catalog
 ```
 
 ## What works today

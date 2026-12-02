@@ -1,7 +1,33 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { nextTick, ref } from 'vue'
 
-const activeTab = ref<'yaml' | 'terminal'>('yaml')
+type TabId = 'yaml' | 'terminal'
+
+const activeTab = ref<TabId>('yaml')
+const yamlTabRef = ref<HTMLButtonElement | null>(null)
+const terminalTabRef = ref<HTMLButtonElement | null>(null)
+
+function selectTab(tab: TabId, moveFocus = false) {
+  activeTab.value = tab
+  if (moveFocus) {
+    nextTick(() => {
+      ;(tab === 'yaml' ? yamlTabRef.value : terminalTabRef.value)?.focus()
+    })
+  }
+}
+
+function onTabKeydown(event: KeyboardEvent) {
+  if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+    event.preventDefault()
+    selectTab(activeTab.value === 'yaml' ? 'terminal' : 'yaml', true)
+  } else if (event.key === 'Home') {
+    event.preventDefault()
+    selectTab('yaml', true)
+  } else if (event.key === 'End') {
+    event.preventDefault()
+    selectTab('terminal', true)
+  }
+}
 </script>
 
 <template>
@@ -14,27 +40,44 @@ const activeTab = ref<'yaml' | 'terminal'>('yaml')
       </div>
       <div class="hero-tabs" role="tablist" aria-label="scpm quick look">
         <button
+          id="hero-tab-yaml"
+          ref="yamlTabRef"
           type="button"
           role="tab"
+          aria-controls="hero-panel-yaml"
           :aria-selected="activeTab === 'yaml'"
+          :tabindex="activeTab === 'yaml' ? 0 : -1"
           :class="['hero-tab', { active: activeTab === 'yaml' }]"
-          @click="activeTab = 'yaml'"
+          @click="selectTab('yaml')"
+          @keydown="onTabKeydown"
         >
           scpm.yaml
         </button>
         <button
+          id="hero-tab-terminal"
+          ref="terminalTabRef"
           type="button"
           role="tab"
+          aria-controls="hero-panel-terminal"
           :aria-selected="activeTab === 'terminal'"
+          :tabindex="activeTab === 'terminal' ? 0 : -1"
           :class="['hero-tab', { active: activeTab === 'terminal' }]"
-          @click="activeTab = 'terminal'"
+          @click="selectTab('terminal')"
+          @keydown="onTabKeydown"
         >
           terminal
         </button>
       </div>
     </div>
 
-    <div v-if="activeTab === 'yaml'" class="hero-card-body">
+    <div
+      v-if="activeTab === 'yaml'"
+      id="hero-panel-yaml"
+      role="tabpanel"
+      aria-labelledby="hero-tab-yaml"
+      tabindex="0"
+      class="hero-card-body"
+    >
       <pre><code><span class="key">scala</span>: <span class="str">3.9.0</span>
 <span class="key">mainClass</span>: <span class="str">hello.Main</span>
 
@@ -45,7 +88,14 @@ const activeTab = ref<'yaml' | 'terminal'>('yaml')
   <span class="key">org.scalameta::munit</span>: <span class="str">1.2.1</span></code></pre>
     </div>
 
-    <div v-else class="hero-card-body">
+    <div
+      v-else
+      id="hero-panel-terminal"
+      role="tabpanel"
+      aria-labelledby="hero-tab-terminal"
+      tabindex="0"
+      class="hero-card-body"
+    >
       <pre><code><span class="cmd">$ scpm init hello &amp;&amp; cd hello</span>
 <span class="muted">created scpm.yaml, src/main/scala/Main.scala, src/test/scala/MainSuite.scala</span>
 

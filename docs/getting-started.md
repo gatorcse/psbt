@@ -1,7 +1,7 @@
 # Getting Started
 
 ::: warning No Prebuilt Releases Yet
-There are no published GitHub releases yet. To try `scpm` today, you build the Rust binary and JVM helper JARs from a git checkout.
+There are no published GitHub releases yet. To try `scpm` today, [build it from a git checkout](https://github.com/gatorcse/scpm#try-it-from-a-checkout).
 :::
 
 ## Prerequisites

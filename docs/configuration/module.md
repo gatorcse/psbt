@@ -12,7 +12,7 @@ dependencies:
   org.typelevel::cats-core: 2.13.0
 
 testDependencies:
-  org.scalameta::munit: catalog:
+  org.scalameta::munit: catalog
 
 variants:
   '2.13':
@@ -37,7 +37,7 @@ variants:
 | `mainClass` | string | — | — |
 | `name` | string | — | Module name; defaults to the directory name. |
 | `organization` | string | — | — |
-| `platforms` | `jvm` \| `js` \| `native`[] | — | Defaults to `[jvm]`. |
+| `platforms` | (`jvm` \| `js` \| `native`)[] | — | Defaults to `[jvm]`. |
 | `providedDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Compile-only (Maven `provided`). |
 | `publish` | boolean | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 | `release` | string \| integer | — | Java release target, e.g. `17`. Defaults to the project JDK's major version. |

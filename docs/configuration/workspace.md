@@ -9,7 +9,7 @@ modules:
 organization: com.example
 
 toolchain:
-  scala: catalog:
+  scala: catalog
 
 catalog:
   scala: 3.9.0
@@ -44,7 +44,7 @@ ide:
 | `pipelines` | map&lt;string, string[]&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> — |
 | `policy` | Policy | `{}` | — |
 | `presets` | map&lt;string, ModuleFile&gt; | `{}` | Named fragments that modules merge in with `extends:`. |
-| `repositories` | `central` \| RepositoryDef[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
+| `repositories` | (`central` \| RepositoryDef)[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
 | `scpm` | string \| integer | — | <Badge type="warning" text="Planned (Phase 3)" /> Pinned scpm version. |
 | `tasks` | map&lt;string, TaskDef&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> Task defaults inherited by every module. |
 | `toolchain` | Toolchain | `{}` | — |

@@ -62,12 +62,12 @@ YAML parsers read unquoted `2.10` as the floating-point number `2.1`. Always quo
 
 ## Catalogs (`catalog:` and `catalogs:`)
 
-Define shared dependency versions once in `scpm-workspace.yaml` (or a single-module `scpm.yaml`) and reference them with `catalog:` or `catalog:<name>`:
+Define shared dependency versions once in `scpm-workspace.yaml` (or a single-module `scpm.yaml`) and reference them with `catalog` (or `catalog:<name>`):
 
 ```yaml
 # scpm-workspace.yaml
 toolchain:
-  scala: catalog:
+  scala: catalog
 
 catalog:
   scala: 3.9.0
@@ -82,17 +82,17 @@ catalogs:
 ```yaml
 # modules/api/scpm.yaml
 dependencies:
-  org.typelevel::cats-effect: catalog:
+  org.typelevel::cats-effect: catalog
   ch.qos.logback:logback-classic: catalog:logging
 
 testDependencies:
-  org.scalameta::munit: catalog:
+  org.scalameta::munit: catalog
 ```
 
-- `catalog`, `catalog:`, and `catalog:default` all refer to the top-level `catalog:` map.
+- `catalog`, `'catalog:'` (quoted—an unquoted value ending in `:` is invalid YAML), and `catalog:default` all refer to the top-level `catalog:` map.
 - `catalogs.default` is reserved and rejected as a config error.
-- Catalog entries must be concrete versions (not another `catalog:` or `workspace:*` pointer).
-- `toolchain.scala` and module `scala` can also reference `catalog:` (looked up under the key `scala`).
+- Catalog entries must be concrete versions (not another `catalog` or `workspace:*` pointer).
+- `toolchain.scala` and module `scala` can also reference `catalog` (looked up under the key `scala`).
 
 ## BOMs and overrides
 
@@ -103,7 +103,7 @@ Import Maven Bills of Materials workspace-wide or per module as a map of `org:na
 ```yaml
 boms:
   com.fasterxml.jackson:jackson-bom: 2.18.2
-  io.grpc:grpc-bom: catalog:
+  io.grpc:grpc-bom: catalog
 ```
 
 Module-level BOMs override workspace BOMs for the same coordinate, and the nearest BOM wins across upstream workspace dependencies. Scala-suffixed BOMs are skipped on Java-only (`scala: none`) modules.

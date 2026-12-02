@@ -68,12 +68,14 @@ function formatSchemaType(prop, defs) {
   if (Array.isArray(prop.type)) {
     const nonNull = prop.type.filter((t) => t !== 'null')
     if (nonNull.length === 1 && nonNull[0] === 'array' && prop.items) {
-      return `${formatSchemaType(prop.items, defs)}[]`
+      const itemType = formatSchemaType(prop.items, defs)
+      return itemType.includes('|') ? `(${itemType})[]` : `${itemType}[]`
     }
     return nonNull.join(' | ')
   }
   if (prop.type === 'array' && prop.items) {
-    return `${formatSchemaType(prop.items, defs)}[]`
+    const itemType = formatSchemaType(prop.items, defs)
+    return itemType.includes('|') ? `(${itemType})[]` : `${itemType}[]`
   }
   if (prop.type === 'object') {
     if (prop.additionalProperties && typeof prop.additionalProperties === 'object') {
