@@ -48,20 +48,6 @@ pub struct Lockfile {
     pub artifacts: BTreeMap<String, ArtifactLock>,
 }
 
-/// An OS and architecture (the machine that ran the resolver; reported, not locked).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Platform {
-    pub os: String,
-    pub arch: String,
-}
-
-impl Platform {
-    pub fn current() -> Platform {
-        Platform { os: std::env::consts::OS.to_string(), arch: std::env::consts::ARCH.to_string() }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogSelection {

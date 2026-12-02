@@ -1,6 +1,7 @@
 //! `scpm bsp` end to end: a client speaking real `Content-Length`-framed JSON-RPC over the
-//! server's stdio, against copies of the fixtures. Tests that resolve or compile need `cs`, a
-//! JDK and the worker jars (`sbt package` in worker/), and are skipped with a message otherwise.
+//! server's stdio, against copies of the fixtures. Tests that resolve or compile need a
+//! JDK, the worker jars (`sbt package` in worker/), and the staged resolver (`sbt resolver/stage`),
+//! and are skipped with a message otherwise.
 
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -27,16 +28,13 @@ enum Daemon<'a> {
 }
 
 fn prerequisites() -> bool {
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let has_cs = StdCommand::new(cs).arg("version").output().is_ok_and(|o| o.status.success());
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
         && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
     let has_java = scpm::worker::java().is_ok();
-    // The resolver sidecar locks the fixtures; `cs` still fetches sources (dependencySources).
     let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
-    if !(has_cs && has_worker && has_java && has_resolver) {
+    if !(has_worker && has_java && has_resolver) {
         support::skip(
-            "needs `cs`, a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
+            "needs a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
         );
         return false;
     }

@@ -20,8 +20,8 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::coursier::{Auth, user_agent};
 use crate::machine::{ProxyChoice, ProxySettings};
+use crate::repo::{Auth, user_agent};
 
 /// One file to make present in the cache.
 #[derive(Debug, Clone)]

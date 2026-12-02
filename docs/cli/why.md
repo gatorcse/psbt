@@ -1,6 +1,6 @@
 # `scpm why`
 
-Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`), querying the resolver sidecar's dependency graph (or `cs` under `SCPM_RESOLVER=cs`).
+Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`), querying the resolver sidecar's dependency graph.
 
 ## Examples
 

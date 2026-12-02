@@ -83,7 +83,3 @@ scpm why io.netty:netty-transport-native-epoll --system linux-x86_64
 # Print the resolved classpath for a variant
 scpm classpath core@jvm-3 --kind test-runtime
 ```
-
-## Coursier CLI fallback (`SCPM_RESOLVER=cs`)
-
-If needed, `SCPM_RESOLVER=cs` falls back to invoking a local `cs` binary (overridable with `SCPM_CS`). This fallback is limited to a single system (`linux-x86_64` by default) and does not apply native classifier mappings or cross-system `scpm why --system`.

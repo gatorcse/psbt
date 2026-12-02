@@ -1,18 +1,19 @@
 //! Machine settings that belong to other tools, which scpm ignores on purpose (design §5.9):
 //! Maven `settings.xml`, coursier's mirror files, the Scala CLI config, and coursier's own
-//! environment variables (by name only). `cs` is sealed off from them; this module only finds
-//! them, so `scpm config explain` and a one-line notice can say what would have applied. JVM
-//! proxy properties can't be detected and aren't looked for.
+//! environment variables (by name only). The resolver sidecar is sealed off from them; this
+//! module only finds them, so `scpm config explain` and a one-line notice can say what would
+//! have applied. JVM proxy properties can't be detected and aren't looked for.
 //!
 //! The parsing is deliberately shallow: enough to name the setting and the repositories it
 //! would have touched, never to apply it.
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
-use crate::coursier::Repo;
+use crate::repo::{self, Repo};
 
 /// One ignored setting.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -23,9 +24,10 @@ pub struct ForeignSetting {
     pub setting: String,
     #[serde(skip)]
     applies: Applies,
-    /// Read by `cs` alone (an environment variable), so worth a notice only when `cs` ran.
+    /// Read by the resolver alone (an environment variable), so worth a notice only when
+    /// resolution ran (not on restore-only runs).
     #[serde(skip)]
-    cs_only: bool,
+    resolver_only: bool,
 }
 
 /// Which repositories a setting would have touched.
@@ -44,7 +46,7 @@ enum Applies {
 
 impl ForeignSetting {
     fn new(file: &str, setting: String, applies: Applies) -> ForeignSetting {
-        ForeignSetting { file: file.to_string(), setting, applies, cs_only: false }
+        ForeignSetting { file: file.to_string(), setting, applies, resolver_only: false }
     }
 
     /// The ids of the repositories in `repos` this setting would have applied to.
@@ -74,13 +76,13 @@ impl ForeignSetting {
 #[derive(Debug, Clone, Default)]
 pub struct Locations {
     pub home: Option<PathBuf>,
-    /// Maven `settings.xml` files `cs` would read (absent when `COURSIER_MAVEN_SETTINGS=false`).
+    /// Maven `settings.xml` files Maven/coursier would read (absent when `COURSIER_MAVEN_SETTINGS=false`).
     pub maven_settings: Vec<(String, PathBuf)>,
     /// Coursier mirror files, each with the variable that named it (if any).
     pub coursier_mirrors: Vec<(String, PathBuf)>,
     pub scala_cli_config: Option<(String, PathBuf)>,
-    /// Inherited `COURSIER_*` and `CS_*` variables with a value that `cs` doesn't get (its
-    /// environment is an allowlist), other than those found as files above or read by scpm.
+    /// Inherited `COURSIER_*` and `CS_*` variables with a value that the sealed sidecar doesn't
+    /// get, other than those found as files above or read by scpm.
     /// Names only: values may be passwords (`COURSIER_CACHE_SERVER_PASSWORD`).
     pub coursier_env: Vec<String>,
 }
@@ -94,10 +96,27 @@ const ACCOUNTED_FOR: &[&str] = &[
     "COURSIER_EXTRA_MIRRORS",
     "COURSIER_MAVEN_SETTINGS",
     "CS_MAVEN_HOME",
+    "COURSIER_PROGRESS",
+    "COURSIER_NO_TERM",
 ];
 
+fn ignored_coursier_env(inherited: impl Iterator<Item = OsString>) -> Vec<String> {
+    let mut found = Vec::new();
+    for name in inherited {
+        let name = name.to_string_lossy().into_owned();
+        let upper = name.to_ascii_uppercase();
+        if (upper.starts_with("COURSIER_") || upper.starts_with("CS_"))
+            && !ACCOUNTED_FOR.contains(&upper.as_str())
+            && !found.contains(&name)
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
 impl Locations {
-    /// The locations `cs` 2.1.27 reads, from the environment.
+    /// The locations Maven, coursier and Scala CLI read, from the environment.
     pub fn from_env() -> Locations {
         let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
         let home = dirs::home_dir();
@@ -129,14 +148,7 @@ impl Locations {
             None => scala_cli_default().map(|f| (String::new(), f)),
         };
         let set = std::env::vars_os().filter(|(_, v)| !v.is_empty()).map(|(name, _)| name);
-        let coursier_env = crate::coursier::unsealed_env(set)
-            .into_iter()
-            .map(|name| name.to_string_lossy().into_owned())
-            .filter(|name| {
-                let upper = name.to_ascii_uppercase();
-                (upper.starts_with("COURSIER_") || upper.starts_with("CS_")) && !ACCOUNTED_FOR.contains(&upper.as_str())
-            })
-            .collect();
+        let coursier_env = ignored_coursier_env(set);
         Locations { home, maven_settings, coursier_mirrors, scala_cli_config, coursier_env }
     }
 
@@ -186,7 +198,10 @@ pub fn detect(locations: &Locations) -> Vec<ForeignSetting> {
         found.extend(scala_cli(&locations.display(var, path), &text));
     }
     for name in &locations.coursier_env {
-        found.push(ForeignSetting { cs_only: true, ..ForeignSetting::new("environment", name.clone(), Applies::All) });
+        found.push(ForeignSetting {
+            resolver_only: true,
+            ..ForeignSetting::new("environment", name.clone(), Applies::All)
+        });
     }
     found
 }
@@ -203,19 +218,20 @@ pub fn applying(found: Vec<ForeignSetting>, repos: &[Repo]) -> Vec<(ForeignSetti
 }
 
 /// The one-line notice for foreign settings touching `repos`, at most once per process.
-/// `ran_cs`: whether the command ran `cs`; settings only `cs` reads count only then.
-pub fn take_notice(repos: &[Repo], ran_cs: bool) -> Option<String> {
+/// `ran_resolver`: whether the command ran the resolver sidecar; settings only the resolver
+/// reads count only then.
+pub fn take_notice(repos: &[Repo], ran_resolver: bool) -> Option<String> {
     static SHOWN: AtomicBool = AtomicBool::new(false);
     if SHOWN.load(Ordering::Relaxed) {
         return None;
     }
-    let notice = notice(&applying(relevant(detect(&Locations::from_env()), ran_cs), repos))?;
+    let notice = notice(&applying(relevant(detect(&Locations::from_env()), ran_resolver), repos))?;
     (!SHOWN.swap(true, Ordering::Relaxed)).then_some(notice)
 }
 
-/// `found`, without the settings only `cs` reads unless it ran.
-fn relevant(found: Vec<ForeignSetting>, ran_cs: bool) -> Vec<ForeignSetting> {
-    found.into_iter().filter(|f| ran_cs || !f.cs_only).collect()
+/// `found`, without the settings only the resolver reads unless it ran.
+fn relevant(found: Vec<ForeignSetting>, ran_resolver: bool) -> Vec<ForeignSetting> {
+    found.into_iter().filter(|f| ran_resolver || !f.resolver_only).collect()
 }
 
 /// `<file>: <setting> is ignored (…)`, naming the first setting and counting the rest.
@@ -346,7 +362,7 @@ fn mirror_of_matches(spec: &str, repo: &Repo) -> bool {
         } else if part == "external:*" {
             matched |= !is_local(&repo.url);
         } else if part == "external:http:*" {
-            matched |= !is_local(&repo.url) && crate::coursier::is_plain_http(&repo.url);
+            matched |= !is_local(&repo.url) && repo::is_plain_http(&repo.url);
         }
     }
     matched
@@ -625,7 +641,7 @@ mod tests {
         };
         let found = applying(detect(&locations), &repos()[..2]);
         assert_eq!(found.len(), 2);
-        // Coursier variables `cs` doesn't get count only when the command ran `cs`; never a value.
+        // Coursier variables only the resolver reads count only when the command ran the resolver; never a value.
         let with_env = Locations { coursier_env: vec!["COURSIER_CACHE_SERVER".into()], ..locations.clone() };
         let all = applying(relevant(detect(&with_env), true), &repos()[..2]);
         assert_eq!(all.len(), 3);

@@ -13,8 +13,6 @@
 | `SCPM_DAEMON_IDLE_SECS` | Idle timeout in seconds before a shared daemon shuts down (default `3600`) |
 | `SCPM_NO_AOT` | Set to any non-empty value other than `"0"` to disable JDK 25+ Leyden AOT caching |
 | `SCPM_AOT_DIR` | Override directory for Project Leyden `.aot` cache files (default `<cache>/scpm/aot`) |
-| `SCPM_RESOLVER` | `sidecar` (default, JVM Coursier API) or `cs` (single-system Coursier CLI fallback) |
-| `SCPM_CS` | Override `cs` binary path when `SCPM_RESOLVER=cs` |
 | `SCPM_WORKER_JAR` | Development override for the `compile-worker` JAR (skips SHA-256 pin check; prints a notice) |
 | `SCPM_TEST_RUNNER_JAR` | Development override for the `test-runner` JAR (skips SHA-256 pin check; prints a notice) |
 | `SCPM_RESOLVER_CLASSPATH` | Development override for the resolver sidecar classpath (skips SHA-256 pin check; prints a notice) |

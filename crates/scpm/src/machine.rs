@@ -1,7 +1,8 @@
 //! Machine-local settings (design §5.9): credentials, mirrors and proxies that decide how the
 //! bytes are reached, never what is resolved. They come from scpm's user config
 //! (`<config dir>/scpm/config.yaml`, or the file `SCPM_CONFIG` names) and the standard proxy
-//! variables, and both download paths (`cs` and the Rust fetcher) get the same resolved values.
+//! variables, and both download paths (the resolver sidecar and the Rust fetcher) get the same
+//! resolved values.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,8 @@ use std::sync::OnceLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::coursier::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret};
 use crate::diag::{Diagnostic, Diagnostics};
+use crate::repo::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret};
 
 /// Names the user config file, replacing the default location.
 pub const USER_CONFIG_ENV: &str = "SCPM_CONFIG";
@@ -235,7 +236,7 @@ impl Machine {
                 err(format!("{key}.url"), "a mirror URL can't have a query or fragment (`?`, `#`)".to_string());
                 continue;
             }
-            if m.allow_insecure_credentials && !coursier::is_plain_http(&m.url) {
+            if m.allow_insecure_credentials && !repo::is_plain_http(&m.url) {
                 err(
                     format!("{key}.allowInsecureCredentials"),
                     "only applies to an http:// mirror; an https:// one gets credentials without it".to_string(),
@@ -341,7 +342,7 @@ impl Machine {
                 repo.credentials = None;
             }
         }
-        let insecure = coursier::insecure_credential_origins(&repos);
+        let insecure = repo::insecure_credential_origins(&repos);
         for repo in &mut repos {
             if repo.credentials.is_some() {
                 continue;
@@ -357,7 +358,7 @@ impl Machine {
     /// The user config credential that applies to `repo`, if the plain-HTTP policy allows it.
     fn user_credential(&self, repo: &Repo, insecure_origins: &[String]) -> Option<&UserCredential> {
         let c = self.credential_for(repo.fetch_url())?;
-        let allowed = !coursier::is_plain_http(repo.fetch_url())
+        let allowed = !repo::is_plain_http(repo.fetch_url())
             || repo.origin().is_some_and(|o| insecure_origins.iter().any(|i| i.eq_ignore_ascii_case(o)));
         allowed.then_some(c)
     }
@@ -368,22 +369,22 @@ impl Machine {
             return None;
         }
         let c = self.credential_for(repo.fetch_url())?;
-        let insecure = coursier::insecure_credential_origins(repos);
+        let insecure = repo::insecure_credential_origins(repos);
         if self.user_credential(repo, &insecure).is_some() {
             return None;
         }
-        if let Some(peer) = coursier::closed_http_peer(repo, repos).filter(|_| repo.opted_in()) {
+        if let Some(peer) = repo::closed_http_peer(repo, repos).filter(|_| repo.opted_in()) {
             return Some(format!(
                 "the user config entry for {} is not sent over plain HTTP: repository `{}` shares the origin without `allowInsecureCredentials`, and coursier would send it there too ({})",
                 c.url,
                 peer.id,
-                coursier::opt_in_help(peer)
+                repo::opt_in_help(peer)
             ));
         }
         Some(format!(
             "the user config entry for {} is not sent over plain HTTP without the repository's `allowInsecureCredentials` ({})",
             c.url,
-            coursier::opt_in_help(repo)
+            repo::opt_in_help(repo)
         ))
     }
 }
@@ -501,49 +502,6 @@ impl ProxySettings {
     /// unusable; callers check [`Self::route`] first).
     pub fn for_url(&self, url: &str) -> Option<&ProxyServer> {
         self.route(url).ok().flatten()
-    }
-
-    /// The settings as JVM system properties (`-Dname=value`) for `cs`. `http.nonProxyHosts`
-    /// covers both schemes; a `noProxy` domain becomes `domain|*.domain`. No value holds
-    /// whitespace or quotes (hosts and `noProxy` entries are checked when read), so the flags
-    /// can be joined with spaces into `JAVA_TOOL_OPTIONS`.
-    ///
-    /// A scheme whose environment proxy is unusable gets a proxy that can't be reached (a
-    /// `.invalid` host never resolves), so `cs` fails where the fetcher refuses, say on a redirect
-    /// to that scheme, instead of going out directly.
-    pub fn jvm_properties(&self) -> Vec<String> {
-        let mut args = Vec::new();
-        for (scheme, server) in [("https", &self.https), ("http", &self.http)] {
-            if let Some(s) = server {
-                args.push(format!("-D{scheme}.proxyHost={}", s.host));
-                args.push(format!("-D{scheme}.proxyPort={}", s.port));
-            } else if self.errors.contains_key(scheme) {
-                args.push(format!("-D{scheme}.proxyHost={UNUSABLE_PROXY_HOST}"));
-                args.push(format!("-D{scheme}.proxyPort=1"));
-            }
-        }
-        if !args.is_empty() {
-            args.push(format!("-Dhttp.nonProxyHosts={}", self.non_proxy_hosts()));
-        }
-        args
-    }
-
-    /// `noProxy` in the JVM's `http.nonProxyHosts` form.
-    fn non_proxy_hosts(&self) -> String {
-        let mut hosts: Vec<String> = Vec::new();
-        for e in &self.no_proxy {
-            let domain = e.trim_start_matches('.');
-            if e == "*" || domain.parse::<std::net::IpAddr>().is_ok() {
-                hosts.push(domain.to_string());
-                if domain.contains(':') {
-                    hosts.push(format!("[{domain}]"));
-                }
-            } else {
-                hosts.push(domain.to_string());
-                hosts.push(format!("*.{domain}"));
-            }
-        }
-        hosts.join("|")
     }
 }
 
@@ -928,7 +886,7 @@ mod tests {
         let repo = |id: &str, url: &str| Repo { id: id.into(), url: url.into(), ..Default::default() };
         let declared = || {
             vec![
-                repo("central", crate::coursier::CENTRAL_URL),
+                repo("central", crate::repo::CENTRAL_URL),
                 repo("plain", "http://other.local/m/"),
                 Repo { allow_insecure_credentials: true, ..repo("open", "http://other.local:9/m/") },
             ]
@@ -939,10 +897,10 @@ mod tests {
         assert!(repos[0].opted_in());
         assert!(matches!(repos[0].credentials, Some(RepoCredentials::Basic { .. })), "{:?}", repos[0]);
         assert_eq!(repos[0].opt_in_source().as_deref(), Some("user config, mirror http://nexus.local:8081/group/"));
-        assert_eq!(coursier::insecure_credential_origins(&repos)[..1], ["http://nexus.local:8081".to_string()]);
+        assert_eq!(repo::insecure_credential_origins(&repos)[..1], ["http://nexus.local:8081".to_string()]);
         // It covers no other origin: a plain-HTTP repository elsewhere still needs its own.
         assert!(!repos[1].opted_in() && repos[1].credentials.is_none());
-        assert!(!coursier::insecure_credential_origins(&repos).contains(&"http://other.local".to_string()));
+        assert!(!repo::insecure_credential_origins(&repos).contains(&"http://other.local".to_string()));
         // Without it, refused as before, and the help points at the mirror first.
         let m = config(false);
         let repos = m.apply(declared());
@@ -1004,7 +962,7 @@ mod tests {
         assert_eq!(mixed[1].credentials, None);
         let note = m.skipped_credential(&mixed[0], &mixed).unwrap();
         assert!(note.contains("`closed` shares the origin"), "{note}");
-        assert!(coursier::insecure_credential_origins(&mixed).is_empty());
+        assert!(repo::insecure_credential_origins(&mixed).is_empty());
 
         // Missing variables are reported with where they were configured.
         let err = repos[0].auth_with(&|_| None).unwrap_err().to_string();
@@ -1146,22 +1104,9 @@ mod tests {
         );
         assert!(p.route("http://repo.example/m/").unwrap_err().contains("HTTP_PROXY"));
         assert_eq!(p.route("http://plain.example/m/"), Ok(None), "noProxy hosts need no proxy");
-        // `cs` gets an unreachable proxy for the unusable scheme, so it never goes out directly
-        // where the fetcher refuses (a redirect to plain HTTP, say); `noProxy` hosts stay direct.
-        assert_eq!(
-            p.jvm_properties(),
-            [
-                "-Dhttps.proxyHost=proxy.example",
-                "-Dhttps.proxyPort=3128",
-                "-Dhttp.proxyHost=unusable-proxy.scpm.invalid",
-                "-Dhttp.proxyPort=1",
-                "-Dhttp.nonProxyHosts=plain.example|*.plain.example|localhost|*.localhost|127.0.0.1|::1|[::1]",
-            ]
-        );
         // Both unusable: still nothing fails until a URL of either scheme is asked for.
         let p = proxy_from_env(&env(&[("HTTPS_PROXY", "socks5://p:1"), ("HTTP_PROXY", "socks5://p:1")])).unwrap();
         assert_eq!(p.errors.len(), 2);
-        assert!(p.jvm_properties().iter().filter(|a| a.contains(UNUSABLE_PROXY_HOST)).count() == 2);
     }
 
     #[test]
@@ -1216,23 +1161,8 @@ mod tests {
         assert!(err.contains("proxy.https") && err.contains("authentication"), "{err}");
     }
 
-    /// The JVM's `http.nonProxyHosts` matching: `|`-separated, case-insensitive, `*` only at the
-    /// start or the end (`sun.net.spi.DefaultProxySelector`). `host` as `URI.getHost` gives it.
-    fn jvm_bypasses(non_proxy_hosts: &str, host: &str) -> bool {
-        let host = host.to_ascii_lowercase();
-        non_proxy_hosts.split('|').map(|d| d.trim().to_ascii_lowercase()).filter(|d| !d.is_empty()).any(|d| {
-            if let Some(suffix) = d.strip_prefix('*') {
-                host.ends_with(suffix)
-            } else if let Some(prefix) = d.strip_suffix('*') {
-                host.starts_with(prefix)
-            } else {
-                host == d
-            }
-        })
-    }
-
     #[test]
-    fn both_paths_bypass_the_same_real_hosts() {
+    fn no_proxy_matching_bypasses_expected_hosts() {
         let entries: Vec<String> = [
             "*.corp.example",
             ".dot.example",
@@ -1279,26 +1209,24 @@ mod tests {
             [".corp.example", ".dot.example", "internal", "10.1.2.3", "fd00::1", "localhost", "127.0.0.1", "::1"]
         );
         assert_eq!(p.ignored_no_proxy, ["corp.*", "a|b", "nexus.corp:8081", "10.0.0.0/8"]);
-        let jvm = p.non_proxy_hosts();
         for host in hosts {
             let rust = p.for_url(&format!("https://{host}/m/")).is_none();
             assert_eq!(rust, p.bypasses(host), "{host}");
-            assert_eq!(rust, jvm_bypasses(&jvm, host), "{host}: the fetcher and cs disagree ({jvm})");
         }
         for (host, direct) in
             [("a.corp.example", true), ("corp.example", true), ("notcorp.example", false), ("corp.com", false)]
         {
             assert_eq!(p.bypasses(host), direct, "{host}");
         }
-        // `*` is every host, on both paths.
+        // `*` bypasses every host.
         let all = ProxySettings::new(server, None, &entries, "test".into());
         for host in hosts {
-            assert!(all.for_url(&format!("https://{host}/")).is_none() && jvm_bypasses(&all.non_proxy_hosts(), host));
+            assert!(all.for_url(&format!("https://{host}/")).is_none());
         }
     }
 
     #[test]
-    fn no_proxy_matching_and_jvm_options_agree() {
+    fn no_proxy_matching_routes_direct_and_proxied_urls() {
         let p = ProxySettings::new(
             Some(ProxyServer { host: "proxy.example".into(), port: 3128 }),
             None,
@@ -1316,14 +1244,6 @@ mod tests {
             assert!(p.for_url(direct).is_none(), "{direct}");
         }
         assert!(p.for_url("https://notcorp.example/m/").is_some());
-        assert_eq!(
-            p.jvm_properties(),
-            [
-                "-Dhttps.proxyHost=proxy.example",
-                "-Dhttps.proxyPort=3128",
-                "-Dhttp.nonProxyHosts=corp.example|*.corp.example|internal|*.internal|10.1.2.3|localhost|*.localhost|127.0.0.1|::1|[::1]",
-            ]
-        );
     }
 
     #[test]
@@ -1336,7 +1256,7 @@ mod tests {
         let m = Machine::from_config(&config, &dir.path().join("config.yaml"), dir.path()).unwrap();
         let repos = m.apply(vec![Repo { id: "h".into(), url: "https://h.example/m/".into(), ..Default::default() }]);
         let auth = repos[0].auth().unwrap().unwrap();
-        assert_eq!(auth, coursier::Auth::Basic { user: "alice".into(), password: "s3cret".into() });
+        assert_eq!(auth, repo::Auth::Basic { user: "alice".into(), password: "s3cret".into() });
         assert_eq!(repos[0].configured_user().as_deref(), Some("alice"));
     }
 

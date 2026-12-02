@@ -1,6 +1,6 @@
-//! `scpm install` against real Maven Central (and local HTTP servers). These tests need network
-//! access and the native coursier CLI (`cs`, or `SCPM_CS`); they are skipped with a message when
-//! `cs` is missing.
+//! `scpm install` against real Maven Central (and local HTTP servers). Tests that resolve
+//! need a JDK and the staged resolver (`sbt resolver/stage` in worker/); they are skipped with
+//! a message otherwise. Cache interop tests also need the coursier CLI (`cs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,9 +13,18 @@ mod support;
 
 use support::{HELLO_JAR_PATH, Server, hello_repo_files};
 
+fn resolver_available() -> bool {
+    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
+    let has_java = scpm::worker::java().is_ok();
+    if !(has_resolver && has_java) {
+        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
+        return false;
+    }
+    true
+}
+
 fn cs_available() -> bool {
-    let bin = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let ok = StdCommand::new(bin).arg("version").output().is_ok_and(|o| o.status.success());
+    let ok = StdCommand::new("cs").arg("version").output().is_ok_and(|o| o.status.success());
     if !ok {
         support::skip("coursier CLI `cs` not found");
     }
@@ -57,24 +66,7 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
         fs::write(&config, "").unwrap();
     }
     cmd.env("SCPM_CONFIG", config);
-    cmd.env("SCPM_RESOLVER", RESOLVER.with(std::cell::Cell::get));
     cmd
-}
-
-thread_local! {
-    /// The resolver this test's commands use: the sidecar (the default), unless the test is
-    /// about the `cs` fallback (until M3, design §5.2.1) and calls [`on_cs`]. Each test runs on
-    /// a thread of its own.
-    static RESOLVER: std::cell::Cell<&'static str> = const { std::cell::Cell::new("sidecar") };
-}
-
-/// The rest of this test runs on the `cs` fallback.
-fn on_cs() {
-    RESOLVER.with(|r| r.set("cs"));
-}
-
-fn on_sidecar() {
-    RESOLVER.with(|r| r.set("sidecar"));
 }
 
 /// `scpm` for tests whose repositories can't serve scpm's own compiler and worker jars: their
@@ -103,7 +95,7 @@ fn strings(v: &Value) -> Vec<String> {
 
 #[test]
 fn install_locks_joint_classpaths() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -157,7 +149,7 @@ fn install_locks_joint_classpaths() {
 
 #[test]
 fn stale_lock_is_an_error_when_frozen_and_relocks_only_affected_variants() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -199,7 +191,7 @@ fn stale_lock_is_an_error_when_frozen_and_relocks_only_affected_variants() {
 
 #[test]
 fn frozen_install_restores_into_an_empty_cache_without_poms() {
-    if !cs_available() {
+    if !resolver_available() || !cs_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -221,8 +213,7 @@ fn frozen_install_restores_into_an_empty_cache_without_poms() {
     assert!(!files.iter().any(|f| f.to_string_lossy().ends_with(".part") || f.to_string_lossy().ends_with(".lock")));
 
     // coursier can use (and extend) a cache that scpm populated.
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let ok = StdCommand::new(cs)
+    let ok = StdCommand::new("cs")
         .args(["fetch", "--cache"])
         .arg(empty.path())
         .arg("com.google.guava:guava:33.4.0-jre")
@@ -235,7 +226,7 @@ fn frozen_install_restores_into_an_empty_cache_without_poms() {
 
 #[test]
 fn tampered_checksum_is_rejected() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -263,7 +254,7 @@ fn tampered_checksum_is_rejected() {
 
 #[test]
 fn why_and_classpath() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -374,7 +365,7 @@ fn stderr_of(cmd: &mut Command) -> String {
 
 #[test]
 fn changing_repositories_rederives_repo_ids() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -397,7 +388,7 @@ fn changing_repositories_rederives_repo_ids() {
 
 #[test]
 fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -429,7 +420,7 @@ fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
 
 #[test]
 fn declared_classifiers_and_types_are_locked() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -464,24 +455,9 @@ fn declared_classifiers_and_types_are_locked() {
     assert!(err.contains("classpath of lib@jvm"), "{err}");
 }
 
-/// A `cs` wrapper that logs its arguments, to check that no secret reaches argv.
-fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
-    let log = dir.join("cs-args.log");
-    let script = dir.join("cs-wrapper.sh");
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    fs::write(&script, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexec '{cs}' \"$@\"\n", log.display())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    (script, log)
-}
-
 #[test]
-fn configured_credentials_reach_cs_through_a_private_file() {
-    on_cs();
-    if cfg!(windows) || !cs_available() {
+fn configured_credentials_work_for_resolve_and_restore() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -493,11 +469,10 @@ fn configured_credentials_reach_cs_through_a_private_file() {
         )
     };
     java_workspace(ws.path(), &manifest(""), "dependencies:\n  com.example:hello: '1.0'\n");
-    let (wrapper, log) = logging_cs(ws.path());
     let cache = tempfile::tempdir().unwrap();
     let with_creds = |cache: &Path| {
         let mut cmd = scpm_no_boot(ws.path(), cache);
-        cmd.env("SCPM_CS", &wrapper).env("REPO_USER", "alice").env("REPO_PASS", "s3cret-pass");
+        cmd.env("REPO_USER", "alice").env("REPO_PASS", "s3cret-pass");
         cmd
     };
     // Credentials for a plain-HTTP repository are a config error without the opt-in.
@@ -509,8 +484,6 @@ fn configured_credentials_reach_cs_through_a_private_file() {
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
     with_creds(cache.path()).arg("install").assert().success();
-    let args = fs::read_to_string(&log).unwrap();
-    assert!(!args.contains("s3cret-pass") && !args.contains("--credential"), "{args}");
 
     // The Rust fetcher uses the same credentials and coursier's `user@host` cache layout.
     let empty = tempfile::tempdir().unwrap();
@@ -538,7 +511,7 @@ fn configured_credentials_reach_cs_through_a_private_file() {
 
 #[test]
 fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret")));
@@ -547,7 +520,7 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
     fs::write(&props, "local.host=127.0.0.1\nlocal.username=alice\nlocal.password=s3cret\nlocal.https-only=false\n")
         .unwrap();
     let cache = tempfile::tempdir().unwrap();
-    // Without the repository's opt-in, not even `cs` gets them over plain HTTP.
+    // Without the repository's opt-in, not even the resolver gets them over plain HTTP.
     java_workspace(
         ws.path(),
         &format!("repositories:\n  - {{id: local, url: '{}'}}\n", server.url("/maven")),
@@ -578,9 +551,8 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
 }
 
 #[test]
-fn user_config_credentials_reach_cs_and_the_fetcher() {
-    on_cs();
-    if cfg!(windows) || !cs_available() {
+fn user_config_credentials_work_for_resolve_and_restore() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -598,10 +570,9 @@ fn user_config_credentials_reach_cs_and_the_fetcher() {
             "dependencies:\n  com.example:hello: '1.0'\n",
         )
     };
-    let (wrapper, log) = logging_cs(ws.path());
     let with_config = |cache: &Path| {
         let mut cmd = scpm_no_boot(ws.path(), cache);
-        cmd.env("SCPM_CONFIG", &config).env("NEXUS_PASS", "s3cret-pass").env("SCPM_CS", &wrapper);
+        cmd.env("SCPM_CONFIG", &config).env("NEXUS_PASS", "s3cret-pass");
         cmd
     };
     // Over plain HTTP they need the repository's opt-in, like coursier's own.
@@ -613,7 +584,6 @@ fn user_config_credentials_reach_cs_and_the_fetcher() {
 
     workspace(", allowInsecureCredentials: true");
     with_config(cache.path()).arg("install").assert().success();
-    assert!(!fs::read_to_string(&log).unwrap().contains("s3cret-pass"));
     let empty = tempfile::tempdir().unwrap();
     with_config(empty.path()).args(["install", "--frozen"]).assert().success();
     let jar = empty
@@ -640,7 +610,7 @@ fn moved(files: std::collections::HashMap<String, Vec<u8>>, dir: &str) -> std::c
 
 #[test]
 fn one_origin_shares_its_credentials_on_both_paths() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     // Only the mirror path holds the artifact, behind the same login as the private repository.
@@ -668,8 +638,8 @@ fn one_origin_shares_its_credentials_on_both_paths() {
     assert!(err.contains(&server.url("/maven/")) && err.contains(&server.url("/other/")), "{err}");
     assert!(!err.contains("pass"), "{err}");
 
-    // An anonymous mirror on that origin gets the private repository's credentials, from `cs`
-    // when re-locking and from the fetcher when restoring. Over plain HTTP that needs the
+    // An anonymous mirror on that origin gets the private repository's credentials, from the
+    // resolver when re-locking and from the fetcher when restoring. Over plain HTTP that needs the
     // mirrored repository's own `allowInsecureCredentials`: the private one's covers only itself.
     java_workspace(ws.path(), &format!("repositories:\n{private}  - central\n"), deps);
     let config = ws.path().join("user-config.yaml");
@@ -735,7 +705,7 @@ fn one_origin_shares_its_credentials_on_both_paths() {
 
 #[test]
 fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let renamed = |name: &str| -> std::collections::HashMap<String, Vec<u8>> {
@@ -791,7 +761,7 @@ fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
 
 #[test]
 fn an_internal_name_found_in_a_public_repository_is_not_locked() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     // Dependency confusion: com.example belongs to acme, which lacks hello; public has a copy.
@@ -804,15 +774,6 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
         acme.url("/maven")
     );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
-    // `cs` finds the copy, and scpm refuses it.
-    on_cs();
-    let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
-    assert!(err.contains("com.example:hello:1.0 was found in repository `public`"), "{err}");
-    assert!(err.contains("may only come from `acme`") && err.contains("dependency confusion"), "{err}");
-    assert!(acme.count("/maven/com/example/hello/1.0/hello-1.0.pom") >= 1, "acme was asked first");
-    assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
-    // The sidecar never asks `public`, and says why.
-    on_sidecar();
     let asked = public.count("/maven/com/example/hello/1.0/hello-1.0.pom");
     let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
     assert!(
@@ -825,7 +786,7 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
 
 #[test]
 fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     // acme is for com.acme, but its URL is a combined one that also proxies public artifacts.
@@ -838,15 +799,6 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
         acme.url("/maven")
     );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
-    // `cs` gets it from acme, and scpm refuses it.
-    on_cs();
-    let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
-    assert!(err.contains("com.example:hello:1.0 was served by repository `acme`"), "{err}");
-    assert!(err.contains("may only come from the repositories without `groups` (`public`)"), "{err}");
-    assert!(err.contains("internal-only repository URL") && err.contains("mirror of `central`"), "{err}");
-    assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
-    // The sidecar asks only `public`, and says why.
-    on_sidecar();
     let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
     assert!(err.contains("only the repositories without `groups` (`public`) were asked"), "{err}");
     assert!(err.contains("internal-only URL") && err.contains("mirror of `central`"), "{err}");
@@ -855,7 +807,7 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
 
 #[test]
 fn groups_keep_internal_artifacts_away_from_other_repositories() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     // `public` is declared first and has nothing; `com.example` belongs to `acme` alone.
@@ -870,8 +822,7 @@ fn groups_keep_internal_artifacts_away_from_other_repositories() {
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
     let asked_public = || public.requests.lock().unwrap().iter().filter(|r| r.path.contains("com/example")).count();
 
-    // Re-locking: `cs` asks the repositories with `groups` first, so it finds hello in acme and
-    // never asks public about it.
+    // Re-locking: only `acme` is asked about `com.example`.
     scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install").assert().success();
     assert_eq!(lock(ws.path())["artifacts"]["com.example:hello:1.0"]["repo"], "acme");
     assert_eq!(asked_public(), 0, "re-lock");
@@ -891,7 +842,7 @@ fn groups_keep_internal_artifacts_away_from_other_repositories() {
 
 #[test]
 fn mirrors_serve_both_paths_and_never_reach_the_lock() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let real = Server::maven(hello_repo_files(b"hello jar"), None);
@@ -943,7 +894,7 @@ fn mirrors_serve_both_paths_and_never_reach_the_lock() {
 
 #[test]
 fn both_paths_use_exactly_the_resolved_proxy() {
-    if cfg!(windows) || !cs_available() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     // A forward proxy for a repository whose host doesn't resolve: requests arrive in absolute form.
@@ -963,11 +914,9 @@ fn both_paths_use_exactly_the_resolved_proxy() {
     fs::write(&config, format!("proxy:\n  http: '127.0.0.1:{}'\n", proxy.port)).unwrap();
     let dead = "http://127.0.0.1:1";
     let jar = |cache: &Path| cache.join("http/repo.scpm-test.invalid/maven/com/example/hello/1.0/hello-1.0.jar");
-    // Every other way a proxy could reach `cs` points at the dead one: Maven's settings.xml
-    // (which coursier reads for proxies even with `COURSIER_MAVEN_SETTINGS=false`) and the JVM
-    // option variables (which only a JVM launcher reads; scpm sets `JAVA_TOOL_OPTIONS` itself
-    // for one). Coursier's cache server would take every download, and a checksum policy only
-    // SHA-512 satisfies fails on this repository, which serves no checksum files.
+    // Every other way a proxy could reach the resolver points at the dead one: Maven's
+    // settings.xml, the JVM option variables, coursier's cache server, and a checksum policy only
+    // SHA-512 satisfies (which fails on this repository, since it serves no checksum files).
     let m2 = ws.path().join("hostile-m2");
     fs::create_dir_all(&m2).unwrap();
     fs::write(
@@ -986,7 +935,7 @@ fn both_paths_use_exactly_the_resolved_proxy() {
         }
     };
 
-    // The user config's proxy wins over the environment's, for `cs` and for the fetcher.
+    // The user config's proxy wins over the environment's, for the resolver and for the fetcher.
     let cache = tempfile::tempdir().unwrap();
     let mut cmd = scpm_no_boot(ws.path(), cache.path());
     hostile_jvm(&mut cmd);
@@ -1053,7 +1002,7 @@ fn both_paths_use_exactly_the_resolved_proxy() {
 
 #[test]
 fn concurrent_installs_all_succeed() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -1161,7 +1110,6 @@ fn concurrent_installs_with_different_edits_both_land() {
             .args(["--json", "install"])
             .env("COURSIER_CACHE", cache.path())
             .env("SCPM_CONFIG", &config)
-            .env("SCPM_RESOLVER", "sidecar")
             .env("SCPM_TEST_SKIP_BOOT", "1")
             .env_remove("CI")
             .env_remove("COURSIER_CREDENTIALS")
@@ -1228,7 +1176,7 @@ fn concurrent_installs_with_different_edits_both_land() {
 
 #[test]
 fn upstream_test_dependencies_do_not_relock_downstream_variants() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -1242,7 +1190,7 @@ fn upstream_test_dependencies_do_not_relock_downstream_variants() {
 
 #[test]
 fn corrupt_or_conflicted_locks() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -1266,7 +1214,7 @@ fn corrupt_or_conflicted_locks() {
 
 #[test]
 fn boot_entries_follow_their_inputs() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -1296,17 +1244,15 @@ fn boot_entries_follow_their_inputs() {
 }
 
 #[test]
-fn removed_variants_and_resolved_on() {
-    on_cs();
-    if !cs_available() {
+fn removed_variants_prune_lock_and_unused_boot() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("deps");
     let first = json_install(ws.path(), &shared_cache(), &[]);
-    assert!(first["resolvedOn"]["os"].is_string(), "reported when something was resolved: {first}");
-    assert!(lock(ws.path()).get("resolvedOn").is_none(), "not part of the lock");
+    assert_eq!(first["relocked"].as_array().unwrap().len(), 3, "{first}");
     let again = json_install(ws.path(), &shared_cache(), &[]);
-    assert!(again.get("resolvedOn").is_none() && again["warnings"] == serde_json::json!([]), "{again}");
+    assert!(again["relocked"].as_array().unwrap().is_empty() && again["warnings"] == serde_json::json!([]), "{again}");
 
     let util = ws.path().join("modules/util/scpm.yaml");
     let text = fs::read_to_string(&util).unwrap().replace("[catalog, catalog:scala213]", "[catalog]");
@@ -1321,7 +1267,7 @@ fn removed_variants_and_resolved_on() {
 
 #[test]
 fn verify_repairs_corrupted_cached_jars() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -1341,7 +1287,7 @@ fn verify_repairs_corrupted_cached_jars() {
 
 #[test]
 fn lock_is_identical_whether_built_incrementally_or_from_scratch() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let scratch = copy_fixture("deps");
@@ -1364,14 +1310,13 @@ fn lock_is_identical_whether_built_incrementally_or_from_scratch() {
 
 #[test]
 fn cs_and_scpm_share_an_empty_cache_concurrently() {
-    if !cs_available() {
+    if !resolver_available() || !cs_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let empty = tempfile::tempdir().unwrap();
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let cs_child = StdCommand::new(cs)
+    let cs_child = StdCommand::new("cs")
         .args(["fetch", "--cache"])
         .arg(empty.path())
         .args(["org.slf4j:slf4j-api:2.0.17", "com.google.guava:guava:33.4.0-jre"])
@@ -1406,7 +1351,7 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
 
 #[test]
 fn editing_an_exact_catalog_version_relocks_to_it() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1430,7 +1375,7 @@ fn editing_an_exact_catalog_version_relocks_to_it() {
 
 #[test]
 fn pom_packaged_dependencies_resolve_to_their_dependencies() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1477,43 +1422,14 @@ fn hostile_coursier_env(dir: &Path, from: &str, to: &str) -> Vec<(&'static str, 
 }
 
 #[test]
-fn foreign_mirror_settings_do_not_redirect_cs() {
-    on_cs();
-    if cfg!(windows) || !cs_available() {
+fn foreign_mirror_settings_do_not_redirect_resolver() {
+    if cfg!(windows) || !resolver_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"the real jar"), None);
     let ws = tempfile::tempdir().unwrap();
     let elsewhere = file_repo(&ws.path().join("elsewhere"), b"a hostile jar");
     let hostile = hostile_coursier_env(ws.path(), &server.url("/maven"), &elsewhere);
-    // Each source on its own redirects a plain `cs`, so this test notices if one stops working.
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let repo_url = server.url("/maven");
-    let (cs_ref, repo_ref) = (&cs, &repo_url);
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = hostile
-            .iter()
-            .map(|(var, value)| {
-                let (var, value) = (*var, value.as_path());
-                scope.spawn(move || {
-                    let cache = tempfile::tempdir().unwrap();
-                    let out = StdCommand::new(cs_ref)
-                        .args(["fetch", "--no-default", "-r", repo_ref, "com.example:hello:1.0", "--cache"])
-                        .arg(cache.path())
-                        .env_remove("COURSIER_MIRRORS")
-                        .env_remove("COURSIER_MAVEN_SETTINGS")
-                        .env(var, value)
-                        .output()
-                        .unwrap();
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    assert!(stdout.contains("/elsewhere/"), "{var} should redirect a plain cs: {stdout}");
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().unwrap();
-        }
-    });
 
     java_workspace(
         ws.path(),
@@ -1521,10 +1437,8 @@ fn foreign_mirror_settings_do_not_redirect_cs() {
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
     let cache = tempfile::tempdir().unwrap();
-    // A host in the lock's system set, so the only notes are about ignored settings.
-    let jdk = fake_jdk(ws.path(), "Linux", "amd64");
     let hostile_scpm = || {
-        let mut cmd = scpm_on(ws.path(), cache.path(), &jdk);
+        let mut cmd = scpm_no_boot(ws.path(), cache.path());
         cmd.envs(hostile.iter().map(|(k, v)| (*k, v.as_os_str())))
             .env("COURSIER_MODE", "offline")
             .env("COURSIER_TTL", "0")
@@ -1541,12 +1455,11 @@ fn foreign_mirror_settings_do_not_redirect_cs() {
 
     // One notice names an ignored setting that touched the repository, and how to see more.
     let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    // (Besides the note that `cs` locks the single-system default set.)
-    let notes = stderr.lines().filter(|l| l.starts_with("note:") && !l.contains("SCPM_RESOLVER=cs locks")).count();
+    let notes = stderr.lines().filter(|l| l.starts_with("note:")).count();
     assert_eq!(notes, 1, "{stderr}");
     assert!(stderr.contains("~/hostile-m2/settings.xml (CS_MAVEN_HOME): mirror \"corp\" for *"), "{stderr}");
-    // The other two files, and COURSIER_MODE, COURSIER_TTL and COURSIER_REPOSITORIES, which this
-    // re-lock's `cs` didn't get.
+    // The other two files, and COURSIER_MODE, COURSIER_TTL and COURSIER_REPOSITORIES, which the
+    // sealed resolver didn't get.
     assert!(stderr.contains("is ignored for local (and 5 more settings)"), "{stderr}");
     assert!(stderr.contains("scpm config explain"), "{stderr}");
     let explained = hostile_scpm().args(["config", "explain"]).assert().success();
@@ -1578,7 +1491,7 @@ fn foreign_mirror_settings_do_not_redirect_cs() {
 
 #[test]
 fn bom_versions_come_from_catalogs_and_are_locked() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1647,7 +1560,7 @@ fn jackson_core(l: &Value, variant: &str) -> String {
 
 #[test]
 fn joint_resolution_applies_one_version_per_bom() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1672,7 +1585,7 @@ fn joint_resolution_applies_one_version_per_bom() {
 
 #[test]
 fn locked_bom_ranges_are_not_reselected_when_a_variant_relocks() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1699,7 +1612,7 @@ fn locked_bom_ranges_are_not_reselected_when_a_variant_relocks() {
 
 #[test]
 fn catalog_selections_under_the_pre_sharing_key_are_honoured() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1746,7 +1659,7 @@ fn catalog_selections_under_the_pre_sharing_key_are_honoured() {
 
 #[test]
 fn conflicting_pre_sharing_selections_are_reported() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1785,7 +1698,7 @@ fn conflicting_pre_sharing_selections_are_reported() {
 
 #[test]
 fn a_topology_change_that_reorders_bom_owners_relocks() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1818,7 +1731,7 @@ fn a_topology_change_that_reorders_bom_owners_relocks() {
 
 #[test]
 fn a_legacy_selection_conflicting_with_an_existing_shared_one_is_reported() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
@@ -1876,26 +1789,30 @@ fn scpm_on(dir: &Path, cache: &Path, jdk: &Path) -> Command {
 
 #[test]
 fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
-    on_cs();
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), None);
     let ws = tempfile::tempdir().unwrap();
-    let repos = format!("repositories:\n  - {{id: local, url: '{}'}}\n", server.url("/maven"));
+    let repos = format!(
+        "repositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n",
+        server.url("/maven")
+    );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
     let linux = fake_jdk(ws.path(), "Linux", "amd64");
     let mac = fake_jdk(ws.path(), "Darwin", "aarch64");
     let cache = tempfile::tempdir().unwrap();
-    let out = scpm_on(ws.path(), cache.path(), &linux).arg("install").assert().success().get_output().clone();
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("not one of the lock's systems"));
+    scpm_no_boot(ws.path(), cache.path()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
     let v2 = fs::read_to_string(&path).unwrap();
     let l = lock(ws.path());
     assert_eq!(l["lockfileVersion"], 2);
     assert_eq!(l["systems"], serde_json::json!(["linux-x86_64"]));
-    assert_eq!((&l["defaultSystems"], &l["jdk"]), (&serde_json::json!(1), &serde_json::json!("25")));
-    assert!(!v2.contains("fullContext") && !v2.contains("nativeMappings"), "`cs` writes neither:\n{v2}");
+    assert_eq!((l.get("defaultSystems"), &l["jdk"]), (None, &serde_json::json!("25")));
+    assert_eq!(
+        (&l["nativeMappings"], &l["variants"]["lib@jvm"]["fullContext"]),
+        (&serde_json::json!(1), &serde_json::json!(true))
+    );
 
     // A host outside the set gets the common projection, with a note, while no entry differs
     // by system.
@@ -1925,79 +1842,29 @@ fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
     let classpath = scpm_on(ws.path(), empty.path(), &linux).args(["classpath", "lib", "--frozen"]).assert().success();
     assert!(String::from_utf8_lossy(&classpath.get_output().stdout).contains("hello-1.0.jar"));
 
-    // A version 1 lock converts with every hash kept: nothing re-locks, and the next write is
-    // the version 2 lock.
+    // A version 1 lock converts with every hash kept: nothing re-locks on `--frozen`, and a
+    // non-frozen install re-locks the unmarked variant and upgrades to v2 with `fullContext`.
     let mut v1: serde_yaml_ng::Value = serde_yaml_ng::from_str(&v2).unwrap();
     let header = v1.as_mapping_mut().unwrap();
-    for key in ["systems", "defaultSystems", "jdk"] {
+    for key in ["systems", "defaultSystems", "nativeMappings", "jdk"] {
         header.remove(key);
     }
     header.insert("lockfileVersion".into(), 1.into());
     header.insert("resolutionContext".into(), serde_yaml_ng::from_str("{os: linux, arch: x86_64, jdk: '25'}").unwrap());
+    v1["variants"]["lib@jvm"].as_mapping_mut().unwrap().remove("fullContext");
     fs::write(&path, serde_yaml_ng::to_string(&v1).unwrap()).unwrap();
     scpm_on(ws.path(), cache.path(), &linux).args(["install", "--frozen"]).assert().success();
     let summary = {
-        let out = scpm_on(ws.path(), cache.path(), &linux).args(["--json", "install"]).assert().success();
+        let out = scpm_no_boot(ws.path(), cache.path()).args(["--json", "install"]).assert().success();
         serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
     };
-    assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
+    assert_eq!(summary["relocked"], serde_json::json!(["lib@jvm"]), "{summary}");
     assert_eq!(summary["lockfileWritten"], true);
     assert_eq!(fs::read_to_string(&path).unwrap(), v2);
 }
 
-/// `cs` writes no markers and strips none (design §5.4): the `nativeMappings` header and the
-/// markers of variants it doesn't re-lock survive; what it re-locks is unmarked, and resolving a
-/// boot entry unmarks the boot section.
 #[test]
-fn cs_keeps_the_sidecars_markers_on_what_it_does_not_relock() {
-    on_cs();
-    if !cs_available() {
-        return;
-    }
-    let server = Server::maven(hello_repo_files(b"hello jar"), None);
-    let ws = tempfile::tempdir().unwrap();
-    let repos = format!("repositories:\n  - {{id: local, url: '{}'}}\n  - central\n", server.url("/maven"));
-    let hello = "dependencies:\n  com.example:hello: '1.0'\n";
-    two_java_modules(ws.path(), &repos, hello, hello);
-    scpm(ws.path(), &shared_cache()).arg("install").assert().success();
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(!l["boot"].as_mapping().unwrap().is_empty());
-    l["nativeMappings"] = 3.into();
-    l["bootFullContext"] = true.into();
-    l["variants"]["a@jvm"]["fullContext"] = true.into();
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    // Only b's manifest changes: only b re-locks, unmarked; the rest keeps its markers.
-    fs::write(
-        ws.path().join("modules/b/scpm.yaml"),
-        "scala: none\ndependencies:\n  com.example:hello: {version: '1.0', transitive: false}\n",
-    )
-    .unwrap();
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
-    assert_eq!(summary["relocked"], serde_json::json!(["b@jvm"]), "{summary}");
-    assert_eq!(summary["bootRelocked"], serde_json::json!([]), "{summary}");
-    let l = lock(ws.path());
-    assert_eq!(l["nativeMappings"], 3);
-    assert_eq!(l["bootFullContext"], true);
-    assert_eq!(l["variants"]["a@jvm"]["fullContext"], true);
-    assert!(l["variants"]["b@jvm"].get("fullContext").is_none(), "{l}");
-
-    // A new repository re-resolves every boot entry (and variant): the boot section is unmarked.
-    let more = format!("{repos}  - {{id: extra, url: '{}'}}\n", server.url("/extra"));
-    let hello_b = "dependencies:\n  com.example:hello: {version: '1.0', transitive: false}\n";
-    two_java_modules(ws.path(), &more, hello, hello_b);
-    let summary = json_install(ws.path(), &shared_cache(), &[]);
-    assert!(!summary["bootRelocked"].as_array().unwrap().is_empty(), "{summary}");
-    let l = lock(ws.path());
-    assert!(l.get("bootFullContext").is_none(), "{l}");
-    assert!(l["variants"]["a@jvm"].get("fullContext").is_none(), "re-locked by cs: {l}");
-    assert_eq!(l["nativeMappings"], 3, "the header stays");
-}
-
-#[test]
-fn several_systems_need_the_sidecar_and_why_explains_only_the_host() {
-    on_cs();
+fn unknown_system_flag_is_a_usage_error() {
     let ws = tempfile::tempdir().unwrap();
     let mac = fake_jdk(ws.path(), "Darwin", "aarch64");
     java_workspace(
@@ -2006,12 +1873,6 @@ fn several_systems_need_the_sidecar_and_why_explains_only_the_host() {
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
     let cache = tempfile::tempdir().unwrap();
-    let err = stderr_of(scpm_on(ws.path(), cache.path(), &mac).arg("install"));
-    assert!(err.contains("2 systems (linux-x86_64, macos-aarch64)") && err.contains("resolver sidecar"), "{err}");
-    assert!(!ws.path().join("scpm-lock.yaml").exists());
-
-    let err = stderr_of(scpm_on(ws.path(), cache.path(), &mac).args(["why", "hello", "--system", "linux-x86_64"]));
-    assert!(err.contains("`graph` method") && err.contains("(macos-aarch64)"), "{err}");
     let out = scpm_on(ws.path(), cache.path(), &mac).args(["install", "--system", "linux-amd64"]).assert().code(2);
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("unknown system `linux-amd64`"));
 }
@@ -2043,7 +1904,7 @@ fn make_unreadable(path: &Path) -> Option<RestoreMode> {
 
 #[test]
 fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
-    if !cs_available() {
+    if !resolver_available() {
         return;
     }
     let main = Server::maven(Default::default(), None);

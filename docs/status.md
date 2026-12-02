@@ -17,7 +17,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - JSON Schema generation via `scpm schema <workspace|module|single-module|user-config>`
 
 ### Dependency Locking & Restore
-- Default JVM resolver sidecar wrapping Coursier `2.1.27` (plus `SCPM_RESOLVER=cs` single-system CLI fallback)
+- Default JVM resolver sidecar wrapping Coursier `2.1.27`
 - Universal `scpm-lock.yaml` (`lockfileVersion: 2`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
 - Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
 - Exclusive repository `groups:` routing
@@ -47,7 +47,6 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 
 ### v0.1.0 — Phase 1 Release & Consolidation
 - **First release & distribution**: Ship `v0.1.0` binaries (`#55`), publish helper JARs to Maven Central (`#60`), sign/notarize macOS binaries (`#59`), ship third-party license notices (`#58`), and validate `scpm ci` on a real 10–30 module OSS project (`#56`).
-- **Retire `cs` CLI fallback**: Remove `SCPM_RESOLVER=cs` / `coursier.rs` once the resolver sidecar soak window completes (`#37`).
 
 ### Toolchain & Platform Parity
 - **Enforce `toolchain.jdk`**: Warn locally and error under `--frozen` / `scpm ci` when the detected JDK major version doesn't match `toolchain.jdk` (`#39`).

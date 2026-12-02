@@ -402,9 +402,7 @@ impl From<install::InstallError> for Failure {
             install::InstallError::MachineConfig(diags) | install::InstallError::Workspace(diags) => {
                 Failure::Config(diags)
             }
-            install::InstallError::Coursier(crate::coursier::CoursierError::CredentialClash(d)) => {
-                Failure::Config(d.into())
-            }
+            install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d)) => Failure::Config(d.into()),
             other => Failure::Command(other.to_string()),
         }
     }
@@ -554,7 +552,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let mut summary = install::install(
                 &ws,
                 &graph,
-                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, resolver: None },
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
             )?;
             summary.warnings.splice(0..0, ws.warnings.iter().cloned());
             if cli.json {
@@ -697,7 +695,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Err(install::InstallError::MachineConfig(diags)) | Err(install::InstallError::Workspace(diags)) => {
                     return Err(Failure::Config(diags));
                 }
-                Err(install::InstallError::Coursier(crate::coursier::CoursierError::CredentialClash(d))) => {
+                Err(install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d))) => {
                     return Err(Failure::Config(d.into()));
                 }
                 // A stale lock, a failed download, …: part of the run's one summary.
@@ -876,16 +874,6 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let host = crate::system::host().system.clone();
             if let Some(s) = &system {
                 check_system_name(s)?;
-                // `cs` resolves for the machine it runs on: it can explain only the host's
-                // classpath. The sidecar's `graph` explains any system's.
-                if s != &host && install::Resolver::from_env()? == install::Resolver::Cs {
-                    return Err(Failure::Command(format!(
-                        "`scpm why --system {s}` needs the resolver sidecar's `graph` method, and {}=cs explains \
-                         only the host system's classpath ({host})\n  help: unset {}",
-                        crate::resolver::RESOLVER_ENV,
-                        crate::resolver::RESOLVER_ENV
-                    )));
-                }
             }
             let target = system.unwrap_or_else(|| host.clone());
             // Another system's projection, installed for that system rather than the host (which

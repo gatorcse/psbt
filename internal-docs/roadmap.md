@@ -36,7 +36,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - [x] `scpm install` / `--frozen` and `scpm-lock.yaml` (§5.4): variant ids even for single-variant modules, four classpaths per variant, joint resolution over the workspace closure, per-variant `specifiers` and `inputsHash`, a fixed resolution context, the boot section, sha256 values.
 - [x] Stale lock: locally `compile`/`test`/`run` install first and print what changed; with `CI=true` or `--frozen` it is an error.
 - [x] `scpm ci` = `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), as one run with one summary. With an up-to-date lock it needs only a JDK: no `cs`, no resolver.
-- [x] Resolution through the resolver sidecar by default (universal multi-system locking, `why` graph, and `sources` fetching); `cs` CLI fallback via `SCPM_RESOLVER=cs` stays until retired post-soak (`#37`).
+- [x] Resolution through the resolver sidecar (universal multi-system locking, `why` graph, and `sources` fetching); legacy `cs` CLI fallback retired (`#37`).
 - [ ] **Toolchain enforcement (`#39`):** validate the active project JDK major version against configured `toolchain.jdk` (warning locally, erroring under `--frozen` / `scpm ci` with a hint pointing to `mise` / `SCPM_JAVA_HOME`). JDK provisioning itself is delegated to `mise`.
 - [x] Rust lock-restore fetcher: direct jar downloads into the coursier cache layout, no POMs, with repository `credentials` and coursier's `COURSIER_CREDENTIALS` / `credentials.properties`. Ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache.
 

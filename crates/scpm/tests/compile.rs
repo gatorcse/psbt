@@ -351,21 +351,6 @@ fn runs_tests_and_mains() {
     assert_eq!(out.status.code(), Some(7));
 }
 
-/// Makes `cs` unusable for `cmd`: `SCPM_CS` and the `cs` on `PATH` are a script that fails and
-/// records that it ran in `<bin>/cs-ran`.
-#[cfg(unix)]
-fn without_cs(cmd: &mut Command, bin: &Path) {
-    use std::os::unix::fs::PermissionsExt;
-    let cs = bin.join("cs");
-    fs::write(&cs, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", bin.join("cs-ran").display())).unwrap();
-    fs::set_permissions(&cs, fs::Permissions::from_mode(0o755)).unwrap();
-    let path = std::env::join_paths(
-        std::iter::once(bin.to_path_buf()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
-    )
-    .unwrap();
-    cmd.env("SCPM_CS", &cs).env("PATH", path);
-}
-
 fn task_names(doc: &Value) -> Vec<String> {
     let mut names: Vec<String> = statuses(doc).into_iter().map(|(t, _)| t).collect();
     names.sort();
@@ -373,21 +358,21 @@ fn task_names(doc: &Value) -> Vec<String> {
 }
 
 /// CI needs only a JDK: with an up-to-date lock, `scpm ci` restores from the lock and never
-/// starts `cs` or the resolver sidecar. The coursier cache here is the tests' shared, warm one,
-/// so the restore downloads little or nothing; that the restore never uses `cs` either is down to
-/// `fetch::fetch_all` being Rust only (tests/fetch.rs).
-#[cfg(unix)]
+/// starts the resolver sidecar. The coursier cache here is the tests' shared, warm one,
+/// so the restore downloads little or nothing; `fetch::fetch_all` is Rust only (tests/fetch.rs).
 #[test]
-fn ci_needs_no_cs_with_an_up_to_date_lock() {
+fn ci_needs_no_resolver_with_an_up_to_date_lock() {
     if !prerequisites() {
         return;
     }
     let ws = locked_workspace();
     let bin = tempfile::tempdir().unwrap();
 
-    let mut cmd = scpm(ws.path());
-    without_cs(&mut cmd, bin.path());
-    let out = cmd.args(["--json", "ci"]).output().unwrap();
+    let out = scpm(ws.path())
+        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
+        .args(["--json", "ci"])
+        .output()
+        .unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&out.stderr)));
     assert!(out.status.success(), "{doc:#}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -413,16 +398,13 @@ fn ci_needs_no_cs_with_an_up_to_date_lock() {
     assert!(starts[0].contains(r#""command":"ci""#), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains(r#""t":"run.end""#)).count(), 1, "{log}");
 
-    // Nor the resolver sidecar: one that can't start would fail the run.
-    let mut cmd = scpm(ws.path());
-    without_cs(&mut cmd, bin.path());
-    cmd.args(["ci"])
-        .env("SCPM_RESOLVER", "sidecar")
+    // Plain output too, still with no resolver.
+    scpm(ws.path())
+        .args(["ci"])
         .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
         .assert()
         .success()
         .stderr(predicates::str::contains("ci: ok"));
-    assert!(!bin.path().join("cs-ran").exists(), "`cs` ran: {:?}", fs::read_to_string(bin.path().join("cs-ran")));
 }
 
 #[test]

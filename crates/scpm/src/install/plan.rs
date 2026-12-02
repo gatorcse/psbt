@@ -4,11 +4,12 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::coord::Coord;
-use crate::coursier::{Repo, ResolveRequest};
 use crate::fetch;
 use crate::graph::Graph;
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::platform::Platform;
+use crate::repo::Repo;
+use crate::resolver::ResolveRequest;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
 
 use super::lock::interval_contains;
@@ -346,11 +347,9 @@ pub(super) fn host_native_warnings(
                     let w = format!(
                         "{key} has no native jar for {host} (`{c}`) in {}: the repository didn't serve it when \
                          {id} was locked, so {id} runs without it here\n  help: once the repository (or the mirror \
-                         you reach it through) serves it, remove {id} from {} and run `scpm install` with the \
-                         resolver sidecar, the default (`{}=cs` applies no native mappings)",
+                         you reach it through) serves it, remove {id} from {} and run `scpm install`",
                         crate::lockfile::LOCK_FILE,
                         crate::lockfile::LOCK_FILE,
-                        crate::resolver::RESOLVER_ENV
                     );
                     if !out.contains(&w) {
                         out.push(w);

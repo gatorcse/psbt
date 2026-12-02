@@ -6,11 +6,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::coursier::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 use crate::credentials::CoursierCredentials;
 use crate::foreign::{self, Locations};
 use crate::install::{self, InstallError};
 use crate::machine::{Machine, ProxySettings};
+use crate::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 use crate::workspace::Workspace;
 
 #[derive(Debug, Serialize)]
@@ -114,12 +114,12 @@ pub struct IgnoredSetting {
 /// Explains the workspace's repositories under the current machine settings.
 pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     let (repos, machine) = install::repositories(ws)?;
-    let declared = coursier::repositories(&ws.repositories())?;
+    let declared = repo::repositories(&ws.repositories())?;
     let coursier_source = match std::env::var("COURSIER_CREDENTIALS") {
         Ok(v) if !v.trim().is_empty() => "COURSIER_CREDENTIALS",
         _ => "credentials.properties",
     };
-    let coursier_creds = CoursierCredentials::load().restricted(&coursier::insecure_credential_origins(&repos));
+    let coursier_creds = CoursierCredentials::load().restricted(&repo::insecure_credential_origins(&repos));
     let locations = Locations::from_env();
     let mut e = build(
         &repos,
@@ -181,7 +181,7 @@ fn build(
         },
     };
     // What both download paths send each repository: its origin's readable credentials.
-    let coursier::CredentialSources { sources, clashes } = coursier::credential_sources(repos, env, &mut Vec::new());
+    let repo::CredentialSources { sources, clashes } = repo::credential_sources(repos, env, &mut Vec::new());
     let repositories = repos
         .iter()
         .enumerate()
@@ -235,7 +235,7 @@ fn build(
                 credentials,
                 proxy: proxy.and_then(|p| p.for_url(repo.fetch_url())).map(|s| s.url()),
                 proxy_error: proxy.and_then(|p| p.route(repo.fetch_url()).err()),
-                insecure_credentials: repo.opt_in_source().filter(|_| coursier::is_plain_http(repo.fetch_url())),
+                insecure_credentials: repo.opt_in_source().filter(|_| repo::is_plain_http(repo.fetch_url())),
                 notes,
             }
         })
@@ -371,7 +371,7 @@ mod tests {
         .unwrap();
         let machine = Machine::from_file(&config).unwrap();
         let declared = vec![
-            Repo { id: "central".into(), url: coursier::CENTRAL_URL.into(), ..Default::default() },
+            Repo { id: "central".into(), url: repo::CENTRAL_URL.into(), ..Default::default() },
             Repo {
                 id: "acme".into(),
                 url: "https://acme.jfrog.io/artifactory/maven/".into(),
@@ -434,8 +434,8 @@ mod tests {
             },
             Repo {
                 id: "central".into(),
-                url: coursier::CENTRAL_URL.into(),
-                mirror: Some(coursier::Mirror {
+                url: repo::CENTRAL_URL.into(),
+                mirror: Some(repo::Mirror {
                     url: "https://acme.example/remote/".into(),
                     matched: "*".into(),
                     allow_insecure_credentials: false,

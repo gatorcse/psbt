@@ -1,7 +1,7 @@
 //! `scpm ide metals` (`.metals/mbt.json`) and `scpm idea` (IntelliJ project files) on the
-//! fixture workspaces. They resolve with the resolver sidecar and fetch sources jars through it
-//! (`SCPM_CS` points nowhere, so nothing falls back to `cs`), so they need the staged resolver
-//! and network access, and are skipped with a message without the resolver.
+//! fixture workspaces. They resolve with the resolver sidecar and fetch sources jars through it,
+//! so they need the staged resolver and network access, and are skipped with a message without
+//! the resolver.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,7 +14,7 @@ mod fixture_lock;
 mod shared_daemon;
 mod support;
 
-/// The resolver sidecar and a JDK, which lock the fixtures and fetch sources jars (no `cs` needed).
+/// The resolver sidecar and a JDK, which lock the fixtures and fetch sources jars.
 fn resolver_available() -> bool {
     let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
     let has_java = scpm::worker::java().is_ok();
@@ -65,13 +65,7 @@ fn scpm(dir: &Path) -> Command {
 
 fn scpm_with_cache(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
-    cmd.arg("-C")
-        .arg(dir)
-        .env("COURSIER_CACHE", cache)
-        .env("SCPM_CS", "/nonexistent/cs")
-        .env_remove("SCPM_RESOLVER")
-        .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS");
+    cmd.arg("-C").arg(dir).env("COURSIER_CACHE", cache).env_remove("CI").env_remove("COURSIER_CREDENTIALS");
     cmd
 }
 
@@ -337,20 +331,6 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "{}");
 }
 
-/// The wrapper logs every `cs` invocation to the returned file.
-fn logging_cs(dir: &Path) -> (PathBuf, PathBuf) {
-    let log = dir.join("cs-args.log");
-    let script = dir.join("cs-wrapper.sh");
-    let cs = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    fs::write(&script, format!("#!/bin/sh\necho \"$@\" >> '{}'\nexec '{cs}' \"$@\"\n", log.display())).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    (script, log)
-}
-
 #[test]
 fn compile_refreshes_ide_files_without_fetching_sources() {
     if cfg!(windows) || !resolver_available() {
@@ -364,11 +344,9 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     // scalacOptions don't re-lock anything, but they reach the IDE files through `compile`.
     let util = dir.join("modules/util/scpm.yaml");
     fs::write(&util, format!("{}scalacOptions: [-deprecation]\n", read(dir, "modules/util/scpm.yaml"))).unwrap();
-    let (wrapper, log) = logging_cs(dir);
-    // Nothing is re-locked and the refresh uses only cached sources jars, so neither `cs` nor
-    // the resolver sidecar starts: an unusable sidecar classpath would show if it did.
+    // Nothing is re-locked and the refresh uses only cached sources jars, so the resolver
+    // sidecar never starts: an unusable sidecar classpath would show if it did.
     let out = scpm(dir)
-        .env("SCPM_CS", &wrapper)
         .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .envs(shared_daemon::env())
         .args(["compile", "javalib"])
@@ -381,7 +359,6 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     assert!(err.contains("updated"), "{err}");
     assert_eq!(strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
     assert!(read(dir, ".idea/scala_compiler.xml").contains("<parameter value=\"-deprecation\" />"));
-    assert!(!log.exists(), "no cs process: {}", fs::read_to_string(&log).unwrap_or_default());
     assert!(!err.contains("resolver") && !err.contains("SCPM_RESOLVER_CLASSPATH"), "no sidecar: {err}");
     assert!(!dir.join(".scpm/ide/no-sources").exists(), "no sources fetch was attempted");
     assert_eq!(read(dir, "scpm-lock.yaml"), lock);

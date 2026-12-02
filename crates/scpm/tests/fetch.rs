@@ -7,11 +7,11 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use scpm::coursier::{Auth, Repo};
 use scpm::credentials::CoursierCredentials;
 use scpm::fetch::{FetchItem, FetchOptions, fetch_all, sha256_file};
 use scpm::install::fetch_items;
 use scpm::lockfile::{ArtifactLock, Classpath, ClasspathEntry, Lockfile};
+use scpm::repo::{Auth, Repo};
 use support::{HELLO_JAR_PATH, Reply, Server, hello_repo_files};
 
 const JAR: &[u8] = b"PK\x03\x04 not really a jar, but bytes with a known sha256";

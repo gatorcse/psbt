@@ -55,7 +55,6 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER")
         .env_remove("SCPM_TEST_SKIP_BOOT");
 
     if let Err(msg) = run_with_timeout(fixture, &mut cmd, SEED_TIMEOUT) {
