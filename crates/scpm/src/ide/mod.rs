@@ -4,9 +4,8 @@
 //!
 //! Neither generator resolves anything: classpaths are the lock's, and jars resolve into the
 //! coursier cache exactly as for `scpm compile`. Sources jars are not in the lock (design §5.4):
-//! the explicit `scpm ide …` commands fetch missing ones through the resolver sidecar (or
-//! `cs fetch --sources` under `SCPM_RESOLVER=cs`), which verifies them against the
-//! repository's checksums. Nothing about them is recorded except a
+//! the explicit `scpm ide …` commands fetch missing ones through the resolver sidecar, which
+//! verifies them against the repository's checksums. Nothing about them is recorded except a
 //! local list of modules that publish none (`.scpm/ide/no-sources`), tagged with a fingerprint
 //! of the repositories and credentials it was made with. The automatic refresh after installs
 //! ([`refresh`]) only uses sources jars that are already cached, so it never starts a resolver.
@@ -23,8 +22,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use crate::cache;
 use crate::compile::{CompileError, Toolchain};
-use crate::coursier;
 use crate::credentials::CoursierCredentials;
 use crate::install::InstallError;
 use crate::lockfile::Lockfile;
@@ -160,8 +159,8 @@ fn sources_fingerprint(ws: &Workspace) -> String {
 
 /// Sources jars for the artifacts `keys` (lock keys), by [`sources_module`]: jars already in the
 /// cache next to the artifact, plus (with `opts.fetch`) whatever the resolver sidecar downloads
-/// (one intransitive `sources` request per module; `cs fetch --sources` under `SCPM_RESOLVER=cs`).
-/// Failures to fetch are warnings, never errors: sources are optional.
+/// (one intransitive `sources` request per module). Failures to fetch are warnings, never
+/// errors: sources are optional.
 pub fn sources_jars(
     tc: &Toolchain,
     keys: &BTreeSet<String>,
@@ -171,21 +170,11 @@ pub fn sources_jars(
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
-        let cache = coursier::cache_dir();
-        match crate::install::Resolver::from_env().map_err(|e| e.to_string())? {
-            crate::install::Resolver::Sidecar => {
-                let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
-                let got = sidecar.sources(modules, &crate::system::host().system, &tc.lock.jdk, &repos, &cache);
-                sidecar.shutdown();
-                got.map_err(|e| e.to_string())
-            }
-            crate::install::Resolver::Cs => {
-                let scratch = tempfile::tempdir().map_err(|e| e.to_string())?;
-                coursier::fetch_sources(modules, &repos, &machine.proxy, &cache, scratch.path())
-                    .map(|found| SourcesFetch { found, ..Default::default() })
-                    .map_err(|e| e.to_string())
-            }
-        }
+        let cache = cache::cache_dir();
+        let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
+        let got = sidecar.sources(modules, &crate::system::host().system, &tc.lock.jdk, &repos, &cache);
+        sidecar.shutdown();
+        got.map_err(|e| e.to_string())
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };
     find_sources(&tc.ws.root, &jars, &fingerprint, opts, fetch, warnings)

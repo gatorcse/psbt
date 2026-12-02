@@ -33,13 +33,6 @@ pub const DEFAULT_SYSTEMS_VERSION: u32 = 2;
 pub const DEFAULT_SYSTEMS: &[&str] =
     &["linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64", "windows-x86_64"];
 
-/// Default set 1, a single system: M1's default, and still the default under `SCPM_RESOLVER=cs`,
-/// which resolves for one system only.
-pub const SINGLE_SYSTEM_DEFAULT_VERSION: u32 = 1;
-
-/// The systems of default set 1, sorted.
-pub const SINGLE_SYSTEM_DEFAULT: &[&str] = &["linux-x86_64"];
-
 pub fn known(name: &str) -> Option<&'static KnownSystem> {
     KNOWN.iter().find(|s| s.name == name)
 }
@@ -190,10 +183,8 @@ mod tests {
     fn the_known_table_is_sorted_and_holds_the_defaults() {
         let names: Vec<&str> = KNOWN.iter().map(|s| s.name).collect();
         assert_eq!(names, normalized(names.clone()));
-        for set in [DEFAULT_SYSTEMS, SINGLE_SYSTEM_DEFAULT] {
-            assert!(set.iter().all(|s| known(s).is_some()));
-            assert_eq!(normalized(set.iter().copied()), set);
-        }
+        assert!(DEFAULT_SYSTEMS.iter().all(|s| known(s).is_some()));
+        assert_eq!(normalized(DEFAULT_SYSTEMS.iter().copied()), DEFAULT_SYSTEMS);
     }
 
     #[test]

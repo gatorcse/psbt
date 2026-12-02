@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::coursier;
+use crate::cache;
 use crate::fetch;
 use crate::graph::Graph;
 use crate::helpers::Helper;
@@ -87,7 +87,7 @@ impl<'a> Toolchain<'a> {
         // The same repositories, mirrors and credentials as the install that just ran (design
         // §5.9); its warnings were printed there, so they aren't repeated here.
         let (repos, _) = install::repositories(ws)?;
-        let cache = coursier::cache_dir();
+        let cache = cache::cache_dir();
         let creds = crate::credentials::CoursierCredentials::load();
         let files = install::fetch_items(lock, &repos, &creds, &cache, &mut Vec::new())?
             .into_iter()
@@ -356,7 +356,7 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     };
     classpath.retain(|(k, _)| !k.as_deref().is_some_and(is_scala_library));
     let analysis = out_dir.join(analysis_name);
-    let cache = coursier::cache_dir();
+    let cache = cache::cache_dir();
     // Upstream modules' analyses let Zinc see their API changes (like sbt's inter-project
     // lookup) instead of treating their classes directories as opaque libraries.
     let upstream_analyses: Vec<UpstreamAnalysis> = classpath

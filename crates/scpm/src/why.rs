@@ -4,14 +4,13 @@
 //! variants were locked in), so `why` asks coursier: it rebuilds the variant's widest
 //! resolution request (the test runtime classpath) at the locked versions and asks the resolver
 //! sidecar for that request's graph on the system being explained (`graph`, design §5.2.1),
-//! computing chains from it. Under `SCPM_RESOLVER=cs` it runs `cs resolve --what-depends-on`
-//! instead, which explains only the host system (design §5.4).
+//! computing chains from it.
 
 use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::coursier;
+use crate::cache;
 use crate::graph::Graph;
 use crate::install::{ClasspathKind, InstallError, classpath_request, specifier_key, upstream_variants};
 use crate::lockfile::{ClasspathEntry, Lockfile};
@@ -76,10 +75,8 @@ pub fn why(
     system: &str,
 ) -> Result<WhyReport, InstallError> {
     let (repos, machine) = crate::install::repositories(ws)?;
-    let cache = coursier::cache_dir();
-    let resolver = crate::install::Resolver::from_env()?;
+    let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
-    let mut ran_cs = false;
     // Started on the first variant that needs it, and stopped at the end.
     let sidecar: std::cell::OnceCell<crate::resolver::Sidecar> = std::cell::OnceCell::new();
     for id in selected {
@@ -114,32 +111,18 @@ pub fn why(
         let mut owners = vec![id.clone()];
         owners.extend(upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
-        // One graph per variant from the sidecar; one `cs` call per module otherwise.
-        let dependency_graph = match resolver {
-            crate::install::Resolver::Sidecar => {
-                let s = match sidecar.get() {
-                    Some(s) => s,
-                    None => {
-                        let started = crate::resolver::Sidecar::start(machine)?;
-                        sidecar.get_or_init(|| started)
-                    }
-                };
-                Some(
-                    s.graph(&req, system, &lock.jdk, &repos, &cache)
-                        .map_err(|e| crate::install::with_notice(e.into(), &repos, false))?,
-                )
+        let s = match sidecar.get() {
+            Some(s) => s,
+            None => {
+                let started = crate::resolver::Sidecar::start(machine)?;
+                sidecar.get_or_init(|| started)
             }
-            crate::install::Resolver::Cs => None,
         };
+        let dependency_graph = s
+            .graph(&req, system, &lock.jdk, &repos, &cache)
+            .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
         for module in &modules {
-            let chains = match &dependency_graph {
-                Some(g) => g.chains_to(module),
-                None => {
-                    ran_cs = true;
-                    coursier::what_depends_on(&req, module, &repos, &machine.proxy, &cache)
-                        .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?
-                }
-            };
+            let chains = dependency_graph.chains_to(module);
             if chains.is_empty() {
                 unexplained.extend(found.iter().filter(|k| module_of(k) == *module).map(|k| k.to_string()));
             }
@@ -160,8 +143,8 @@ pub fn why(
     if let Some(s) = sidecar.into_inner() {
         s.shutdown();
     }
-    if ran_cs || ran_sidecar {
-        report.notices.extend(crate::foreign::take_notice(&repos, ran_cs));
+    if ran_sidecar {
+        report.notices.extend(crate::foreign::take_notice(&repos, true));
     }
     Ok(report)
 }

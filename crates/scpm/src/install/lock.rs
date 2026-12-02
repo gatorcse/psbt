@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::Mutex;
 
-use crate::coursier::{self, Repo, ResolveRequest, ResolvedArtifact};
+use crate::cache;
 use crate::fetch;
 use crate::lockfile::{ArtifactLock, Lockfile};
+use crate::repo::{self, Repo};
+use crate::resolver::{ResolveRequest, ResolvedArtifact};
 
 use super::fetch::repos_for_url;
-use super::{InstallError, LockContext, Resolution, Resolver};
+use super::{InstallError, LockContext, Resolution};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NativeFindings {
@@ -145,8 +146,7 @@ pub(super) fn resolve_with_sidecar<'a>(
 
 /// Why the sidecar didn't look where a module may be, when `groups` decided it (design §5.4):
 /// it routes inside resolution, so a module of a restricted group was asked only of its own
-/// repositories, and one no rule covers only of those without `groups`. `cs` finds such a copy
-/// elsewhere and scpm refuses it afterwards, with this explanation; the sidecar only reports
+/// repositories, and one no rule covers only of those without `groups`. The sidecar only reports
 /// what it didn't find. Empty when `groups` played no part.
 fn groups_hint(msg: &str, repos: &[Repo]) -> String {
     if repos.iter().all(|r| r.groups.is_empty()) {
@@ -155,19 +155,19 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
     let mut groups: Vec<&str> = msg
         .lines()
         .filter_map(|l| l.trim().strip_prefix("Error downloading "))
-        .map(|coord| coursier::group_of(coord.trim()))
+        .map(|coord| repo::group_of(coord.trim()))
         .collect();
     groups.sort();
     groups.dedup();
     let ids = |group: &str| -> String {
-        coursier::allowed_repos(repos, group).iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", ")
+        repo::allowed_repos(repos, group).iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", ")
     };
     let mut out = String::new();
     for group in groups {
-        if coursier::allowed_repos(repos, group).is_empty() {
+        if repo::allowed_repos(repos, group).is_empty() {
             continue;
         }
-        if coursier::group_is_restricted(repos, group) {
+        if repo::group_is_restricted(repos, group) {
             out.push_str(&format!(
                 "\n  note: group `{group}` may only come from {} (their `groups`), so no other repository was asked; a \
                  copy of an internal name in another repository is never used, since it may be dependency confusion\n  \
@@ -189,16 +189,12 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
 }
 
 /// The note a frozen run gives about variants (and a boot section) locked without the full
-/// resolution context, which it uses as they are (design §5.4). Only for a lock that already
-/// mixes them with sidecar-written ones, or when the sidecar resolves: under `cs` every variant
-/// is unmarked, and a note on every frozen run would say nothing new.
-pub(super) fn unmarked_note(lock: &Lockfile, resolver: Resolver) -> Option<String> {
+/// resolution context, which it uses as they are (design §5.4).
+pub(super) fn unmarked_note(lock: &Lockfile) -> Option<String> {
     let unmarked: Vec<&str> =
         lock.variants.iter().filter(|(_, v)| !v.full_context).map(|(id, _)| id.as_str()).collect();
     let boot = !lock.boot.is_empty() && !lock.boot_full_context;
-    let sidecar_wrote =
-        lock.native_mappings.is_some() || lock.boot_full_context || lock.variants.values().any(|v| v.full_context);
-    if (unmarked.is_empty() && !boot) || !(sidecar_wrote || resolver.full_context()) {
+    if unmarked.is_empty() && !boot {
         return None;
     }
     let mut what = Vec::new();
@@ -209,71 +205,12 @@ pub(super) fn unmarked_note(lock: &Lockfile, resolver: Resolver) -> Option<Strin
         what.push("the boot section".to_string());
     }
     Some(format!(
-        "{} {} locked without the full resolution context (by `cs`, whose OS and arch profiles follow the machine it \
-         ran on); used as locked, and a non-frozen install with the resolver sidecar re-locks {}",
+        "{} {} locked without the full resolution context (whose OS and arch profiles follow the machine it \
+         ran on); used as locked, and a non-frozen `scpm install` re-locks {}",
         what.join(" and "),
         if unmarked.len() + usize::from(boot) == 1 { "was" } else { "were" },
         if unmarked.len() + usize::from(boot) == 1 { "it" } else { "them" },
     ))
-}
-
-/// Runs distinct requests on a few threads (each is one `cs` process). `labels` names what
-/// each request is for, so failures say which variant and classpath they belong to.
-pub(super) fn resolve_concurrently<'a>(
-    requests: &[&'a ResolveRequest],
-    labels: &[(ResolveRequest, String)],
-    ctx: &LockContext,
-    repos: &[Repo],
-    proxy: &crate::machine::ProxyChoice,
-    cache: &Path,
-    scratch: &Path,
-) -> Result<HashMap<&'a ResolveRequest, Resolution>, InstallError> {
-    // Nothing to resolve: a lock with several systems that is up to date only restores.
-    if requests.is_empty() {
-        return Ok(HashMap::new());
-    }
-    // Checked by the caller: `cs` resolves one system.
-    debug_assert!(ctx.systems.len() <= 1, "cs resolves a single system");
-    let mut distinct: Vec<&ResolveRequest> = Vec::new();
-    for r in requests {
-        if !distinct.contains(r) {
-            distinct.push(r);
-        }
-    }
-    let queue = Mutex::new(distinct.clone());
-    let results: Mutex<HashMap<&ResolveRequest, Result<Vec<ResolvedArtifact>, coursier::CoursierError>>> =
-        Mutex::new(HashMap::new());
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8);
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| {
-                loop {
-                    let Some(req) = crate::lock(&queue).pop() else { break };
-                    let r = coursier::resolve(req, repos, proxy, cache, scratch);
-                    crate::lock(&results).insert(req, r);
-                }
-            });
-        }
-    });
-    let mut results = results.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut out = HashMap::new();
-    // Report failures in a stable order (the order requests were built in).
-    for req in distinct {
-        let result = results.remove(req).expect("every request ran");
-        let resolved = result.map_err(|e| {
-            let what: Vec<&str> = labels.iter().filter(|(r, _)| r == req).map(|(_, l)| l.as_str()).collect();
-            let what = if what.is_empty() { "a request".to_string() } else { what.join(", ") };
-            match e {
-                coursier::CoursierError::Failed(msg) => {
-                    InstallError::Resolve(format!("resolving {what} failed:\n{msg}"))
-                }
-                coursier::CoursierError::NoArtifact(_) => InstallError::Resolve(format!("resolving {what}: {e}")),
-                other => other.into(),
-            }
-        })?;
-        out.insert(req, Resolution::Merged(resolved.into_iter().map(|a| (a, None)).collect()));
-    }
-    Ok(out)
 }
 
 /// Adds artifacts from this run's resolutions to the lock. An artifact's identity is its key and
@@ -302,15 +239,15 @@ pub(super) fn record_artifacts<'a>(
                 a.key, a.url
             ))
         })?;
-        let allowed = coursier::allowed_repos(repos, coursier::group_of(&a.key));
+        let allowed = repo::allowed_repos(repos, repo::group_of(&a.key));
         let candidates: Vec<&Repo> = by_url.iter().copied().filter(|r| allowed.iter().any(|x| x.id == r.id)).collect();
-        let group = coursier::group_of(&a.key);
-        // A group restricted by `groups` that `cs` found elsewhere (its own repository lacks it):
-        // locking those bytes would let a public repository supply an internal name.
+        let group = repo::group_of(&a.key);
+        // Defense in depth for `groups` routing: locking bytes from an unexpected repository
+        // would let a public repository supply an internal name.
         // When the bytes came through a user config mirror, that mirror (one machine's setting) is
         // what to fix, not the repository's URL in the workspace.
         let via = source.mirror.as_ref().map(|m| format!(" through the user config mirror {}", m.url));
-        if candidates.is_empty() && coursier::group_is_restricted(repos, group) {
+        if candidates.is_empty() && repo::group_is_restricted(repos, group) {
             let ids: Vec<String> = allowed.iter().map(|r| format!("`{}`", r.id)).collect();
             let help = match &source.mirror {
                 Some(m) => format!(
@@ -340,7 +277,7 @@ pub(super) fn record_artifacts<'a>(
             )));
         }
         if allowed.is_empty() {
-            return Err(InstallError::Resolve(format!("{}: {}", a.key, coursier::no_repository_for(group))));
+            return Err(InstallError::Resolve(format!("{}: {}", a.key, repo::no_repository_for(group))));
         }
         // `groups` route both ways: a group no rule covers comes only from repositories without
         // `groups`, so bytes a grouped repository served for it (a combined URL that also proxies
@@ -376,7 +313,7 @@ pub(super) fn record_artifacts<'a>(
         }
         let kept = lock.artifacts.get(&a.key).and_then(|e| candidates.iter().find(|r| r.id == e.repo));
         let repo = kept.or(candidates.first()).copied().expect("candidates is not empty");
-        let path = coursier::maven_path(&a.key)
+        let path = cache::maven_path(&a.key)
             .ok_or_else(|| InstallError::Resolve(format!("coursier resolved an invalid artifact key `{}`", a.key)))?;
         let expected = format!("{}{path}", source.fetch_url());
         if expected != a.url {

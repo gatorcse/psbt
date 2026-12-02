@@ -21,7 +21,7 @@
 | CLI language | **Rust.** It owns everything that does not need a JVM: config, graph, hashing, no-op detection, lockfile fetch, cache restore, reporting. |
 | Compiler side | A **Scala JVM worker** (“`scpmd`”) that embeds **Zinc 2.1** directly — *not* Bloop. Narrow protocol: compile/test/run requests in, structured events out. All scheduling stays in Rust. |
 | Daemon? | **Yes locally** (one shared per-user daemon per `(scpm version, worker JDK)`, idle-timeout, serves every workspace and worktree). **In CI, the same worker runs in the foreground for the life of the job** with a JDK 25 AOT cache. Zinc cannot be made fast enough cold: JIT warmup is 3.4–5× (*measured*). |
-| Dependencies | **Coursier owns resolution and the cache.** A resolver sidecar on the coursier API (JSON lines over stdio, shipped as a JVM jar; native-image optional later, §5.2.1) and universal locking across standard OS/arch systems (§5.4) are complete in Phase 1, with native `cs` kept only as a legacy fallback (`SCPM_RESOLVER=cs`). Never reimplement Maven resolution in Rust. |
+| Dependencies | **Coursier owns resolution and the cache.** A resolver sidecar on the coursier API (JSON lines over stdio, shipped as a JVM jar; native-image optional later, §5.2.1) and universal locking across standard OS/arch systems (§5.4) are complete; the legacy `cs` CLI fallback was retired in `#37`. Never reimplement Maven resolution in Rust. |
 | Lockfile | **Yes**, our own (`scpm-lock.yaml`), because nothing in the Scala ecosystem has one. Restoring from the lock needs no resolver, only intransitive downloads with sha256 verification, so the Rust CLI does it itself from Phase 1, writing a coursier-compatible cache layout. |
 | Semver ranges | Allowed **only in manifests, only for direct deps, resolved at lock time**. Published POMs never contain ranges. `^`/`~` are translated with Scala's early-semver rules and the dependency's `info.versionScheme`. |
 | Agents | **`scpm mcp`** is a first-class front-end from Phase 1. It is a thin layer over `--json` and the event stream, owns a foreground worker in Phase 1 and uses the shared daemon from Phase 2, and is token-frugal by default (§9.3). |
@@ -555,7 +555,7 @@ The POMs Rust skipped are not missing from anything that needs them. Coursier fe
 
 #### 5.2.1 The resolver sidecar
 
-> Status: **M2's defaults implemented**: the sidecar resolves by default and new locks get the standard system set ("As implemented (M2)" near the end of this section); M1 is implemented (opt-in with `SCPM_RESOLVER=sidecar` until M2), with a measurement spike (2026-11-26, below). Decided: a **JVM jar first**; native-image later. The user's decisions of 2026-11-27 (bootstrap, distribution, bearer tokens, TLS trust, cold cost, M1 scope) are recorded where they apply and listed at the end.
+> Status: **M3 complete (`#37`)**: the sidecar resolves everything, `cs` fallback and `coursier.rs` are deleted (with shared helpers extracted into `repo.rs`, `cache.rs`, and `resolver.rs`), and new locks get the standard system set ("As implemented (M2)" near the end of this section); M1 included a measurement spike (2026-11-26, below). Decided: a **JVM jar first**; native-image later. The user's decisions of 2026-11-27 (bootstrap, distribution, bearer tokens, TLS trust, cold cost, M1 scope) are recorded where they apply and listed at the end.
 
 The sidecar replaces `cs` for everything that resolves: re-locks, boot entries, `why`, and version listing. The Rust fetcher keeps restoring from the lock (§5.2), and no frozen CI run starts the sidecar.
 
@@ -718,7 +718,7 @@ This is what makes the **universal lock** (§5.4, "Systems") possible and cheap.
 | M0 (done) | The spike below | Default |
 | M1 | The minimum: `worker/resolver`, the Rust client and the bootstrap list; `resolve` (with multi-system resolution) and `listVersions`; lockfile version 2 from both resolvers; `SCPM_RESOLVER=sidecar` opts in, and a project may then set several `lock.systems` | Default, single system only; also `why` |
 | M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first explicit non-frozen install (or the first re-lock of a lock `cs` wrote alone; §5.4, "Systems", and "As implemented (M2)" below) | Fallback for one release, for single-system workspaces only |
-| M3 | The `cs` resolve path is deleted | Gone, unless something else still calls it |
+| M3 (done, `#37`) | The `cs` resolve path (`SCPM_RESOLVER=cs`, `coursier.rs`) is deleted; shared repository and cache helpers live in `repo.rs` and `cache.rs` | Gone |
 
 - **M1 scope (decided): the minimum, except multi-system resolution.** M1 leaves out:
   - the kept-alive sidecar (BSP, MCP);

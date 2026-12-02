@@ -8,6 +8,18 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
 
+mod support;
+
+fn resolver_available() -> bool {
+    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
+    let has_java = scpm::worker::java().is_ok();
+    if !(has_resolver && has_java) {
+        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
+        return false;
+    }
+    true
+}
+
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name)
 }
@@ -229,26 +241,11 @@ fn classpath_targets_respect_the_global_filter() {
     );
 }
 
-/// A `cs` for workspaces without external dependencies: every resolution is empty (no network).
-/// With `failing`, it fails instead, and records that it ran in `cs-ran` next to it.
-#[cfg(unix)]
-fn fake_cs(dir: &Path, failing: bool) -> PathBuf {
-    use std::os::unix::fs::PermissionsExt;
-    let (name, body) = if failing {
-        ("failing-cs", format!("#!/bin/sh\necho \"$@\" >> '{}'\nexit 1\n", dir.join("cs-ran").display()))
-    } else {
-        let body = "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = --json-output-file ]; then printf '{\"dependencies\":[]}' > \"$2\"; fi\n  shift\ndone\n";
-        ("empty-cs", body.to_string())
-    };
-    let path = dir.join(name);
-    fs::write(&path, body).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-    path
-}
-
-#[cfg(unix)]
 #[test]
 fn ci_fails_on_a_stale_lock_and_names_the_variant() {
+    if !resolver_available() {
+        return;
+    }
     let dir = workspace(&[
         ("scpm-workspace.yaml", "modules: ['modules/*']\n"),
         ("modules/a/scpm.yaml", "scala: none\n"),
@@ -256,25 +253,25 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     ]);
     let bin = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let ci_scpm = |cs: &Path| {
+    let ci_scpm = |frozen_no_resolver: bool| {
         let mut cmd = scpm(dir.path());
-        // The fake `cs` can't resolve compilers or scpm's helpers: leave them out of the lock.
-        cmd.env("SCPM_CS", cs)
-            .env("SCPM_TEST_SKIP_BOOT", "1")
+        cmd.env("SCPM_TEST_SKIP_BOOT", "1")
             .env("COURSIER_CACHE", cache.path())
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS");
+        if frozen_no_resolver {
+            cmd.env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"));
+        }
         cmd
     };
     // No lock at all: every variant is out of date, and `ci` never re-locks.
-    let failing = fake_cs(bin.path(), true);
-    ci_scpm(&failing).arg("ci").assert().code(1).stderr(
+    ci_scpm(true).arg("ci").assert().code(1).stderr(
         predicate::str::contains("scpm-lock.yaml is out of date for: a@jvm, b@jvm")
             .and(predicate::str::contains("ci: FAILED")),
     );
     assert!(!dir.path().join("scpm-lock.yaml").exists());
 
-    ci_scpm(&fake_cs(bin.path(), false)).arg("install").assert().success();
+    ci_scpm(false).arg("install").assert().success();
     fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
         .unwrap();
     let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
@@ -283,14 +280,14 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     fs::create_dir_all(old_report.parent().unwrap()).unwrap();
     fs::write(&old_report, "<testsuites/>").unwrap();
     // Text: the error names only the stale variant, then the one summary line.
-    ci_scpm(&failing).arg("ci").assert().code(1).stderr(
+    ci_scpm(true).arg("ci").assert().code(1).stderr(
         predicate::str::contains("scpm-lock.yaml is out of date for: b@jvm\n")
             .and(predicate::str::contains("help: run `scpm install` and commit the result"))
             .and(predicate::str::contains("ci: FAILED")),
     );
     assert!(!old_report.exists(), "the last run's report is gone");
     // JSON: one summary document, with the error in it.
-    let out = ci_scpm(&failing).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
+    let out = ci_scpm(true).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
     let doc: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(doc["command"], "ci");
     assert_eq!(doc["ok"], false);
@@ -304,14 +301,13 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     assert_eq!(events[0]["command"], "ci");
     assert_eq!(events[1]["t"], "run.end");
     assert_eq!(fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap(), lock);
-    assert!(!bin.path().join("cs-ran").exists(), "a frozen install never runs `cs`");
     // With the lock up to date again, a run that fails after the install (here: no JDK) clears
     // the last run's report too.
     fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\n").unwrap();
     fs::create_dir_all(old_report.parent().unwrap()).unwrap();
     fs::write(&old_report, "<testsuites/>").unwrap();
     let missing = bin.path().join("no-such-java");
-    ci_scpm(&failing)
+    ci_scpm(true)
         .arg("ci")
         .env("SCPM_JAVA", &missing)
         .assert()
@@ -323,6 +319,9 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
 #[cfg(unix)]
 #[test]
 fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
+    if !resolver_available() {
+        return;
+    }
     let dir = workspace(&[
         ("scpm-workspace.yaml", "modules: ['modules/*']\n"),
         ("modules/a/scpm.yaml", "scala: none\n"),
@@ -330,9 +329,9 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
     ]);
     let bin = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let ci_scpm = |cs: &Path, summary: &Path| {
+    let ci_scpm = |summary: &Path| {
         let mut cmd = scpm(dir.path());
-        cmd.env("SCPM_CS", cs)
+        cmd.env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
             .env("SCPM_TEST_SKIP_BOOT", "1")
             .env("COURSIER_CACHE", cache.path())
             .env("GITHUB_ACTIONS", "true")
@@ -341,11 +340,10 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
             .env_remove("CI");
         cmd
     };
-    let failing = fake_cs(bin.path(), true);
 
     // 1. Missing lockfile: file-anchored ::error and mirrored summary.
     let missing_summary = dir.path().join("missing-summary.md");
-    let out = ci_scpm(&failing, &missing_summary).arg("ci").assert().code(1).get_output().stdout.clone();
+    let out = ci_scpm(&missing_summary).arg("ci").assert().code(1).get_output().stdout.clone();
     let out = String::from_utf8_lossy(&out);
     assert!(
         out.contains("::error file=scpm-lock.yaml,title=scpm ci::scpm-lock.yaml is out of date for: a@jvm, b@jvm%0A"),
@@ -358,7 +356,6 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
     // 2. Stale lockfile: file-anchored ::error and mirrored summary.
     scpm(dir.path())
         .args(["install"])
-        .env("SCPM_CS", fake_cs(bin.path(), false))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env_remove("CI")
@@ -368,7 +365,7 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
     fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
         .unwrap();
     let stale_summary = dir.path().join("stale-summary.md");
-    let out = ci_scpm(&failing, &stale_summary).arg("ci").assert().code(1).get_output().stdout.clone();
+    let out = ci_scpm(&stale_summary).arg("ci").assert().code(1).get_output().stdout.clone();
     let out = String::from_utf8_lossy(&out);
     assert!(
         out.contains("::error file=scpm-lock.yaml,title=scpm ci::scpm-lock.yaml is out of date for: b@jvm%0A"),
@@ -380,7 +377,7 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
 
     // 3. --json stays clean JSON on stdout even with GITHUB_ACTIONS=true.
     let json_summary = dir.path().join("json-summary.md");
-    let json_out = ci_scpm(&failing, &json_summary).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
+    let json_out = ci_scpm(&json_summary).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
     let doc: Value = serde_json::from_slice(&json_out).unwrap();
     assert_eq!(doc["ok"], false);
     assert!(!String::from_utf8_lossy(&json_out).contains("::error"));
@@ -438,12 +435,14 @@ fn ci_github_actions_emits_error_annotations_for_config_diagnostics() {
 #[cfg(unix)]
 #[test]
 fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
+    if !resolver_available() {
+        return;
+    }
     let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\n")]);
     let bin = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     scpm(dir.path())
         .args(["install"])
-        .env("SCPM_CS", fake_cs(bin.path(), false))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env_remove("CI")
@@ -456,7 +455,7 @@ fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
     let missing = bin.path().join("no-such-java");
     let out = scpm(dir.path())
         .arg("ci")
-        .env("SCPM_CS", fake_cs(bin.path(), true))
+        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env("SCPM_JAVA", &missing)
@@ -478,7 +477,7 @@ fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
     let path_summary = dir.path().join("path-summary.md");
     let out = scpm(dir.path())
         .arg("ci")
-        .env("SCPM_CS", fake_cs(bin.path(), true))
+        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env("PATH", "")

@@ -31,9 +31,8 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
   the set, or extends it, e.g. with `windows-aarch64`). `scpm why [--system S]` explains any
   system's classpath from the sidecar's dependency graph, and the IDE commands and BSP fetch
-  sources jars through it, so nothing needs the coursier CLI. `SCPM_RESOLVER=cs` still selects
-  `cs` (or `SCPM_CS`) for a single-system workspace, until M3; `tests/install.rs` runs on the
-  sidecar, and on `cs` for the fallback.
+  sources jars through it, so nothing needs the coursier CLI; `tests/install.rs` runs on the
+  sidecar (and verifies Coursier cache interoperability against `cs`).
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
@@ -51,7 +50,7 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   compiles every selected variant with its test sources and runs the tests, as one run with
   one summary (text, GitHub or `--json`) and JUnit XML. It covers the whole workspace
   unless `-F` narrows it, and leaves IDE files alone. With an up-to-date lock it needs only
-  a JDK: it never runs `cs` or the resolver.
+  a JDK: it never runs the resolver.
 - **M5:** `scpm mcp` serves the Model Context Protocol on stdio. Its tools are `compile`,
   `test`, `diagnostics`, `ls`, `graph`, `config`, `install`, `why` and `classpath`, and
   its resources are `scpm://workspace` and `scpm://run/latest`. Results are compact: a
@@ -68,7 +67,7 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
 - **M8:** IDE support, part 1.
   - `scpm ide metals [--output FILE] [--no-sources | --refresh-sources]` writes `.metals/mbt.json` for Metals v2.
   - `scpm idea [--force]` (or `scpm ide idea`) writes native IntelliJ project files into `.idea/`: one module per scpm module (`ide: {primary: <selector>}` picks the variant of a cross-built module), libraries, Scala SDKs and the project JDK. IntelliJ compiles into `.scpm/idea-out/`. Existing IntelliJ files scpm didn't generate are left alone unless you pass `--force`.
-  - Classpaths come from the lock. Sources jars are fetched on demand by the `scpm ide …` commands through the resolver sidecar (or `cs` under `SCPM_RESOLVER=cs`) and are never locked.
+  - Classpaths come from the lock. Sources jars are fetched on demand by the `scpm ide …` commands through the resolver sidecar and are never locked.
   - A non-frozen `scpm install`, and the install step before `compile`, `test` and `run`, refresh the IDE files scpm still owns, or that are enabled with `ide: {metals: true, idea: true}`. Enabled files are still subject to the ownership checks: an `mbt.json` written by a Metals importer script and IntelliJ files scpm didn't generate are left alone. Refreshes use only cached sources jars and write only when the content changed.
 - **M9:** `scpm bsp`, a narrow Build Server Protocol 2.1 server for IntelliJ, Metals v1 and other BSP clients.
   - Run `scpm bsp --setup` once in the workspace. It writes `.bsp/scpm.json`, which starts scpm by the path you invoked it through (a shim stays a shim). Then import the directory as a BSP project. The file is replaced only if scpm wrote it (`--force` overrides that). A non-frozen install repairs it only when the recorded binary is gone.
@@ -94,8 +93,7 @@ tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/b
 
 A release binary downloads its JVM helper jars from the same release on first use, checked
 against the sha256 it has built in. It needs only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
-`java` on `PATH` inside one); coursier's `cs` is needed only for the `SCPM_RESOLVER=cs`
-fallback. [internal-docs/releasing.md](internal-docs/releasing.md) describes how a release is made.
+`java` on `PATH` inside one). [internal-docs/releasing.md](internal-docs/releasing.md) describes how a release is made.
 
 ## Try it from a checkout
 
@@ -124,8 +122,8 @@ The lock covers the standard systems (`linux-aarch64`, `linux-x86_64`, `macos-aa
 `scpm-workspace.yaml` (or `scpm.yaml`) names a set of its own; Windows on arm64 has to be added
 there (`windows-aarch64`). A lock made before that default (one system) moves to it at the next
 non-frozen `scpm install` on the resolver sidecar, which says so. The installs before `compile`,
-`test` and `run` leave it alone, unless the lock was written by `cs` alone, which the sidecar
-re-locks whole anyway. Under `SCPM_RESOLVER=cs` a lock keeps one system.
+`test` and `run` leave it alone, unless the lock was written without `fullContext`, which the
+sidecar re-locks whole anyway.
 
 ## Development
 

@@ -3,18 +3,17 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use crate::coord::CrossKind;
-use crate::coursier::{self, Repo};
 use crate::lockfile::CatalogSelection;
+use crate::repo::{self, Repo};
 use crate::semver::{Range, latest_release};
 use crate::version::VersionSpec;
 use crate::workspace::{Dependency, Variant, Workspace};
 
 use super::plan::{artifact_name, versioned};
-use super::{InstallError, Resolver, with_notice};
+use super::{InstallError, with_notice};
 
 pub(super) struct Selector<'a> {
     pub(super) repos: &'a [Repo],
-    pub(super) proxy: &'a crate::machine::ProxyChoice,
     pub(super) cache: &'a Path,
     pub(super) previous: &'a BTreeMap<String, CatalogSelection>,
     pub(super) catalogs: Mutex<BTreeMap<String, CatalogSelection>>,
@@ -23,35 +22,30 @@ pub(super) struct Selector<'a> {
 }
 
 /// The resolver sidecar, started at the first request that needs it and used for the rest of
-/// the command (design §5.2.1, "Lifecycle"); never for `cs`.
+/// the command (design §5.2.1, "Lifecycle").
 pub(crate) struct LazySidecar<'a> {
-    resolver: Resolver,
     machine: &'a crate::machine::Machine,
     repos: &'a [Repo],
     cell: std::cell::OnceCell<crate::resolver::Sidecar>,
 }
 
 impl<'a> LazySidecar<'a> {
-    pub(super) fn new(resolver: Resolver, machine: &'a crate::machine::Machine, repos: &'a [Repo]) -> Self {
-        LazySidecar { resolver, machine, repos, cell: std::cell::OnceCell::new() }
+    pub(super) fn new(machine: &'a crate::machine::Machine, repos: &'a [Repo]) -> Self {
+        LazySidecar { machine, repos, cell: std::cell::OnceCell::new() }
     }
 
-    pub(super) fn get(&self) -> Result<Option<&crate::resolver::Sidecar>, InstallError> {
-        if self.resolver != Resolver::Sidecar {
-            return Ok(None);
-        }
+    pub(super) fn get(&self) -> Result<&crate::resolver::Sidecar, InstallError> {
         if let Some(s) = self.cell.get() {
-            return Ok(Some(s));
+            return Ok(s);
         }
-        // As for `cs`: a repository that needs an unusable environment proxy fails up front.
+        // A repository that needs an unusable environment proxy fails up front.
         if let Some(p) = &self.machine.proxy {
             for r in self.repos {
-                p.route(r.fetch_url()).map_err(|e| InstallError::Coursier(coursier::CoursierError::Config(e)))?;
+                p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
             }
         }
         let started = crate::resolver::Sidecar::start(self.machine)?;
-        let _ = self.cell.set(started);
-        Ok(self.cell.get())
+        Ok(self.cell.get_or_init(|| started))
     }
 
     /// Stops the sidecar if it was started.
@@ -91,24 +85,22 @@ impl Selector<'_> {
                 None => {
                     // Only the repositories its group comes from are asked (design §5.4).
                     let allowed: Vec<Repo> =
-                        coursier::allowed_repos(self.repos, &dep.coord.org).into_iter().cloned().collect();
+                        repo::allowed_repos(self.repos, &dep.coord.org).into_iter().cloned().collect();
                     if allowed.is_empty() {
                         return Err(InstallError::Resolve(format!(
                             "{}: {}: {}",
                             variant.id,
                             dep.coord,
-                            coursier::no_repository_for(&dep.coord.org)
+                            repo::no_repository_for(&dep.coord.org)
                         )));
                     }
                     // Contacting the repositories: an ignored setting of another tool may be why it fails.
-                    let v = match self.sidecar.get()? {
-                        // The sidecar routes by `groups` itself, so it gets every repository.
-                        Some(sidecar) => sidecar
-                            .list_versions(&list_key, self.repos, self.cache)
-                            .map_err(|e| with_notice(e.into(), self.repos, false))?,
-                        None => coursier::list_versions(&dep.coord.org, &artifact, &allowed, self.proxy, self.cache)
-                            .map_err(|e| with_notice(e.into(), self.repos, true))?,
-                    };
+                    // The sidecar routes by `groups` itself, so it gets every repository.
+                    let v = self
+                        .sidecar
+                        .get()?
+                        .list_versions(&list_key, self.repos, self.cache)
+                        .map_err(|e| with_notice(e.into(), self.repos, true))?;
                     crate::lock(&self.listed).insert(list_key.clone(), v.clone());
                     v
                 }

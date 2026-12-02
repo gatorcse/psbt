@@ -1,10 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::coursier::{self, Auth, Repo};
+use crate::cache;
 use crate::credentials::CoursierCredentials;
 use crate::fetch::{self, FetchItem};
 use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::repo::{self, Auth, Repo};
 use crate::workspace::Workspace;
 
 use super::{ClasspathKind, InstallError, RestoreSystems, projection, repositories};
@@ -64,7 +65,7 @@ enum CacheUser {
     Unknown,
 }
 
-/// `shared` is what `cs` would send too ([`coursier::shared_credentials`]): the repository's
+/// `shared` is what the resolver sends too ([`repo::shared_credentials`]): the repository's
 /// own credentials, or another repository's on its origin.
 pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCredentials) -> RepoAccess {
     if let Some(auth) = shared {
@@ -78,8 +79,8 @@ pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCre
         };
         return RepoAccess { auth: repo.auth().map_err(|e| e.to_string()), challenge: Vec::new(), cache_user };
     }
-    // No configured credentials: use coursier's own, as `cs` would (design §5.7). Entries
-    // scoped to a realm only apply after a challenge, so they don't name the cache directory.
+    // No configured credentials: use coursier's own (design §5.7). Entries scoped to a realm
+    // only apply after a challenge, so they don't name the cache directory.
     let basic =
         |c: &crate::credentials::CoursierCredential| Auth::Basic { user: c.user.clone(), password: c.password.clone() };
     let url = repo.fetch_url();
@@ -129,10 +130,10 @@ pub(super) fn fetch_items_with_hasher(
     mut hash_file: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
     // Coursier's own credentials go over plain HTTP only to repositories that opt in.
-    let creds = creds.restricted(&coursier::insecure_credential_origins(repos));
-    // Origins with different credentials only stop `cs`; here each repository on such an origin
+    let creds = creds.restricted(&repo::insecure_credential_origins(repos));
+    // Origins with different credentials stop resolution; here each repository on such an origin
     // keeps its own, and every other origin still shares its credentials.
-    let found = coursier::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
+    let found = repo::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
     for clash in &found.clashes {
         warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
     }
@@ -149,16 +150,16 @@ pub(super) fn fetch_items_with_hasher(
                 crate::lockfile::LOCK_FILE
             ))
         })?;
-        let path = coursier::maven_path(key).ok_or_else(|| {
+        let path = cache::maven_path(key).ok_or_else(|| {
             InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", crate::lockfile::LOCK_FILE))
         })?;
         // The recorded repository is a hint (design §5.4): asked first if the artifact's group may
         // come from it, then the others allowed for the group, in declared order; the sha256
         // decides. An id that is no longer configured just isn't asked.
-        let group = coursier::group_of(key);
-        let allowed = coursier::allowed_repos(repos, group);
+        let group = repo::group_of(key);
+        let allowed = repo::allowed_repos(repos, group);
         if allowed.is_empty() {
-            return Err(InstallError::Resolve(format!("{key}: {}", coursier::no_repository_for(group))));
+            return Err(InstallError::Resolve(format!("{key}: {}", repo::no_repository_for(group))));
         }
         let order = allowed.iter().filter(|r| r.id == art.repo).chain(allowed.iter().filter(|r| r.id != art.repo));
         let mut sources: Vec<FetchItem> = Vec::new();
@@ -172,14 +173,14 @@ pub(super) fn fetch_items_with_hasher(
             let access = &access[repo.id.as_str()];
             let mut verify_cached = false;
             let dest = match &access.cache_user {
-                CacheUser::Anonymous => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
-                CacheUser::Known(user) => coursier::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
-                CacheUser::Unknown => match coursier::cached_with_any_user(cache, &url) {
+                CacheUser::Anonymous => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+                CacheUser::Known(user) => cache::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
+                CacheUser::Unknown => match cache::cached_with_any_user(cache, &url) {
                     Some(found) => {
                         verify_cached = true;
                         found
                     }
-                    None => coursier::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+                    None => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
                 },
             };
             sources.push(FetchItem {
@@ -237,7 +238,7 @@ pub fn classpath_files(
     kind: ClasspathKind,
 ) -> Result<Vec<PathBuf>, InstallError> {
     let (repos, _) = repositories(ws)?;
-    let cache = coursier::cache_dir();
+    let cache = cache::cache_dir();
     let variant = lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
     let by_key: HashMap<String, FetchItem> =
         fetch_items(lock, &repos, &CoursierCredentials::load(), &cache, &mut Vec::new())?

@@ -1,6 +1,6 @@
-//! The resolver sidecar (`SCPM_RESOLVER=sidecar`, design §5.2.1) against local fixture
-//! repositories. These need its jars built in this checkout (`sbt resolver/stage` in worker/)
-//! and a JDK; they are skipped with a message otherwise. The compatibility test also needs `cs`.
+//! The resolver sidecar (design §5.2.1) against local fixture repositories. These need its
+//! jars built in this checkout (`sbt resolver/stage` in worker/) and a JDK; they are skipped with
+//! a message otherwise.
 
 mod support;
 
@@ -23,15 +23,6 @@ fn stage() -> Option<PathBuf> {
     }
 }
 
-fn cs_available() -> bool {
-    let bin = std::env::var("SCPM_CS").unwrap_or_else(|_| "cs".into());
-    let ok = StdCommand::new(bin).arg("version").output().is_ok_and(|o| o.status.success());
-    if !ok {
-        skip("the coursier CLI `cs` is not available");
-    }
-    ok
-}
-
 /// `scpm` with the sidecar, no boot entries (the fixture repositories can't serve them), an
 /// empty user config and a private cache home.
 fn scpm(dir: &Path, cache: &Path) -> Command {
@@ -43,7 +34,6 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
     cmd.arg("-C")
         .arg(dir)
         .env("COURSIER_CACHE", cache)
-        .env("SCPM_RESOLVER", "sidecar")
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env_remove("CI")
@@ -350,21 +340,27 @@ fn mapping_table_changes_relock_only_affected_variants() {
 }
 
 #[test]
-fn the_sidecar_relocks_only_variants_cs_wrote() {
-    if stage().is_none() || !cs_available() {
+fn relocks_only_unmarked_variants() {
+    if stage().is_none() {
         return;
     }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, "  jdk: 25\n");
     let cache = tempfile::tempdir().unwrap();
-    scpm(ws.path(), cache.path()).env("SCPM_RESOLVER", "cs").arg("install").assert().success();
-    let cs_lock = fs::read_to_string(ws.path().join("scpm-lock.yaml")).unwrap();
-    assert!(!cs_lock.contains("fullContext"));
-    // Unmark a after the sidecar marked both: only a re-locks.
+    json_install(ws.path(), cache.path());
+    // Strip `fullContext` and `nativeMappings` to simulate a pre-sidecar lock: both re-lock.
+    let path = ws.path().join("scpm-lock.yaml");
+    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    l.as_mapping_mut().unwrap().remove("nativeMappings");
+    l.as_mapping_mut().unwrap().remove("bootFullContext");
+    for v in l["variants"].as_mapping_mut().unwrap().values_mut() {
+        v.as_mapping_mut().unwrap().remove("fullContext");
+    }
+    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
     let summary = json_install(ws.path(), cache.path());
     assert_eq!(summary["relocked"], serde_json::json!(["a@jvm", "b@jvm"]), "{summary}");
-    let path = ws.path().join("scpm-lock.yaml");
+    // Unmark `a` after both were marked: only `a` re-locks.
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     l["variants"]["a@jvm"].as_mapping_mut().unwrap().remove("fullContext");
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
@@ -374,7 +370,7 @@ fn the_sidecar_relocks_only_variants_cs_wrote() {
 }
 
 /// `why` explains any system's classpath from the sidecar's `graph` (design §5.2.1): the
-/// Windows-only dependency is explained on Windows and absent elsewhere, with no `cs`.
+/// Windows-only dependency is explained on Windows and absent elsewhere.
 #[test]
 fn why_explains_any_system_from_the_sidecars_graph() {
     if stage().is_none() {
@@ -386,13 +382,7 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
     let why = |args: &[&str]| -> Value {
-        let out = scpm(ws.path(), cache.path())
-            .env_remove("SCPM_RESOLVER")
-            .env("SCPM_CS", "/nonexistent/cs")
-            .args(["--json", "why"])
-            .args(args)
-            .assert()
-            .success();
+        let out = scpm(ws.path(), cache.path()).args(["--json", "why"]).args(args).assert().success();
         serde_json::from_slice(&out.get_output().stdout).unwrap()
     };
     let windows = why(&["winonly", "--system", "windows-x86_64"]);
@@ -411,8 +401,8 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");
 }
 
-/// `scpm ide metals` fetches missing sources jars through the sidecar, with no `cs`: base
-/// publishes one, the others don't, which is no error (sources are optional).
+/// `scpm ide metals` fetches missing sources jars through the sidecar: base publishes one, the
+/// others don't, which is no error (sources are optional).
 #[test]
 fn sources_jars_come_through_the_sidecar() {
     if stage().is_none() {
@@ -423,12 +413,7 @@ fn sources_jars_come_through_the_sidecar() {
     workspace(ws.path(), &server, "  jdk: 25\n");
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
-    let out = scpm(ws.path(), cache.path())
-        .env_remove("SCPM_RESOLVER")
-        .env("SCPM_CS", "/nonexistent/cs")
-        .args(["ide", "metals"])
-        .assert()
-        .success();
+    let out = scpm(ws.path(), cache.path()).args(["ide", "metals"]).assert().success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     // A module the repository has no sources jar for is remembered quietly, not retried.
     assert!(!err.contains("could not fetch"), "{err}");
@@ -467,11 +452,7 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
     // Only `b`: no system-specific entries, so any host may use a one-system lock.
     fs::remove_dir_all(ws.path().join("modules/a")).unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let default = || {
-        let mut cmd = scpm(ws.path(), cache.path());
-        cmd.env_remove("SCPM_RESOLVER");
-        cmd
-    };
+    let default = || scpm(ws.path(), cache.path());
     let header = || {
         let l = lock(ws.path());
         let systems: Vec<String> =
@@ -511,12 +492,12 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
     assert!(!summary["notes"].to_string().contains("moved the lock"), "{summary}");
 }
 
-/// A lock `cs` wrote alone (M1's default) is re-locked whole by the sidecar anyway, so the first
-/// install that does it, even the one before another command, also moves it to the standard
-/// set, with a warning: one re-lock, not two.
+/// An unmarked default-set-1 lock (written without `fullContext` by a pre-sidecar binary) is
+/// re-locked whole anyway, so the first install that does it, even the one before another
+/// command, also moves it to the standard set, with a warning: one re-lock, not two.
 #[test]
-fn a_lock_cs_wrote_moves_to_the_standard_set_in_one_relock() {
-    if stage().is_none() || !cs_available() {
+fn an_unmarked_default_set_1_lock_moves_to_the_standard_set_in_one_relock() {
+    if stage().is_none() {
         return;
     }
     let server = fixture();
@@ -524,12 +505,17 @@ fn a_lock_cs_wrote_moves_to_the_standard_set_in_one_relock() {
     workspace(ws.path(), &server, "  jdk: 25\n");
     fs::remove_dir_all(ws.path().join("modules/a")).unwrap();
     let cache = tempfile::tempdir().unwrap();
-    scpm(ws.path(), cache.path()).env("SCPM_RESOLVER", "cs").arg("install").assert().success();
-    let l = lock(ws.path());
-    assert_eq!((l["defaultSystems"].as_u64(), l["systems"].as_array().unwrap().len()), (Some(1), 1), "{l:?}");
-    assert!(l["variants"]["b@jvm"].get("fullContext").is_none());
-    // The install before `classpath`, on the default resolver: one re-lock, for the standard set.
-    let out = scpm(ws.path(), cache.path()).env_remove("SCPM_RESOLVER").args(["classpath", "b"]).assert().success();
+    json_install(ws.path(), cache.path());
+    let path = ws.path().join("scpm-lock.yaml");
+    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    l["systems"] = serde_yaml_ng::to_value(["linux-x86_64"]).unwrap();
+    l["defaultSystems"] = 1.into();
+    l.as_mapping_mut().unwrap().remove("nativeMappings");
+    l.as_mapping_mut().unwrap().remove("bootFullContext");
+    l["variants"]["b@jvm"].as_mapping_mut().unwrap().remove("fullContext");
+    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
+    // The install before `classpath`: one re-lock, for the standard set.
+    let out = scpm(ws.path(), cache.path()).args(["classpath", "b"]).assert().success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(err.contains("warning: moved the lock from default system set 1 (linux-x86_64) to set 2"), "{err}");
     let l = lock(ws.path());
@@ -537,40 +523,9 @@ fn a_lock_cs_wrote_moves_to_the_standard_set_in_one_relock() {
     assert_eq!(l["systems"].as_array().unwrap().len(), scpm::system::DEFAULT_SYSTEMS.len());
     assert_eq!(l["variants"]["b@jvm"]["fullContext"], true);
     // Nothing is left for an explicit install to do.
-    let out = scpm(ws.path(), cache.path()).env_remove("SCPM_RESOLVER").args(["--json", "install"]).assert().success();
+    let out = scpm(ws.path(), cache.path()).args(["--json", "install"]).assert().success();
     let summary: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
-}
-
-/// Every golden single-system fixture gives the same lock from `cs` and the sidecar, but for
-/// what only the sidecar writes (design §5.2.1, "Compatibility test"). The fixture is resolved
-/// for the machine's own system, where `cs` applies the same profiles, and maps no natives.
-#[test]
-fn cs_and_the_sidecar_write_the_same_single_system_lock() {
-    if stage().is_none() || !cs_available() {
-        return;
-    }
-    let server = fixture();
-    let own = scpm::system::own();
-    let strip = |text: String| -> String {
-        text.lines()
-            .filter(|l| {
-                !l.contains("fullContext:") && !l.starts_with("nativeMappings:") && !l.starts_with("bootFullContext:")
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-    let mut locks = Vec::new();
-    for resolver in ["cs", "sidecar"] {
-        let ws = tempfile::tempdir().unwrap();
-        workspace(ws.path(), &server, &format!("  systems: [{own}]\n"));
-        // No mapped module: `cs` maps none.
-        fs::write(ws.path().join("modules/a/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:app: '1.0'\n").unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        scpm(ws.path(), cache.path()).env("SCPM_RESOLVER", resolver).arg("install").assert().success();
-        locks.push(strip(fs::read_to_string(ws.path().join("scpm-lock.yaml")).unwrap()));
-    }
-    assert_eq!(locks[0], locks[1]);
 }
 
 /// The sidecar starts with a cleared environment (design §5.2.1): JVM option variables and

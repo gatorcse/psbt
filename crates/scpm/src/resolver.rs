@@ -1,6 +1,5 @@
 //! The resolver sidecar (design §5.2.1): coursier as a library in a JVM scpm starts itself,
-//! sealed from every ambient setting, speaking JSON lines. The default resolver since M2
-//! (`SCPM_RESOLVER=cs` selects the `cs` fallback), one process per command.
+//! sealed from every ambient setting, speaking JSON lines, one process per command.
 //!
 //! Its own jars can't be resolved by it, so they are pinned in the list of scpm's helper jars
 //! ([`crate::helpers`]) and restored straight from the release (or `helperMirror`).
@@ -14,11 +13,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::coursier::{self, Auth, Repo, ResolveRequest, ResolvedArtifact};
+use crate::cache::artifact_key;
 use crate::credentials::CoursierCredentials;
 use crate::fetch;
 use crate::helpers::{Helper, HelperError};
 use crate::machine::{Machine, ProxyServer};
+use crate::repo::{self, Auth, Repo};
 use crate::rpc::envelope::Empty;
 use crate::rpc::resolver as wire;
 use crate::worker::{Spawn, Worker, WorkerError};
@@ -26,11 +26,68 @@ use crate::worker::{Spawn, Worker, WorkerError};
 /// Replaces the pinned jars with a local classpath (development; prints a notice).
 pub const CLASSPATH_ENV: &str = "SCPM_RESOLVER_CLASSPATH"; // Helper::Resolver.env_var()
 
-/// `sidecar` (the default since M2) or `cs`.
-pub const RESOLVER_ENV: &str = "SCPM_RESOLVER";
-
 const PROTOCOL_VERSION: u64 = 1;
 const MAIN_CLASS: &str = "scpm.resolver.Main";
+
+/// One coursier resolution.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+pub struct ResolveRequest {
+    /// Dependencies in coursier's string syntax, e.g. `org:name_3:1.0,exclude=org%x`.
+    pub dependencies: Vec<String>,
+    /// Dependencies fetched without their own dependencies (intransitive).
+    pub intransitive: Vec<String>,
+    pub boms: Vec<String>,
+    /// Forced versions, `org:name:version`.
+    pub forced: Vec<String>,
+    pub jdk_version: Option<String>,
+    /// Native mappings (design §5.4).
+    pub natives: Vec<crate::natives::NativeSpec>,
+}
+
+/// A resolved artifact, in classpath order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedArtifact {
+    /// `group:artifact:version[:classifier][@type]` (design §5.4).
+    pub key: String,
+    pub file: PathBuf,
+    pub url: String,
+}
+
+/// A root dependency string's parts: `(org, name, classifier, type)`.
+fn dependency_parts(dep: &str) -> (&str, &str, Option<&str>, Option<&str>) {
+    let mut params = dep.split(',');
+    let mut coord = params.next().unwrap_or_default().split(':');
+    let (org, name) = (coord.next().unwrap_or_default(), coord.next().unwrap_or_default());
+    let (mut classifier, mut kind) = (None, None);
+    for p in params {
+        if let Some(c) = p.strip_prefix("classifier=") {
+            classifier = Some(c);
+        } else if let Some(t) = p.strip_prefix("type=") {
+            kind = Some(t);
+        }
+    }
+    (org, name, classifier, kind)
+}
+
+/// Artifact types coursier keeps: its defaults plus whatever the roots declare, so
+/// `sources`/`javadoc` classifiers and types such as `exe` or `aar` are not dropped.
+fn artifact_types(req: &ResolveRequest) -> Vec<String> {
+    let mut types: Vec<String> = ["jar", "bundle", "test-jar"].map(String::from).to_vec();
+    for dep in req.dependencies.iter().chain(&req.intransitive) {
+        let (_, _, classifier, kind) = dependency_parts(dep);
+        let implied = match classifier {
+            Some("sources") => Some("src"),
+            Some("javadoc") => Some("doc"),
+            _ => None,
+        };
+        for t in [kind, implied].into_iter().flatten() {
+            if t != "pom" && !types.iter().any(|x| x == t) {
+                types.push(t.to_string());
+            }
+        }
+    }
+    types
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolverError {
@@ -174,7 +231,7 @@ impl Sidecar {
             protocol_version: PROTOCOL_VERSION,
             proxy,
             trust: Some(wire::TrustSpec { pem_bundle: pem_bundle() }),
-            user_agent: Some(coursier::user_agent()),
+            user_agent: Some(repo::user_agent()),
         };
         let env = allowed_env(std::env::vars_os());
         let timeouts = Timeouts::get();
@@ -303,7 +360,7 @@ impl Sidecar {
                 roots: roots(r),
                 boms: r.boms.clone(),
                 forced: r.forced.clone(),
-                artifact_types: coursier::artifact_types(r),
+                artifact_types: artifact_types(r),
             })
             .collect();
         let params = wire::ResolveParams {
@@ -429,8 +486,11 @@ pub struct SourcesFetch {
 /// version, and every kept edge with the version it asked for.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct DependencyGraph {
+    #[serde(default)]
     pub roots: Vec<String>,
+    #[serde(default)]
     pub nodes: Vec<GraphNode>,
+    #[serde(default)]
     pub edges: Vec<GraphEdge>,
 }
 
@@ -539,18 +599,18 @@ impl Timeouts {
 }
 
 /// The repositories as the sidecar takes them (design §5.2.1): every one in declared order,
-/// mirrors applied, `groups`, and credentials after scpm's policy, matched by origin as `cs` and
-/// the fetcher do (two repositories on one origin with different credentials are refused, as
-/// for `cs`). A bearer token goes as basic auth for the user `token`; an entry from coursier's
+/// mirrors applied, `groups`, and credentials after scpm's policy, matched by origin as
+/// coursier and the fetcher do (two repositories on one origin with different credentials are
+/// refused). A bearer token goes as basic auth for the user `token`; an entry from coursier's
 /// own sources scoped to a realm keeps it.
 fn repository_params(repos: &[Repo]) -> Result<Vec<wire::RepoSpec>, ResolverError> {
     repository_params_with(repos, &CoursierCredentials::load())
 }
 
 fn repository_params_with(repos: &[Repo], creds: &CoursierCredentials) -> Result<Vec<wire::RepoSpec>, ResolverError> {
-    let shared = coursier::shared_credentials(repos, &|var| std::env::var(var).ok(), &mut Vec::new())
+    let shared = repo::shared_credentials(repos, &|var| std::env::var(var).ok(), &mut Vec::new())
         .map_err(|e| ResolverError::Setup(e.to_string()))?;
-    let coursier_creds = creds.restricted(&coursier::insecure_credential_origins(repos));
+    let coursier_creds = creds.restricted(&repo::insecure_credential_origins(repos));
     Ok(repos
         .iter()
         .zip(shared)
@@ -637,13 +697,13 @@ struct Entry {
 }
 
 impl Entry {
-    /// The lock key, by the one key function `cs` results go through too.
+    /// The lock key for a resolved artifact.
     fn artifact(&self) -> Result<ResolvedArtifact, String> {
         let coord = match &self.classifier {
             Some(c) => format!("{}:{}:jar:{c}:{}", self.group, self.artifact, self.version),
             None => format!("{}:{}:{}", self.group, self.artifact, self.version),
         };
-        let key = coursier::artifact_key(&coord, &self.file).ok_or_else(|| format!("invalid coordinate {coord}"))?;
+        let key = artifact_key(&coord, &self.file).ok_or_else(|| format!("invalid coordinate {coord}"))?;
         Ok(ResolvedArtifact { key, file: self.file.clone(), url: self.url.clone() })
     }
 }
@@ -758,6 +818,10 @@ mod tests {
         // A root explains itself; a module not in the graph has no chain.
         assert_eq!(g.chains_to("g:b"), vec![vec!["g:b:1"]]);
         assert!(g.chains_to("g:missing").is_empty());
+        // jsoniter-scala omits empty lists (`transientEmpty = true`), e.g. a leaf with no edges.
+        let leaf: DependencyGraph =
+            serde_json::from_str(r#"{"roots":["g:a"],"nodes":[{"module":"g:a","version":"1"}]}"#).unwrap();
+        assert_eq!(leaf.chains_to("g:a"), vec![vec!["g:a:1"]]);
     }
 
     #[test]
@@ -856,10 +920,25 @@ mod tests {
                 })
                 .collect();
             for (group, ids) in case["expect"].as_object().unwrap() {
-                let got: Vec<&str> = coursier::allowed_repos(&repos, group).iter().map(|r| r.id.as_str()).collect();
+                let got: Vec<&str> = repo::allowed_repos(&repos, group).iter().map(|r| r.id.as_str()).collect();
                 let want: Vec<&str> = ids.as_array().unwrap().iter().map(|i| i.as_str().unwrap()).collect();
                 assert_eq!(got, want, "{group}");
             }
         }
+    }
+
+    #[test]
+    fn artifact_types_follow_the_roots() {
+        let req = ResolveRequest {
+            dependencies: vec![
+                "org.slf4j:slf4j-api:2.0.17,classifier=sources".into(),
+                "com.google.protobuf:protoc:3.25.1,classifier=linux-x86_64,type=exe".into(),
+                "g:bom:1,type=pom".into(),
+            ],
+            intransitive: vec!["g:a:1,classifier=javadoc".into()],
+            ..Default::default()
+        };
+        assert_eq!(artifact_types(&req), ["jar", "bundle", "test-jar", "src", "exe", "doc"]);
+        assert_eq!(dependency_parts("g:a:1,exclude=x%y,classifier=c,type=t"), ("g", "a", Some("c"), Some("t")));
     }
 }

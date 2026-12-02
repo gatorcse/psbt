@@ -7,12 +7,12 @@
 
 pub mod aot;
 pub mod bsp;
+pub mod cache;
 pub mod cli;
 pub mod compile;
 pub mod config;
 pub mod convert;
 pub mod coord;
-pub mod coursier;
 pub mod credentials;
 pub mod daemon;
 pub mod diag;
@@ -32,6 +32,7 @@ pub mod mcp;
 pub mod merge;
 pub mod natives;
 pub mod platform;
+pub mod repo;
 pub mod report;
 pub mod resolver;
 pub mod rpc;
