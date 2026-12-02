@@ -2,7 +2,7 @@
 # pins in worker/helpers.txt), the scpm binary for each supported system, SHA256SUMS and build
 # provenance attestations, all attached to a DRAFT GitHub release. Publishing the draft is a
 # person's decision, made on GitHub. Until then the helper jars answer 404, and no binary that
-# downloads them has been distributed (design §5.2.1, "Release order"). docs/releasing.md has
+# downloads them has been distributed (design §5.2.1, "Release order"). internal-docs/releasing.md has
 # the steps.
 #
 # On a pull request that changes this workflow or the release scripts, or when run by hand, it

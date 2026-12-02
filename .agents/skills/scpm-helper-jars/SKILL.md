@@ -24,7 +24,7 @@ description: >-
 1. Re-run `scripts/helper-list.sh` first and commit any updated `worker/helpers.txt`.
 2. Only if a clean local build still differs from CI, run the release workflow manually on your branch (`gh workflow run release.yml --ref <branch>`) and download its `mismatched-helper-jars` artifact to inspect the diff (`ci.yml` does not upload mismatched jars).
 
-## Release Flow (`docs/releasing.md`)
+## Release Flow (`internal-docs/releasing.md`)
 - Run `scripts/prepare-release.sh X.Y.Z` on a clean checkout of `main`, commit on a branch, open a PR, and merge once CI is green.
 - Never push a `v*` tag or publish a GitHub release without the user's explicit **yes**.
 - Steps running on GitHub runners inherit `CI=true`, which makes installs frozen; use `CI=false scpm install` when a workflow step must generate a lockfile.

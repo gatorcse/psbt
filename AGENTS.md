@@ -2,7 +2,7 @@
 
 A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm`, Rust edition 2024) plus JVM helpers built with sbt 2 in `worker/` (`compile-worker` embedding Zinc 2.1, plain-Java `test-runner`, and `resolver` sidecar embedding Coursier).
 
-- **Docs:** [docs/design.md](docs/design.md), [docs/roadmap.md](docs/roadmap.md), [docs/worker-protocol.md](docs/worker-protocol.md), [docs/releasing.md](docs/releasing.md). GitHub Issues and Milestones on `gatorcse/scpm` are the live source of truth for roadmap status.
+- **Docs:** User-facing VitePress site in `docs/`; internal specs in [internal-docs/design.md](internal-docs/design.md), [internal-docs/roadmap.md](internal-docs/roadmap.md), [internal-docs/worker-protocol.md](internal-docs/worker-protocol.md), [internal-docs/releasing.md](internal-docs/releasing.md). GitHub Issues and Milestones on `gatorcse/scpm` are the live source of truth for roadmap status.
 - **Skills** (`.agents/skills/`): `scpm-dev-loop`, `scpm-helper-jars`.
 
 ## Git & GitHub

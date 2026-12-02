@@ -1,6 +1,6 @@
 # scpm JVM helpers
 
-The JVM processes the Rust CLI drives over the [worker protocol](../docs/worker-protocol.md):
+The JVM processes the Rust CLI drives over the [worker protocol](../internal-docs/worker-protocol.md):
 
 | Helper | Main class | Language | Runtime dependencies |
 |---|---|---|---|
@@ -16,7 +16,7 @@ the GitHub release. `sbt helperAssets` copies the jars to `target/helper-assets/
 the release's asset names. The list must match a clean build of the sources: after changing a
 helper, run `scripts/helper-list.sh` (a clean `helperList`; an incremental build's jars can
 differ) and commit the result. CI rebuilds the jars and checks it; see
-[docs/releasing.md](../docs/releasing.md). The `deps/*.txt` files list each helper's third-party dependencies as
+[internal-docs/releasing.md](../internal-docs/releasing.md). The `deps/*.txt` files list each helper's third-party dependencies as
 `org:name:version`, one per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The
 CLI resolves them with coursier. `build.sbt` reads the same files, so the build and the CLI cannot
 drift apart.
@@ -66,7 +66,7 @@ RUNNER_JAR=target/out/jvm/u/scpm-test-runner/scpm-test-runner-0.1.0.jar
 `it/run.sh` is a complete, working example of driving both helpers, including how to resolve
 compiler, library and bridge jars for Scala 3 and 2.13.
 
-**JVM flags.** These are required for both helpers (docs/worker-protocol.md):
+**JVM flags.** These are required for both helpers (internal-docs/worker-protocol.md):
 
 - `-XX:+DisplayVMOutputToStderr -Xlog:disable -Xlog:all=warning:stderr` keep HotSpot's own
   output (VM warnings, unified logging) off stdout, which must carry protocol JSON only.

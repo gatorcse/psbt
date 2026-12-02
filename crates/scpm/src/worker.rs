@@ -1,5 +1,5 @@
 //! Client for the JVM compile worker (`scpmd`) over JSON lines on stdio
-//! (docs/worker-protocol.md). Phase 1 runs it in the foreground for one command.
+//! (internal-docs/worker-protocol.md). Phase 1 runs it in the foreground for one command.
 
 use std::collections::{HashMap, VecDeque};
 use std::env;
