@@ -3,7 +3,7 @@
 > Status: **exploration / RFC**. Written 2026-11-24. Name: `scpm` ("Scala package manager"), chosen after the collision check in
 > [§13](#13-things-you-didnt-ask-about).
 >
-> **Scope update (2026-12-01):** As implemented post-M1, `scpm` sharpens its positioning to **"`cargo` for Scala," paired with `mise` as the outer toolchain manager and repo-wide task runner**. Rather than rebuilding `mise`'s general `tasks:`/`scpm pipeline` orchestrator, JDK provisioning, or `scalafmt`/`scalafix` runners inside `scpm`, those repo-wide workflows belong in `mise`, while `scpm` owns the Scala workspace graph, universal lockfile, shared Zinc compilation daemon (with JDK 25 Leyden AOT), forked tests, declarative per-module `generators:`, publishing/MiMa, IDE/agent bridges, and `--json` metadata. See [docs/roadmap.md](roadmap.md).
+> **Scope update (2026-12-01):** Post-M1, `scpm` sharpens its positioning to **"`cargo` for Scala," paired with `mise` as the outer toolchain manager and repo-wide task runner**. Rather than rebuilding general `tasks:`/`scpm pipeline` orchestration, JDK provisioning, or `scalafmt`/`scalafix` runners inside `scpm`, those repo-wide workflows belong in `mise`, while `scpm`'s scope covers the Scala workspace graph, universal lockfile, shared Zinc compilation daemon (with JDK 25 Leyden AOT), forked tests, IDE/agent bridges, and `--json` metadata (implemented), plus declarative per-module `generators:` (planned for Phase 2) and publishing/MiMa (planned for Phase 4). The rest of this document preserves the original 2026-11-24 RFC; sections describing `tasks:`/`scpm pipeline` as the CI entry point, `boot.jdk` provisioning, or built-in `scalafmt`/`scalafix` runners are superseded by [docs/roadmap.md](roadmap.md) (where `scpm ci` remains the Scala CI entry point and `mise` owns tool/JDK provisioning).
 >
 > Research inputs: pnpm 11/12 and aube docs, coursier 2.1.27 source and docs, bleep
 > 1.0.0-M16, Metals v2.0.0-RC1, sbt 2.1, Mill 1.x, Zinc 2.1, JDK 25 Leyden JEPs, plus local
@@ -16,7 +16,7 @@
 | Question | Recommendation |
 |---|---|
 | Positioning | A **package-manager-first** workspace tool (pnpm/aube shaped) that also compiles, rather than a build tool that also resolves. bleep already ships much of the "fast build tool" half — see [§2](#2-landscape-and-what-bleep-already-did). |
-| Config layout | **Split**: root `scpm-workspace.yaml` (members, catalogs, policy, tasks, pipelines, versioning) + one `scpm.yaml` per module (its deps, its tasks). Sharing via named **presets** + root-level **task defaults**. `scpm graph` / `scpm config --resolved` give back the single explicit view. |
+| Config layout | **Split**: root `scpm-workspace.yaml` (members, catalogs, policy, versioning) + one `scpm.yaml` per module (its deps, build settings, and planned `generators:`). Sharing via named **presets**. `scpm graph` / `scpm config --resolved` give back the single explicit view. |
 | Config format | YAML with a published JSON Schema; unknown keys are errors with did-you-mean (pnpm 12 behaviour). |
 | CLI language | **Rust.** It owns everything that does not need a JVM: config, graph, hashing, no-op detection, lockfile fetch, cache restore, reporting. |
 | Compiler side | A **Scala JVM worker** (“`scpmd`”) that embeds **Zinc 2.1** directly — *not* Bloop. Narrow protocol: compile/test/run requests in, structured events out. All scheduling stays in Rust. |
