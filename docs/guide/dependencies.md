@@ -73,6 +73,7 @@ catalog:
   scala: 3.9.0
   org.typelevel::cats-effect: 3.5.7
   org.scalameta::munit: 1.2.1
+  io.grpc:grpc-bom: 1.69.0
 
 catalogs:
   logging:
