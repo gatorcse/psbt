@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares the release of scpm VERSION (e.g. 0.2.0) in this checkout: sets the version in
 # Cargo.toml and Cargo.lock, and rewrites worker/helpers.txt to name the release vVERSION with
-# jars from a clean build (scripts/helper-list.sh). It commits nothing and pushes nothing; docs/releasing.md has the rest.
+# jars from a clean build (scripts/helper-list.sh). It commits nothing and pushes nothing; internal-docs/releasing.md has the rest.
 set -euo pipefail
 
 version=${1:?usage: scripts/prepare-release.sh VERSION (e.g. 0.2.0)}

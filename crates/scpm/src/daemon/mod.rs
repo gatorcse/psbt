@@ -4,7 +4,7 @@
 //! `scpm daemon serve` is a small Rust process that owns the worker JVM (on stdio) and
 //! multiplexes clients onto it: each client request is forwarded with a fresh id and its
 //! events are routed back to that client with the client's id, so the wire format is the
-//! worker protocol (docs/worker-protocol.md). It exits after an idle period, when its worker
+//! worker protocol (internal-docs/worker-protocol.md). It exits after an idle period, when its worker
 //! dies, or on `scpm daemon stop`.
 //!
 //! Files in the daemon directory, per key: `<key>.lock` (held by the daemon for its

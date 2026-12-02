@@ -7,12 +7,13 @@ uses coursier underneath, and is built for CI and agents.
 
 Status: early implementation in progress (M1–M6 and M8–M9 landed on `main`; see below).
 
-- [docs/design.md](docs/design.md) covers the architecture, the config model, dependencies and lockfile, the daemon question, worktrees, reporting, and answers to the open questions.
-- [docs/roadmap.md](docs/roadmap.md) lays out phased delivery, each phase with an exit criterion.
+- [docs/](docs/) contains the user-facing VitePress documentation site (`aube run docs:dev` inside `docs/`).
+- [internal-docs/design.md](internal-docs/design.md) covers the architecture, the config model, dependencies and lockfile, the daemon question, worktrees, reporting, and answers to the open questions.
+- [internal-docs/roadmap.md](internal-docs/roadmap.md) lays out phased delivery, each phase with an exit criterion.
 
 ## Status of the implementation
 
-Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
+Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/roadmap.md).
 
 - **M1:** the Rust CLI, config model and module graph:
   `scpm ls`, `scpm config`, `scpm graph`, `scpm schema`, and `-F` filters.
@@ -76,7 +77,7 @@ Milestones land as a stack of PRs; see [docs/roadmap.md](docs/roadmap.md).
   - Targets: one per variant (`core@jvm-3`) plus one for its tests (`core@jvm-3:test`). Variants of a cross-built module other than its `ide.primary` one are tagged `no-ide`.
   - Compile, test and run go through the same code as `scpm compile`, `scpm test` and `scpm run`, on the shared daemon. Diagnostics, task progress and test results are reported back to the client, and cancellation is supported.
   - The run and test environments (`jvmRunEnvironment`, `jvmTestEnvironment`) let IntelliJ and Metals start their own runners.
-  - The supported methods and the deviations from the spec are listed in [design §10.3](docs/design.md#103-bsp-scope).
+  - The supported methods and the deviations from the spec are listed in [design §10.3](internal-docs/design.md#103-bsp-scope).
 
 ## Install a release
 
@@ -94,7 +95,7 @@ tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/b
 A release binary downloads its JVM helper jars from the same release on first use, checked
 against the sha256 it has built in. It needs only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
 `java` on `PATH` inside one); coursier's `cs` is needed only for the `SCPM_RESOLVER=cs`
-fallback. [docs/releasing.md](docs/releasing.md) describes how a release is made.
+fallback. [internal-docs/releasing.md](internal-docs/releasing.md) describes how a release is made.
 
 ## Try it from a checkout
 

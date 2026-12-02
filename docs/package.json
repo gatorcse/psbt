@@ -1,0 +1,17 @@
+{
+  "name": "scpm-docs",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "docs:dev": "vitepress dev",
+    "docs:build": "vitepress build",
+    "docs:preview": "vitepress preview",
+    "docs:gen": "node scripts/sync-reference.mjs",
+    "docs:check": "node scripts/sync-reference.mjs --check",
+    "docs:check-schemas": "node scripts/sync-reference.mjs --check-schemas"
+  },
+  "devDependencies": {
+    "vitepress": "^1.6.4",
+    "vitepress-plugin-llms": "^1.15.0"
+  }
+}

@@ -1,0 +1,46 @@
+# `scpm install`
+
+Lock stale variants into `scpm-lock.yaml` (using the resolver sidecar) and restore locked artifacts into the shared Coursier cache over HTTP/2 in Rust.
+
+## Examples
+
+```bash
+# Lock stale variants and restore host system JARs
+scpm install
+
+# Fail if scpm-lock.yaml is missing or stale (default when CI=true)
+scpm install --frozen
+
+# Re-verify cached JAR SHA-256 digests and re-fetch mismatches
+scpm install --verify
+
+# Also restore artifacts for another system (or all locked systems)
+scpm install --system linux-x86_64
+scpm install --all-systems
+```
+
+## Notes
+
+- A non-frozen `scpm install` upgrades older default system sets and refreshes owned/enabled IDE files (`.metals/mbt.json`, `.idea/`, `.bsp/scpm.json`) using cached sources JARs only.
+
+## Reference
+
+<!-- BEGIN:CLI:install -->
+```text
+Lock stale variants and restore every locked artifact into the coursier cache
+
+Usage: scpm install [OPTIONS]
+
+Options:
+  -C, --dir <DIR>          Run as if started in this directory
+      --frozen             Fail if the lockfile is out of date instead of updating it (default when CI=true)
+      --json               Machine-readable JSON output (including errors)
+      --verify             Re-hash cached artifacts against the lock and re-download any that don't match
+      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --system <SYSTEM>    Also restore these systems' files (e.g. `linux-x86_64`), besides the host system's
+      --all-systems        Restore every system's files, not just the host system's
+  -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --reset-systems      Lock for scpm's current default system set, replacing the one the lock's header recorded (only when `lock.systems` is unset)
+  -h, --help               Print help
+```
+<!-- END:CLI:install -->

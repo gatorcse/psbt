@@ -75,7 +75,7 @@ jobs:
         # `resolver/testFull` runs all of its own tests (sbt 2's `test` is `testQuick`), which
         # need no network. `helperList` rewrites helpers.txt (keeping the release it names),
         # which must not change: its pins are what a release build of this commit downloads,
-        # and the release workflow uploads these very jars (see docs/releasing.md).
+        # and the release workflow uploads these very jars (see internal-docs/releasing.md).
         run: |
           release=$(sed -n 's/^release //p' helpers.txt)
           sbt -batch "package; resolver/stage; resolver/testFull; helperList $release"

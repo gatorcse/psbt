@@ -68,7 +68,7 @@ pub(super) fn normalize_all_variant_keys(file: &mut Value) -> Vec<Diagnostic> {
 pub(super) fn not_supported(key: impl Into<String>, what: &str, phase: u8) -> Diagnostic {
     Diagnostic::new(format!("{what} is not supported yet (planned for Phase {phase})"))
         .at_key(key)
-        .with_help("remove it for now; see docs/roadmap.md")
+        .with_help("remove it for now; see internal-docs/roadmap.md")
 }
 
 pub(super) fn unknown_preset(name: &str, known: &[&str]) -> Diagnostic {
