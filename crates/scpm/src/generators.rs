@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -109,12 +109,27 @@ fn clean_path(path: &Path) -> PathBuf {
     abs
 }
 
-/// Removes a staging directory when dropped unless already removed.
-struct StageGuard(PathBuf);
+/// Removes a staging directory when dropped unless disarmed (e.g. published via rename).
+struct StageGuard {
+    path: PathBuf,
+    active: bool,
+}
+
+impl StageGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, active: true }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
 
 impl Drop for StageGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.active {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 
@@ -323,7 +338,7 @@ fn run_one(
     let stage_dir = gen_root.join(stage_name);
     fs::create_dir_all(&stage_dir)
         .map_err(|e| CompileError::Setup(format!("creating {}: {e}", stage_dir.display())))?;
-    let _stage_guard = StageGuard(stage_dir.clone());
+    let _stage_guard = StageGuard::new(stage_dir.clone());
 
     let tool_classpath = match &boot_tool {
         Some(bt) => {
@@ -345,6 +360,13 @@ fn run_one(
         variant: v.id.clone(),
         tool_classpath,
     };
+
+    // Capture wall-clock start time (clamped to `stage_dir`'s filesystem timestamp to account for
+    // coarse filesystem mtime granularity) before launching the generator so depfile inputs edited
+    // concurrently during execution are not trusted as cacheable post-run stamps.
+    let run_started = SystemTime::now();
+    let depfile_cutoff =
+        fs::metadata(&stage_dir).and_then(|m| m.modified()).ok().map_or(run_started, |st| st.min(run_started));
 
     let output = match execute_generator(generator, boot_tool.as_ref(), &vars, &module_dir, &stage_dir, cancel)? {
         RunOutcome::Completed(output) => output,
@@ -379,9 +401,9 @@ fn run_one(
     }
 
     // Parse dynamic depfile (if declared) BEFORE removing the staging dir so `${outDir}/...` works.
-    let depfile_inputs = match &generator.depfile {
-        Some(raw) => match read_depfile_hashes(&ws.root, &module_dir, &vars.expand(raw)) {
-            Ok(map) => map,
+    let depfile = match &generator.depfile {
+        Some(raw) => match read_depfile_hashes(&ws.root, &module_dir, &vars.expand(raw), Some(depfile_cutoff)) {
+            Ok(parsed) => parsed,
             Err(msg) => {
                 reporter.emit(Event::Log { task: task.clone(), level: "error".into(), message: msg.clone() });
                 reporter.emit(Event::TaskEnd {
@@ -394,7 +416,7 @@ fn run_one(
                 return Ok(false);
             }
         },
-        None => BTreeMap::new(),
+        None => DepfileHashes { inputs: BTreeMap::new(), cacheable: true },
     };
 
     if is_cancelled(cancel) {
@@ -408,8 +430,8 @@ fn run_one(
         return Ok(false);
     }
 
-    // Invalidate any previous cache stamp before the first in-place mutation to `out_dir`, so a
-    // partial sync failure can never leave an older stamp valid for a half-updated directory.
+    // Invalidate any previous cache stamp before publishing `out_dir`, so if publication fails or
+    // depfile inputs were modified concurrently, no stale stamp remains valid.
     match fs::remove_file(&state_file) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -422,10 +444,13 @@ fn run_one(
     sync_dir(&stage_dir, &out_dir)
         .map_err(|e| CompileError::Setup(format!("syncing generator output {}: {e}", out_dir.display())))?;
 
-    // Persist state stamp atomically only after the full sync succeeds.
-    let state = GeneratorState { version: STATE_VERSION, input_hash, depfile_inputs };
-    write_state(&state_file, &state)
-        .map_err(|e| CompileError::Setup(format!("writing generator state {}: {e}", state_file.display())))?;
+    // Persist state stamp atomically only after the full sync succeeds and when no depfile input
+    // was modified during or after generator launch.
+    if depfile.cacheable {
+        let state = GeneratorState { version: STATE_VERSION, input_hash, depfile_inputs: depfile.inputs };
+        write_state(&state_file, &state)
+            .map_err(|e| CompileError::Setup(format!("writing generator state {}: {e}", state_file.display())))?;
+    }
 
     reporter.emit(Event::TaskEnd {
         task,
@@ -453,23 +478,34 @@ enum RunOutcome {
     Cancelled,
 }
 
-fn kill_process_tree(child: &mut Child) {
+/// How long a generator's stdout/stderr pipes are drained after the process exits before
+/// stopping any grandchild holding them open (mirrors `bsp::OUTPUT_GRACE`).
+const OUTPUT_GRACE: Duration = Duration::from_secs(2);
+/// Short bounded drain window after killing a process group so cancellation never blocks on a
+/// detached descendant that kept stdio descriptors open.
+const POST_KILL_GRACE: Duration = Duration::from_millis(500);
+
+fn kill_process_group(pid: u32) {
     #[cfg(unix)]
     {
         // SAFETY: plain syscall targeting the process group created by `process_group(0)`.
         unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
+            libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .args(["/T", "/F", "/PID", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
+}
+
+fn kill_process_tree(child: &mut Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -489,29 +525,59 @@ fn run_command_cancellable(
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(start_err)?;
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let out_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stdout_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
+    let child_pid = child.id();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let pipes: [(bool, Option<Box<dyn Read + Send>>); 2] = [
+        (true, child.stdout.take().map(|r| Box::new(r) as Box<dyn Read + Send>)),
+        (false, child.stderr.take().map(|r| Box::new(r) as Box<dyn Read + Send>)),
+    ];
+    for (is_stdout, pipe) in pipes {
+        let tx = done_tx.clone();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = pipe {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send((is_stdout, buf));
+        });
+    }
+    drop(done_tx);
+
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut received = 0usize;
+    let mut drain_for = |limit: Duration, check_cancel: bool| -> bool {
+        let deadline = Instant::now() + limit;
+        while received < 2 {
+            if check_cancel && is_cancelled(cancel) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let slice = if check_cancel { remaining.min(Duration::from_millis(15)) } else { remaining };
+            match done_rx.recv_timeout(slice) {
+                Ok((true, buf)) => {
+                    stdout = buf;
+                    received += 1;
+                }
+                Ok((false, buf)) => {
+                    stderr = buf;
+                    received += 1;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return true,
+            }
         }
-        buf
-    });
-    let err_thread = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut r) = stderr_pipe.take() {
-            let _ = r.read_to_end(&mut buf);
-        }
-        buf
-    });
+        true
+    };
 
     let mut poll = Duration::from_millis(2);
     let status = loop {
         if is_cancelled(cancel) {
             kill_process_tree(&mut child);
-            let _ = out_thread.join();
-            let _ = err_thread.join();
+            drain_for(POST_KILL_GRACE, false);
             return Ok(RunOutcome::Cancelled);
         }
         match child.try_wait() {
@@ -522,14 +588,16 @@ fn run_command_cancellable(
             }
             Err(e) => {
                 kill_process_tree(&mut child);
-                let _ = out_thread.join();
-                let _ = err_thread.join();
+                drain_for(POST_KILL_GRACE, false);
                 return Err(CompileError::Setup(format!("waiting for generator: {e}")));
             }
         }
     };
-    let stdout = out_thread.join().unwrap_or_default();
-    let stderr = err_thread.join().unwrap_or_default();
+    if !drain_for(OUTPUT_GRACE, true) {
+        // Either cancelled while waiting for pipes to close, or a grandchild kept stdout/stderr open.
+        kill_process_group(child_pid);
+        drain_for(POST_KILL_GRACE, false);
+    }
     if is_cancelled(cancel) {
         return Ok(RunOutcome::Cancelled);
     }
@@ -679,13 +747,31 @@ fn execute_generator(
 
 fn looks_like_aot_failure(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr);
-    text.contains("Unable to use AOT cache")
-        || text.contains("processing the AOT cache")
-        || text.contains("processing the shared archive file")
+    // Java runtime exceptions prove the VM already initialized and ran user/tool code.
+    if text.contains("Exception in thread ") {
+        return false;
+    }
+    let has_archive_reason = text.contains("Unable to use AOT cache")
+        || text.contains("Unable to use shared archive")
+        || text.contains("An error has occurred while processing the AOT cache")
+        || text.contains("An error has occurred while processing the shared archive file")
         || text.contains("Loading static archive failed")
         || text.contains("Unable to map shared spaces")
-        || (text.contains("Error occurred during initialization of VM")
-            && (text.contains("AOT") || text.contains("CDS") || text.contains("shared archive")))
+        || text.contains("Unable to map ")
+        || text.contains("Failed to load AOT");
+    if text.contains("Error occurred during initialization of VM") && has_archive_reason {
+        return true;
+    }
+    text.lines().any(|line| {
+        line.starts_with('[')
+            && line.contains("[error")
+            && (line.contains("[aot]") || line.contains("[cds]"))
+            && (line.contains("An error has occurred while processing the AOT cache")
+                || line.contains("An error has occurred while processing the shared archive file")
+                || line.contains("Loading static archive failed")
+                || line.contains("Unable to map")
+                || line.contains("Failed to load AOT"))
+    })
 }
 
 /// Computes the deterministic SHA-256 input hash for a generator.
@@ -783,49 +869,106 @@ fn is_glob_meta(s: &str) -> bool {
     s.contains(['*', '?', '[', ']', '{', '}'])
 }
 
-/// Computes which default-pruned directories are explicitly named by positive `patterns`:
-/// - `exact_rel_dirs`: exact relative directory prefixes (e.g. `"target"`, `"sub/target"`) before
-///   any wildcard segment.
-/// - `any_depth_names`: directory names from `PRUNED_DIRS` explicitly named after a wildcard
-///   segment or inside brace alternatives (e.g. `**/target/**`, `{target,src}/**`).
-fn explicit_pruned_overrides(patterns: &[String]) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut exact_rel_dirs = BTreeSet::new();
-    let mut any_depth_names = BTreeSet::new();
-    for raw in patterns {
-        if raw.starts_with('!') {
-            continue;
-        }
+/// Per-pattern pruned-directory authorization computed from one positive glob pattern.
+#[derive(Debug, Default)]
+struct PatternPrunedAccess {
+    /// Exact relative directory prefixes in `PRUNED_DIRS` before any wildcard (e.g. `"target"`,
+    /// `"sub/target"`).
+    exact_rel_dirs: BTreeSet<String>,
+    /// Directory names in `PRUNED_DIRS` explicitly named after a wildcard or in brace alternatives
+    /// (e.g. `**/target/**`, `{target,src}/**`).
+    any_depth_names: BTreeSet<String>,
+    /// Literal path segments before the first glob metacharacter (used to avoid walking unrelated
+    /// subtrees inside an explicitly opened pruned directory).
+    literal_prefix: Vec<String>,
+    /// Whether any wildcard/glob segment (or `..`) appeared after `literal_prefix`.
+    has_glob_after_prefix: bool,
+}
+
+impl PatternPrunedAccess {
+    fn from_pattern(raw: &str) -> Self {
+        let mut access = Self::default();
         let mut saw_glob = false;
         let mut prefix = String::new();
         for seg in raw.split(['/', '\\']) {
             if seg.is_empty() || seg == "." {
                 continue;
             }
-            if is_glob_meta(seg) {
+            if seg == ".." || is_glob_meta(seg) {
                 saw_glob = true;
+                access.has_glob_after_prefix = true;
                 if let Some(inner) = seg.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
                     for alt in inner.split(',') {
                         if PRUNED_DIRS.contains(&alt) {
-                            any_depth_names.insert(alt.to_string());
+                            access.any_depth_names.insert(alt.to_string());
                         }
                     }
                 }
                 continue;
             }
             if !saw_glob {
+                access.literal_prefix.push(seg.to_string());
                 if !prefix.is_empty() {
                     prefix.push('/');
                 }
                 prefix.push_str(seg);
                 if PRUNED_DIRS.contains(&seg) {
-                    exact_rel_dirs.insert(prefix.clone());
+                    access.exact_rel_dirs.insert(prefix.clone());
                 }
             } else if PRUNED_DIRS.contains(&seg) {
-                any_depth_names.insert(seg.to_string());
+                access.any_depth_names.insert(seg.to_string());
             }
         }
+        access
     }
-    (exact_rel_dirs, any_depth_names)
+
+    /// True if this pattern explicitly opens every pruned directory ancestor in `ancestors`.
+    fn allows_all_pruned(&self, ancestors: &[(String, &str)]) -> bool {
+        ancestors.iter().all(|(rel, name)| self.any_depth_names.contains(*name) || self.exact_rel_dirs.contains(rel))
+    }
+
+    /// True if walking into directory `rel_slash` (which has at least one pruned ancestor, possibly
+    /// itself) can lead to a match for this pattern.
+    fn allows_pruned_dir(&self, rel_slash: &str, ancestors: &[(String, &str)]) -> bool {
+        if !self.allows_all_pruned(ancestors) {
+            return false;
+        }
+        // Only apply root-anchored literal-prefix narrowing when no wildcard precedes the opened
+        // pruned directory (i.e. `literal_prefix` is non-empty).
+        if self.literal_prefix.is_empty() {
+            return true;
+        }
+        let dir_segs: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+        let prefix_len = self.literal_prefix.len();
+        let shared = dir_segs.len().min(prefix_len);
+        if dir_segs[..shared].iter().zip(&self.literal_prefix[..shared]).any(|(a, b)| *a != b.as_str()) {
+            return false;
+        }
+        // Entering a strict ancestor of `literal_prefix` is always needed; descending past
+        // `literal_prefix` is only needed when a glob follows it.
+        dir_segs.len() < prefix_len || self.has_glob_after_prefix
+    }
+}
+
+/// Returns `(rel_prefix, dir_name)` for every `PRUNED_DIRS` directory component in `rel_slash`.
+/// When `include_self` is false (for files), the final path component is excluded.
+fn pruned_dir_ancestors(rel_slash: &str, include_self: bool) -> Vec<(String, &str)> {
+    let mut parts: Vec<&str> = rel_slash.split('/').filter(|s| !s.is_empty()).collect();
+    if !include_self {
+        parts.pop();
+    }
+    let mut out = Vec::new();
+    let mut prefix = String::new();
+    for seg in parts {
+        if !prefix.is_empty() {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if PRUNED_DIRS.contains(&seg) {
+            out.push((prefix.clone(), seg));
+        }
+    }
+    out
 }
 
 /// Collects all files under `base_dir` matching positive globs and not excluded by `!` globs.
@@ -836,7 +979,7 @@ fn collect_glob_matches(base_dir: &Path, patterns: &[String]) -> Result<Vec<(Str
     }
     let mut include_builder = GlobSetBuilder::new();
     let mut exclude_builder = GlobSetBuilder::new();
-    let mut has_include = false;
+    let mut pattern_access = Vec::new();
     for raw in patterns {
         if let Some(neg) = raw.strip_prefix('!') {
             let g = Glob::new(neg).map_err(|e| CompileError::Setup(format!("invalid glob `{raw}`: {e}")))?;
@@ -844,10 +987,10 @@ fn collect_glob_matches(base_dir: &Path, patterns: &[String]) -> Result<Vec<(Str
         } else {
             let g = Glob::new(raw).map_err(|e| CompileError::Setup(format!("invalid glob `{raw}`: {e}")))?;
             include_builder.add(g);
-            has_include = true;
+            pattern_access.push(PatternPrunedAccess::from_pattern(raw));
         }
     }
-    if !has_include {
+    if pattern_access.is_empty() {
         return Ok(Vec::new());
     }
     let include: GlobSet =
@@ -855,8 +998,9 @@ fn collect_glob_matches(base_dir: &Path, patterns: &[String]) -> Result<Vec<(Str
     let exclude: GlobSet =
         exclude_builder.build().map_err(|e| CompileError::Setup(format!("building exclude globs: {e}")))?;
 
+    let pattern_access = Arc::new(pattern_access);
+    let walk_access = Arc::clone(&pattern_access);
     let base_dir_owned = base_dir.to_path_buf();
-    let (explicit_rel_dirs, explicit_any_names) = explicit_pruned_overrides(patterns);
     let walker = ignore::WalkBuilder::new(base_dir)
         .standard_filters(false)
         .hidden(false)
@@ -865,18 +1009,13 @@ fn collect_glob_matches(base_dir: &Path, patterns: &[String]) -> Result<Vec<(Str
                 return true;
             }
             if entry.file_type().is_some_and(|ft| ft.is_dir())
-                && let Some(name) = entry.file_name().to_str()
-                && PRUNED_DIRS.contains(&name)
+                && let Ok(rel) = entry.path().strip_prefix(&base_dir_owned)
             {
-                if explicit_any_names.contains(name) {
-                    return true;
+                let rel_slash = slash_path(rel);
+                let ancestors = pruned_dir_ancestors(&rel_slash, true);
+                if !ancestors.is_empty() {
+                    return walk_access.iter().any(|p| p.allows_pruned_dir(&rel_slash, &ancestors));
                 }
-                if let Ok(rel) = entry.path().strip_prefix(&base_dir_owned)
-                    && explicit_rel_dirs.contains(&slash_path(rel))
-                {
-                    return true;
-                }
-                return false;
             }
             true
         })
@@ -891,7 +1030,17 @@ fn collect_glob_matches(base_dir: &Path, patterns: &[String]) -> Result<Vec<(Str
         let path = entry.path();
         let Ok(rel) = path.strip_prefix(base_dir) else { continue };
         let rel_slash = slash_path(rel);
-        if include.is_match(&rel_slash) && !exclude.is_match(&rel_slash) {
+        if exclude.is_match(&rel_slash) {
+            continue;
+        }
+        let ancestors = pruned_dir_ancestors(&rel_slash, false);
+        let allowed = if ancestors.is_empty() {
+            include.is_match(&rel_slash)
+        } else {
+            // Only patterns that explicitly open every pruned ancestor of `rel_slash` may collect it.
+            include.matches(&rel_slash).into_iter().any(|idx| pattern_access[idx].allows_all_pruned(&ancestors))
+        };
+        if allowed {
             matched.push((rel_slash, path.to_path_buf()));
         }
     }
@@ -948,28 +1097,45 @@ fn resolve_dep_path(ws_root: &Path, module_dir: &Path, entry: &str) -> PathBuf {
     }
 }
 
-/// Reads and parses a Make `.d` depfile or JSON manifest, returning each input's SHA-256 hash.
+/// Parsed depfile input hashes and whether they are safe to persist as a cache stamp.
+struct DepfileHashes {
+    inputs: BTreeMap<String, String>,
+    /// False if any depfile-listed input had `mtime >= run_started` (or unreadable mtime), meaning
+    /// it may have changed concurrently during generator execution.
+    cacheable: bool,
+}
+
+/// Reads and parses a Make `.d` depfile or JSON manifest, returning each input's SHA-256 hash
+/// and whether all inputs predated `run_started`.
 fn read_depfile_hashes(
     ws_root: &Path,
     module_dir: &Path,
     depfile_str: &str,
-) -> Result<BTreeMap<String, String>, String> {
+    run_started: Option<SystemTime>,
+) -> Result<DepfileHashes, String> {
     let p = Path::new(depfile_str);
     let depfile_path = if p.is_absolute() { p.to_path_buf() } else { module_dir.join(p) };
     let text = fs::read_to_string(&depfile_path)
         .map_err(|e| format!("cannot read generator depfile {}: {e}", depfile_path.display()))?;
     let raw_paths =
         parse_depfile(&text).map_err(|e| format!("invalid generator depfile {}: {e}", depfile_path.display()))?;
-    let mut hashes = BTreeMap::new();
+    let mut inputs = BTreeMap::new();
+    let mut cacheable = true;
     for raw in raw_paths {
         let candidate = Path::new(&raw);
         let resolved = resolve_dep_path(ws_root, module_dir, &raw);
         let sha = fetch::sha256_file(&resolved)
             .map_err(|e| format!("cannot hash depfile input `{raw}` ({}): {e}", resolved.display()))?;
+        if let Some(cutoff) = run_started {
+            match fs::metadata(&resolved).and_then(|m| m.modified()) {
+                Ok(mtime) if mtime < cutoff => {}
+                _ => cacheable = false,
+            }
+        }
         let key = if candidate.is_absolute() { clean_path(candidate).display().to_string() } else { raw };
-        hashes.insert(key, sha);
+        inputs.insert(key, sha);
     }
-    Ok(hashes)
+    Ok(DepfileHashes { inputs, cacheable })
 }
 
 /// Parses either a JSON manifest (`["a", "b"]`, `{"inputs": [...]}`, or `{"dependencies": [...]}`)
@@ -1046,9 +1212,10 @@ fn parse_make_depfile(text: &str) -> Vec<String> {
 }
 
 /// Finds the unescaped `:` separating Make targets from prerequisites (skipping Windows drive
-/// colons like `C:\...` or `C:/...` and escaped `\:` colons).
+/// colons like `C:\...` or `C:/...` when a real rule separator follows, and escaped `\:` colons).
 fn find_make_colon(line: &str) -> Option<usize> {
     let bytes = line.as_bytes();
+    let mut first_drive_like = None;
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\\' {
@@ -1056,7 +1223,7 @@ fn find_make_colon(line: &str) -> Option<usize> {
             continue;
         }
         if bytes[i] == b'#' {
-            return None;
+            break;
         }
         if bytes[i] == b':' {
             let is_drive_letter = i >= 1
@@ -1066,10 +1233,13 @@ fn find_make_colon(line: &str) -> Option<usize> {
             if !is_drive_letter {
                 return Some(i);
             }
+            if first_drive_like.is_none() {
+                first_drive_like = Some(i);
+            }
         }
         i += 1;
     }
-    None
+    first_drive_like
 }
 
 fn tokenize_make_paths(rhs: &str, out: &mut Vec<String>) {
@@ -1101,90 +1271,85 @@ fn tokenize_make_paths(rhs: &str, out: &mut Vec<String>) {
     }
 }
 
-/// Ensures `parent` (which must be under `out_dir`) exists as a directory, removing any
-/// conflicting non-directory ancestor inside `out_dir` first.
-fn ensure_parent_dir(out_dir: &Path, parent: &Path) -> io::Result<()> {
-    if let Ok(rel) = parent.strip_prefix(out_dir) {
-        let mut cur = out_dir.to_path_buf();
-        for comp in rel.components() {
-            cur.push(comp);
-            if let Ok(meta) = fs::symlink_metadata(&cur)
-                && !meta.is_dir()
-            {
-                fs::remove_file(&cur)?;
-            }
-        }
-    }
-    fs::create_dir_all(parent)
-}
-
-/// Synchronizes `stage_dir` into `out_dir`:
-/// - Unchanged byte-identical files are left untouched in `out_dir` (preserving their mtimes!).
-/// - New or changed files are atomically renamed into `out_dir`.
-/// - Files and empty directories that disappeared from `stage_dir` are removed from `out_dir`.
+/// Synchronizes `stage_dir` into `out_dir` atomically so a partial failure never leaves a
+/// half-replaced output tree:
+/// - Builds a complete sibling tree next to `out_dir` first, hard-linking (or copying with mtime
+///   preserved) byte-identical unchanged files from `out_dir` so Zinc skips needless recompilation.
+/// - Swaps the complete tree into `out_dir` via sibling rename (rolling back `out_dir` if the
+///   replacement rename fails) and removes the previous tree only after the swap succeeds.
 /// - Handles file-to-directory and directory-to-file path transitions cleanly.
 pub fn sync_dir(stage_dir: &Path, out_dir: &Path) -> io::Result<()> {
-    fs::create_dir_all(out_dir)?;
+    let parent = out_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
 
     let mut staged_files: BTreeSet<PathBuf> = BTreeSet::new();
     let mut staged_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     walk_tree(stage_dir, stage_dir, &mut staged_files, &mut staged_dirs)?;
 
-    let mut existing_files: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut existing_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    walk_tree(out_dir, out_dir, &mut existing_files, &mut existing_dirs)?;
+    let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base_name = out_dir.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+    let next_dir = parent.join(format!(".sync-next-{base_name}-{}-{seq}", std::process::id()));
+    let backup_dir = parent.join(format!(".sync-prev-{base_name}-{}-{seq}", std::process::id()));
+    fs::create_dir_all(&next_dir)?;
+    let mut next_guard = StageGuard::new(next_dir.clone());
 
-    // Remove files that are no longer produced FIRST so file -> directory and directory -> file
-    // transitions never leave conflicting regular files blocking `create_dir_all` or cause
-    // `EISDIR`/`ENOTDIR` during cleanup.
-    for rel in existing_files.difference(&staged_files) {
-        let p = out_dir.join(rel);
-        match fs::remove_file(&p) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    for rel in &staged_dirs {
+        fs::create_dir_all(next_dir.join(rel))?;
     }
 
-    // Remove directories that are no longer needed, deepest first, before moving new files into
-    // place (so a directory that became a file is already gone).
-    let mut stale_dirs: Vec<PathBuf> = existing_dirs.difference(&staged_dirs).cloned().collect();
-    stale_dirs.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    for rel in stale_dirs {
-        let p = out_dir.join(rel);
-        let _ = fs::remove_dir(&p);
-    }
-
-    // Copy/move new or modified files; skip byte-identical ones to preserve mtimes.
+    let out_is_dir = fs::symlink_metadata(out_dir).is_ok_and(|m| m.is_dir());
     for rel in &staged_files {
         let src = stage_dir.join(rel);
-        let dst = out_dir.join(rel);
-        if let Some(parent) = dst.parent() {
-            ensure_parent_dir(out_dir, parent)?;
+        let new_dst = next_dir.join(rel);
+        if let Some(p) = new_dst.parent() {
+            fs::create_dir_all(p)?;
         }
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_file()) && files_identical(&src, &dst)? {
+        let old_dst = out_dir.join(rel);
+        let old_file_meta = if out_is_dir { fs::symlink_metadata(&old_dst).ok().filter(|m| m.is_file()) } else { None };
+        if old_file_meta.is_some() && files_identical(&src, &old_dst)? {
+            // Preserve the exact inode and mtime via hardlink (fallback: copy + restore mtime).
+            if fs::hard_link(&old_dst, &new_dst).is_err() {
+                fs::copy(&old_dst, &new_dst)?;
+                if let Some(prev_t) = old_file_meta.as_ref().and_then(|m| m.modified().ok())
+                    && let Ok(f) = fs::OpenOptions::new().write(true).open(&new_dst)
+                {
+                    let _ = f.set_modified(prev_t);
+                }
+            }
             continue;
         }
-        let prev_meta = fs::symlink_metadata(&dst).ok().filter(|m| m.is_file());
-        if fs::symlink_metadata(&dst).is_ok_and(|m| m.is_dir()) {
-            fs::remove_dir_all(&dst)?;
-        }
-        if fs::rename(&src, &dst).is_err() {
-            // Fallback across filesystems: write temp next to dst then rename.
-            let tmp = dst.with_extension(format!("tmp-{}", std::process::id()));
-            fs::copy(&src, &tmp)?;
-            fs::rename(&tmp, &dst)?;
-        }
+        fs::copy(&src, &new_dst)?;
         // On filesystems with coarse mtime granularity (e.g. 1–4 ms jiffies), a fast generator
         // replacing a file with same-length different bytes can land on the exact same mtime.
-        if let Some(prev) = prev_meta
-            && let Ok(now_meta) = fs::metadata(&dst)
+        if let Some(prev) = old_file_meta
+            && let Ok(now_meta) = fs::metadata(&new_dst)
             && prev.len() == now_meta.len()
             && prev.modified().ok() == now_meta.modified().ok()
             && let Ok(prev_t) = prev.modified()
-            && let Ok(f) = fs::OpenOptions::new().write(true).open(&dst)
+            && let Ok(f) = fs::OpenOptions::new().write(true).open(&new_dst)
         {
-            let _ = f.set_modified(prev_t + std::time::Duration::from_millis(1));
+            let _ = f.set_modified(prev_t + Duration::from_millis(1));
+        }
+    }
+
+    match fs::symlink_metadata(out_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::rename(&next_dir, out_dir)?;
+            next_guard.disarm();
+        }
+        Err(e) => return Err(e),
+        Ok(existing_meta) => {
+            fs::rename(out_dir, &backup_dir)?;
+            if let Err(e) = fs::rename(&next_dir, out_dir) {
+                let _ = fs::rename(&backup_dir, out_dir);
+                return Err(e);
+            }
+            next_guard.disarm();
+            if existing_meta.is_dir() {
+                let _ = fs::remove_dir_all(&backup_dir);
+            } else {
+                let _ = fs::remove_file(&backup_dir);
+            }
         }
     }
 
@@ -1232,7 +1397,6 @@ fn files_identical(a: &Path, b: &Path) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, SystemTime};
 
     #[test]
     fn parses_make_and_json_depfiles() {
@@ -1252,6 +1416,13 @@ out/C.scala: src/d.proto
         // Windows drive letters on target side must not split early.
         let win = "C:\\out\\A.scala: C:\\in\\a.proto C:\\in\\b.proto\n";
         assert_eq!(parse_depfile(win).unwrap(), vec!["C:\\in\\a.proto", "C:\\in\\b.proto"]);
+
+        // Single-letter target before an absolute Unix prereq vs Windows drive-letter target.
+        assert_eq!(parse_depfile("x:/tmp/schema.proto\n").unwrap(), vec!["/tmp/schema.proto"]);
+        assert_eq!(parse_depfile("x:/tmp/schema.proto # trailing\n").unwrap(), vec!["/tmp/schema.proto"]);
+        assert_eq!(parse_depfile("a.out x:/tmp/schema.proto\n").unwrap(), vec!["/tmp/schema.proto"]);
+        assert_eq!(parse_depfile("C:/out/x:/tmp/schema.proto\n").unwrap(), vec!["/tmp/schema.proto"]);
+        assert_eq!(parse_depfile("C:\\out\\x:/tmp/schema.proto\n").unwrap(), vec!["/tmp/schema.proto"]);
 
         // Rule-separating colon without trailing whitespace, Windows multi-target drive letters,
         // escaped colons, inline `#` comments, and escaped `\#` hashes.
@@ -1313,12 +1484,17 @@ ignored # comment: not_a_dep.proto
         let base = tmp.path();
         fs::create_dir_all(base.join("schemas")).unwrap();
         fs::create_dir_all(base.join("target/schemas")).unwrap();
+        fs::create_dir_all(base.join("target/schemas/.git")).unwrap();
+        fs::create_dir_all(base.join("target/other")).unwrap();
         fs::create_dir_all(base.join("other/target")).unwrap();
         fs::create_dir_all(base.join(".scpm/custom")).unwrap();
         fs::create_dir_all(base.join(".git")).unwrap();
 
         fs::write(base.join("schemas/c.proto"), "c").unwrap();
         fs::write(base.join("target/schemas/a.proto"), "a").unwrap();
+        fs::write(base.join("target/schemas/data.json"), "{}").unwrap();
+        fs::write(base.join("target/schemas/.git/secret.proto"), "s").unwrap();
+        fs::write(base.join("target/other/leaked.proto"), "leaked").unwrap();
         fs::write(base.join("other/target/d.proto"), "d").unwrap();
         fs::write(base.join(".scpm/custom/b.proto"), "b").unwrap();
         fs::write(base.join(".git/e.proto"), "e").unwrap();
@@ -1328,7 +1504,8 @@ ignored # comment: not_a_dep.proto
             collect_glob_matches(base, &["**/*.proto".into()]).unwrap().into_iter().map(|(rel, _)| rel).collect();
         assert_eq!(broad, vec!["schemas/c.proto"]);
 
-        // Explicit `target/schemas/**` enters `target/` while still pruning `other/target/` and `.git/`.
+        // Explicit `target/schemas/**` enters `target/schemas/` ONLY: broad `**/*.proto` must NOT
+        // leak files from `target/other/` or nested `.git/`.
         let explicit_target: Vec<String> =
             collect_glob_matches(base, &["target/schemas/**/*.proto".into(), "**/*.proto".into()])
                 .unwrap()
@@ -1336,6 +1513,16 @@ ignored # comment: not_a_dep.proto
                 .map(|(rel, _)| rel)
                 .collect();
         assert_eq!(explicit_target, vec!["schemas/c.proto", "target/schemas/a.proto"]);
+
+        // Opening `target/schemas/**/*.json` must NOT let sibling `**/*.proto` collect
+        // `target/schemas/a.proto` or `target/other/leaked.proto`!
+        let mixed_ext: Vec<String> =
+            collect_glob_matches(base, &["target/schemas/**/*.json".into(), "**/*.proto".into()])
+                .unwrap()
+                .into_iter()
+                .map(|(rel, _)| rel)
+                .collect();
+        assert_eq!(mixed_ext, vec!["schemas/c.proto", "target/schemas/data.json"]);
 
         // Explicit `.scpm/custom/**` enters `.scpm/`.
         let explicit_scpm: Vec<String> = collect_glob_matches(base, &[".scpm/custom/**/*.proto".into()])
@@ -1345,13 +1532,13 @@ ignored # comment: not_a_dep.proto
             .collect();
         assert_eq!(explicit_scpm, vec![".scpm/custom/b.proto"]);
 
-        // Explicit `**/target/**` allows nested `other/target/`.
+        // Explicit `**/target/**` allows nested `other/target/` and `target/` (still pruning `.git`).
         let nested_target: Vec<String> = collect_glob_matches(base, &["**/target/**/*.proto".into()])
             .unwrap()
             .into_iter()
             .map(|(rel, _)| rel)
             .collect();
-        assert_eq!(nested_target, vec!["other/target/d.proto", "target/schemas/a.proto"]);
+        assert_eq!(nested_target, vec!["other/target/d.proto", "target/other/leaked.proto", "target/schemas/a.proto"]);
     }
 
     #[test]
@@ -1366,25 +1553,50 @@ ignored # comment: not_a_dep.proto
         fs::write(&depfile, "Out.scala: shared.proto\n").unwrap();
 
         // Initially absent in module_dir -> falls back to ws_root and retains original relative key.
-        let hashes = read_depfile_hashes(ws_root, &mod_dir, "gen.d").unwrap();
-        assert!(hashes.contains_key("shared.proto"), "expected original relative key: {hashes:?}");
-        assert!(depfile_inputs_match(ws_root, &mod_dir, &hashes).unwrap());
+        let parsed = read_depfile_hashes(ws_root, &mod_dir, "gen.d", None).unwrap();
+        assert!(parsed.cacheable);
+        assert!(parsed.inputs.contains_key("shared.proto"), "expected original relative key: {:?}", parsed.inputs);
+        assert!(depfile_inputs_match(ws_root, &mod_dir, &parsed.inputs).unwrap());
 
         // Creating a module-local file with different content shadows ws_root and invalidates cache.
         fs::write(mod_dir.join("shared.proto"), "mod-v2").unwrap();
-        assert!(!depfile_inputs_match(ws_root, &mod_dir, &hashes).unwrap());
+        assert!(!depfile_inputs_match(ws_root, &mod_dir, &parsed.inputs).unwrap());
 
         // Re-reading hashes now hashes the module-local file.
-        let hashes2 = read_depfile_hashes(ws_root, &mod_dir, "gen.d").unwrap();
-        assert!(depfile_inputs_match(ws_root, &mod_dir, &hashes2).unwrap());
+        let parsed2 = read_depfile_hashes(ws_root, &mod_dir, "gen.d", None).unwrap();
+        assert!(depfile_inputs_match(ws_root, &mod_dir, &parsed2.inputs).unwrap());
 
         // Editing the shadowed ws_root file leaves cache valid while module-local file exists.
         fs::write(ws_root.join("shared.proto"), "ws-v3").unwrap();
-        assert!(depfile_inputs_match(ws_root, &mod_dir, &hashes2).unwrap());
+        assert!(depfile_inputs_match(ws_root, &mod_dir, &parsed2.inputs).unwrap());
 
         // Removing the module-local file falls back to ws_root (different content) -> invalidates!
         fs::remove_file(mod_dir.join("shared.proto")).unwrap();
-        assert!(!depfile_inputs_match(ws_root, &mod_dir, &hashes2).unwrap());
+        assert!(!depfile_inputs_match(ws_root, &mod_dir, &parsed2.inputs).unwrap());
+    }
+
+    #[test]
+    fn depfile_input_modified_at_or_after_run_start_is_marked_uncacheable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws_root = tmp.path();
+        let mod_dir = ws_root.join("modules/app");
+        fs::create_dir_all(&mod_dir).unwrap();
+
+        let dep = mod_dir.join("dynamic.proto");
+        fs::write(&dep, "v1").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(60);
+        File::open(&dep).unwrap().set_modified(past).unwrap();
+        fs::write(mod_dir.join("gen.d"), "Out.scala: dynamic.proto\n").unwrap();
+
+        let run_started = SystemTime::now();
+        let before = read_depfile_hashes(ws_root, &mod_dir, "gen.d", Some(run_started)).unwrap();
+        assert!(before.cacheable, "depfile input older than run_started should be cacheable");
+
+        // Simulate concurrent modification during generator execution (mtime >= run_started).
+        fs::write(&dep, "v2").unwrap();
+        File::open(&dep).unwrap().set_modified(run_started + Duration::from_secs(1)).unwrap();
+        let concurrent = read_depfile_hashes(ws_root, &mod_dir, "gen.d", Some(run_started)).unwrap();
+        assert!(!concurrent.cacheable, "depfile input modified during run must not be cacheable");
     }
 
     #[test]
@@ -1393,13 +1605,26 @@ ignored # comment: not_a_dep.proto
         assert!(looks_like_aot_failure(
             b"[0.005s][error][aot] An error has occurred while processing the AOT cache.\n"
         ));
-        assert!(looks_like_aot_failure(b"An error has occurred while processing the shared archive file.\n"));
-        assert!(looks_like_aot_failure(b"Loading static archive failed.\n"));
+        assert!(looks_like_aot_failure(
+            b"[0.006s][error  ][cds] An error has occurred while processing the shared archive file.\n"
+        ));
+        assert!(looks_like_aot_failure(b"[0.006s][error  ][aot] Loading static archive failed.\n"));
+        assert!(looks_like_aot_failure(b"Error occurred during initialization of VM\nUnable to map shared spaces\n"));
+        assert!(looks_like_aot_failure(b"Error occurred during initialization of VM\nFailed to load AOT cache\n"));
 
-        // Arbitrary generator tool error messages mentioning AOT/CDS terms must not trigger retries.
+        // Arbitrary generator tool error messages or unrelated VM init failures must not trigger retries.
         assert!(!looks_like_aot_failure(b"error: field AOTCache missing in schema.proto\n"));
         assert!(!looks_like_aot_failure(b"error: invalid value for shared archive flag\n"));
-        assert!(!looks_like_aot_failure(b"Exception in thread \"main\" java.lang.IllegalArgumentException: AOTMode\n"));
+        assert!(!looks_like_aot_failure(b"Unable to use AOT cache\n"));
+        assert!(!looks_like_aot_failure(b"Loading static archive failed.\n"));
+        assert!(!looks_like_aot_failure(
+            b"Error occurred during initialization of VM\nCould not reserve enough space\n"
+        ));
+        assert!(!looks_like_aot_failure(b"Error occurred during initialization of VM\nAOT tool failed on input\n"));
+        assert!(!looks_like_aot_failure(
+            b"Exception in thread \"main\" java.lang.IllegalArgumentException: Unable to use AOT cache\n\
+              Error occurred during initialization of VM\n"
+        ));
     }
 
     #[test]
@@ -1418,6 +1643,68 @@ ignored # comment: not_a_dep.proto
         trigger.join().unwrap();
         assert!(matches!(outcome, RunOutcome::Cancelled));
         assert!(started.elapsed() < Duration::from_secs(5), "cancel took too long: {:?}", started.elapsed());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_command_cancellable_cancels_when_grandchild_holds_pipes_open() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            cancel_bg.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let mut cmd = Command::new("sh");
+        // Parent shell exits immediately while a background grandchild inherits stdout/stderr.
+        cmd.args(["-c", "(sleep 30) &"]).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let outcome = run_command_cancellable(&mut cmd, Some(&cancel), |e| CompileError::Setup(e.to_string())).unwrap();
+        trigger.join().unwrap();
+        assert!(matches!(outcome, RunOutcome::Cancelled));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel during pipe drain took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sync_dir_preserves_existing_output_on_partial_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let stage = tmp.path().join("stage");
+        let out = tmp.path().join("out");
+
+        fs::create_dir_all(out.join("pkg")).unwrap();
+        let existing = out.join("pkg/Good.scala");
+        fs::write(&existing, "object GoodV1\n").unwrap();
+        let past = SystemTime::now() - Duration::from_secs(120);
+        File::open(&existing).unwrap().set_modified(past).unwrap();
+        let expected_mtime = fs::metadata(&existing).unwrap().modified().unwrap();
+
+        fs::create_dir_all(stage.join("pkg")).unwrap();
+        fs::write(stage.join("pkg/Good.scala"), "object GoodV2\n").unwrap();
+        let unreadable = stage.join("pkg/ZzzBroken.scala");
+        fs::write(&unreadable, "secret\n").unwrap();
+        fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let actually_unreadable = File::open(&unreadable).is_err();
+        let res = sync_dir(&stage, &out);
+        let _ = fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644));
+
+        if actually_unreadable {
+            assert!(res.is_err(), "sync_dir should fail when a staged file cannot be read");
+            assert_eq!(fs::read_to_string(&existing).unwrap(), "object GoodV1\n");
+            assert_eq!(fs::metadata(&existing).unwrap().modified().unwrap(), expected_mtime);
+            let stray: Vec<_> = fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".sync-"))
+                .collect();
+            assert!(stray.is_empty(), "temp sync dirs must be cleaned up: {stray:?}");
+        }
     }
 
     #[test]

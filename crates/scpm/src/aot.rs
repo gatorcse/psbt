@@ -113,7 +113,7 @@ pub fn availability(java: &Java) -> AotAvailability {
     }
     let vars: Vec<String> = AMBIENT_JAVA_ENVS
         .iter()
-        .filter(|name| std::env::var(name).is_ok_and(|v| v.split_whitespace().any(has_incompatible_option)))
+        .filter(|name| std::env::var(name).is_ok_and(|v| env_has_incompatible_options(&v)))
         .map(|s| (*s).to_string())
         .collect();
     if !vars.is_empty() {
@@ -131,8 +131,64 @@ pub fn availability(java: &Java) -> AotAvailability {
     AotAvailability::Available { cache_dir: dir, archives }
 }
 
+/// Tokenizes a Java launcher options environment variable (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`,
+/// `JDK_JAVA_OPTIONS`) using HotSpot / JLI quoting rules: ASCII whitespace separates tokens, and
+/// single (`'...'`) or double (`"..."`) quotes group characters (including whitespace and the
+/// other quote character) and are stripped. Returns `Err(())` on an unclosed quote.
+fn parse_java_env_options(raw: &str) -> Result<Vec<String>, ()> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+
+    for ch in raw.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_token = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if in_token {
+                        tokens.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                }
+                _ => {
+                    cur.push(ch);
+                    in_token = true;
+                }
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err(());
+    }
+    if in_token {
+        tokens.push(cur);
+    }
+    Ok(tokens)
+}
+
+fn env_has_incompatible_options(val: &str) -> bool {
+    match parse_java_env_options(val) {
+        Ok(tokens) => tokens.iter().any(|t| has_incompatible_option(t)),
+        Err(()) => true,
+    }
+}
+
 fn has_incompatible_option(opt: &str) -> bool {
-    opt.starts_with("-XX:AOT")
+    // `@argfile` expansion can inject arbitrary JVM options (agents, AOT/CDS, module overrides)
+    // that cannot be screened reliably without expanding and tracking external files.
+    opt.starts_with('@')
+        || opt.starts_with("-XX:AOT")
         || opt.starts_with("-Xshare:")
         || matches!(opt, "-XX:+DisableCDS" | "-XX:-UseSharedSpaces")
         || opt.starts_with("-javaagent:")
@@ -169,7 +225,7 @@ fn is_eligible_with(
         && !classpath.is_empty()
         && classpath.iter().all(|p| p.is_file())
         && !jvm_options.iter().any(|o| has_incompatible_option(o))
-        && !ambient_java_opts.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
+        && !ambient_java_opts.iter().any(|(_, v)| env_has_incompatible_options(v))
 }
 
 fn normalize_jvm_option(opt: &str) -> Cow<'_, str> {
@@ -555,7 +611,7 @@ fn plan_tool_cache_in(
     let effective_owned = effective_java_options_from(ambient, env_overrides);
     let effective: Vec<(&str, &str)> = effective_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if jvm_options.iter().any(|o| has_incompatible_option(o))
-        || effective.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
+        || effective.iter().any(|(_, v)| env_has_incompatible_options(v))
     {
         return None;
     }
@@ -871,5 +927,92 @@ mod tests {
         )
         .expect("compatible env override remains eligible");
         assert_ne!(with_env.aot_path, base.aot_path);
+    }
+
+    #[test]
+    fn option_screening_handles_java_launcher_quoting_and_argfiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("aot-cache");
+        let jar = dummy_jar(tmp.path(), "tool.jar", b"tool-bytes");
+        let j25 = fake_java(tmp.path(), 25, "25.0.5.1");
+        let cp = vec![jar];
+        let opts = vec!["-Xmx128m".into()];
+
+        // Quoted incompatible options in env vars must still disable AOT.
+        for (env_name, env_val) in [
+            ("JAVA_TOOL_OPTIONS", "\"-javaagent:/tmp/my agent.jar\""),
+            ("JAVA_TOOL_OPTIONS", "'-XX:AOTCache=/tmp/other.aot'"),
+            ("_JAVA_OPTIONS", "-Dfoo=bar '-agentlib:jdwp=transport=dt_socket'"),
+            ("JDK_JAVA_OPTIONS", "'--patch-module' java.base=/tmp/patch"),
+            ("JDK_JAVA_OPTIONS", "@/tmp/extra.args"),
+            ("JDK_JAVA_OPTIONS", "\"@/tmp/extra args.txt\""),
+            ("JAVA_TOOL_OPTIONS", "\"-Xmx512m"), // unclosed double quote
+            ("JDK_JAVA_OPTIONS", "'-Dfoo=bar"),  // unclosed single quote
+        ] {
+            assert!(
+                !is_eligible_with(true, Helper::CompileWorker, &j25, &opts, &cp, &[(env_name, env_val)]),
+                "expected ineligible for {env_name}={env_val}"
+            );
+            assert!(
+                plan_tool_cache_in(
+                    &cache,
+                    true,
+                    "generator-tool@com.example:gen@1.0.0",
+                    &j25,
+                    &opts,
+                    &cp,
+                    "com.example.Gen",
+                    Vec::new(),
+                    &[(env_name.into(), env_val.into())],
+                )
+                .is_none(),
+                "expected tool AOT disabled for {env_name}={env_val}"
+            );
+        }
+
+        // `@argfile` directly in `jvm_options` must also disable AOT.
+        let argfile_opts = vec!["@/tmp/jvm.args".into()];
+        assert!(!is_eligible_with(true, Helper::CompileWorker, &j25, &argfile_opts, &cp, &[]));
+        assert!(
+            plan_tool_cache_in(
+                &cache,
+                true,
+                "generator-tool@com.example:gen@1.0.0",
+                &j25,
+                &argfile_opts,
+                &cp,
+                "com.example.Gen",
+                Vec::new(),
+                &[],
+            )
+            .is_none()
+        );
+
+        // Properly quoted compatible options (including spaces and literal flag-like property values)
+        // stay AOT-eligible.
+        for (env_name, env_val) in [
+            ("JAVA_TOOL_OPTIONS", "-Dapp.name=\"hello world\" '-Dmode=fast' -Xmx256m"),
+            ("JDK_JAVA_OPTIONS", "-Dnote=\"not -javaagent:flag\""),
+        ] {
+            assert!(
+                is_eligible_with(true, Helper::CompileWorker, &j25, &opts, &cp, &[(env_name, env_val)]),
+                "expected eligible for {env_name}={env_val}"
+            );
+            assert!(
+                plan_tool_cache_in(
+                    &cache,
+                    true,
+                    "generator-tool@com.example:gen@1.0.0",
+                    &j25,
+                    &opts,
+                    &cp,
+                    "com.example.Gen",
+                    Vec::new(),
+                    &[(env_name.into(), env_val.into())],
+                )
+                .is_some(),
+                "expected tool AOT eligible for {env_name}={env_val}"
+            );
+        }
     }
 }

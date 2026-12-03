@@ -380,7 +380,7 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     for up in upstream {
         h.update(format!("up {up}\n"));
     }
-    let hashed_scalac: Vec<String> = scalac_options.iter().map(|o| portable_plugin_option(&ws.root, o)).collect();
+    let hashed_scalac = portable_scalac_options(&ws.root, &scalac_options);
     h.update(format!("scalac {hashed_scalac:?}\njavac {javac_options:?}\n"));
     let fingerprint = fetch::hex(&h.finalize());
 
@@ -433,6 +433,38 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
 
 fn portable_path(root: &Path, path: &Path) -> String {
     path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Normalizes workspace-anchored paths in `scalac_options` (compiler plugins and SemanticDB
+/// sourceroot/targetroot flags) to workspace-relative form for fingerprinting while leaving
+/// `CompileParams.scalac_options` untouched with absolute paths.
+fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(options.len());
+    let mut i = 0;
+    while i < options.len() {
+        let opt = &options[i];
+        if matches!(opt.as_str(), "-sourceroot" | "-semanticdb-target")
+            && let Some(next) = options.get(i + 1)
+        {
+            out.push(opt.clone());
+            out.push(portable_path(root, Path::new(next)));
+            i += 2;
+            continue;
+        }
+        if let Some(rest) = opt.strip_prefix("-sourceroot:") {
+            out.push(format!("-sourceroot:{}", portable_path(root, Path::new(rest))));
+        } else if let Some(rest) = opt.strip_prefix("-semanticdb-target:") {
+            out.push(format!("-semanticdb-target:{}", portable_path(root, Path::new(rest))));
+        } else if let Some(rest) = opt.strip_prefix("-P:semanticdb:sourceroot:") {
+            out.push(format!("-P:semanticdb:sourceroot:{}", portable_path(root, Path::new(rest))));
+        } else if let Some(rest) = opt.strip_prefix("-P:semanticdb:targetroot:") {
+            out.push(format!("-P:semanticdb:targetroot:{}", portable_path(root, Path::new(rest))));
+        } else {
+            out.push(portable_plugin_option(root, opt));
+        }
+        i += 1;
+    }
+    out
 }
 
 /// Normalizes `-Xplugin:` paths inside `root` to workspace-relative form for fingerprinting.
@@ -1178,5 +1210,67 @@ mod tests {
             absolute_plugins(root, &opts),
             [format!("-Xplugin:/ws/tools/p.jar{sep}/ws/tools/support.jar,/ws/c.jar")]
         );
+    }
+
+    #[test]
+    fn semanticdb_worktrees_produce_matching_fingerprints() {
+        use crate::lockfile::{Classpath, VariantLock};
+
+        for (scala, variant_id, expected_flag) in
+            [("3.9.0", "app@jvm-3", "-sourceroot"), ("2.13.18", "app@jvm-2.13", "-P:semanticdb:sourceroot:")]
+        {
+            let wt1 = tempfile::tempdir().unwrap();
+            let wt2 = tempfile::tempdir().unwrap();
+            let setup = |root: &Path| {
+                fs::create_dir_all(root.join("src/main/scala")).unwrap();
+                fs::write(
+                    root.join("scpm.yaml"),
+                    format!("name: app\ntoolchain:\n  scala: {scala}\nide:\n  semanticdb: true\n"),
+                )
+                .unwrap();
+                fs::write(root.join("src/main/scala/App.scala"), "object App\n").unwrap();
+                crate::workspace::load(root).unwrap()
+            };
+            let ws1 = setup(wt1.path());
+            let ws2 = setup(wt2.path());
+
+            let mut lock = Lockfile::default();
+            let mut files = HashMap::new();
+            let compiler_key = format!("org.scala-lang:scala-compiler:{scala}");
+            let bridge_key = format!("org.scala-lang:compiler-bridge:{scala}");
+            files.insert(compiler_key.clone(), PathBuf::from("/cache/compiler.jar"));
+            files.insert(bridge_key.clone(), PathBuf::from("/cache/bridge.jar"));
+            lock.boot
+                .insert(format!("scala-compiler@{scala}"), Classpath::plain([ClasspathEntry::Artifact(compiler_key)]));
+            lock.boot.insert(install::bridge_boot(scala), Classpath::plain([ClasspathEntry::Artifact(bridge_key)]));
+            if let Some(sdb_boot) = install::semanticdb_boot(scala) {
+                let sdb_key = format!("org.scalameta:semanticdb-scalac_{scala}:4.14.0");
+                files.insert(sdb_key.clone(), PathBuf::from("/cache/semanticdb.jar"));
+                lock.boot.insert(sdb_boot, Classpath::plain([ClasspathEntry::Artifact(sdb_key)]));
+            }
+            lock.variants.insert(variant_id.to_string(), VariantLock::default());
+
+            let tc1 = Toolchain { ws: &ws1, lock: &lock, files: files.clone() };
+            let tc2 = Toolchain { ws: &ws2, lock: &lock, files };
+            let node = Node::main(variant_id);
+
+            let p1 = plan(&tc1, &node, &[], "tools-v1\n").unwrap();
+            let p2 = plan(&tc2, &node, &[], "tools-v1\n").unwrap();
+
+            assert_eq!(p1.fingerprint, p2.fingerprint, "worktree fingerprints must match for Scala {scala}");
+            assert_ne!(
+                p1.params.scalac_options, p2.params.scalac_options,
+                "actual CompileParams.scalac_options must retain each worktree's absolute paths for Scala {scala}"
+            );
+            assert!(
+                p1.params.scalac_options.iter().any(|o| o.contains(expected_flag)),
+                "expected {expected_flag} in {:?}",
+                p1.params.scalac_options
+            );
+            let ws1_str = ws1.root.display().to_string();
+            let ws2_str = ws2.root.display().to_string();
+            assert!(p1.params.scalac_options.iter().any(|o| o.contains(&ws1_str)));
+            assert!(p2.params.scalac_options.iter().any(|o| o.contains(&ws2_str)));
+        }
     }
 }
