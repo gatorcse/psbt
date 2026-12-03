@@ -330,11 +330,16 @@ fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<(Model, StampCache)
                     .boot(&format!("scala-compiler@{}", s.full))
                     .map(|jars| jars.iter().map(|j| file_uri(j)).collect())
                     .unwrap_or_default();
+                let bsp_platform = match v.platform {
+                    crate::platform::Platform::Jvm => 1,
+                    crate::platform::Platform::Js => 2,
+                    crate::platform::Platform::Native => 3,
+                };
                 let data = json!({
                     "scalaOrganization": "org.scala-lang",
                     "scalaVersion": s.full,
                     "scalaBinaryVersion": s.binary,
-                    "platform": 1,
+                    "platform": bsp_platform,
                     "jars": jars,
                     "jvmBuildTarget": jvm,
                 });

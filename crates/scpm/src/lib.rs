@@ -27,6 +27,7 @@ pub mod ide;
 pub mod init;
 pub mod install;
 pub mod journal;
+pub mod link;
 pub mod lockfile;
 pub mod machine;
 pub mod mcp;

@@ -34,6 +34,45 @@ pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
 /// Scala version used to drive Zinc for Java-only modules when the workspace has no Scala.
 pub const JAVA_ONLY_SCALA: &str = "2.13.18";
 
+/// Default Scala.js 1.x version when `toolchain.scalaJs` is unset.
+pub const DEFAULT_SCALA_JS: &str = "1.22.0";
+
+/// Default `scalajs-env-nodejs` version paired with the Scala.js linker/test adapter.
+pub const DEFAULT_SCALAJS_ENV_NODEJS: &str = "1.6.0";
+
+/// Default Scala Native 0.5.x version when `toolchain.scalaNative` is unset.
+pub const DEFAULT_SCALA_NATIVE: &str = "0.5.12";
+
+/// Effective Scala.js version for the workspace.
+pub fn scala_js_version(ws: &Workspace) -> &str {
+    ws.config.toolchain.scala_js.as_ref().map(|v| v.as_str()).unwrap_or(DEFAULT_SCALA_JS)
+}
+
+/// Effective Scala Native version for the workspace.
+pub fn scala_native_version(ws: &Workspace) -> &str {
+    ws.config.toolchain.scala_native.as_ref().map(|v| v.as_str()).unwrap_or(DEFAULT_SCALA_NATIVE)
+}
+
+/// Boot entry name of the Scala.js linker + Node.js env + test adapter closure.
+pub fn scalajs_linker_boot(sjs: &str) -> String {
+    format!("scalajs-linker@{sjs}")
+}
+
+/// Boot entry name of the Scala.js compiler plugin (needed for Scala 2; Scala 3 uses `-scalajs`).
+pub fn scalajs_compiler_boot(scala: &str, sjs: &str) -> String {
+    format!("scalajs-compiler@{scala}+{sjs}")
+}
+
+/// Boot entry name of the Scala Native tools + test runner closure.
+pub fn scalanative_tools_boot(sn: &str) -> String {
+    format!("scalanative-tools@{sn}")
+}
+
+/// Boot entry name of the Scala Native compiler plugin (`nscplugin`).
+pub fn scalanative_plugin_boot(scala: &str, sn: &str) -> String {
+    format!("scalanative-plugin@{scala}+{sn}")
+}
+
 /// The Scala version that drives Zinc for a variant (Java-only variants borrow one).
 pub fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
     v.scala.as_ref().map(|s| s.full.clone()).unwrap_or_else(|| {
@@ -205,6 +244,15 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
     {
         inputs["nativeClassifiers"] = serde_json::to_value(list).expect("serializes");
     }
+    match v.platform {
+        Platform::Jvm => {}
+        Platform::Js => {
+            inputs["scalaJs"] = scala_js_version(ws).into();
+        }
+        Platform::Native => {
+            inputs["scalaNative"] = scala_native_version(ws).into();
+        }
+    }
     sha256_json(&inputs)
 }
 
@@ -232,6 +280,27 @@ fn cs_dependency(variant: &Variant, dep: &Dependency, version: &str) -> String {
     for ex in &dep.exclude {
         s.push_str(&format!(",exclude={}", ex.replacen(':', "%", 1)));
     }
+    // Scala 3 Native libraries compiled on older Scala 3.x transitively pull `_native0.5_2.13`
+    // stdlib jars (via `portable-scala-reflect_native0.5_2.13` etc.); exclude them so they don't
+    // collide with the `_native0.5_3` stdlib (matching sbt-scala-native's automatic exclusions).
+    if variant.platform == Platform::Native
+        && let Some(sv) = &variant.scala
+        && sv.binary == "3"
+    {
+        for lib in [
+            "nativelib_native0.5_2.13",
+            "clib_native0.5_2.13",
+            "posixlib_native0.5_2.13",
+            "windowslib_native0.5_2.13",
+            "javalib_native0.5_2.13",
+            "auxlib_native0.5_2.13",
+        ] {
+            s.push_str(&format!(",exclude=org.scala-native%{lib}"));
+        }
+        if scala3_uses_native_scala3_scalalib(&sv.full) {
+            s.push_str(",exclude=org.scala-native%scalalib_native0.5_2.13");
+        }
+    }
     if let Some(c) = &dep.classifier {
         s.push_str(&format!(",classifier={c}"));
     }
@@ -239,6 +308,15 @@ fn cs_dependency(variant: &Variant, dep: &Dependency, version: &str) -> String {
         s.push_str(&format!(",type={t}"));
     }
     s
+}
+
+/// Scala 3.8+ switched its standard library from `scala-library:2.13.x` to `scala-library:3.x`,
+/// so Scala Native uses `scalalib_native0.5_3` instead of `scalalib_native0.5_2.13`.
+fn scala3_uses_native_scala3_scalalib(full: &str) -> bool {
+    let mut parts = full.split(['.', '-']);
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    matches!((major, minor), (Some(3), Some(m)) if m >= 8)
 }
 
 /// The Scala library a variant compiles against; it is forced to the variant's version.
@@ -299,10 +377,65 @@ pub(crate) fn classpath_request(
         req.dependencies.insert(0, lib.clone());
         forced.push(lib);
     }
+    add_platform_stdlib(ws, v, kind, &mut req.dependencies, &mut forced);
     req.boms = boms;
     req.forced = forced;
     req.natives = native_specs(ws, graph, v, kind);
     Ok(req)
+}
+
+/// Adds automatic platform standard libraries (and test bridges for test scopes) for Scala.js
+/// and Scala Native variants.
+fn add_platform_stdlib(
+    ws: &Workspace,
+    v: &Variant,
+    kind: ClasspathKind,
+    dependencies: &mut Vec<String>,
+    forced: &mut Vec<String>,
+) {
+    let Some(s) = &v.scala else { return };
+    let is_test = matches!(kind, ClasspathKind::TestCompile | ClasspathKind::TestRuntime);
+    fn add_and_force(dependencies: &mut Vec<String>, forced: &mut Vec<String>, coord: String) {
+        dependencies.push(coord.clone());
+        forced.push(coord);
+    }
+    match v.platform {
+        Platform::Jvm => {}
+        Platform::Js => {
+            let sjs = scala_js_version(ws);
+            // Scala 3 Scala.js shares the `_2.13` scalajs-library and test-bridge artifacts.
+            let sjs_bin = if s.binary == "2.12" { "2.12" } else { "2.13" };
+            if s.binary == "3" {
+                add_and_force(dependencies, forced, format!("org.scala-lang:scala3-library_sjs1_3:{}", s.full));
+            }
+            add_and_force(dependencies, forced, format!("org.scala-js:scalajs-library_{sjs_bin}:{sjs}"));
+            forced.push(format!("org.scala-js:scalajs-javalib:{sjs}"));
+            if is_test {
+                add_and_force(dependencies, forced, format!("org.scala-js:scalajs-test-bridge_{sjs_bin}:{sjs}"));
+            }
+        }
+        Platform::Native => {
+            let sn = scala_native_version(ws);
+            let bin = &s.binary;
+            if bin == "3" {
+                add_and_force(dependencies, forced, format!("org.scala-native:scala3lib_native0.5_3:{}+{sn}", s.full));
+                if scala3_uses_native_scala3_scalalib(&s.full) {
+                    forced.push(format!("org.scala-native:scalalib_native0.5_3:{}+{sn}", s.full));
+                }
+            } else {
+                add_and_force(
+                    dependencies,
+                    forced,
+                    format!("org.scala-native:scalalib_native0.5_{bin}:{}+{sn}", s.full),
+                );
+            }
+            add_and_force(dependencies, forced, format!("org.scala-native:javalib_native0.5_{bin}:{sn}"));
+            add_and_force(dependencies, forced, format!("org.scala-native:nativelib_native0.5_{bin}:{sn}"));
+            if is_test {
+                add_and_force(dependencies, forced, format!("org.scala-native:test-interface_native0.5_{bin}:{sn}"));
+            }
+        }
+    }
 }
 
 /// Mapped modules on the host system's locked classpaths whose native jar for the host isn't
@@ -505,6 +638,72 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
         BootRoot { name: worker_boot(), roots: lines(crate::worker::COMPILE_WORKER_DEPS), transitive: true },
         BootRoot { name: test_runner_boot(), roots: lines(crate::worker::TEST_RUNNER_DEPS), transitive: true },
     ]
+}
+
+/// Whether `sjs` (e.g. `1.22.0`) publishes Scala 3 (`_3`) linker/test-adapter artifacts.
+/// Scala.js 1.21+ publishes `_3` for sbt 2; older 1.x versions publish `_2.13`.
+fn sjs_uses_scala3_tools(sjs: &str) -> bool {
+    let mut parts = sjs.split(['.', '-']);
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
+    matches!((major, minor), (Some(1), Some(m)) if m >= 21)
+}
+
+/// Platform toolchain boot closures (Scala.js linker + Scala 2 compiler plugin; Scala Native
+/// tools + compiler plugin), added only when the workspace actually has JS or Native variants.
+pub(super) fn platform_boot_roots(ws: &Workspace) -> Vec<BootRoot> {
+    let mut out = Vec::new();
+    let has_js = ws.variants().any(|v| v.platform == Platform::Js);
+    if has_js {
+        let sjs = scala_js_version(ws);
+        let suffix = if sjs_uses_scala3_tools(sjs) { "3" } else { "2.13" };
+        out.push(BootRoot {
+            name: scalajs_linker_boot(sjs),
+            roots: vec![
+                format!("org.scala-js:scalajs-linker_{suffix}:{sjs}"),
+                format!("org.scala-js:scalajs-env-nodejs_{suffix}:{DEFAULT_SCALAJS_ENV_NODEJS}"),
+                format!("org.scala-js:scalajs-sbt-test-adapter_{suffix}:{sjs}"),
+            ],
+            transitive: true,
+        });
+        let js_scala2: BTreeSet<&str> = ws
+            .variants()
+            .filter(|v| v.platform == Platform::Js)
+            .filter_map(|v| v.scala.as_ref())
+            .filter(|s| s.binary != "3")
+            .map(|s| s.full.as_str())
+            .collect();
+        for full in js_scala2 {
+            out.push(BootRoot {
+                name: scalajs_compiler_boot(full, sjs),
+                roots: vec![format!("org.scala-js:scalajs-compiler_{full}:{sjs}")],
+                transitive: false,
+            });
+        }
+    }
+    let has_native = ws.variants().any(|v| v.platform == Platform::Native);
+    if has_native {
+        let sn = scala_native_version(ws);
+        out.push(BootRoot {
+            name: scalanative_tools_boot(sn),
+            roots: vec![format!("org.scala-native:tools_3:{sn}"), format!("org.scala-native:test-runner_3:{sn}")],
+            transitive: true,
+        });
+        let native_scalas: BTreeSet<&str> = ws
+            .variants()
+            .filter(|v| v.platform == Platform::Native)
+            .filter_map(|v| v.scala.as_ref())
+            .map(|s| s.full.as_str())
+            .collect();
+        for full in native_scalas {
+            out.push(BootRoot {
+                name: scalanative_plugin_boot(full, sn),
+                roots: vec![format!("org.scala-native:nscplugin_{full}:{sn}")],
+                transitive: false,
+            });
+        }
+    }
+    out
 }
 
 /// Install-before-run (design §5.4): installs (frozen when asked or in CI), then reads the lock

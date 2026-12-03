@@ -230,6 +230,50 @@
         }
       ]
     },
+    "JsConfig": {
+      "description": "Scala.js linker configuration (`js:` in a module manifest, preset, or variant override).",
+      "type": "object",
+      "properties": {
+        "mode": {
+          "description": "Link optimization mode: `fast` (default) or `full`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsLinkMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "moduleKind": {
+          "description": "JavaScript module kind: `none` (default), `commonjs`, or `esmodule`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsModuleKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "JsLinkMode": {
+      "type": "string",
+      "enum": [
+        "fast",
+        "full"
+      ]
+    },
+    "JsModuleKind": {
+      "type": "string",
+      "enum": [
+        "none",
+        "commonjs",
+        "esmodule"
+      ]
+    },
     "LockSettings": {
       "type": "object",
       "properties": {
@@ -337,6 +381,17 @@
             "type": "string"
           }
         },
+        "js": {
+          "description": "Scala.js linker settings (used by `js` variants).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/JsConfig"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "jvmOptions": {
           "description": "JVM options for forked `run` and `test` JVMs.",
           "type": "array",
@@ -355,6 +410,17 @@
           "type": [
             "string",
             "null"
+          ]
+        },
+        "native": {
+          "description": "Scala Native linker settings (used by `native` variants).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeConfig"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "organization": {
@@ -528,6 +594,86 @@
       "required": [
         "module",
         "natives"
+      ]
+    },
+    "NativeConfig": {
+      "description": "Scala Native linker configuration (`native:` in a module manifest, preset, or variant override).",
+      "type": "object",
+      "properties": {
+        "compileOptions": {
+          "description": "Extra options passed to clang/clang++ when compiling native sources.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "gc": {
+          "description": "Garbage collector: `immix` (default), `commix`, `boehm`, or `none`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeGc"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "linkingOptions": {
+          "description": "Extra options passed to clang++ when linking the native binary.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "lto": {
+          "description": "Link-time optimization: `none` (default), `thin`, or `full`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeLto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "mode": {
+          "description": "Link mode: `debug` (default), `release-fast`, `release-full`, or `release-size`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NativeMode"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "NativeGc": {
+      "type": "string",
+      "enum": [
+        "immix",
+        "commix",
+        "boehm",
+        "none"
+      ]
+    },
+    "NativeLto": {
+      "type": "string",
+      "enum": [
+        "none",
+        "thin",
+        "full"
+      ]
+    },
+    "NativeMode": {
+      "type": "string",
+      "enum": [
+        "debug",
+        "release-fast",
+        "release-full",
+        "release-size"
       ]
     },
     "OneOrMany": {
@@ -736,6 +882,28 @@
         },
         "scala": {
           "description": "Default Scala version (or `catalog:`/`catalog:<name>`, looked up under the key `scala`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scalaJs": {
+          "description": "Scala.js 1.x version used for `js` variants (default `1.22.0`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scalaNative": {
+          "description": "Scala Native 0.5.x version used for `native` variants (default `0.5.12`).",
           "anyOf": [
             {
               "$ref": "#/$defs/Ver"

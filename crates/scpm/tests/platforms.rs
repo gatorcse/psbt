@@ -1,0 +1,537 @@
+//! Cross-platform support (`platforms: [jvm, js, native]`): variant expansion, source discovery,
+//! dependency resolution, linking, `scpm run`, `scpm test`, and `scpm ci` (Issue #46).
+
+use std::fs;
+use std::path::Path;
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+mod support;
+
+const SCALA_3: &str = "3.9.0";
+const SCALA_213: &str = "2.13.18";
+const MUNIT: &str = "1.3.6";
+
+fn write_files(dir: &Path, files: &[(&str, &str)]) {
+    for (rel, content) in files {
+        let path = dir.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+}
+
+fn plain_scpm(dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("scpm").unwrap();
+    cmd.arg("-C").arg(dir).env("SCPM_NO_DAEMON", "1").env_remove("CI").env_remove("GITHUB_ACTIONS");
+    cmd
+}
+
+fn e2e_prerequisites() -> bool {
+    use scpm::helpers::Helper;
+    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_runner = scpm::worker::helper_jar(Helper::TestRunner).is_ok();
+    let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
+    let has_java = scpm::worker::java().is_ok();
+    if !(has_worker && has_runner && has_resolver && has_java) {
+        support::skip("needs a JDK and built worker jars (run `sbt \"package; resolver/stage\"` in worker/)");
+        return false;
+    }
+    true
+}
+
+fn e2e_scpm(dir: &Path, daemon_dir: &Path) -> Command {
+    use scpm::helpers::Helper;
+    let mut cmd = Command::cargo_bin("scpm").unwrap();
+    cmd.arg("-C")
+        .arg(dir)
+        .env("SCPM_WORKER_JAR", scpm::worker::helper_jar(Helper::CompileWorker).unwrap())
+        .env("SCPM_TEST_RUNNER_JAR", scpm::worker::helper_jar(Helper::TestRunner).unwrap())
+        .env("SCPM_DAEMON_DIR", daemon_dir)
+        .env("SCPM_NO_DAEMON", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .timeout(std::time::Duration::from_secs(300));
+    cmd
+}
+
+#[test]
+fn variant_expansion_source_discovery_and_selectors() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+            (
+                "modules/core/scpm.yaml",
+                &format!(
+                    r#"platforms: [jvm, js, native]
+scala: ['{SCALA_3}', '{SCALA_213}']
+variants:
+  js:
+    scalacOptions: [-Xjs-opt]
+    js: {{moduleKind: commonjs, mode: full}}
+  native:
+    scalacOptions: [-Xnative-opt]
+    native: {{mode: release-fast, gc: commix, lto: thin}}
+  js-3:
+    scalacOptions: [-Xjs3-only]
+  native-2.13:
+    scalacOptions: [-Xnative213-only]
+"#
+                ),
+            ),
+            ("modules/core/src/main/scala/Shared.scala", "object Shared\n"),
+            ("modules/core/src/main/scala-jvm/Jvm.scala", "object JvmOnly\n"),
+            ("modules/core/src/main/scala-js/Js.scala", "object JsOnly\n"),
+            ("modules/core/src/main/scala-native/Native.scala", "object NativeOnly\n"),
+            ("modules/core/src/test/scala-js/JsTest.scala", "object JsTest\n"),
+            ("modules/core/src/test/scala-native/NativeTest.scala", "object NativeTest\n"),
+        ],
+    );
+
+    let out = plain_scpm(dir.path()).args(["--json", "config", "core"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let variants: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    let ids: Vec<&str> = variants.iter().map(|v| v["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        vec!["core@jvm-3", "core@jvm-2.13", "core@js-3", "core@js-2.13", "core@native-3", "core@native-2.13",]
+    );
+
+    let by_id = |id: &str| variants.iter().find(|v| v["id"] == id).unwrap();
+    let sources = |id: &str| -> Vec<&str> {
+        by_id(id)["sources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect()
+    };
+    let test_sources = |id: &str| -> Vec<&str> {
+        by_id(id)["testSources"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect()
+    };
+
+    assert!(sources("core@jvm-3").contains(&"modules/core/src/main/scala-jvm"));
+    assert!(!sources("core@jvm-3").contains(&"modules/core/src/main/scala-js"));
+    assert!(!sources("core@jvm-3").contains(&"modules/core/src/main/scala-native"));
+
+    assert!(sources("core@js-3").contains(&"modules/core/src/main/scala-js"));
+    assert!(!sources("core@js-3").contains(&"modules/core/src/main/scala-jvm"));
+    assert!(test_sources("core@js-3").contains(&"modules/core/src/test/scala-js"));
+    assert!(!test_sources("core@js-3").contains(&"modules/core/src/test/scala-native"));
+
+    assert!(sources("core@native-2.13").contains(&"modules/core/src/main/scala-native"));
+    assert!(test_sources("core@native-2.13").contains(&"modules/core/src/test/scala-native"));
+
+    assert_eq!(by_id("core@js-3")["scalacOptions"], serde_json::json!(["-Xjs-opt", "-Xjs3-only"]));
+    assert_eq!(by_id("core@js-2.13")["scalacOptions"], serde_json::json!(["-Xjs-opt"]));
+    assert_eq!(by_id("core@js-3")["js"], serde_json::json!({"moduleKind": "commonjs", "mode": "full"}));
+
+    assert_eq!(by_id("core@native-3")["scalacOptions"], serde_json::json!(["-Xnative-opt"]));
+    assert_eq!(by_id("core@native-2.13")["scalacOptions"], serde_json::json!(["-Xnative-opt", "-Xnative213-only"]));
+    assert_eq!(
+        by_id("core@native-3")["native"],
+        serde_json::json!({"mode": "release-fast", "gc": "commix", "lto": "thin"})
+    );
+}
+
+#[test]
+fn workspace_edges_match_by_platform_and_scala_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+            ("modules/core/scpm.yaml", &format!("platforms: [jvm, js, native]\nscala: ['{SCALA_3}', '{SCALA_213}']\n")),
+            (
+                "modules/app/scpm.yaml",
+                &format!(
+                    "platforms: [jvm, js, native]\n\
+                     scala: ['{SCALA_3}', '{SCALA_213}']\n\
+                     dependencies:\n  core: 'workspace:*'\n"
+                ),
+            ),
+        ],
+    );
+
+    let out = plain_scpm(dir.path()).args(["--json", "graph"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let edges: Vec<(&str, &str)> = doc["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["from"].as_str().unwrap(), e["to"].as_str().unwrap()))
+        .collect();
+    for expected in [
+        ("app@jvm-3", "core@jvm-3"),
+        ("app@jvm-2.13", "core@jvm-2.13"),
+        ("app@js-3", "core@js-3"),
+        ("app@js-2.13", "core@js-2.13"),
+        ("app@native-3", "core@native-3"),
+        ("app@native-2.13", "core@native-2.13"),
+    ] {
+        assert!(edges.contains(&expected), "missing edge {expected:?} in {edges:?}");
+    }
+
+    // Mismatched platform fails cleanly with exit code 2.
+    let mismatch = tempfile::tempdir().unwrap();
+    write_files(
+        mismatch.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+            ("modules/core/scpm.yaml", "platforms: [jvm]\n"),
+            ("modules/app/scpm.yaml", "platforms: [jvm, js]\ndependencies:\n  core: 'workspace:*'\n"),
+        ],
+    );
+    let out = plain_scpm(mismatch.path()).args(["graph"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("app@js-3 depends on `core`, which has no matching variant"), "{err}");
+}
+
+#[test]
+fn java_only_rejects_js_and_native_platforms() {
+    for platforms in ["[js]", "[native]", "[jvm, js]", "[jvm, native]"] {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+                ("modules/java-mod/scpm.yaml", &format!("scala: none\nplatforms: {platforms}\n")),
+            ],
+        );
+        let out = plain_scpm(dir.path()).args(["ls"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "platforms={platforms}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("Java-only modules (`scala: none`) can only target the jvm platform"), "{err}");
+    }
+}
+
+#[test]
+fn validates_toolchain_scala_js_and_scala_native_versions() {
+    for (field, bad) in
+        [("scalaJs", "2.0.0"), ("scalaJs", "^1.18.0"), ("scalaNative", "0.4.17"), ("scalaNative", "^0.5.0")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        write_files(
+            dir.path(),
+            &[
+                (
+                    "scpm-workspace.yaml",
+                    &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}, {field}: '{bad}'}}\n"),
+                ),
+                ("modules/a/scpm.yaml", "platforms: [jvm]\n"),
+            ],
+        );
+        let out = plain_scpm(dir.path()).args(["ls"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{field}={bad}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("toolchain.{field}")), "{err}");
+    }
+
+    let ok_dir = tempfile::tempdir().unwrap();
+    write_files(
+        ok_dir.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                &format!(
+                    "modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}, scalaJs: '1.22.0', scalaNative: '0.5.12'}}\n"
+                ),
+            ),
+            ("modules/a/scpm.yaml", "platforms: [jvm, js, native]\n"),
+        ],
+    );
+    let out = plain_scpm(ok_dir.path()).args(["ls"]).output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn scala_js_end_to_end_compile_link_run_and_test() {
+    if !e2e_prerequisites() {
+        return;
+    }
+    if scpm::link::find_node().is_err() {
+        support::skip("Node.js (`node`) is not on PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+            ("modules/core/scpm.yaml", "platforms: [jvm, js]\n"),
+            (
+                "modules/core/src/main/scala/core/Greeting.scala",
+                "package core\nobject Greeting:\n  def greet(who: String): String = s\"hello $who from ${PlatformInfo.name}\"\n",
+            ),
+            (
+                "modules/core/src/main/scala-jvm/core/PlatformInfo.scala",
+                "package core\nobject PlatformInfo:\n  val name: String = \"jvm\"\n",
+            ),
+            (
+                "modules/core/src/main/scala-js/core/PlatformInfo.scala",
+                "package core\nobject PlatformInfo:\n  val name: String = \"js\"\n",
+            ),
+            (
+                "modules/app/scpm.yaml",
+                &format!(
+                    "platforms: [jvm, js]\n\
+                     mainClass: app.Main\n\
+                     dependencies:\n  core: 'workspace:*'\n\
+                     testDependencies:\n  org.scalameta::munit: '{MUNIT}'\n"
+                ),
+            ),
+            (
+                "modules/app/src/main/scala/app/Main.scala",
+                "package app\nobject Main:\n  def main(args: Array[String]): Unit =\n    val who = args.headOption.getOrElse(\"world\")\n    println(core.Greeting.greet(who))\n",
+            ),
+            (
+                "modules/app/src/test/scala/app/GreetingSuite.scala",
+                "package app\nclass GreetingSuite extends munit.FunSuite:\n  test(\"greets with platform\"):\n    assertEquals(core.Greeting.greet(\"scpm\"), s\"hello scpm from ${core.PlatformInfo.name}\")\n",
+            ),
+            (
+                "modules/app/src/test/scala-js/app/JsOnlySuite.scala",
+                "package app\nclass JsOnlySuite extends munit.FunSuite:\n  test(\"runs on js\"):\n    assertEquals(core.PlatformInfo.name, \"js\")\n",
+            ),
+        ],
+    );
+
+    // 1. Install and verify lockfile contents.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["install"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "install failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    assert!(lock.contains("scalajs-linker@"), "lock missing scalajs-linker boot entry:\n{lock}");
+    assert!(lock.contains("scala3-library_sjs1_3"), "lock missing scala3-library_sjs1_3");
+    assert!(lock.contains("scalajs-library_2.13"), "lock missing scalajs-library_2.13");
+    assert!(lock.contains("scalajs-test-bridge_2.13"), "lock missing scalajs-test-bridge_2.13");
+    assert!(lock.contains("munit_sjs1_3"), "lock missing munit_sjs1_3");
+
+    // 2. `scpm run app@js-3 -- scpm-js` compiles, links, and runs under Node.js.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@js-3", "--", "scpm-js"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run app@js-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello scpm-js from js");
+    assert!(dir.path().join(".scpm/out/app@js-3/link/main.js").is_file());
+
+    // 3. `scpm run app@jvm-3 -- scpm-jvm` verifies JVM cross-build still runs cleanly.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@jvm-3", "--", "scpm-jvm"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run app@jvm-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello scpm-jvm from jvm");
+
+    // 4. `scpm test app@js-3 --json` runs both shared & JS-only munit suites via Node.js.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["--json", "test", "app@js-3"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "test app@js-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let passed = report["tests"]["passed"].as_u64().unwrap_or(0);
+    assert_eq!(passed, 2, "expected 2 JS tests passed: {report}");
+    let junit = dir.path().join(".scpm/out/app@js-3/test-reports/junit.xml");
+    assert!(junit.is_file(), "missing JUnit XML at {}", junit.display());
+    let junit_text = fs::read_to_string(&junit).unwrap();
+    assert!(junit_text.contains("app.GreetingSuite") && junit_text.contains("app.JsOnlySuite"), "{junit_text}");
+
+    // 5. `scpm ci -F app@js-3` runs frozen end-to-end.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["ci", "-F", "app@js-3"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "ci -F app@js-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 6. `scpm link app@js-3` links and prints path.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["link", "app@js-3"]).output().unwrap();
+    assert!(out.status.success(), "link failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stdout).contains("main.js"));
+
+    // 7. Missing Node.js reports a clear error.
+    let out = e2e_scpm(dir.path(), daemon_dir.path())
+        .env("SCPM_NODE", "/nonexistent/node-binary")
+        .args(["run", "app@js-3"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("SCPM_NODE"), "{err}");
+}
+
+#[test]
+fn scala_native_end_to_end_compile_link_run_and_test() {
+    if !e2e_prerequisites() {
+        return;
+    }
+    if scpm::link::find_clang().is_err() {
+        support::skip("clang / clang++ is not on PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA_3}}}\n")),
+            ("modules/core/scpm.yaml", "platforms: [jvm, native]\n"),
+            (
+                "modules/core/src/main/scala/core/Greeting.scala",
+                "package core\nobject Greeting:\n  def greet(who: String): String = s\"hello $who from ${PlatformInfo.name}\"\n",
+            ),
+            (
+                "modules/core/src/main/scala-jvm/core/PlatformInfo.scala",
+                "package core\nobject PlatformInfo:\n  val name: String = \"jvm\"\n",
+            ),
+            (
+                "modules/core/src/main/scala-native/core/PlatformInfo.scala",
+                "package core\nobject PlatformInfo:\n  val name: String = \"native\"\n",
+            ),
+            (
+                "modules/app/scpm.yaml",
+                &format!(
+                    "platforms: [jvm, native]\n\
+                     mainClass: app.Main\n\
+                     dependencies:\n  core: 'workspace:*'\n\
+                     testDependencies:\n  org.scalameta::munit: '{MUNIT}'\n"
+                ),
+            ),
+            (
+                "modules/app/src/main/scala/app/Main.scala",
+                "package app\nobject Main:\n  def main(args: Array[String]): Unit =\n    val who = args.headOption.getOrElse(\"world\")\n    println(core.Greeting.greet(who))\n",
+            ),
+            (
+                "modules/app/src/test/scala/app/GreetingSuite.scala",
+                "package app\nclass GreetingSuite extends munit.FunSuite:\n  test(\"greets with native platform\"):\n    assertEquals(core.Greeting.greet(\"scpm\"), s\"hello scpm from ${core.PlatformInfo.name}\")\n",
+            ),
+            (
+                "modules/app/src/test/scala-native/app/NativeOnlySuite.scala",
+                "package app\nclass NativeOnlySuite extends munit.FunSuite:\n  test(\"runs on native\"):\n    assertEquals(core.PlatformInfo.name, \"native\")\n",
+            ),
+        ],
+    );
+
+    // 1. Install and verify lockfile contents.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["install"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "install failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    assert!(lock.contains("scalanative-tools@"), "lock missing scalanative-tools:\n{lock}");
+    assert!(lock.contains("scalanative-plugin@"), "lock missing scalanative-plugin:\n{lock}");
+    assert!(lock.contains("scala3lib_native0.5_3"), "lock missing scala3lib_native0.5_3");
+    assert!(lock.contains("nativelib_native0.5_3"), "lock missing nativelib_native0.5_3");
+    assert!(lock.contains("test-interface_native0.5_3"), "lock missing test-interface_native0.5_3");
+    assert!(lock.contains("munit_native0.5_3"), "lock missing munit_native0.5_3");
+
+    // 2. `scpm run app@native-3 -- scpm-native` compiles, links native binary, and executes it.
+    let out =
+        e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@native-3", "--", "scpm-native"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run app@native-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello scpm-native from native");
+
+    // 3. `scpm test app@native-3 --json` links native test binary and runs munit suites.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["--json", "test", "app@native-3"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "test app@native-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let passed = report["tests"]["passed"].as_u64().unwrap_or(0);
+    assert_eq!(passed, 2, "expected 2 Native tests passed: {report}");
+    let junit = dir.path().join(".scpm/out/app@native-3/test-reports/junit.xml");
+    assert!(junit.is_file(), "missing JUnit XML at {}", junit.display());
+    let junit_text = fs::read_to_string(&junit).unwrap();
+    assert!(junit_text.contains("app.GreetingSuite") && junit_text.contains("app.NativeOnlySuite"), "{junit_text}");
+
+    // 4. `scpm ci -F app@native-3` runs frozen end-to-end.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["ci", "-F", "app@native-3"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "ci -F app@native-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 5. Missing clang reports a clear error.
+    let out = e2e_scpm(dir.path(), daemon_dir.path())
+        .env("CLANG_PATH", "/nonexistent/clang")
+        .args(["link", "app@native-3"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("CLANG_PATH"), "{err}");
+}
+
+#[test]
+fn scala_js_scala213_auto_compiler_plugin_compile_and_run() {
+    if !e2e_prerequisites() {
+        return;
+    }
+    if scpm::link::find_node().is_err() {
+        support::skip("Node.js (`node`) is not on PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: '{SCALA_213}'}}\n")),
+            ("modules/app/scpm.yaml", "platforms: [js]\nmainClass: app.Main\njs: {moduleKind: esmodule}\n"),
+            (
+                "modules/app/src/main/scala/app/Main.scala",
+                "package app\nobject Main {\n  def main(args: Array[String]): Unit = {\n    println(\"scala213-js:\" + args.mkString(\",\"))\n  }\n}\n",
+            ),
+        ],
+    );
+
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@js-2.13", "--", "a", "b"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run app@js-2.13 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "scala213-js:a,b");
+
+    let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    assert!(lock.contains(&format!("scalajs-compiler@{SCALA_213}+")), "lock missing scalajs-compiler:\n{lock}");
+    assert!(dir.path().join(".scpm/out/app@js-2.13/link/package.json").is_file());
+}

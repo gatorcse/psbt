@@ -187,6 +187,12 @@ pub struct Toolchain {
     /// Default Scala version (or `catalog:`/`catalog:<name>`, looked up under the key `scala`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scala: Option<Ver>,
+    /// Scala.js 1.x version used for `js` variants (default `1.22.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scala_js: Option<Ver>,
+    /// Scala Native 0.5.x version used for `native` variants (default `0.5.12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scala_native: Option<Ver>,
 }
 
 /// A repository: a well-known name (`central`) or a full definition.
@@ -424,6 +430,139 @@ pub struct ModuleFile {
     /// IDE settings (not allowed in `variants` overrides).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ide: Option<ModuleIde>,
+    /// Scala.js linker settings (used by `js` variants).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub js: Option<JsConfig>,
+    /// Scala Native linker settings (used by `native` variants).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeConfig>,
+}
+
+/// Scala.js linker configuration (`js:` in a module manifest, preset, or variant override).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JsConfig {
+    /// JavaScript module kind: `none` (default), `commonjs`, or `esmodule`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_kind: Option<JsModuleKind>,
+    /// Link optimization mode: `fast` (default) or `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<JsLinkMode>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum JsModuleKind {
+    #[default]
+    None,
+    Commonjs,
+    Esmodule,
+}
+
+impl JsModuleKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            JsModuleKind::None => "none",
+            JsModuleKind::Commonjs => "commonjs",
+            JsModuleKind::Esmodule => "esmodule",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum JsLinkMode {
+    #[default]
+    Fast,
+    Full,
+}
+
+impl JsLinkMode {
+    pub fn is_full(self) -> bool {
+        matches!(self, JsLinkMode::Full)
+    }
+}
+
+/// Scala Native linker configuration (`native:` in a module manifest, preset, or variant override).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NativeConfig {
+    /// Link mode: `debug` (default), `release-fast`, `release-full`, or `release-size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<NativeMode>,
+    /// Garbage collector: `immix` (default), `commix`, `boehm`, or `none`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gc: Option<NativeGc>,
+    /// Link-time optimization: `none` (default), `thin`, or `full`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lto: Option<NativeLto>,
+    /// Extra options passed to clang/clang++ when compiling native sources.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compile_options: Vec<String>,
+    /// Extra options passed to clang++ when linking the native binary.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub linking_options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum NativeMode {
+    #[default]
+    Debug,
+    ReleaseFast,
+    ReleaseFull,
+    ReleaseSize,
+}
+
+impl NativeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeMode::Debug => "debug",
+            NativeMode::ReleaseFast => "release-fast",
+            NativeMode::ReleaseFull => "release-full",
+            NativeMode::ReleaseSize => "release-size",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeGc {
+    #[default]
+    Immix,
+    Commix,
+    Boehm,
+    None,
+}
+
+impl NativeGc {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeGc::Immix => "immix",
+            NativeGc::Commix => "commix",
+            NativeGc::Boehm => "boehm",
+            NativeGc::None => "none",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum NativeLto {
+    #[default]
+    None,
+    Thin,
+    Full,
+}
+
+impl NativeLto {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NativeLto::None => "none",
+            NativeLto::Thin => "thin",
+            NativeLto::Full => "full",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

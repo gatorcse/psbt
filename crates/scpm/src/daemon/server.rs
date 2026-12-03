@@ -507,8 +507,8 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 }
                 client.send(&ResultResponse { id: cid, result: Empty {} });
             }
-            "compile" => {
-                // Counted before the check: either this compile sees `stopping`, or `stop`
+            "compile" | "linkJs" | "linkNative" => {
+                // Counted before the check: either this job sees `stopping`, or `stop`
                 // sees it active and waits for it.
                 {
                     // Under the lock the idle monitor holds while it decides to exit.
@@ -537,7 +537,12 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 crate::lock(&client.requests).ids.insert(cid, None);
                 state.requests.fetch_add(1, Ordering::SeqCst);
                 let (st, cl) = (state.clone(), client.clone());
-                if !spawn(move || compile(st, cl, cid, params)) {
+                let rpc_method = match method.as_str() {
+                    "linkJs" => "linkJs",
+                    "linkNative" => "linkNative",
+                    _ => "compile",
+                };
+                if !spawn(move || forward_job(st, cl, cid, rpc_method, params)) {
                     crate::lock(&client.requests).ids.remove(&cid);
                     state.active.fetch_sub(1, Ordering::SeqCst);
                     client.send(&ErrorResponse {
@@ -572,9 +577,9 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
     }
 }
 
-/// Runs one client's compile on the worker, routing its events back to the client.
+/// Runs one client's compile or link request on the worker, routing its events back to the client.
 #[cfg(unix)]
-fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
+fn forward_job(state: Arc<State>, client: Arc<Client>, cid: u64, method: &str, params: Value) {
     let sink: worker::EventSink = {
         let client = client.clone();
         Arc::new(move |mut event: Value| {
@@ -592,7 +597,7 @@ fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
             state.worker.send_cancel(wid);
         }
     };
-    let reply = state.worker.request_routed("compile", params, Some(sink), on_id);
+    let reply = state.worker.request_routed(method, params, Some(sink), on_id);
     {
         let mut r = crate::lock(&client.requests);
         r.ids.remove(&cid);

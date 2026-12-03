@@ -25,7 +25,7 @@ object Main:
  * is answered `crashed`; any other fatal JVM error is answered `crashed` and then ends the process
  * through `exit`, since the worker is shared and cannot be trusted afterwards.
  */
-final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
+final class Server(out: Output, compiler: CompileService, exit: Int => Unit, linkers: Linkers = Linkers()):
   private final class Job(val thread: Thread, val cancelled: AtomicBoolean)
 
   private val jobs = ConcurrentHashMap[Long, Job]()
@@ -81,6 +81,16 @@ final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
           CompileParams.nullLists(request.params) ++ Validation.compile(params) match
             case Nil      => startCompile(id, params)
             case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
+        case "linkJs" =>
+          val params = request.params.decode[LinkJsParams]
+          Validation.linkJs(params) match
+            case Nil      => startLinkJs(id, params)
+            case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
+        case "linkNative" =>
+          val params = request.params.decode[LinkNativeParams]
+          Validation.linkNative(params) match
+            case Nil      => startLinkNative(id, params)
+            case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
         case "cancel" =>
           Option(jobs.get(request.params.decode[CancelParams].requestId)).foreach(_.cancelled.set(true))
           out.result(id, Empty())
@@ -106,6 +116,45 @@ final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
         out.result(id, CompileResult(CompileStatus.Crashed, elapsedMs(start), 0, noop = false, Some(e.toString)))
       case e: VirtualMachineError =>
         try out.result(id, CompileResult(CompileStatus.Crashed, elapsedMs(start), 0, noop = false, Some(e.toString)))
+        finally exit(3)
+      case e: Throwable =>
+        e.printStackTrace()
+        out.error(Some(id), "internal", e.toString)
+    finally jobs.remove(id)
+
+  private def startLinkJs(id: Long, params: LinkJsParams): Unit =
+    val cancelled = AtomicBoolean()
+    val thread = Thread(null, () => runLinkJs(id, params, cancelled), s"linkJs-$id-${params.target}", Server.StackSize)
+    if jobs.putIfAbsent(id, Job(thread, cancelled)) != null then
+      out.error(Some(id), "bad_request", s"request id $id is already running")
+    else thread.start()
+
+  private def runLinkJs(id: Long, params: LinkJsParams, cancelled: AtomicBoolean): Unit =
+    val start = System.nanoTime()
+    try out.result(id, linkers.linkJs(id, params, cancelled, out.event))
+    catch
+      case e: VirtualMachineError =>
+        try out.result(id, LinkJsResult(CompileStatus.Crashed, elapsedMs(start), message = Some(e.toString)))
+        finally exit(3)
+      case e: Throwable =>
+        e.printStackTrace()
+        out.error(Some(id), "internal", e.toString)
+    finally jobs.remove(id)
+
+  private def startLinkNative(id: Long, params: LinkNativeParams): Unit =
+    val cancelled = AtomicBoolean()
+    val thread =
+      Thread(null, () => runLinkNative(id, params, cancelled), s"linkNative-$id-${params.target}", Server.StackSize)
+    if jobs.putIfAbsent(id, Job(thread, cancelled)) != null then
+      out.error(Some(id), "bad_request", s"request id $id is already running")
+    else thread.start()
+
+  private def runLinkNative(id: Long, params: LinkNativeParams, cancelled: AtomicBoolean): Unit =
+    val start = System.nanoTime()
+    try out.result(id, linkers.linkNative(id, params, cancelled, out.event))
+    catch
+      case e: VirtualMachineError =>
+        try out.result(id, LinkNativeResult(CompileStatus.Crashed, elapsedMs(start), message = Some(e.toString)))
         finally exit(3)
       case e: Throwable =>
         e.printStackTrace()

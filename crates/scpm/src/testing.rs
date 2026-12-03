@@ -12,7 +12,9 @@ use serde_json::Value;
 
 use crate::compile::{CompileError, Toolchain, classes_dir};
 use crate::install::{self, ClasspathKind};
+use crate::link;
 use crate::lockfile::ClasspathEntry;
+use crate::platform::Platform;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
 use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
 use crate::worker::{self, Worker};
@@ -328,12 +330,39 @@ fn fork_runner(
             }
         })
     });
+    let (platform, adapter_classpath, js_file, js_module_kind, node_executable, native_binary) = match v.platform {
+        Platform::Jvm => (None, Vec::new(), None, None, None, None),
+        Platform::Js => {
+            let node = link::find_node()?;
+            let js_path = link::ensure_linked_test(tc, v, reporter)?;
+            let adapter_cp = tc.boot(&install::scalajs_linker_boot(install::scala_js_version(tc.ws)))?;
+            (
+                Some("js".to_string()),
+                adapter_cp,
+                Some(js_path),
+                Some(link::js_module_kind(v).as_str().to_string()),
+                Some(node),
+                None,
+            )
+        }
+        Platform::Native => {
+            let bin_path = link::ensure_linked_test(tc, v, reporter)?;
+            let adapter_cp = tc.boot(&install::scalanative_tools_boot(install::scala_native_version(tc.ws)))?;
+            (Some("native".to_string()), adapter_cp, None, None, None, Some(bin_path))
+        }
+    };
     let params = RunParams {
         target: v.id.clone(),
         test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
         frameworks: Vec::new(),
         filters: opts.filters.clone(),
         test_names: opts.test_names.clone(),
+        platform,
+        adapter_classpath,
+        js_file,
+        js_module_kind,
+        node_executable,
+        native_binary,
     };
     let result: Result<RunResult, _> = runner.request_typed("run", &params);
     let _ = done_tx.send(());
@@ -357,6 +386,7 @@ fn fork_runner(
         Ok(r) if r.status == RunStatus::Ok => (TaskStatus::Ok, None),
         Ok(r) if r.status == RunStatus::Failed => (TaskStatus::Failed, None),
         Ok(r) => (TaskStatus::Crashed, Some(r.message.unwrap_or_else(|| "the test runner crashed".into()))),
+        Err(worker::WorkerError::Remote { message, .. }) => (TaskStatus::Crashed, Some(message)),
         Err(e) => {
             let message = match exit.and_then(|s| s.code()) {
                 Some(code) => {
@@ -449,31 +479,65 @@ fn esc(s: &str) -> String {
     esc_text(s).replace('"', "&quot;").replace('\n', "&#10;").replace('\t', "&#9;")
 }
 
-/// Runs a main class on `v`'s runtime classpath with inherited stdio. On Unix the scpm process
-/// is replaced by the JVM, so signals and exit codes behave exactly as for `java` itself;
-/// elsewhere the exit code is passed back.
+/// Runs a main class on `v` (JVM via `java`, Scala.js via `node`, Scala Native via the linked
+/// executable) with inherited stdio. On Unix the scpm process is replaced by the target program,
+/// so signals and exit codes behave identically; elsewhere the exit code is passed back.
 pub fn exec_main(tc: &Toolchain, v: &Variant, main_class: Option<&str>, args: &[String]) -> Result<i32, CompileError> {
+    exec_main_with_linked(tc, v, main_class, args, None)
+}
+
+/// [`exec_main`] reusing a pre-linked Scala.js or Scala Native output path when already built.
+pub fn exec_main_with_linked(
+    tc: &Toolchain,
+    v: &Variant,
+    main_class: Option<&str>,
+    args: &[String],
+    linked: Option<&Path>,
+) -> Result<i32, CompileError> {
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
         CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
     })?;
-    let java = worker::java()?;
-    let mut cmd = main_command(tc, v, main, &[], args)?;
+    let (mut cmd, exe_label) = match v.platform {
+        Platform::Jvm => {
+            let java = worker::java()?;
+            let cmd = main_command(tc, v, main, &[], args)?;
+            (cmd, java.path.display().to_string())
+        }
+        Platform::Js => {
+            let node = link::find_node()?;
+            let js_path = match linked {
+                Some(p) => p.to_path_buf(),
+                None => link::ensure_linked_main(tc, v, Some(main), args)?,
+            };
+            let mut cmd = Command::new(&node);
+            cmd.arg(&js_path).envs(v.env.iter());
+            (cmd, node.display().to_string())
+        }
+        Platform::Native => {
+            let bin_path = match linked {
+                Some(p) => p.to_path_buf(),
+                None => link::ensure_linked_main(tc, v, Some(main), &[])?,
+            };
+            let mut cmd = Command::new(&bin_path);
+            cmd.args(args).envs(v.env.iter());
+            (cmd, bin_path.display().to_string())
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        Err(CompileError::Setup(format!("cannot start {}: {err}", java.path.display())))
+        Err(CompileError::Setup(format!("cannot start {exe_label}: {err}")))
     }
     #[cfg(not(unix))]
     {
-        let status =
-            cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {}: {e}", java.path.display())))?;
+        let status = cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {exe_label}: {e}")))?;
         Ok(status.code().unwrap_or(1))
     }
 }
 
-/// `java <jvmOptions> <extra_jvm_options> -cp <runtime classpath> <main> <args>` with the
-/// variant's environment, as `scpm run` starts it (the BSP server runs it the same way).
+/// Command to run `main` for `v` (JVM `java`, Scala.js `node`, or Scala Native binary) with the
+/// variant's environment, as `scpm run` and the BSP server start it.
 pub fn main_command(
     tc: &Toolchain,
     v: &Variant,
@@ -481,12 +545,35 @@ pub fn main_command(
     extra_jvm_options: &[String],
     args: &[String],
 ) -> Result<Command, CompileError> {
-    let classpath = runtime_classpath(tc, v, false)?;
-    let java = worker::java()?;
-    let joined = std::env::join_paths(&classpath).map_err(|e| CompileError::Setup(e.to_string()))?;
-    let mut cmd = Command::new(&java.path);
-    cmd.args(&v.jvm_options).args(extra_jvm_options).arg("-cp").arg(joined).arg(main).args(args).envs(v.env.iter());
-    Ok(cmd)
+    match v.platform {
+        Platform::Jvm => {
+            let classpath = runtime_classpath(tc, v, false)?;
+            let java = worker::java()?;
+            let joined = std::env::join_paths(&classpath).map_err(|e| CompileError::Setup(e.to_string()))?;
+            let mut cmd = Command::new(&java.path);
+            cmd.args(&v.jvm_options)
+                .args(extra_jvm_options)
+                .arg("-cp")
+                .arg(joined)
+                .arg(main)
+                .args(args)
+                .envs(v.env.iter());
+            Ok(cmd)
+        }
+        Platform::Js => {
+            let node = link::find_node()?;
+            let js_path = link::ensure_linked_main(tc, v, Some(main), args)?;
+            let mut cmd = Command::new(&node);
+            cmd.arg(&js_path).envs(v.env.iter());
+            Ok(cmd)
+        }
+        Platform::Native => {
+            let bin_path = link::ensure_linked_main(tc, v, Some(main), &[])?;
+            let mut cmd = Command::new(&bin_path);
+            cmd.args(args).envs(v.env.iter());
+            Ok(cmd)
+        }
+    }
 }
 
 /// Test classes per framework, as `scpm test` would run them, found by the test runner's
