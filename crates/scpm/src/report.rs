@@ -221,7 +221,7 @@ impl Reporter {
     }
 
     /// Text and GitHub modes both print human-readable progress to stderr.
-    fn prints_text(&self) -> bool {
+    pub(crate) fn prints_text(&self) -> bool {
         matches!(self.mode, Mode::Text | Mode::Github)
     }
 

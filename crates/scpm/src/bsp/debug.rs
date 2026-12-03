@@ -484,8 +484,10 @@ struct DapState {
     next_frame_id: i64,
     active_step_request: Option<i32>,
     class_prepare_request: Option<i32>,
-    /// True when JDWP delivered `VM_START` (JVM suspended at startup, e.g. `suspend=y`).
-    saw_vm_start: bool,
+    /// True when JDWP delivered `VM_START` with `suspend_policy != 0` and it has not been resumed yet.
+    startup_suspended: bool,
+    /// True once DAP `configurationDone` has been received.
+    configuration_done: bool,
 }
 
 impl DapState {
@@ -500,7 +502,8 @@ impl DapState {
             next_frame_id: 1000,
             active_step_request: None,
             class_prepare_request: None,
-            saw_vm_start: false,
+            startup_suspended: false,
+            configuration_done: false,
         }
     }
 
@@ -693,7 +696,11 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
                         }
                         session_state = SessionState::Attached;
                         bind_registered_breakpoints(&client, &state, &writer, &source_roots, &ws_root);
-                        if configuration_done_early && lock(&state).saw_vm_start {
+                        let resume_now = {
+                            let mut st = lock(&state);
+                            st.configuration_done && std::mem::take(&mut st.startup_suspended)
+                        };
+                        if resume_now {
                             let _ = client.vm_resume();
                         }
                         jdwp = Some(client);
@@ -798,11 +805,16 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
             }
             "configurationDone" => {
                 writer.response(req_seq, command, None);
+                let consume_startup = {
+                    let mut st = lock(&state);
+                    st.configuration_done = true;
+                    std::mem::take(&mut st.startup_suspended)
+                };
                 if session_state == SessionState::Idle {
                     configuration_done_early = true;
                 } else if let Some(client) = &jdwp
                     && (session_state == SessionState::Launched
-                        || (session_state == SessionState::Attached && lock(&state).saw_vm_start))
+                        || (session_state == SessionState::Attached && consume_startup))
                 {
                     let _ = client.vm_resume();
                 }
@@ -858,7 +870,12 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
                 writer.response(req_seq, command, Some(json!({ "variables": variables })));
             }
             "continue" => {
-                lock(&state).frames.clear();
+                {
+                    let mut st = lock(&state);
+                    st.frames.clear();
+                    st.configuration_done = true;
+                    st.startup_suspended = false;
+                }
                 if let Some(client) = &jdwp {
                     clear_step_request(client, &state);
                     let _ = client.vm_resume();
@@ -926,7 +943,7 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
                     lock(&handle.child_pid).take();
                     if let Some(client) = jdwp.take() {
                         *lock(&handle.jdwp) = None;
-                        let _ = client.dispose_bounded(Duration::from_millis(500));
+                        let _ = client.dispose_bounded(Duration::from_secs(2));
                         client.close();
                     }
                 }
@@ -1208,9 +1225,9 @@ fn connect_jdwp(
     source_roots: &Arc<Vec<PathBuf>>,
     ws_root: &Arc<PathBuf>,
 ) -> Result<Arc<JdwpClient>, String> {
-    let (client, event_rx, saw_vm_start) = JdwpClient::connect(host, port)?;
-    if saw_vm_start {
-        lock(state).saw_vm_start = true;
+    let (client, event_rx, startup_suspended) = JdwpClient::connect(host, port)?;
+    if startup_suspended {
+        lock(state).startup_suspended = true;
     }
     let client = Arc::new(client);
     // Dedicated JDWP event-dispatch thread (separate from JDWP reader thread to prevent deadlocks).
@@ -1428,9 +1445,16 @@ fn handle_jdwp_composite(
                 stopped_reason = Some(("step", thread_id));
             }
             JdwpEvent::VmStart => {
-                // Keep the VM suspended until DAP `configurationDone` calls `vm_resume()` so
-                // clients can finish sending `setBreakpoints` without racing startup.
-                lock(state).saw_vm_start = true;
+                // Keep the VM suspended until DAP `configurationDone` arrives; if `configurationDone`
+                // already completed before `VM_START` was delivered, release the startup suspension now.
+                if composite.suspend_policy != 0 {
+                    let mut st = lock(state);
+                    if st.configuration_done {
+                        should_resume = true;
+                    } else {
+                        st.startup_suspended = true;
+                    }
+                }
             }
             JdwpEvent::VmDeath => {
                 writer.event("terminated", None);
@@ -1798,6 +1822,7 @@ impl JdwpClient {
     }
 
     fn command_timeout(&self, cmd_set: u8, cmd: u8, payload: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         lock(&self.pending).insert(id, tx);
@@ -1811,8 +1836,25 @@ impl JdwpClient {
         header[10] = cmd;
 
         {
-            let mut w = lock(&self.writer);
-            let _ = w.set_write_timeout(Some(timeout));
+            let mut w = loop {
+                match self.writer.try_lock() {
+                    Ok(guard) => break guard,
+                    Err(std::sync::TryLockError::Poisoned(p)) => break p.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        if Instant::now() >= deadline {
+                            lock(&self.pending).remove(&id);
+                            return Err(format!("JDWP writer busy for {cmd_set}/{cmd}"));
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            };
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                lock(&self.pending).remove(&id);
+                return Err(format!("JDWP command {cmd_set}/{cmd} timed out"));
+            }
+            let _ = w.set_write_timeout(Some(rem));
             let res = w.write_all(&header).and_then(|_| w.write_all(payload)).and_then(|_| w.flush());
             let _ = w.set_write_timeout(None);
             if let Err(e) = res {
@@ -1821,7 +1863,8 @@ impl JdwpClient {
             }
         }
 
-        match rx.recv_timeout(timeout) {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(rem) {
             Ok(JdwpReply { error_code: 0, data }) => Ok(data),
             Ok(JdwpReply { error_code, .. }) => Err(format!("JDWP error {error_code} for {cmd_set}/{cmd}")),
             Err(_) => {
@@ -2077,6 +2120,7 @@ fn query_id_sizes_sync(stream: &mut TcpStream) -> Result<(IdSizes, bool), String
             && h[9] == 64
             && h[10] == 100
             && body.len() >= 6
+            && body[0] != 0
             && body[5] == JDWP_EVENT_VM_START
         {
             saw_vm_start = true;

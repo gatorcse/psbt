@@ -332,7 +332,15 @@ fn fork_runner(
                     crate::lock(&cases).push(case.clone());
                     reporter.emit(Event::TestCase(case));
                 }
-                TestEvent::Log { level, message } => reporter.emit(Event::Log { task: task.clone(), level, message }),
+                TestEvent::Log { level, message } => {
+                    // In `--json --debug=0` mode, JSON reporting suppresses log events until the
+                    // single final document on stdout; print the JDWP listening banner to stderr
+                    // immediately so callers can see the ephemeral port before attaching.
+                    if !reporter.prints_text() && message.starts_with("Listening for transport dt_socket at address:") {
+                        eprintln!("{message}");
+                    }
+                    reporter.emit(Event::Log { task: task.clone(), level, message });
+                }
                 TestEvent::SuiteStart { .. } | TestEvent::SuiteEnd { .. } => {}
             }
         }

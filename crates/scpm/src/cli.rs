@@ -750,10 +750,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     let mut parts: Vec<String> = Vec::new();
                     if !plan.env.is_empty() {
                         parts.push("env".into());
+                        parts.push("--".into());
                         for (k, v) in &plan.env {
                             parts.push(shell_word(&format!("{k}={v}")));
                         }
-                        parts.push("--".into());
                     }
                     parts.extend(plan.argv.iter().map(|a| shell_word(a)));
                     println!("{}", parts.join(" "));
@@ -1388,7 +1388,7 @@ fn compile_and_test(
             return Ok(Ok(true));
         }
         let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter, &testing::CancelToken::new());
-        if filtered && reporter.tests_run() == 0 {
+        if ok && filtered && reporter.tests_run() == 0 {
             return Ok(Err("no tests matched --suite / --test".to_string()));
         }
         Ok(Ok(ok))

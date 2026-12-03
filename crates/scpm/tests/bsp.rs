@@ -1407,7 +1407,7 @@ fn debug_session_start_for_main_tests_and_attach() {
     assert_eq!(dap.request("attach", json!({"hostName": "127.0.0.1", "port": jdwp_port}))["success"], true);
     let threads = dap.request("threads", json!({}));
     assert!(!threads["body"]["threads"].as_array().unwrap().is_empty(), "{threads}");
-    assert_eq!(dap.request("continue", json!({}))["success"], true);
+    assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
     assert_eq!(dap.request("disconnect", json!({"terminateDebuggee": false}))["success"], true);
     let wait_deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {

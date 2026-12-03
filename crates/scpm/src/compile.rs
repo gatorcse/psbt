@@ -940,10 +940,10 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         end(TaskStatus::Ok, 0, Some("no sources".into()));
         return Ok(Some(plan.fingerprint.clone()));
     }
-    worker.reporter.emit(Event::TaskStart { task: task.clone() });
     // Clear the old fingerprint before mutating outputs so concurrent readers (e.g. test discovery
     // caching) never mistake partial classes from a compile in progress for a clean build.
-    let _ = fs::remove_file(&plan.fingerprint_file);
+    remove_stale(&plan.fingerprint_file, false)?;
+    worker.reporter.emit(Event::TaskStart { task: task.clone() });
     let started = Instant::now();
     let response = worker.compile(&plan.params);
     let elapsed = started.elapsed().as_millis() as u64;
