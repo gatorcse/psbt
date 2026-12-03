@@ -1,0 +1,13 @@
+# Cap concurrent JVM-spawning integration tests so parallel nextest runs (and
+# concurrent worktree sessions) do not stampede CPU/memory with simultaneous
+# Zinc compile workers, forked test JVMs, and resolver sidecars, while keeping
+# fast pure-Rust tests (lib, cli, fetch, test_cache, fixture_lock) at full CPU
+# parallelism.
+
+[test-groups]
+jvm = { max-threads = 4 }
+
+[profile.default]
+[[profile.default.overrides]]
+filter = 'binary(integration) & test(/^(bsp|compile|ide|install|resolver)::/)'
+test-group = 'jvm'

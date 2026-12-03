@@ -1,10 +1,12 @@
-//! Cross-process cache of `scpm-lock.yaml` per test fixture under `CARGO_TARGET_TMPDIR`.
+//! Cross-process, cross-worktree cache of `scpm-lock.yaml` per test fixture under
+//! [`crate::test_cache::fixture_locks`].
 //!
 //! `cargo-nextest` runs each integration test in its own process, so an in-memory cache would only
 //! help within one test binary. Instead, the first test process that needs a locked fixture runs
 //! `scpm install` once under a file lock and stores the resulting `scpm-lock.yaml` keyed by the
-//! fixture manifests, `helpers.txt`, target platform, and `scpm` binary metadata; every subsequent
-//! test copies that lockfile into its workspace instead of paying a cold resolver JVM startup.
+//! fixture manifests, `helpers.txt`, lock-determining source inputs, and target platform; every
+//! subsequent test (across worktrees) copies that lockfile into its workspace instead of paying a
+//! cold resolver JVM startup.
 
 #![allow(dead_code)]
 
@@ -12,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -21,8 +23,7 @@ const SEED_TIMEOUT: Duration = Duration::from_secs(300);
 /// Copies a cached `scpm-lock.yaml` for `fixture` into `ws_dir`, generating it once on first use.
 pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cache: &Path) {
     let dest = ws_dir.join("scpm-lock.yaml");
-    let cache_dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fixture-locks");
-    fs::create_dir_all(&cache_dir).unwrap();
+    let cache_dir = crate::test_cache::fixture_locks();
 
     let key = cache_key(fixture, fixture_src);
     let cached = cache_dir.join(format!("{fixture}-{key}.yaml"));
@@ -41,10 +42,7 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
     let tmp = tempfile::tempdir().unwrap();
     copy_dir(fixture_src, tmp.path());
 
-    let empty_cfg = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-user-config.yaml");
-    if !fs::metadata(&empty_cfg).is_ok_and(|m| m.len() == 0) {
-        fs::write(&empty_cfg, "").unwrap();
-    }
+    let empty_cfg = crate::test_cache::empty_user_config();
 
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin("scpm"));
     cmd.arg("-C")
@@ -118,7 +116,7 @@ fn read_logs(stdout_file: &mut File, stderr_file: &mut File) -> (String, String)
 
 fn cache_key(fixture: &str, fixture_src: &Path) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"v2\0");
+    hasher.update(b"v3\0");
     hasher.update(fixture.as_bytes());
     hasher.update([0]);
     hasher.update(std::env::consts::OS.as_bytes());
@@ -136,20 +134,30 @@ fn cache_key(fixture: &str, fixture_src: &Path) -> String {
         hasher.update([0]);
     }
 
-    let helpers = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/helpers.txt");
-    if let Ok(bytes) = fs::read(&helpers) {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for rel in [
+        "../../worker/helpers.txt",
+        "../../worker/deps/compile-worker.txt",
+        "../../worker/deps/test-runner.txt",
+        "../../worker/deps/resolver.txt",
+        "src/lockfile.rs",
+        "src/install/lock.rs",
+        "src/install/plan.rs",
+        "src/install/mod.rs",
+        "src/natives.rs",
+        "src/system.rs",
+        "src/resolver.rs",
+        "src/repo.rs",
+        "src/coord.rs",
+        "src/platform.rs",
+        "src/config.rs",
+    ] {
+        hasher.update(rel.as_bytes());
+        hasher.update([0]);
+        let bytes =
+            fs::read(manifest_dir.join(rel)).unwrap_or_else(|e| panic!("fixture_lock cache_key missing {rel}: {e}"));
         hasher.update(&bytes);
-    }
-    hasher.update([0]);
-
-    let bin = assert_cmd::cargo::cargo_bin("scpm");
-    if let Ok(meta) = fs::metadata(&bin) {
-        hasher.update(meta.len().to_le_bytes());
-        if let Ok(mtime) = meta.modified()
-            && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
-        {
-            hasher.update(dur.as_nanos().to_le_bytes());
-        }
+        hasher.update([0]);
     }
 
     let digest = hasher.finalize();
@@ -187,5 +195,24 @@ fn copy_dir(from: &Path, to: &Path) {
         } else {
             fs::copy(entry.path(), target).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_key_is_deterministic_and_tracks_manifest_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("scpm.yaml"), "name: app\nscala: '3.7.0'\n").unwrap();
+
+        let first = cache_key("app", dir.path());
+        let second = cache_key("app", dir.path());
+        assert_eq!(first, second);
+
+        fs::write(dir.path().join("scpm.yaml"), "name: app\nscala: '3.7.1'\n").unwrap();
+        let changed = cache_key("app", dir.path());
+        assert_ne!(first, changed);
     }
 }

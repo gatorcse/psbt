@@ -9,9 +9,7 @@ use std::process::Command as StdCommand;
 use assert_cmd::Command;
 use serde_json::Value;
 
-mod fixture_lock;
-mod shared_daemon;
-mod support;
+use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// Prerequisites of the daemon tests: also a platform the daemon runs on.
 fn daemon_prerequisites() -> bool {
@@ -46,7 +44,7 @@ fn locked_workspace() -> tempfile::TempDir {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&src, dir.path());
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache");
+    let cache = test_cache::coursier_cache();
     fixture_lock::seed_lock("app", &src, dir.path(), &cache);
     dir
 }
@@ -72,7 +70,7 @@ fn scpm(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     cmd.arg("-C")
         .arg(dir)
-        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+        .env("COURSIER_CACHE", test_cache::coursier_cache())
         .env("SCPM_WORKER_JAR", worker_jar())
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
@@ -359,7 +357,7 @@ fn task_names(doc: &Value) -> Vec<String> {
 
 /// CI needs only a JDK: with an up-to-date lock, `scpm ci` restores from the lock and never
 /// starts the resolver sidecar. The coursier cache here is the tests' shared, warm one,
-/// so the restore downloads little or nothing; `fetch::fetch_all` is Rust only (tests/fetch.rs).
+/// so the restore downloads little or nothing; `fetch::fetch_all` is Rust only (tests/integration/fetch.rs).
 #[test]
 fn ci_needs_no_resolver_with_an_up_to_date_lock() {
     if !prerequisites() {
@@ -720,7 +718,7 @@ fn mcp_server_compiles_and_reports() {
     let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
     cmd.arg("-C")
         .arg(ws.path())
-        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+        .env("COURSIER_CACHE", test_cache::coursier_cache())
         .env("SCPM_WORKER_JAR", worker_jar())
         .envs(shared_daemon::env())
         .env_remove("CI");
@@ -951,7 +949,7 @@ impl Daemons {
         let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
         cmd.arg("-C")
             .arg(ws)
-            .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+            .env("COURSIER_CACHE", test_cache::coursier_cache())
             .env("SCPM_WORKER_JAR", worker_jar())
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS")

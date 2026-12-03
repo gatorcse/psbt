@@ -1,7 +1,5 @@
 //! The Rust lock-restore fetcher against a local HTTP server (no network, no `cs`).
 
-mod support;
-
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
@@ -12,7 +10,8 @@ use scpm::fetch::{FetchItem, FetchOptions, fetch_all, sha256_file};
 use scpm::install::fetch_items;
 use scpm::lockfile::{ArtifactLock, Classpath, ClasspathEntry, Lockfile};
 use scpm::repo::{Auth, Repo};
-use support::{HELLO_JAR_PATH, Reply, Server, hello_repo_files};
+
+use crate::support::{self, HELLO_JAR_PATH, Reply, Server, hello_repo_files};
 
 const JAR: &[u8] = b"PK\x03\x04 not really a jar, but bytes with a known sha256";
 

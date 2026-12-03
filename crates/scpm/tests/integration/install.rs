@@ -9,9 +9,8 @@ use std::process::Command as StdCommand;
 use assert_cmd::Command;
 use serde_json::Value;
 
-mod support;
-
-use support::{HELLO_JAR_PATH, Server, hello_repo_files};
+use crate::support::{self, HELLO_JAR_PATH, Server, hello_repo_files};
+use crate::test_cache;
 
 fn resolver_available() -> bool {
     let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
@@ -31,9 +30,9 @@ fn cs_available() -> bool {
     ok
 }
 
-/// A coursier cache shared by tests that only need resolution to be fast, under target/.
+/// A coursier cache shared across worktrees by tests that only need resolution to be fast.
 fn shared_cache() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache")
+    test_cache::coursier_cache()
 }
 
 fn copy_fixture(name: &str) -> tempfile::TempDir {
@@ -60,12 +59,7 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     cmd.arg("-C").arg(dir).env("COURSIER_CACHE", cache).env_remove("CI").env_remove("COURSIER_CREDENTIALS");
     // Never the developer's own machine settings: an empty user config.
-    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-user-config.yaml");
-    // Rewritten if anything else ever left content there; writing "" over "" is harmless.
-    if !fs::metadata(&config).is_ok_and(|m| m.len() == 0) {
-        fs::write(&config, "").unwrap();
-    }
-    cmd.env("SCPM_CONFIG", config);
+    cmd.env("SCPM_CONFIG", test_cache::empty_user_config());
     cmd
 }
 
@@ -1038,12 +1032,7 @@ fn concurrent_installs_with_different_edits_both_land() {
     use std::time::Duration;
     use support::Reply;
 
-    let stage = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage/classpath.txt");
-    if !stage.is_file() {
-        if std::env::var_os("CI").is_some() {
-            panic!("the resolver's jars are not built, and CI must run this test");
-        }
-        eprintln!("skipping: resolver-stage is not built (run `sbt resolver/stage` in worker/)");
+    if !resolver_available() {
         return;
     }
 

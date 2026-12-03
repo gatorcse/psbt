@@ -2,8 +2,6 @@
 //! jars built in this checkout (`sbt resolver/stage` in worker/) and a JDK; they are skipped with
 //! a message otherwise.
 
-mod support;
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +9,8 @@ use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::{Server, skip};
+
+use crate::support::{Server, skip};
 
 fn stage() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");

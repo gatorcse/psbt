@@ -1,0 +1,11 @@
+mod bsp;
+mod cli;
+mod compile;
+mod fetch;
+mod fixture_lock;
+mod ide;
+mod install;
+mod resolver;
+mod shared_daemon;
+mod support;
+mod test_cache;

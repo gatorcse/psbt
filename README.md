@@ -31,7 +31,7 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
   the set, or extends it, e.g. with `windows-aarch64`). `scpm why [--system S]` explains any
   system's classpath from the sidecar's dependency graph, and the IDE commands and BSP fetch
-  sources jars through it, so nothing needs the coursier CLI; `tests/install.rs` runs on the
+  sources jars through it, so nothing needs the coursier CLI; `tests/integration/install.rs` runs on the
   sidecar (and verifies Coursier cache interoperability against `cs`).
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without

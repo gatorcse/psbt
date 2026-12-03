@@ -1724,7 +1724,7 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
   - SemanticDB is opt-in (`ide.semanticdb`, above). It is not switched on per client, because the options must stay exactly what `scpm compile` uses.
   - In a workspace without a root module, IntelliJ indexes `.scpm/` (above).
 - **Validation.**
-  - `crates/scpm/tests/bsp.rs` drives `scpm bsp` over its real stdio against copies of the `app`, `basic` and `java-deps` fixtures. It covers:
+  - `crates/scpm/tests/integration/bsp.rs` drives `scpm bsp` over its real stdio against copies of the `app`, `basic` and `java-deps` fixtures. It covers:
     - the lifecycle;
     - targets, sources and options, the environments, discovery and `didChange`;
     - each task finishing exactly once;

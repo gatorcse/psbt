@@ -17,12 +17,12 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 
 - **Mise:** Never run `mise trust`. Run pinned tools via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
 - **Processes:** Other agents may run `scpm` daemons on this machine. Always use a private `SCPM_DAEMON_DIR`, kill only PIDs you started (never broad `pkill`), and stop any `sbt` servers you start (`sbt --server -batch` runs in the foreground, or stop with `sbt -batch shutdown`).
-- **Worker jars & linters:** After changing `worker/`, rebuild before running Rust tests (see `scpm-dev-loop`) and re-pin `worker/helpers.txt` in the same commit via `scripts/helper-list.sh` (see `scpm-helper-jars`). Run `jactionlint` before pushing `.github/` changes and `shellcheck scripts/*.sh` before pushing script changes.
+- **Worker jars & linters:** After changing `worker/`, rebuild before running Rust tests (see `scpm-dev-loop`) and re-pin `worker/helpers.txt` in the same commit via `scripts/helper-list.sh` (see `scpm-helper-jars`). In fresh worktrees that do not modify `worker/`, run `scripts/ensure-helpers.sh` to reuse matching helper JARs instead of running a redundant `sbt` build. Run `jactionlint` before pushing `.github/` changes and `shellcheck scripts/*.sh` before pushing script changes.
 
 ## Code Invariants
 
 - Use `crate::lock` for poison-recovering mutexes and `crate::protocol_stdout()` for stdio servers (`bsp`, `mcp`) so fd-1 writes cannot corrupt JSON-RPC streams.
-- Guard test prerequisites with `support::skip(...)` (`crates/scpm/tests/support/mod.rs`, which panics in CI) — never bare `eprintln!("skipping…"); return`.
+- Guard test prerequisites with `support::skip(...)` (`crates/scpm/tests/integration/support.rs`, which panics in CI) — never bare `eprintln!("skipping…"); return`.
 - Preserve error variants when wrapping/moving errors so config errors still exit `2` and `--json` error kinds stay accurate. In `--json` mode, stdout must hold exactly one JSON document, and notes pushed before an error are lost (put essential context in the error itself).
 - Help text must name the file that actually holds the setting (`scpm.yaml` in single-module workspaces, not `scpm-workspace.yaml`).
 - Never hand Windows `\\?\` verbatim paths to Java or join OS paths with literal `/`; run `cargo clippy --release --all-targets -- -D warnings` when touching `#[cfg(...)]` or `debug_assertions`.
