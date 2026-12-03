@@ -1006,7 +1006,7 @@ fn every_preset_is_validated_even_if_unused() {
 #[test]
 fn later_phase_module_keys_say_not_supported_yet() {
     let ws = format!(
-        "{WS}tasks: {{compile: {{dependsOn: ['^compile']}}}}\npolicy:\n  minimumReleaseAgeExclude: [org.foo:bar]\n  securityBypass: 'off'\n  versionConflicts: warn\n"
+        "{WS}tasks: {{compile: {{dependsOn: ['^compile']}}}}\npolicy:\n  minimumReleaseAgeExclude: [org.foo:bar]\n  securityBypass: 'off'\n"
     );
     let dir = workspace(&[
         ("scpm-workspace.yaml", &ws),
@@ -1018,7 +1018,6 @@ fn later_phase_module_keys_say_not_supported_yet() {
         "scpm-workspace.yaml: tasks: `tasks` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.minimumReleaseAgeExclude: `policy.minimumReleaseAgeExclude` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.securityBypass: `policy.securityBypass` is not supported yet (planned for Phase 3)",
-        "scpm-workspace.yaml: policy.versionConflicts: `policy.versionConflicts` is not supported yet (planned for Phase 3)",
         "modules/a/scpm.yaml: platforms: the `native` platform is not supported yet (planned for Phase 2)",
         "modules/b/scpm.yaml: tasks: `tasks` is not supported yet (planned for Phase 3)",
         "modules/b/scpm.yaml: variants.jvm.generatedSources: `generatedSources` is not supported yet (planned for Phase 3)",

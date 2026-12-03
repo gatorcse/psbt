@@ -16,6 +16,7 @@ pub(super) struct Selector<'a> {
     pub(super) repos: &'a [Repo],
     pub(super) cache: &'a Path,
     pub(super) previous: &'a BTreeMap<String, CatalogSelection>,
+    pub(super) reselect_catalogs: std::collections::BTreeSet<String>,
     pub(super) catalogs: Mutex<BTreeMap<String, CatalogSelection>>,
     pub(super) listed: Mutex<HashMap<String, Vec<String>>>,
     pub(super) sidecar: &'a LazySidecar<'a>,
@@ -71,7 +72,9 @@ impl Selector<'_> {
             if let Some(sel) = crate::lock(&self.catalogs).get(key) {
                 return Ok(sel.version.clone());
             }
-            if let Some(prev) = self.previous.get(key).filter(|p| &p.range == range) {
+            if !self.reselect_catalogs.contains(key)
+                && let Some(prev) = self.previous.get(key).filter(|p| &p.range == range)
+            {
                 crate::lock(&self.catalogs).insert(key.clone(), prev.clone());
                 return Ok(prev.version.clone());
             }

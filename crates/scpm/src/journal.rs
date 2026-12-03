@@ -18,6 +18,8 @@ enum Op {
     Created(PathBuf),
     /// A file appended to, with its previous content.
     Appended(PathBuf, Vec<u8>),
+    /// An existing file whose content was replaced, with its previous content.
+    Replaced(PathBuf, Vec<u8>),
     Renamed {
         from: PathBuf,
         to: PathBuf,
@@ -62,6 +64,14 @@ impl Writer {
         // Recorded first: a write that fails part way still gets the original back on undo.
         self.ops.push(Op::Appended(path.to_path_buf(), original.to_vec()));
         fs::write(path, [original, extra].concat()).map_err(|e| io_error("write", path, e))
+    }
+
+    /// Replaces an existing file's content, recording its original bytes so [`Self::undo`]
+    /// restores them cleanly.
+    pub fn replace(&mut self, path: &Path, content: &str) -> Result<(), WriteError> {
+        let original = fs::read(path).map_err(|e| io_error("read", path, e))?;
+        self.ops.push(Op::Replaced(path.to_path_buf(), original));
+        fs::write(path, content).map_err(|e| io_error("write", path, e))
     }
 
     /// Moves a file or directory to a path that doesn't exist yet.
@@ -114,7 +124,7 @@ impl Writer {
                 Op::Created(path) => {
                     let _ = fs::remove_file(&path);
                 }
-                Op::Appended(path, original) | Op::Removed(path, original) => {
+                Op::Appended(path, original) | Op::Replaced(path, original) | Op::Removed(path, original) => {
                     let _ = fs::write(path, original);
                 }
                 Op::Renamed { from, to } => {

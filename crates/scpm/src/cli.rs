@@ -106,6 +106,105 @@ pub enum Command {
         #[arg(long)]
         reset_systems: bool,
     },
+    /// Add dependencies to a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml`.
+    Add {
+        /// Coordinates to add (`org::name`, `org::name@2.13.0`, `org:name@^1.2.0`, `org:::name@1.0`).
+        #[arg(required = true, value_name = "COORD[@VERSION]")]
+        specs: Vec<String>,
+        /// Target module name (inferred in single-module projects or when run inside a module directory).
+        #[arg(short = 'm', long, value_name = "MODULE")]
+        module: Option<String>,
+        /// Add to `testDependencies`.
+        #[arg(long, conflicts_with_all = ["provided", "runtime", "plugin"])]
+        test: bool,
+        /// Add to `providedDependencies`.
+        #[arg(long, conflicts_with_all = ["test", "runtime", "plugin"])]
+        provided: bool,
+        /// Add to `runtimeDependencies`.
+        #[arg(long, conflicts_with_all = ["test", "provided", "plugin"])]
+        runtime: bool,
+        /// Add to `compilerPlugins`.
+        #[arg(long, conflicts_with_all = ["test", "provided", "runtime"])]
+        plugin: bool,
+        /// Write the version to the workspace catalog (`catalog:` or `catalogs.<NAME>:`) and
+        /// reference `catalog` / `catalog:<NAME>` in `scpm.yaml`.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "NAME")]
+        catalog: Option<String>,
+        /// Save a caret range (`^x.y.z`) instead of an exact version.
+        #[arg(long)]
+        save_range: bool,
+        /// Show what would change without modifying files or updating `scpm-lock.yaml`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Edit manifests without running `scpm install` to update `scpm-lock.yaml`.
+        #[arg(long)]
+        no_lock: bool,
+    },
+    /// Remove dependencies from a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml`.
+    Remove {
+        /// Dependency coordinates (or workspace module names) to remove.
+        #[arg(required = true, value_name = "COORD")]
+        coords: Vec<String>,
+        /// Target module name (inferred in single-module projects or when run inside a module directory).
+        #[arg(short = 'm', long, value_name = "MODULE")]
+        module: Option<String>,
+        /// Remove only from `testDependencies`.
+        #[arg(long, conflicts_with_all = ["provided", "runtime", "plugin"])]
+        test: bool,
+        /// Remove only from `providedDependencies`.
+        #[arg(long, conflicts_with_all = ["test", "runtime", "plugin"])]
+        provided: bool,
+        /// Remove only from `runtimeDependencies`.
+        #[arg(long, conflicts_with_all = ["test", "provided", "plugin"])]
+        runtime: bool,
+        /// Remove only from `compilerPlugins`.
+        #[arg(long, conflicts_with_all = ["test", "provided", "runtime"])]
+        plugin: bool,
+        /// Also remove unreferenced entries from the workspace catalog.
+        #[arg(long)]
+        prune_catalog: bool,
+        /// Show what would change without modifying files or updating `scpm-lock.yaml`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Edit manifests without running `scpm install` to update `scpm-lock.yaml`.
+        #[arg(long)]
+        no_lock: bool,
+    },
+    /// Re-resolve version ranges within their declared bounds (or bump specs with `--latest`).
+    Update {
+        /// Optional dependency coordinate selectors (`org::name`, `name`, `org::*`).
+        #[arg(value_name = "SELECTOR")]
+        selectors: Vec<String>,
+        /// Bump exact and catalog specs in manifests to the latest available release.
+        #[arg(long)]
+        latest: bool,
+        /// Show planned updates without modifying manifests or `scpm-lock.yaml`.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Check configured repositories for newer versions of workspace dependencies.
+    Outdated {
+        /// Module names or variant ids; shorthand for `-F`.
+        targets: Vec<String>,
+        /// Include pre-release versions when computing `latest`.
+        #[arg(long)]
+        prerelease: bool,
+        /// Include up-to-date dependencies in the output as well.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Collapse duplicate or diverging dependency versions across workspace modules and catalogs.
+    Dedupe {
+        /// Promote coordinates shared by multiple modules into the default `catalog:`.
+        #[arg(long)]
+        catalog: bool,
+        /// Show planned changes without modifying files or updating `scpm-lock.yaml`.
+        #[arg(long)]
+        dry_run: bool,
+        /// Edit manifests without running `scpm install` to update `scpm-lock.yaml`.
+        #[arg(long)]
+        no_lock: bool,
+    },
     /// Compile modules (and what they depend on). Unchanged variants are skipped without a JVM.
     Compile {
         /// Module names or variant ids; shorthand for `-F`.
@@ -453,6 +552,17 @@ impl From<filter::FilterError> for Failure {
     }
 }
 
+impl From<crate::deps::DepsError> for Failure {
+    fn from(e: crate::deps::DepsError) -> Self {
+        match e {
+            crate::deps::DepsError::Config(diags) => Failure::Config(diags),
+            crate::deps::DepsError::Usage(msg) => Failure::Usage(msg),
+            crate::deps::DepsError::Install(ie) => Failure::from(ie),
+            crate::deps::DepsError::Command(msg) => Failure::Command(msg),
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<(), Failure> {
     if cli.no_daemon {
         crate::daemon::disable();
@@ -606,7 +716,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let mut summary = install::install(
                 &ws,
                 &graph,
-                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, ..Default::default() },
             )?;
             summary.warnings.splice(0..0, ws.warnings.iter().cloned());
             if let Some(warning) = toolchain_jdk_warning {
@@ -620,6 +730,109 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if !frozen && let Some(lock) = Lockfile::read(&ws.root).map_err(|e| Failure::Command(e.to_string()))? {
                 let (lock, _) = install::host_projection(&lock)?;
                 report_refresh(&ide::refresh(&ws, &lock));
+            }
+            Ok(())
+        }
+        Command::Add { specs, module, test, provided, runtime, plugin, catalog, save_range, dry_run, no_lock } => {
+            let scope = if test {
+                crate::deps::DepScope::Test
+            } else if provided {
+                crate::deps::DepScope::Provided
+            } else if runtime {
+                crate::deps::DepScope::Runtime
+            } else if plugin {
+                crate::deps::DepScope::Plugin
+            } else {
+                crate::deps::DepScope::Compile
+            };
+            let report = crate::deps::add(
+                &start,
+                &crate::deps::AddOptions { specs, module, scope, catalog, save_range, dry_run, no_lock },
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let mut out = io::stdout().lock();
+                out.write_all(crate::deps::render_add(&report).as_bytes())?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+        Command::Remove { coords, module, test, provided, runtime, plugin, prune_catalog, dry_run, no_lock } => {
+            let scope = if test {
+                Some(crate::deps::DepScope::Test)
+            } else if provided {
+                Some(crate::deps::DepScope::Provided)
+            } else if runtime {
+                Some(crate::deps::DepScope::Runtime)
+            } else if plugin {
+                Some(crate::deps::DepScope::Plugin)
+            } else {
+                None
+            };
+            let report = crate::deps::remove(
+                &start,
+                &crate::deps::RemoveOptions { coords, module, scope, prune_catalog, dry_run, no_lock },
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let mut out = io::stdout().lock();
+                out.write_all(crate::deps::render_remove(&report).as_bytes())?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+        Command::Update { selectors, latest, dry_run } => {
+            let report = crate::deps::update(
+                &start,
+                &crate::deps::UpdateOptions { selectors, filters: cli.filter, latest, dry_run },
+            )?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let mut out = io::stdout().lock();
+                out.write_all(crate::deps::render_update(&report).as_bytes())?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+        Command::Outdated { targets, prerelease, all } => {
+            let mut filters = cli.filter;
+            filters.extend(targets);
+            let report = crate::deps::outdated(&start, &crate::deps::OutdatedOptions { filters, prerelease, all })?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let mut out = io::stdout().lock();
+                out.write_all(crate::deps::render_outdated(&report).as_bytes())?;
+                out.flush()?;
+            }
+            Ok(())
+        }
+        Command::Dedupe { catalog, dry_run, no_lock } => {
+            let report = crate::deps::dedupe(&start, &crate::deps::DedupeOptions { dry_run, no_lock, catalog })?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+                let mut out = io::stdout().lock();
+                out.write_all(crate::deps::render_dedupe(&report).as_bytes())?;
+                out.flush()?;
             }
             Ok(())
         }

@@ -85,10 +85,20 @@ fn key_of(line: &str) -> Option<String> {
     rest.starts_with(':').then_some(key)
 }
 
-impl Blocks<'_> {
+impl<'a> Blocks<'a> {
     /// The top-level keys in file order.
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.keys.iter().map(|(k, _)| k.as_str())
+    }
+
+    /// The file's lines with their original line endings.
+    pub fn lines(&self) -> &[&'a str] {
+        &self.lines
+    }
+
+    /// The line range of the top-level `key`'s block, if present.
+    pub fn range(&self, key: &str) -> Option<std::ops::Range<usize>> {
+        self.keys.iter().find(|(k, _)| k == key).map(|(_, r)| r.clone())
     }
 
     /// The blocks whose key `keep` accepts, in file order, as one text ending in a newline

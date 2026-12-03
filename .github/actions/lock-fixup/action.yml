@@ -1,0 +1,105 @@
+name: "scpm Lock Fix-up"
+description: "Regenerates scpm-lock.yaml on dependency-update PR branches (Renovate, Dependabot, etc.) and commits/pushes any lockfile changes."
+inputs:
+  working-directory:
+    description: "Directory containing the scpm workspace root."
+    required: false
+    default: "."
+  scpm-bin:
+    description: "Path or command name for the scpm binary."
+    required: false
+    default: "scpm"
+  commit-message:
+    description: "Commit message used when committing an updated scpm-lock.yaml."
+    required: false
+    default: "chore(deps): update scpm-lock.yaml"
+  branch-prefixes:
+    description: "Comma-separated branch prefixes allowed to auto-commit (empty allows any branch)."
+    required: false
+    default: "renovate/,dependabot/"
+  push:
+    description: "Whether to push the lockfile commit back to the PR branch."
+    required: false
+    default: "true"
+  git-user-name:
+    description: "Git author name for the lockfile commit."
+    required: false
+    default: "github-actions[bot]"
+  git-user-email:
+    description: "Git author email for the lockfile commit."
+    required: false
+    default: "41898282+github-actions[bot]@users.noreply.github.com"
+
+outputs:
+  updated:
+    description: "Whether scpm-lock.yaml changed ('true' or 'false')."
+    value: ${{ steps.commit.outputs.updated }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Check branch eligibility
+      id: guard
+      shell: bash
+      env:
+        BRANCH_PREFIXES: ${{ inputs.branch-prefixes }}
+        HEAD_REF: ${{ github.head_ref }}
+        REF_NAME: ${{ github.ref_name }}
+      run: |
+        set -euo pipefail
+        branch="${HEAD_REF:-$REF_NAME}"
+        if [[ -z "$BRANCH_PREFIXES" ]]; then
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        IFS=',' read -ra prefixes <<< "$BRANCH_PREFIXES"
+        for prefix in "${prefixes[@]}"; do
+          prefix="${prefix#"${prefix%%[![:space:]]*}"}"
+          prefix="${prefix%"${prefix##*[![:space:]]}"}"
+          if [[ -n "$prefix" && "$branch" == "$prefix"* ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+        done
+        echo "Skipping lock fix-up: branch '$branch' does not match allowed prefixes ($BRANCH_PREFIXES)"
+        echo "allowed=false" >> "$GITHUB_OUTPUT"
+
+    - name: Regenerate scpm-lock.yaml
+      if: steps.guard.outputs.allowed == 'true'
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SCPM_BIN: ${{ inputs.scpm-bin }}
+      run: |
+        set -euo pipefail
+        CI=false "$SCPM_BIN" install
+
+    - name: Commit and push lockfile changes
+      id: commit
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        ALLOWED: ${{ steps.guard.outputs.allowed }}
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        DO_PUSH: ${{ inputs.push }}
+        GIT_USER_NAME: ${{ inputs.git-user-name }}
+        GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+      run: |
+        set -euo pipefail
+        if [[ "$ALLOWED" != "true" ]]; then
+          echo "updated=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        if git diff --quiet -- scpm-lock.yaml && [[ -z "$(git ls-files --others --exclude-standard -- scpm-lock.yaml)" ]]; then
+          echo "scpm-lock.yaml is already up to date."
+          echo "updated=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        git config user.name "$GIT_USER_NAME"
+        git config user.email "$GIT_USER_EMAIL"
+        git add scpm-lock.yaml
+        git commit -m "$COMMIT_MESSAGE"
+        if [[ "$DO_PUSH" == "true" ]]; then
+          git push
+        fi
+        echo "updated=true" >> "$GITHUB_OUTPUT"

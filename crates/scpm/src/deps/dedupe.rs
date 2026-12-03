@@ -1,0 +1,399 @@
+//! `scpm dedupe`: detect and collapse duplicate or diverging dependency versions across
+//! workspace modules, catalogs, and locked variants.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+use serde_yaml_ng::Value;
+
+use crate::coord::Coord;
+use crate::graph::Graph;
+use crate::install::{self, InstallOptions};
+use crate::journal::Writer;
+use crate::lockfile::Lockfile;
+use crate::semver::MavenVersion;
+use crate::version::VersionSpec;
+use crate::workspace;
+
+use super::yaml_edit;
+use super::{DepScope, DepsError, module_manifest_path, rel_display, settings_file_path};
+
+#[derive(Debug, Clone, Default)]
+pub struct DedupeOptions {
+    /// Preview deduplication actions without editing files or locking.
+    pub dry_run: bool,
+    /// Edit manifests without running `scpm install`.
+    pub no_lock: bool,
+    /// Promote coordinates shared by 2+ modules into the workspace default `catalog:`.
+    pub catalog: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupeAction {
+    pub coord: String,
+    pub module: String,
+    pub file: String,
+    pub scope: String,
+    pub from: String,
+    pub to: String,
+    pub reason: String,
+}
+
+/// An artifact that resolves to more than one version across workspace variants in `scpm-lock.yaml`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LockDuplicate {
+    /// `org:artifact`
+    pub module: String,
+    /// `version -> variant ids`
+    pub versions: BTreeMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DedupeReport {
+    pub dry_run: bool,
+    pub locked: bool,
+    pub actions: Vec<DedupeAction>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lock_duplicates: Vec<LockDuplicate>,
+    pub files_modified: Vec<String>,
+    pub lockfile_written: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+struct DirectOcc {
+    module_name: String,
+    file: PathBuf,
+    scope: DepScope,
+    spec: String,
+    exact_version: Option<String>,
+}
+
+fn scan_module_direct_deps(module_name: &str, file: &Path, text: &str) -> Vec<(String, DirectOcc)> {
+    let Ok(raw) = serde_yaml_ng::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let Some(root) = raw.as_mapping() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for scope in DepScope::ALL {
+        let Some(map) = root.get(scope.yaml_key()).and_then(Value::as_mapping) else {
+            continue;
+        };
+        for (k, v) in map {
+            let Some(coord_str) = k.as_str() else { continue };
+            if Coord::parse(coord_str).is_err() {
+                continue;
+            }
+            let spec = match v {
+                Value::String(s) => s.clone(),
+                Value::Mapping(m) => m.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => continue,
+            };
+            if spec.is_empty() {
+                continue;
+            }
+            let exact_version = match VersionSpec::parse(&spec) {
+                VersionSpec::Exact { version } => Some(version),
+                _ => None,
+            };
+            out.push((
+                coord_str.to_string(),
+                DirectOcc {
+                    module_name: module_name.to_string(),
+                    file: file.to_path_buf(),
+                    scope,
+                    spec,
+                    exact_version,
+                },
+            ));
+        }
+    }
+    out
+}
+
+fn find_lock_duplicates(lock: &Lockfile) -> Vec<LockDuplicate> {
+    let mut by_module: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
+    for (variant_id, vlock) in &lock.variants {
+        for cp in vlock.classpaths() {
+            for key in cp.artifact_keys() {
+                let coords = key.split('@').next().unwrap_or(key);
+                let mut parts = coords.split(':');
+                let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) else {
+                    continue;
+                };
+                by_module
+                    .entry(format!("{g}:{a}"))
+                    .or_default()
+                    .entry(v.to_string())
+                    .or_default()
+                    .insert(variant_id.clone());
+            }
+        }
+    }
+    by_module
+        .into_iter()
+        .filter(|(_, versions)| versions.len() > 1)
+        .map(|(module, versions)| LockDuplicate {
+            module,
+            versions: versions.into_iter().map(|(v, ids)| (v, ids.into_iter().collect())).collect(),
+        })
+        .collect()
+}
+
+pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
+    let ws = workspace::load(start)?;
+    let _graph = Graph::build(&ws)?;
+    let mut warnings = ws.warnings.clone();
+
+    let settings_path = settings_file_path(&ws);
+    let mut file_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut modified_paths: BTreeSet<PathBuf> = BTreeSet::new();
+
+    let settings_text = fs::read_to_string(&settings_path)
+        .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", settings_path.display())))?;
+    file_texts.insert(settings_path.clone(), settings_text);
+
+    // Scan every module manifest in the workspace.
+    let mut by_coord: BTreeMap<String, Vec<DirectOcc>> = BTreeMap::new();
+    for m in &ws.modules {
+        let path = module_manifest_path(&ws, m);
+        let text = if let Some(t) = file_texts.get(&path) {
+            t.clone()
+        } else {
+            let t = fs::read_to_string(&path)
+                .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))?;
+            file_texts.insert(path.clone(), t.clone());
+            t
+        };
+        for (coord, occ) in scan_module_direct_deps(&m.name, &path, &text) {
+            by_coord.entry(coord).or_default().push(occ);
+        }
+    }
+
+    let mut actions: Vec<DedupeAction> = Vec::new();
+
+    for (coord, occs) in &by_coord {
+        let cat_entry = ws.config.catalog.get(coord).map(|v| v.0.clone());
+        let cat_exact = cat_entry.as_deref().and_then(|s| match VersionSpec::parse(s) {
+            VersionSpec::Exact { version } => Some(version),
+            _ => None,
+        });
+
+        let mut exact_versions: Vec<String> = occs.iter().filter_map(|o| o.exact_version.clone()).collect();
+        if let Some(ref cv) = cat_exact {
+            exact_versions.push(cv.clone());
+        }
+        if exact_versions.is_empty() {
+            continue;
+        }
+        let highest = exact_versions
+            .iter()
+            .max_by(|a, b| MavenVersion::parse(a).cmp(&MavenVersion::parse(b)))
+            .cloned()
+            .expect("non-empty");
+
+        let direct_exact_occs: Vec<&DirectOcc> = occs.iter().filter(|o| o.exact_version.is_some()).collect();
+
+        if let Some(ref cat_spec) = cat_entry {
+            // Coordinate already exists in workspace `catalog:`: bump catalog if a module had a
+            // higher exact version, and point direct exact declarations to `catalog`.
+            if let Some(ref cv) = cat_exact
+                && MavenVersion::parse(&highest) > MavenVersion::parse(cv)
+            {
+                let cur = file_texts.get(&settings_path).expect("loaded").clone();
+                let edited = yaml_edit::upsert_map_entry(&cur, "catalog", coord, &highest)?;
+                if edited != cur {
+                    file_texts.insert(settings_path.clone(), edited);
+                    modified_paths.insert(settings_path.clone());
+                }
+                actions.push(DedupeAction {
+                    coord: coord.clone(),
+                    module: "workspace".into(),
+                    file: rel_display(&ws.root, &settings_path),
+                    scope: "catalog".into(),
+                    from: cat_spec.clone(),
+                    to: highest.clone(),
+                    reason: format!("raised default catalog entry to highest workspace version `{highest}`"),
+                });
+            }
+            for occ in &direct_exact_occs {
+                let cur = file_texts.get(&occ.file).expect("loaded").clone();
+                let edited = yaml_edit::upsert_map_entry(&cur, occ.scope.yaml_key(), coord, "catalog")?;
+                if edited != cur {
+                    file_texts.insert(occ.file.clone(), edited);
+                    modified_paths.insert(occ.file.clone());
+                }
+                actions.push(DedupeAction {
+                    coord: coord.clone(),
+                    module: occ.module_name.clone(),
+                    file: rel_display(&ws.root, &occ.file),
+                    scope: occ.scope.yaml_key().to_string(),
+                    from: occ.spec.clone(),
+                    to: "catalog".into(),
+                    reason: "aligned direct dependency with workspace catalog".into(),
+                });
+            }
+        } else {
+            let distinct_versions: BTreeSet<&str> =
+                direct_exact_occs.iter().filter_map(|o| o.exact_version.as_deref()).collect();
+            let distinct_modules: BTreeSet<&str> = direct_exact_occs.iter().map(|o| o.module_name.as_str()).collect();
+
+            if opts.catalog && distinct_modules.len() > 1 {
+                // Promote shared dependency into the workspace default catalog.
+                let cur = file_texts.get(&settings_path).expect("loaded").clone();
+                let edited = yaml_edit::upsert_map_entry(&cur, "catalog", coord, &highest)?;
+                if edited != cur {
+                    file_texts.insert(settings_path.clone(), edited);
+                    modified_paths.insert(settings_path.clone());
+                }
+                actions.push(DedupeAction {
+                    coord: coord.clone(),
+                    module: "workspace".into(),
+                    file: rel_display(&ws.root, &settings_path),
+                    scope: "catalog".into(),
+                    from: String::new(),
+                    to: highest.clone(),
+                    reason: format!(
+                        "promoted coordinate shared by {} modules to default catalog",
+                        distinct_modules.len()
+                    ),
+                });
+                for occ in &direct_exact_occs {
+                    let cur = file_texts.get(&occ.file).expect("loaded").clone();
+                    let edited = yaml_edit::upsert_map_entry(&cur, occ.scope.yaml_key(), coord, "catalog")?;
+                    if edited != cur {
+                        file_texts.insert(occ.file.clone(), edited);
+                        modified_paths.insert(occ.file.clone());
+                    }
+                    actions.push(DedupeAction {
+                        coord: coord.clone(),
+                        module: occ.module_name.clone(),
+                        file: rel_display(&ws.root, &occ.file),
+                        scope: occ.scope.yaml_key().to_string(),
+                        from: occ.spec.clone(),
+                        to: "catalog".into(),
+                        reason: "replaced duplicate direct version with catalog reference".into(),
+                    });
+                }
+            } else if distinct_versions.len() > 1 {
+                // Align lower exact versions to the highest declared version.
+                for occ in &direct_exact_occs {
+                    let Some(ref ev) = occ.exact_version else { continue };
+                    if MavenVersion::parse(ev) < MavenVersion::parse(&highest) {
+                        let cur = file_texts.get(&occ.file).expect("loaded").clone();
+                        let edited = yaml_edit::upsert_map_entry(&cur, occ.scope.yaml_key(), coord, &highest)?;
+                        if edited != cur {
+                            file_texts.insert(occ.file.clone(), edited);
+                            modified_paths.insert(occ.file.clone());
+                        }
+                        actions.push(DedupeAction {
+                            coord: coord.clone(),
+                            module: occ.module_name.clone(),
+                            file: rel_display(&ws.root, &occ.file),
+                            scope: occ.scope.yaml_key().to_string(),
+                            from: occ.spec.clone(),
+                            to: highest.clone(),
+                            reason: format!("aligned diverging version to highest workspace version `{highest}`"),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let files_modified: Vec<String> = modified_paths.iter().map(|p| rel_display(&ws.root, p)).collect();
+
+    if opts.dry_run || modified_paths.is_empty() {
+        let lock_duplicates =
+            Lockfile::read(&ws.root).ok().flatten().map(|l| find_lock_duplicates(&l)).unwrap_or_default();
+        return Ok(DedupeReport {
+            dry_run: opts.dry_run,
+            locked: false,
+            actions,
+            lock_duplicates,
+            files_modified,
+            lockfile_written: false,
+            warnings,
+        });
+    }
+
+    let mut journal = Writer::default();
+    for path in &modified_paths {
+        if let Some(new_text) = file_texts.get(path)
+            && let Err(e) = journal.replace(path, new_text)
+        {
+            journal.undo();
+            return Err(e.into());
+        }
+    }
+
+    let (new_ws, new_graph) = match workspace::load(&ws.root).and_then(|w| Graph::build(&w).map(|g| (w, g))) {
+        Ok(pair) => pair,
+        Err(diags) => {
+            journal.undo();
+            return Err(DepsError::Config(diags));
+        }
+    };
+
+    let (locked, lockfile_written) = if opts.no_lock {
+        (false, false)
+    } else {
+        match install::install(&new_ws, &new_graph, InstallOptions { frozen: false, ..Default::default() }) {
+            Ok(summary) => {
+                warnings.extend(summary.warnings);
+                (true, summary.lockfile_written)
+            }
+            Err(e) => {
+                journal.undo();
+                return Err(DepsError::Install(e));
+            }
+        }
+    };
+
+    let lock_duplicates =
+        Lockfile::read(&new_ws.root).ok().flatten().map(|l| find_lock_duplicates(&l)).unwrap_or_default();
+
+    Ok(DedupeReport { dry_run: false, locked, actions, lock_duplicates, files_modified, lockfile_written, warnings })
+}
+
+pub fn render_dedupe(report: &DedupeReport) -> String {
+    let mut out = String::new();
+    if report.actions.is_empty() && report.lock_duplicates.is_empty() {
+        return "No duplicate dependency versions found.\n".to_string();
+    }
+    let verb = if report.dry_run { "Would align" } else { "Aligned" };
+    for a in &report.actions {
+        if a.from.is_empty() {
+            out.push_str(&format!("{verb} {} in {} ({}): -> {} ({})\n", a.coord, a.file, a.scope, a.to, a.reason));
+        } else {
+            out.push_str(&format!(
+                "{verb} {} in {} ({}): {} -> {} ({})\n",
+                a.coord, a.file, a.scope, a.from, a.to, a.reason
+            ));
+        }
+    }
+    if !report.files_modified.is_empty() {
+        let label = if report.dry_run { "Would modify" } else { "Modified" };
+        out.push_str(&format!("{label}: {}\n", report.files_modified.join(", ")));
+    }
+    if report.lockfile_written {
+        out.push_str("Updated scpm-lock.yaml\n");
+    }
+    if !report.lock_duplicates.is_empty() {
+        out.push_str("\nCross-variant lockfile version differences (consider pinning via `overrides:`):\n");
+        for dup in &report.lock_duplicates {
+            let parts: Vec<String> =
+                dup.versions.iter().map(|(v, vars)| format!("{v} ({})", vars.join(", "))).collect();
+            out.push_str(&format!("  {}: {}\n", dup.module, parts.join("; ")));
+        }
+    }
+    out
+}
