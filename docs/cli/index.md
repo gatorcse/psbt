@@ -13,14 +13,23 @@ Usage: scpm [OPTIONS] <COMMAND>
 Commands:
   init       Start a single-module project (or with --workspace, a workspace with one app module), or add a module to the workspace around DIR. Never overwrites a file; needs no network
   convert    Convert a project to another layout
+  import     Import an existing project from another build tool
   ls         List modules and their variants
   config     Print the resolved configuration of modules or variants
   graph      Print the module graph
   install    Lock stale variants and restore every locked artifact into the coursier cache
+  add        Add dependencies to a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml`
+  remove     Remove dependencies from a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml`
+  update     Re-resolve version ranges within their declared bounds (or bump specs with `--latest`)
+  outdated   Check configured repositories for newer versions of workspace dependencies
+  dedupe     Collapse duplicate or diverging dependency versions across workspace modules and catalogs
   compile    Compile modules (and what they depend on). Unchanged variants are skipped without a JVM
+  link       Compile and link Scala.js / Scala Native variants (produces `.js` bundles or native binaries in `.scpm/out/<variant>/link/`)
   test       Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports). Tests run with the module directory as their working directory
   ci         What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build
   run        Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would
+  console    Launch an interactive Scala REPL on a variant's classpath (compiles the module and its dependencies first)
+  worktree   Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs
   daemon     Manage the shared compile daemon
   mcp        Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm)
   bsp        Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `--setup` writes that file)
@@ -49,14 +58,23 @@ Options:
 |---|---|
 | [`scpm init`](/cli/init) | Start a single-module project (or with --workspace, a workspace with one app module), or add a module to the workspace around DIR. Never overwrites a file; needs no network |
 | [`scpm convert`](/cli/convert) | Convert a project to another layout |
+| [`scpm import`](/cli/import) | Import an existing project from another build tool |
 | [`scpm ls`](/cli/ls) | List modules and their variants |
 | [`scpm config`](/cli/config) | Print the resolved configuration of modules or variants |
 | [`scpm graph`](/cli/graph) | Print the module graph |
 | [`scpm install`](/cli/install) | Lock stale variants and restore every locked artifact into the coursier cache |
+| [`scpm add`](/cli/add) | Add dependencies to a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml` |
+| [`scpm remove`](/cli/remove) | Remove dependencies from a module's `scpm.yaml` (preserving comments) and update `scpm-lock.yaml` |
+| [`scpm update`](/cli/update) | Re-resolve version ranges within their declared bounds (or bump specs with `--latest`) |
+| [`scpm outdated`](/cli/outdated) | Check configured repositories for newer versions of workspace dependencies |
+| [`scpm dedupe`](/cli/dedupe) | Collapse duplicate or diverging dependency versions across workspace modules and catalogs |
 | [`scpm compile`](/cli/compile) | Compile modules (and what they depend on). Unchanged variants are skipped without a JVM |
+| [`scpm link`](/cli/link) | Compile and link Scala.js / Scala Native variants (produces `.js` bundles or native binaries in `.scpm/out/<variant>/link/`) |
 | [`scpm test`](/cli/test) | Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/&lt;id&gt;/test-reports). Tests run with the module directory as their working directory |
 | [`scpm ci`](/cli/ci) | What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build |
 | [`scpm run`](/cli/run) | Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would |
+| [`scpm console`](/cli/console) | Launch an interactive Scala REPL on a variant's classpath (compiles the module and its dependencies first) |
+| [`scpm worktree`](/cli/worktree) | Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs |
 | [`scpm daemon`](/cli/daemon) | Manage the shared compile daemon |
 | [`scpm mcp`](/cli/mcp) | Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm) |
 | [`scpm bsp`](/cli/bsp) | Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `--setup` writes that file) |

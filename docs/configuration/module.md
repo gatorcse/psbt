@@ -31,11 +31,14 @@ variants:
 | `env` | map&lt;string, string&gt; | — | Environment variables for forked `run` and `test` JVMs. |
 | `extends` | string[] | — | Presets to merge in, in order. |
 | `generatedSources` | string[] | — | <Badge type="danger" text="Superseded (#51)" /> Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled with the main sources. |
+| `generators` | map&lt;string, GeneratorDef&gt; | — | Declarative per-module code generators. |
 | `ide` | ModuleIde | — | IDE settings (not allowed in `variants` overrides). |
 | `javacOptions` | string[] | — | — |
+| `js` | JsConfig | — | Scala.js linker settings (used by `js` variants). |
 | `jvmOptions` | string[] | — | JVM options for forked `run` and `test` JVMs. |
 | `mainClass` | string | — | — |
 | `name` | string | — | Module name; defaults to the directory name. |
+| `native` | NativeConfig | — | Scala Native linker settings (used by `native` variants). |
 | `organization` | string | — | — |
 | `platforms` | (`jvm` \| `js` \| `native`)[] | — | Defaults to `[jvm]`. |
 | `providedDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Compile-only (Maven `provided`). |
@@ -52,7 +55,7 @@ variants:
 | `testSources` | string[] | — | — |
 | `variants` | map&lt;string, #&gt; | — | Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`. |
 | `version` | string \| integer | — | — |
-| `versionScheme` | `early-semver` \| `semver-spec` \| `pvp` \| `strict` \| `always` | — | <Badge type="warning" text="Planned (Phase 3 / 4)" /> — |
+| `versionScheme` | `early-semver` \| `semver-spec` \| `pvp` \| `strict` \| `always` | — | — |
 <!-- END:SCHEMA:module-top -->
 
 ## Detailed dependency object (`DepDetails`)

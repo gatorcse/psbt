@@ -62,6 +62,8 @@ Setting `toolchain.jdk` (e.g. `temurin:25`) sets the default JDK major version u
 |---|---|---|---|
 | `jdk` | string | — | JDK, e.g. `temurin:25`. |
 | `scala` | string \| integer | — | Default Scala version (or `catalog:`/`catalog:<name>`, looked up under the key `scala`). |
+| `scalaJs` | string \| integer | — | Scala.js 1.x version used for `js` variants (default `1.22.0`). |
+| `scalaNative` | string \| integer | — | Scala Native 0.5.x version used for `native` variants (default `0.5.12`). |
 <!-- END:SCHEMA:workspace-toolchain -->
 
 ## `lock`
@@ -108,7 +110,7 @@ All `policy.*` keys are accepted by the JSON Schema but currently fail validatio
 | `minimumReleaseAge` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> Refuse to lock versions younger than this, e.g. `1d`, `12h`. |
 | `minimumReleaseAgeExclude` | ReleaseAgeExclude[] | — | <Badge type="warning" text="Planned (Phase 3)" /> — |
 | `securityBypass` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `advisory-fixed` (default) or `off`. |
-| `versionConflicts` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `error` (default) or `warn`: evictions that violate the evicted library's versionScheme. |
+| `versionConflicts` | string | — | `error` (default) or `warn`: evictions that violate the evicted library's versionScheme. |
 <!-- END:SCHEMA:workspace-policy -->
 
 ## `versioning` <Badge type="warning" text="Planned (Phase 4)" />

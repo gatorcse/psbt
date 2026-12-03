@@ -1351,7 +1351,7 @@ fn modules_that_fail_to_load_are_not_unknown_to_their_dependents() {
         ("modules/a/scpm.yaml", "dependencies: {b: 'workspace:*'}\n"),
     ]);
     let err = config_error(dir.path(), &["ls"]);
-    once(&err, "modules/b/scpm.yaml: generatedSources: `generatedSources` is not supported yet (planned for Phase 3)");
+    once(&err, "modules/b/scpm.yaml: generatedSources: `generatedSources` is replaced by `generators:`");
     assert!(!err.contains("unknown workspace module"), "{err}");
 
     // The name comes from `name:` when the file has one, even if the file doesn't validate.
