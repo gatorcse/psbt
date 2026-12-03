@@ -217,13 +217,37 @@ fn check_caches(checks: &mut Vec<Check>) {
     }
 }
 
+fn is_readonly_or_unwritable(dir: &Path, meta: &fs::Metadata) -> bool {
+    if meta.permissions().readonly() {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        if let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) {
+            // SAFETY: c_path is NUL-terminated and W_OK only queries permissions without mutating.
+            if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn dir_accessibility_error(id: &str, label: &str, dir: &Path) -> Option<Check> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
+    if fs::symlink_metadata(dir).is_ok() {
+        let Ok(meta) = fs::metadata(dir) else {
+            return Some(Check::error(id, "cache", format!("{label} path is not a directory: {}", dir.display())));
+        };
         if !meta.is_dir() {
             return Some(Check::error(id, "cache", format!("{label} path is not a directory: {}", dir.display())));
         }
         if let Err(e) = fs::read_dir(dir) {
             return Some(Check::error(id, "cache", format!("cannot read {label} directory {}: {e}", dir.display())));
+        }
+        if is_readonly_or_unwritable(dir, &meta) {
+            return Some(Check::error(id, "cache", format!("{label} directory {} is read-only", dir.display())));
         }
         return None;
     }
@@ -237,7 +261,7 @@ fn dir_accessibility_error(id: &str, label: &str, dir: &Path) -> Option<Check> {
                     format!("{label} parent {} is not a directory", ancestor.display()),
                 ));
             }
-            if meta.permissions().readonly() {
+            if is_readonly_or_unwritable(ancestor, &meta) {
                 return Some(Check::error(id, "cache", format!("{label} parent {} is read-only", ancestor.display())));
             }
             break;
@@ -251,7 +275,7 @@ fn check_coursier_cache_dir(dir: &Path) -> Check {
         return err;
     }
     if dir.exists() {
-        Check::ok("cache.coursier", "cache", "coursier artifact cache is readable")
+        Check::ok("cache.coursier", "cache", "coursier artifact cache is readable and writable")
             .with_detail(dir.display().to_string())
     } else {
         Check::ok("cache.coursier", "cache", "coursier artifact cache not created yet")
@@ -347,7 +371,7 @@ fn check_daemons(checks: &mut Vec<Check>) {
         checks.push(Check::ok("daemons", "daemon", "no compile daemons running"));
         return;
     }
-    let daemons = crate::daemon::list();
+    let daemons = crate::daemon::list_read_only();
     let failures = crate::daemon::recent_failures();
     let unhealthy: Vec<String> = daemons
         .iter()
@@ -588,5 +612,36 @@ mod tests {
         let check = check_helpers_dir(dir.path());
         assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
         assert!(check.message.contains("1 corrupt verdict file(s)"), "{check:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_dir_checks_follow_symlinks_and_require_write_access() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("real-cache");
+        fs::create_dir(&target).unwrap();
+        let link = tmp.path().join("link-cache");
+        symlink(&target, &link).unwrap();
+
+        let ok = check_coursier_cache_dir(&link);
+        assert_eq!(ok.status, CheckStatus::Ok, "{ok:?}");
+
+        // Read-only existing directory must fail even when readable.
+        let ro = tmp.path().join("ro-cache");
+        fs::create_dir(&ro).unwrap();
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = check_coursier_cache_dir(&ro);
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(err.status, CheckStatus::Error, "{err:?}");
+        assert!(err.message.contains("read-only"), "{err:?}");
+
+        // Dangling symlink must fail.
+        let dangling = tmp.path().join("dangling-cache");
+        symlink(tmp.path().join("missing-target"), &dangling).unwrap();
+        let err = check_coursier_cache_dir(&dangling);
+        assert_eq!(err.status, CheckStatus::Error, "{err:?}");
+        assert!(err.message.contains("not a directory"), "{err:?}");
     }
 }

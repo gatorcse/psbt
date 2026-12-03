@@ -577,6 +577,22 @@ fn install_moving(
     if relocks {
         repo::shared_credentials(&repos, &|var| std::env::var(var).ok(), &mut Vec::new())?;
     }
+    // Re-hash cached helper jars before starting the resolver sidecar or writing the lockfile,
+    // so `--verify` catches/repairs tampered resolver jars before they are executed.
+    if opts.verify {
+        let helper_report = crate::helpers::verify_cached(machine).map_err(|e| match e {
+            crate::helpers::HelperError::Fetch(f) => with_notice(InstallError::Fetch(f), &repos, false),
+            crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
+        })?;
+        if helper_report.repaired > 0 {
+            warnings.push(format!(
+                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
+                helper_report.repaired,
+                if helper_report.repaired == 1 { "" } else { "s" },
+                if helper_report.repaired == 1 { "was" } else { "were" }
+            ));
+        }
+    }
 
     let started = Instant::now();
     let mut lock = Lockfile {
@@ -797,20 +813,6 @@ fn install_moving(
             if fetch.repaired == 1 { "" } else { "s" },
             if fetch.repaired == 1 { "was" } else { "were" }
         ));
-    }
-    if opts.verify {
-        let helper_report = crate::helpers::verify_cached(machine).map_err(|e| match e {
-            crate::helpers::HelperError::Fetch(f) => with_notice(InstallError::Fetch(f), &repos, resolved_any),
-            crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
-        })?;
-        if helper_report.repaired > 0 {
-            warnings.push(format!(
-                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
-                helper_report.repaired,
-                if helper_report.repaired == 1 { "" } else { "s" },
-                if helper_report.repaired == 1 { "was" } else { "were" }
-            ));
-        }
     }
     Ok(InstallSummary {
         relocked: stale.clone(),

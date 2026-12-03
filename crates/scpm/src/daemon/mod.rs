@@ -25,7 +25,7 @@ mod client;
 mod lifecycle;
 mod server;
 
-pub use client::{connect_or_start, list, stop_all};
+pub use client::{connect_or_start, list, list_read_only, stop_all};
 pub use server::{ServeArgs, serve};
 
 use crate::worker::{self, WorkerError};
@@ -322,6 +322,19 @@ pub(super) fn try_lock(path: &Path, create: bool) -> std::io::Result<Option<File
 #[cfg(unix)]
 pub(super) fn lock_held(path: &Path) -> bool {
     matches!(try_lock(path, false), Ok(None))
+}
+
+/// Whether a daemon (running or starting) holds the lock at `path`, without opening it for
+/// writing or creating it.
+#[cfg(unix)]
+pub(super) fn lock_held_read_only(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = fs::OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    // SAFETY: valid fd for the lifetime of `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
 /// The last lines of a log, for error messages.

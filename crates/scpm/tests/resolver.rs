@@ -620,6 +620,34 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
             >= names.len()
     );
 
+    // On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
+    // `(len, mtime)` preserved) BEFORE starting the resolver sidecar.
+    let victim = resolver_cache
+        .iter()
+        .find(|p| {
+            p.parent().is_some_and(|d| d.ends_with(Path::new("scpm").join("helpers")))
+                && p.extension().is_some_and(|e| e == "jar")
+        })
+        .expect("cached resolver jar")
+        .clone();
+    let orig_bytes = fs::read(&victim).unwrap();
+    let orig_mtime = fs::metadata(&victim).unwrap().modified().unwrap();
+    let mut corrupt = orig_bytes.clone();
+    corrupt.reverse();
+    fs::write(&victim, &corrupt).unwrap();
+    fs::OpenOptions::new().write(true).open(&victim).unwrap().set_modified(orig_mtime).unwrap();
+    fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
+    let mut cmd = scpm(ws.path(), cache.path());
+    in_home(&mut cmd, home.path());
+    cmd.args(["install", "--verify"]).assert().success();
+    assert_eq!(fs::read(&victim).unwrap(), orig_bytes, "--verify repairs corrupted resolver jar before startup");
+    let reqs_after = jars.requests.lock().unwrap().clone();
+    assert_eq!(
+        reqs_after.iter().filter(|r| r.method == "GET").count(),
+        names.len() + 1,
+        "only the corrupted resolver jar should be fetched again: {reqs_after:?}"
+    );
+
     // A served jar that doesn't match its pin is refused.
     let mut tampered = files;
     let (first, bytes) = tampered.iter_mut().next().unwrap();

@@ -1830,6 +1830,7 @@ fn doctor_reports_workspace_outside_and_warnings() {
     let empty = tempfile::tempdir().unwrap();
     let outside = doctor_json(empty.path(), true);
     assert_eq!(outside["ok"], true, "{outside:#}");
+    assert!(!daemon_dir.exists(), "doctor must not create missing daemon dir");
     let checks = outside["checks"].as_array().unwrap();
     for id in ["jdk", "jdk.arch", "aot", "cache.coursier", "cache.helpers", "cache.aot", "daemons", "workspace"] {
         assert!(checks.iter().any(|c| c["id"] == id), "missing {id}: {outside:#}");
@@ -1917,5 +1918,22 @@ fn doctor_reports_workspace_outside_and_warnings() {
     assert!(
         err_doc["checks"].as_array().unwrap().iter().any(|c| c["id"] == "jdk" && c["status"] == "error"),
         "{err_doc:#}"
+    );
+
+    // Doctor preserves daemon directory permissions and leftover files while still reporting failures.
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(&daemon_dir).unwrap();
+    fs::set_permissions(&daemon_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let stale_info = daemon_dir.join("dead000000000000.json");
+    let failed_marker = daemon_dir.join("dead000000000000.failed");
+    fs::write(&stale_info, "{}").unwrap();
+    fs::write(&failed_marker, "boom").unwrap();
+    let daemon_doc = doctor_json(empty.path(), true);
+    assert_eq!(fs::metadata(&daemon_dir).unwrap().permissions().mode() & 0o777, 0o755);
+    assert!(stale_info.exists(), "doctor must not remove stale daemon files");
+    assert!(failed_marker.exists(), "doctor must not remove daemon failure markers");
+    assert!(
+        daemon_doc["checks"].as_array().unwrap().iter().any(|c| c["id"] == "daemons" && c["status"] == "warn"),
+        "{daemon_doc:#}"
     );
 }
