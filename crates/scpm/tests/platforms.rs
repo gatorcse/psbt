@@ -160,22 +160,23 @@ fn workspace_edges_match_by_platform_and_scala_binary() {
     let out = plain_scpm(dir.path()).args(["--json", "graph"]).output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let edges: Vec<(&str, &str)> = doc["edges"]
+    let mut edges: Vec<(&str, &str)> = doc["edges"]
         .as_array()
         .unwrap()
         .iter()
         .map(|e| (e["from"].as_str().unwrap(), e["to"].as_str().unwrap()))
         .collect();
-    for expected in [
+    edges.sort();
+    let mut expected = vec![
         ("app@jvm-3", "core@jvm-3"),
         ("app@jvm-2.13", "core@jvm-2.13"),
         ("app@js-3", "core@js-3"),
         ("app@js-2.13", "core@js-2.13"),
         ("app@native-3", "core@native-3"),
         ("app@native-2.13", "core@native-2.13"),
-    ] {
-        assert!(edges.contains(&expected), "missing edge {expected:?} in {edges:?}");
-    }
+    ];
+    expected.sort();
+    assert_eq!(edges, expected);
 
     // Mismatched platform fails cleanly with exit code 2.
     let mismatch = tempfile::tempdir().unwrap();
@@ -327,7 +328,23 @@ fn scala_js_end_to_end_compile_link_run_and_test() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello scpm-js from js");
-    assert!(dir.path().join(".scpm/out/app@js-3/link/main.js").is_file());
+    let link_root = dir.path().join(".scpm/out/app@js-3/link");
+    let subdirs_1: Vec<_> =
+        fs::read_dir(&link_root).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("main.js").is_file()).collect();
+    assert_eq!(subdirs_1.len(), 1, "expected 1 isolated launch subdir with main.js under {}", link_root.display());
+
+    // Running with different args uses a distinct isolated launch subdir without clobbering the first.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@js-3", "--", "other-js"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "second run app@js-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello other-js from js");
+    let subdirs_2: Vec<_> =
+        fs::read_dir(&link_root).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("main.js").is_file()).collect();
+    assert_eq!(subdirs_2.len(), 2, "expected 2 isolated launch subdirs under {}", link_root.display());
 
     // 3. `scpm run app@jvm-3 -- scpm-jvm` verifies JVM cross-build still runs cleanly.
     let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@jvm-3", "--", "scpm-jvm"]).output().unwrap();
@@ -533,5 +550,100 @@ fn scala_js_scala213_auto_compiler_plugin_compile_and_run() {
 
     let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
     assert!(lock.contains(&format!("scalajs-compiler@{SCALA_213}+")), "lock missing scalajs-compiler:\n{lock}");
-    assert!(dir.path().join(".scpm/out/app@js-2.13/link/package.json").is_file());
+    let link_root = dir.path().join(".scpm/out/app@js-2.13/link");
+    let has_pkg_json = fs::read_dir(&link_root).unwrap().flatten().any(|e| e.path().join("package.json").is_file());
+    assert!(has_pkg_json, "missing package.json in isolated launch subdir under {}", link_root.display());
+}
+
+#[test]
+fn scala_js_1_21_uses_scala_213_boot_tools_for_run_and_test() {
+    if !e2e_prerequisites() {
+        return;
+    }
+    if scpm::link::find_node().is_err() {
+        support::skip("Node.js (`node`) is not on PATH");
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                &format!(
+                    "modules: [modules/*]\n\
+                     toolchain: {{scala: '{SCALA_213}', scalaJs: '1.21.0'}}\n\
+                     overrides:\n  org.scala-js:scalajs-scalalib_2.13: '2.13.17+1.21.0'\n"
+                ),
+            ),
+            (
+                "modules/app/scpm.yaml",
+                "platforms: [js]\n\
+                 mainClass: app.Main\n\
+                 testDependencies:\n  org.scalameta::munit: '1.1.0'\n",
+            ),
+            (
+                "modules/app/src/main/scala/app/Main.scala",
+                "package app\nobject Main {\n  def main(args: Array[String]): Unit = println(\"sjs121:\" + args.mkString(\",\"))\n}\n",
+            ),
+            (
+                "modules/app/src/test/scala/app/MainSuite.scala",
+                "package app\nclass MainSuite extends munit.FunSuite {\n  test(\"runs under sjs 1.21\") {\n    assertEquals(1 + 1, 2)\n  }\n}\n",
+            ),
+        ],
+    );
+
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@js-2.13", "--", "ok"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run app@js-2.13 with scalaJs 1.21.0 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "sjs121:ok");
+
+    let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
+    assert!(lock.contains("scalajs-linker_2.13"), "expected _2.13 linker for Scala.js 1.21.0:\n{lock}");
+    assert!(lock.contains("scalajs-sbt-test-adapter_2.13"), "expected _2.13 test adapter:\n{lock}");
+
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["--json", "test", "app@js-2.13"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "test app@js-2.13 with scalaJs 1.21.0 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["tests"]["passed"].as_u64(), Some(1), "{report}");
+}
+
+#[test]
+fn scala_js_link_without_main_or_exports_fails_clearly() {
+    if !e2e_prerequisites() {
+        return;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let daemon_dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: '{SCALA_3}'}}\n")),
+            ("modules/lib/scpm.yaml", "platforms: [js]\n"),
+            ("modules/lib/src/main/scala/lib/Helper.scala", "package lib\nobject Helper:\n  val x: Int = 42\n"),
+        ],
+    );
+
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["link", "lib@js-3"]).output().unwrap();
+    assert!(
+        !out.status.success(),
+        "expected link without mainClass or exports to fail\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no public modules"), "{stderr}");
 }

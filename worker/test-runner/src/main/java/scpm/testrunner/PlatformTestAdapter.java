@@ -69,7 +69,8 @@ final class PlatformTestAdapter implements AutoCloseable {
 
     // NodeJSEnv.Config()
     Class<?> nodeConfigCls = cls(loader, "org.scalajs.jsenv.nodejs.NodeJSEnv$Config");
-    Object nodeConfig = nodeConfigCls.getMethod("apply").invoke(null);
+    Object nodeConfig =
+        invokeCompanion(loader, "org.scalajs.jsenv.nodejs.NodeJSEnv$Config", "apply", new Class<?>[0]);
     if (params.nodeExecutable() != null && !params.nodeExecutable().isEmpty()) {
       nodeConfig = nodeConfigCls.getMethod("withExecutable", String.class).invoke(nodeConfig, params.nodeExecutable());
     }
@@ -83,7 +84,7 @@ final class PlatformTestAdapter implements AutoCloseable {
           case "esmodule" -> "org.scalajs.jsenv.Input$ESModule";
           default -> "org.scalajs.jsenv.Input$Script";
         };
-    Object input = cls(loader, inputClassName).getMethod("apply", Path.class).invoke(null, jsPath);
+    Object input = invokeCompanion(loader, inputClassName, "apply", new Class<?>[] {Path.class}, jsPath);
     Object inputsSeq = scalaList(loader, List.of(input));
 
     // Logger & TestAdapter.Config
@@ -92,7 +93,8 @@ final class PlatformTestAdapter implements AutoCloseable {
     Object logger = cls(loader, "org.scalajs.logging.ScalaConsoleLogger").getConstructor(levelCls).newInstance(warnLevel);
 
     Class<?> adapterConfigCls = cls(loader, "org.scalajs.testing.adapter.TestAdapter$Config");
-    Object adapterConfig = adapterConfigCls.getMethod("apply").invoke(null);
+    Object adapterConfig =
+        invokeCompanion(loader, "org.scalajs.testing.adapter.TestAdapter$Config", "apply", new Class<?>[0]);
     Class<?> loggerCls = cls(loader, "org.scalajs.logging.Logger");
     adapterConfig = adapterConfigCls.getMethod("withLogger", loggerCls).invoke(adapterConfig, logger);
 
@@ -108,11 +110,13 @@ final class PlatformTestAdapter implements AutoCloseable {
       throw new IllegalArgumentException("'nativeBinary' is required for platform native");
     }
     Class<?> configCls = cls(loader, "scala.scalanative.testinterface.adapter.TestAdapter$Config");
-    Object config = configCls.getMethod("apply").invoke(null);
+    Object config =
+        invokeCompanion(
+            loader, "scala.scalanative.testinterface.adapter.TestAdapter$Config", "apply", new Class<?>[0]);
     config = configCls.getMethod("withBinaryFile", File.class).invoke(config, new File(params.nativeBinary()));
 
     Class<?> loggerCls = cls(loader, "scala.scalanative.build.Logger");
-    Object logger = loggerCls.getMethod("default").invoke(null);
+    Object logger = invokeCompanion(loader, "scala.scalanative.build.Logger", "default", new Class<?>[0]);
     config = configCls.getMethod("withLogger", loggerCls).invoke(config, logger);
 
     Class<?> adapterCls = cls(loader, "scala.scalanative.testinterface.adapter.TestAdapter");
@@ -168,6 +172,17 @@ final class PlatformTestAdapter implements AutoCloseable {
 
   private static Object module(ClassLoader loader, String name) throws Exception {
     return cls(loader, name).getField("MODULE$").get(null);
+  }
+
+  private static Object invokeCompanion(
+      ClassLoader loader, String className, String methodName, Class<?>[] paramTypes, Object... args)
+      throws Exception {
+    try {
+      Object companion = module(loader, className + "$");
+      return companion.getClass().getMethod(methodName, paramTypes).invoke(companion, args);
+    } catch (ClassNotFoundException | NoSuchFieldException | NoSuchMethodException e) {
+      return cls(loader, className).getMethod(methodName, paramTypes).invoke(null, args);
+    }
   }
 
   private static Object scalaList(ClassLoader loader, List<?> items) throws Exception {
