@@ -1065,9 +1065,9 @@ fn compile_and_test(
     // so no failure after this point (a missing JDK included) leaves the last run's reports.
     testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
     let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
-        let variants = testing::with_tests(&tc, selected)?;
-        // Check the runner before compiling anything.
-        let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
+        // Check the runner before compiling anything (including variants with test-scoped generators).
+        let runner_cp =
+            if testing::may_have_tests(&tc, selected)? { testing::runner_classpath(&tc)? } else { Vec::new() };
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
         // The compile worker isn't needed while tests run.
@@ -1075,6 +1075,7 @@ fn compile_and_test(
         if !compiled? {
             return Ok(Ok(false));
         }
+        let variants = testing::with_tests(&tc, selected)?;
         if variants.is_empty() {
             if filtered {
                 return Ok(Err("no tests matched --suite / --test".to_string()));

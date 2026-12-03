@@ -71,6 +71,10 @@ struct VariantInputs<'a> {
     compiler_plugins: Vec<DependencyInput<'a>>,
     boms: Vec<DependencyInput<'a>>,
     workspace_dependencies: Vec<(&'a Scope, &'a str)>,
+    /// Locked generator tools (left out when empty so existing locks without generator tools
+    /// keep their exact `inputsHash`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    generator_tools: Vec<(&'a str, DependencyInput<'a>)>,
 }
 
 /// What a downstream variant's joint resolution consumes from an upstream variant: its compile
@@ -129,6 +133,11 @@ fn variant_inputs(v: &Variant) -> VariantInputs<'_> {
         compiler_plugins: v.compiler_plugins.iter().map(DependencyInput::from).collect(),
         boms: v.boms.iter().map(DependencyInput::from).collect(),
         workspace_dependencies: v.workspace_dependencies.iter().map(|d| (&d.scope, d.module.as_str())).collect(),
+        generator_tools: v
+            .generators
+            .iter()
+            .filter_map(|(name, g)| g.tool.as_ref().map(|t| (name.as_str(), DependencyInput::from(&t.dependency))))
+            .collect(),
     }
 }
 
@@ -512,14 +521,41 @@ pub(super) fn bom_string(v: &Variant, bom: &Dependency, version: &str) -> String
     format!("{}:{}:{version}", bom.coord.org, artifact_name(v, &bom.coord))
 }
 
-/// Everything in a variant whose version is selected and locked: dependencies, compiler plugins
-/// and BOMs.
-pub(super) fn versioned(v: &Variant) -> impl Iterator<Item = &Dependency> {
-    v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms)
+/// Boot entry name for a generator `tool:` dependency (`generator-tool@<org>:<artifact>@<version>`).
+pub fn generator_tool_boot_name(v: &Variant, dep: &Dependency, version: &str) -> String {
+    format!("generator-tool@{}:{}@{version}", dep.coord.org, artifact_name(v, &dep.coord))
 }
 
-/// The key of `dep`'s entry in its variant's lock `specifiers`: the coordinate, or
-/// `bom:<coordinate>` for a BOM, so a BOM never shares an entry with a dependency.
+/// Coursier root dependency string for a generator `tool:` dependency at `version`.
+pub fn generator_tool_root(v: &Variant, dep: &Dependency, version: &str) -> String {
+    format!("{}:{}:{version}", dep.coord.org, artifact_name(v, &dep.coord))
+}
+
+/// Specifier key for a generator `tool:` dependency in `VariantLock.specifiers`.
+pub fn generator_tool_specifier_key(gen_name: &str, dep: &Dependency) -> String {
+    format!("generator:{gen_name}:{}", dep.coord)
+}
+
+/// Everything in a variant whose version is selected and locked: dependencies, compiler plugins,
+/// BOMs, and generator tools.
+pub(super) fn versioned(v: &Variant) -> impl Iterator<Item = &Dependency> {
+    v.dependencies
+        .iter()
+        .chain(&v.compiler_plugins)
+        .chain(&v.boms)
+        .chain(v.generators.values().filter_map(|g| g.tool.as_ref().map(|t| &t.dependency)))
+}
+
+/// The key of `dep`'s entry in its variant's lock `specifiers`: the coordinate, `bom:<coordinate>`
+/// for a BOM, or `generator:<name>:<coordinate>` for a generator tool, so they never collide.
 pub(crate) fn specifier_key(owner: &Variant, dep: &Dependency) -> String {
-    if owner.boms.iter().any(|b| std::ptr::eq(b, dep)) { format!("bom:{}", dep.coord) } else { dep.coord.to_string() }
+    if owner.boms.iter().any(|b| std::ptr::eq(b, dep)) {
+        return format!("bom:{}", dep.coord);
+    }
+    if let Some((gen_name, _)) =
+        owner.generators.iter().find(|(_, g)| g.tool.as_ref().is_some_and(|t| std::ptr::eq(&t.dependency, dep)))
+    {
+        return generator_tool_specifier_key(gen_name, dep);
+    }
+    dep.coord.to_string()
 }

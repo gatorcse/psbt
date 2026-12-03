@@ -29,8 +29,9 @@ mod upgrade;
 
 pub use fetch::{classpath_files, fetch_items};
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled,
-    semanticdb_version, test_runner_boot, worker_boot,
+    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, generator_tool_boot_name, generator_tool_specifier_key,
+    helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot,
+    worker_boot,
 };
 pub(crate) use plan::{classpath_request, specifier_key};
 pub(crate) use upgrade::LazySidecar;
@@ -38,8 +39,8 @@ pub(crate) use upgrade::LazySidecar;
 use fetch::{fetch_items_of, restore_keys};
 use lock::{native_notes, record_artifacts, resolve_with_sidecar, unmarked_note};
 use plan::{
-    BootRoot, add_dependency, boot_inputs_hash, boot_roots, helper_roots, host_native_warnings, inputs_hash,
-    semanticdb_roots, versioned,
+    BootRoot, add_dependency, boot_inputs_hash, boot_roots, generator_tool_root, helper_roots, host_native_warnings,
+    inputs_hash, semanticdb_roots, versioned,
 };
 use upgrade::{Selector, catalog_key, migrate_catalog_keys};
 
@@ -529,15 +530,49 @@ fn install_moving(
         notes.push(format!("the lock uses native mapping table {n}, this scpm has {}", table.version));
     }
     // Compilers for every Scala version in use (Java-only variants drive Zinc with one too),
-    // plus the JVM helpers.
+    // plus the JVM helpers and any declarative generator tools.
     let scala_versions: BTreeSet<String> = ws.variants().map(|v| compiler_scala(ws, v)).collect();
     // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
-    // these; commands that need a boot entry then say it is missing.
-    let boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
+    // compiler/helper boot entries; generator tools are always locked when declared.
+    let mut boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
         scala_versions.iter().flat_map(|v| boot_roots(v)).chain(helper_roots()).chain(semanticdb_roots(ws)?).collect()
     };
+    let push_boot = |boot: &mut Vec<BootRoot>, entry: BootRoot| {
+        if !boot.iter().any(|b| b.name == entry.name) {
+            boot.push(entry);
+        }
+    };
+    for v in ws.variants() {
+        let is_stale = stale.contains(&v.id);
+        for (gen_name, generator) in &v.generators {
+            let Some(tool) = &generator.tool else { continue };
+            let known_ver = match &tool.dependency.version {
+                VersionSpec::Exact { version } => Some(version.clone()),
+                _ if !is_stale => previous
+                    .variants
+                    .get(&v.id)
+                    .and_then(|l| l.specifiers.get(&generator_tool_specifier_key(gen_name, &tool.dependency)))
+                    .and_then(|s| s.version.clone()),
+                _ => None,
+            };
+            if let Some(ver) = known_ver {
+                push_boot(
+                    &mut boot,
+                    BootRoot {
+                        name: generator_tool_boot_name(v, &tool.dependency, &ver),
+                        roots: vec![generator_tool_root(v, &tool.dependency, &ver)],
+                        transitive: true,
+                    },
+                );
+            } else if !is_stale {
+                stale.push(v.id.clone());
+            }
+        }
+    }
+    stale.sort();
+    stale.dedup();
     let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
     let boot_inputs_changed = previous.boot_inputs != boot_inputs;
     // An unmarked boot section is re-resolved whole, whatever `bootInputs` says.
@@ -682,6 +717,32 @@ fn install_moving(
             plugin_requests.insert(id.clone(), req);
         }
     }
+    // Add any ranged generator tools whose versions were just selected on stale variants.
+    for id in &stale {
+        let v = ws.variant(id).expect("stale ids come from the workspace");
+        let Some(specs) = specifiers.get(id) else { continue };
+        for (gen_name, generator) in &v.generators {
+            let Some(tool) = &generator.tool else { continue };
+            let key = generator_tool_specifier_key(gen_name, &tool.dependency);
+            if let Some(ver) = specs.get(&key).and_then(|s| s.version.as_deref()) {
+                push_boot(
+                    &mut boot,
+                    BootRoot {
+                        name: generator_tool_boot_name(v, &tool.dependency, ver),
+                        roots: vec![generator_tool_root(v, &tool.dependency, ver)],
+                        transitive: true,
+                    },
+                );
+            }
+        }
+    }
+    let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
+    let boot_inputs_changed = previous.boot_inputs != boot_inputs;
+    lock.boot_inputs = boot_inputs;
+    lock.boot_full_context = !boot.is_empty();
+    lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
+    let missing_boot: Vec<&BootRoot> =
+        boot.iter().filter(|b| boot_inputs_changed || boot_unmarked || !previous.boot.contains_key(&b.name)).collect();
     let boot_requests: BTreeMap<String, ResolveRequest> = missing_boot
         .iter()
         .map(|b| {

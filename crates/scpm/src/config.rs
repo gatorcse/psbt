@@ -421,9 +421,110 @@ pub struct ModuleFile {
     pub variants: IndexMap<String, ModuleFile>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub tasks: IndexMap<String, TaskDef>,
+    /// Declarative per-module code generators.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub generators: IndexMap<String, GeneratorDef>,
     /// IDE settings (not allowed in `variants` overrides).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ide: Option<ModuleIde>,
+}
+
+/// A declarative per-module code generator (`generators.<name>`).
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratorDef {
+    /// External command to execute: a shell string (`sh -c` / `cmd /C`) or an explicit argv list.
+    /// Mutually usable with `tool` (which exposes `${toolClasspath}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<OneOrMany<String>>,
+    /// Locked Maven/Coursier tool dependency (`"org:name:version"` or `{coord, version, mainClass, jvmOptions, args}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<GeneratorTool>,
+    /// Extra arguments passed to `tool` (or appended to an argv `run` list).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Input file globs relative to the module directory (e.g. `src/main/protobuf/**/*.proto`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    /// Optional input globs matched in upstream workspace dependency module directories.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub upstream_inputs: Vec<String>,
+    /// Optional environment variables passed to the generator and included in the cache hash.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
+    /// Whether to skip execution when inputs and config are unchanged (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<bool>,
+    /// Optional Make `.d` depfile or JSON manifest written by the generator listing extra input files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depfile: Option<String>,
+    /// Scope outputs per variant (`.scpm/gen/<module>/<gen>/<variant>/`) instead of per module.
+    /// Automatically enabled when command, args, env, or depfile reference `${scalaBinaryVersion}`,
+    /// `${scalaVersion}`, `${platform}`, or `${variant}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_variant: Option<bool>,
+    /// Which compilation scope consumes the generated files (`main` by default, or `test`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<GeneratorScope>,
+    /// Whether generated files are compiled sources (`sources`, default) or runtime resources (`resources`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<GeneratorOutputKind>,
+}
+
+/// Which compilation scope consumes a generator's outputs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum GeneratorScope {
+    #[default]
+    Main,
+    Test,
+}
+
+/// Whether a generator produces compiled source files or resources.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum GeneratorOutputKind {
+    #[default]
+    Sources,
+    Resources,
+}
+
+/// A locked Maven/Coursier tool for a generator: compact `"org:name:version"` or detailed object.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum GeneratorTool {
+    /// Shorthand `org:name:version` (or `org::name:version`, `org:name:catalog`, `org:name:catalog:<name>`).
+    Compact(String),
+    /// Detailed tool specification.
+    Detailed(GeneratorToolDef),
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratorToolDef {
+    /// Maven/Scala coordinate (`org:name`, `org::name`, or `org:::name`).
+    pub coord: String,
+    /// Exact version, semver range, `catalog`, or `catalog:<name>`.
+    pub version: Ver,
+    /// Main class to invoke with the project JDK (optional when `run:` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main_class: Option<String>,
+    /// JVM options for launching `tool` directly.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jvm_options: Vec<String>,
+    /// Arguments passed to `tool` directly (before `GeneratorDef.args`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for GeneratorTool {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_yaml_ng::Value::deserialize(d)?;
+        match value {
+            serde_yaml_ng::Value::String(s) => Ok(GeneratorTool::Compact(s)),
+            other => serde_yaml_ng::from_value(other).map(GeneratorTool::Detailed).map_err(D::Error::custom),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

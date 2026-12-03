@@ -467,18 +467,16 @@ impl Server {
             // before its tests start can't leave a stale passing one.
             let all: Vec<_> = selected.iter().filter_map(|id| tc.ws.variant(id)).collect();
             testing::clear_reports(tc, &all);
-            let variants = testing::with_tests(tc, selected).map_err(|e| e.to_string())?;
-            let runner_cp = if variants.is_empty() {
-                Vec::new()
-            } else {
+            let runner_cp = if testing::may_have_tests(tc, selected).map_err(|e| e.to_string())? {
                 testing::runner_classpath(tc).map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
             };
-            // As `scpm test`: a run that fails before tests start leaves no stale JUnit reports.
-            testing::clear_reports(tc, &variants);
             let scope = compile::Scope { tests: true, runtime: true };
             if !compile::compile(tc, graph, selected, scope, handle).map_err(|e| e.to_string())? {
                 return Ok(false);
             }
+            let variants = testing::with_tests(tc, selected).map_err(|e| e.to_string())?;
             // As in the CLI: nothing to run is fine unless filters asked for tests.
             if variants.is_empty() {
                 return if filtered { Err("no tests matched `suites` / `tests`".into()) } else { Ok(true) };

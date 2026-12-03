@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, VersionScheme, WORKSPACE_FILE, WORKSPACE_IDE_KEYS,
-    WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
+    GeneratorOutputKind, GeneratorScope, MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, VersionScheme,
+    WORKSPACE_FILE, WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
 };
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths};
@@ -118,6 +118,119 @@ pub struct Variant {
     pub version_scheme: Option<VersionScheme>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub tasks: IndexMap<String, TaskDef>,
+    /// Declarative code generators for this variant.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub generators: IndexMap<String, ResolvedGenerator>,
+}
+
+/// How a generator executes an external command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum GeneratorRun {
+    Shell { command: String },
+    Argv { argv: Vec<String> },
+}
+
+/// A resolved locked Maven/Coursier tool for a generator.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedGeneratorTool {
+    pub dependency: Dependency,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub main_class: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jvm_options: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+}
+
+/// A fully resolved per-variant code generator definition.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedGenerator {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run: Option<GeneratorRun>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ResolvedGeneratorTool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub upstream_inputs: Vec<String>,
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
+    pub cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depfile: Option<String>,
+    pub per_variant: bool,
+    pub scope: GeneratorScope,
+    pub kind: GeneratorOutputKind,
+    /// Output directory relative to the workspace root:
+    /// `.scpm/gen/<module>/<gen>` or `.scpm/gen/<module>/<gen>/<variant>`.
+    #[serde(serialize_with = "ser_path")]
+    pub out_dir: PathBuf,
+}
+
+impl Variant {
+    /// The variant qualifier after `@` (`jvm-3`, `jvm-2.13`, `jvm`).
+    pub fn variant_suffix(&self) -> &str {
+        self.id.split_once('@').map_or(self.id.as_str(), |(_, s)| s)
+    }
+
+    /// Generated source directories for main (`test = false`) or test (`test = true`) scope.
+    pub fn generated_source_dirs(&self, test: bool) -> Vec<PathBuf> {
+        let want = if test { GeneratorScope::Test } else { GeneratorScope::Main };
+        self.generators
+            .values()
+            .filter(|g| g.scope == want && g.kind == GeneratorOutputKind::Sources)
+            .map(|g| g.out_dir.clone())
+            .collect()
+    }
+
+    /// Generated resource directories for main (`test = false`) or test (`test = true`) scope.
+    pub fn generated_resource_dirs(&self, test: bool) -> Vec<PathBuf> {
+        let want = if test { GeneratorScope::Test } else { GeneratorScope::Main };
+        self.generators
+            .values()
+            .filter(|g| g.scope == want && g.kind == GeneratorOutputKind::Resources)
+            .map(|g| g.out_dir.clone())
+            .collect()
+    }
+
+    /// All main source directories: declared sources plus main generated source roots.
+    pub fn all_sources(&self) -> Vec<PathBuf> {
+        let mut dirs = self.sources.clone();
+        dirs.extend(self.generated_source_dirs(false));
+        dirs
+    }
+
+    /// All test source directories: declared test sources plus test generated source roots.
+    pub fn all_test_sources(&self) -> Vec<PathBuf> {
+        let mut dirs = self.test_sources.clone();
+        dirs.extend(self.generated_source_dirs(true));
+        dirs
+    }
+
+    /// All main resource directories: declared resources plus main generated resource roots.
+    pub fn all_resources(&self) -> Vec<PathBuf> {
+        let mut dirs = self.resources.clone();
+        dirs.extend(self.generated_resource_dirs(false));
+        dirs
+    }
+
+    /// All test resource directories: declared test resources plus test generated resource roots.
+    pub fn all_test_resources(&self) -> Vec<PathBuf> {
+        let mut dirs = self.test_resources.clone();
+        dirs.extend(self.generated_resource_dirs(true));
+        dirs
+    }
+
+    /// Whether this variant declares any test-scoped source generators.
+    pub fn has_test_generators(&self) -> bool {
+        self.generators.values().any(|g| g.scope == GeneratorScope::Test && g.kind == GeneratorOutputKind::Sources)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

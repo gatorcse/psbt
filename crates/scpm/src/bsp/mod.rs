@@ -377,15 +377,18 @@ impl Server {
             "buildTarget/sources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
                 let dirs = if r.test { &v.test_sources } else { &v.sources };
-                let sources: Vec<Value> = dirs
+                let mut sources: Vec<Value> = dirs
                     .iter()
                     .map(|d| json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2, "generated": false}))
                     .collect();
+                for d in v.generated_source_dirs(r.test) {
+                    sources.push(json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2, "generated": true}));
+                }
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
-                let dirs = if r.test { &v.test_resources } else { &v.resources };
+                let dirs = if r.test { v.all_test_resources() } else { v.all_resources() };
                 let uris: Vec<String> = dirs.iter().map(|d| protocol::dir_uri(&m.ws.root.join(d))).collect();
                 Ok(json!({"target": {"uri": r.uri}, "resources": uris}))
             }),

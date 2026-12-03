@@ -315,14 +315,23 @@ struct ModuleXml<'a> {
     taken: BTreeSet<PathBuf>,
 }
 
-/// A variant's source and resource directories, absolute, with their `sourceFolder` attributes.
+/// A variant's source and resource directories (including generated roots), absolute, with their
+/// `sourceFolder` attributes.
 fn source_folders(root: &Path, v: &Variant) -> Vec<(PathBuf, &'static str)> {
     let mut folders = Vec::new();
+    let gen_main_src = v.generated_source_dirs(false);
+    let gen_test_src = v.generated_source_dirs(true);
+    let gen_main_res = v.generated_resource_dirs(false);
+    let gen_test_res = v.generated_resource_dirs(true);
     for (dirs, attrs) in [
-        (&v.sources, "isTestSource=\"false\""),
-        (&v.test_sources, "isTestSource=\"true\""),
-        (&v.resources, "type=\"java-resource\""),
-        (&v.test_resources, "type=\"java-test-resource\""),
+        (v.sources.as_slice(), "isTestSource=\"false\""),
+        (gen_main_src.as_slice(), "isTestSource=\"false\" generated=\"true\""),
+        (v.test_sources.as_slice(), "isTestSource=\"true\""),
+        (gen_test_src.as_slice(), "isTestSource=\"true\" generated=\"true\""),
+        (v.resources.as_slice(), "type=\"java-resource\""),
+        (gen_main_res.as_slice(), "type=\"java-resource\" generated=\"true\""),
+        (v.test_resources.as_slice(), "type=\"java-test-resource\""),
+        (gen_test_res.as_slice(), "type=\"java-test-resource\" generated=\"true\""),
     ] {
         for d in dirs {
             folders.push((root.join(d), attrs));
@@ -515,7 +524,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
                                 slash_path(&Path::new(&ws.module(&up.module).map(|u| u.dir.clone()).unwrap_or_default()).join("scpm.yaml"))
                             ));
                             let mut roots = vec![classes_dir(root, module)];
-                            roots.extend(up.resources.iter().map(|r| root.join(r)));
+                            roots.extend(up.all_resources().into_iter().map(|r| root.join(r)));
                             module_libraries.push((module.clone(), roots, entry_scope(e)));
                         }
                     }
