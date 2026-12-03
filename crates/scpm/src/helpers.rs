@@ -758,8 +758,9 @@ fn verify_cached_in(
                     continue;
                 }
             }
+            // Keep foreign Coursier roots non-destructive: clear only scpm's own verdict so a
+            // non-`--verify` startup won't trust a stale verdict, and repair into `sources`.
             fetch::remove_verdict(&candidate);
-            let _ = fs::remove_file(&candidate);
             corrupt_old_path.get_or_insert(candidate);
         }
 
@@ -1062,7 +1063,7 @@ mod tests {
         assert!(fetch::has_verdict(&old_cached));
 
         // 2. Corrupt old-root copy while preserving `(len, mtime)` + stale verdict, with no allowed
-        // repo to repair it: deletes corrupt copy & verdict and fails clearly.
+        // repo to repair it: leaves the foreign JAR untouched, clears scpm's verdict, and fails clearly.
         let orig_mtime = fs::metadata(&old_cached).unwrap().modified().unwrap();
         let mut corrupt = BYTES.to_vec();
         corrupt.reverse();
@@ -1071,28 +1072,33 @@ mod tests {
 
         let err = verify_cached_in(&deps, Some(&[]), &machine, None, cache.path()).unwrap_err();
         assert!(err.to_string().contains("corrupt cached jar"), "{err}");
-        assert!(!old_cached.exists(), "corrupt old-root copy must be deleted");
+        assert!(old_cached.exists(), "foreign repo root jar must be preserved non-destructively");
         assert!(!fetch::has_verdict(&old_cached), "stale verdict must be cleared");
 
-        // 3. Same tampered old-root copy with an allowed repo: cleans the stale copy/verdict and
-        // repairs by fetching a verified copy into the configured repository cache path.
-        fs::write(&old_cached, &corrupt).unwrap();
-        OpenOptions::new().write(true).open(&old_cached).unwrap().set_modified(orig_mtime).unwrap();
+        // 3. Same tampered old-root copy with an allowed repo: clears the stale verdict without
+        // deleting the foreign JAR, repairs into the configured repository cache path, and
+        // `restore_resolver_deps_in(..., verify = true)` skips the corrupt foreign JAR and selects the repaired copy.
         let stamp = fetch::file_stamp(&old_cached).unwrap();
         fetch::write_verdict(&old_cached, &stamp, &sha);
 
         let (url_repo, stop, handle) = spawn_http_repo(Some(BYTES));
         let repos = vec![test_repo("repair", url_repo.clone())];
         let report_repaired = verify_cached_in(&deps, Some(&repos), &machine, None, cache.path()).unwrap();
+        assert!(old_cached.exists(), "foreign repo root jar must be preserved non-destructively");
+        assert!(!fetch::has_verdict(&old_cached), "stale verdict must be cleared");
+        let repaired_dest = crate::cache::cache_path(cache.path(), &format!("{url_repo}{mpath}"), None).unwrap();
+        assert_eq!(fs::read(&repaired_dest).unwrap(), BYTES);
+
+        // Even if a stale verdict lingered on the corrupt foreign copy, `verify = true` on restore
+        // re-hashes and rejects it, returning the repaired configured copy instead.
+        fetch::write_verdict(&old_cached, &stamp, &sha);
+        let selected = restore_resolver_deps_in(&deps, &repos, &machine, cache.path(), true).unwrap();
         let _ = stop.send(());
         let _ = handle.join();
 
         assert_eq!(report_repaired.verified, 1);
         assert_eq!(report_repaired.downloaded, 1);
         assert_eq!(report_repaired.repaired, 1);
-        assert!(!old_cached.exists(), "corrupt old-root copy must be removed");
-        assert!(!fetch::has_verdict(&old_cached), "stale verdict must be cleared");
-        let repaired_dest = crate::cache::cache_path(cache.path(), &format!("{url_repo}{mpath}"), None).unwrap();
-        assert_eq!(fs::read(&repaired_dest).unwrap(), BYTES);
+        assert_eq!(selected, vec![repaired_dest]);
     }
 }

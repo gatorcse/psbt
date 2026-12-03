@@ -660,7 +660,7 @@ fn install_moving(
     };
     lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
 
-    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref());
+    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref(), opts.verify);
     let selector = Selector {
         repos: &repos,
         cache: &cache,
