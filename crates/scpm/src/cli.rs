@@ -203,6 +203,8 @@ pub enum Command {
     },
     /// Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`).
     Idea(IdeaArgs),
+    /// Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health.
+    Doctor,
 }
 
 #[derive(Debug, Subcommand)]
@@ -539,6 +541,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Install { frozen, verify, systems, all_systems, reset_systems } => {
             let (ws, graph) = load_quiet(&start)?;
             let frozen = frozen || in_ci();
+            let toolchain_jdk_warning = check_toolchain_jdk(&ws, frozen)?;
             for s in &systems {
                 check_system_name(s)?;
             }
@@ -555,6 +558,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
             )?;
             summary.warnings.splice(0..0, ws.warnings.iter().cloned());
+            if let Some(warning) = toolchain_jdk_warning {
+                summary.warnings.push(warning);
+            }
             if cli.json {
                 print_json(&summary)?;
             } else {
@@ -627,6 +633,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Compile { targets, tests, frozen } => {
             let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
             let mut selectors = cli.filter.clone();
             selectors.extend(targets);
             let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
@@ -658,6 +667,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Test { targets, suites, tests, timeout, frozen } => {
             let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
             let mut selectors = cli.filter.clone();
             selectors.extend(targets);
             let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
@@ -687,19 +699,25 @@ fn run(cli: Cli) -> Result<(), Failure> {
             // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock
             // this only restores from the lock, so it never runs `cs` or the resolver. Frozen
             // also leaves IDE files alone.
-            let installed = match install::ensure(&ws, &graph, true) {
-                Ok((lock, summary)) => {
-                    report_ensure(&summary);
-                    Ok(lock)
+            let installed = if let Some(msg) =
+                crate::system::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
+            {
+                Err(RunError::new(msg).in_file(ws.settings_file()))
+            } else {
+                match install::ensure(&ws, &graph, true) {
+                    Ok((lock, summary)) => {
+                        report_ensure(&summary);
+                        Ok(lock)
+                    }
+                    Err(install::InstallError::MachineConfig(diags)) | Err(install::InstallError::Workspace(diags)) => {
+                        return Err(Failure::Config(diags));
+                    }
+                    Err(install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d))) => {
+                        return Err(Failure::Config(d.into()));
+                    }
+                    // A stale lock, a failed download, …: part of the run's one summary.
+                    Err(e) => Err(run_error_from_install(&e)),
                 }
-                Err(install::InstallError::MachineConfig(diags)) | Err(install::InstallError::Workspace(diags)) => {
-                    return Err(Failure::Config(diags));
-                }
-                Err(install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d))) => {
-                    return Err(Failure::Config(d.into()));
-                }
-                // A stale lock, a failed download, …: part of the run's one summary.
-                Err(e) => Err(run_error_from_install(&e)),
             };
             // Held until the run's log is written, as for `compile` and `test`, so another
             // command in this checkout never builds or writes `.scpm/runs` at the same time; a
@@ -726,6 +744,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Run { target, main, frozen, args } => {
             let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
             let target = match (target, &ws.modules[..]) {
                 (Some(t), _) => t,
                 (None, [only]) => only.name.clone(),
@@ -1011,6 +1032,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
             out.flush()?;
             Ok(())
         }
+        Command::Doctor => {
+            let report = crate::doctor::run(&start);
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                let mut out = io::stdout().lock();
+                out.write_all(crate::doctor::render(&report).as_bytes())?;
+                out.flush()?;
+            }
+            if report.ok { Ok(()) } else { Err(Failure::Silent) }
+        }
     }
 }
 
@@ -1152,6 +1184,14 @@ fn check_system_name(system: &str) -> Result<(), Failure> {
         None => {
             Err(Failure::Usage(format!("unknown system `{system}`; known systems: {}", crate::system::known_names())))
         }
+    }
+}
+
+fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option<String>, Failure> {
+    let check = crate::system::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
+    match check.message(ws.settings_file()) {
+        Some(msg) if strict => Err(Failure::Command(msg)),
+        other => Ok(other),
     }
 }
 

@@ -25,7 +25,7 @@ mod client;
 mod lifecycle;
 mod server;
 
-pub use client::{connect_or_start, list, stop_all};
+pub use client::{connect_or_start, list, list_read_only, stop_all};
 pub use server::{ServeArgs, serve};
 
 use crate::worker::{self, WorkerError};
@@ -112,6 +112,57 @@ pub fn dir() -> Result<PathBuf, WorkerError> {
     // a configured or cache directory may be a deliberate one.
     ensure_private_dir(&dir, !fallback)?;
     Ok(dir)
+}
+
+/// The daemon directory path if it already exists on disk (read-only lookup without creating it
+/// or modifying permissions, while still enforcing ownership and fallback symlink checks).
+pub fn existing_dir() -> Option<PathBuf> {
+    let configured = configured_dir().ok()?;
+    let probe = configured.join(format!("{}.sock", "0".repeat(KEY_LEN)));
+    let fallback = probe.as_os_str().len() > MAX_SOCKET_PATH;
+    let dir = if fallback {
+        let dir = fallback_dir();
+        std::path::absolute(&dir).ok()?
+    } else {
+        configured
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = if !fallback { fs::metadata(&dir) } else { fs::symlink_metadata(&dir) }.ok()?;
+        (meta.is_dir() && meta.uid() == uid()).then_some(dir)
+    }
+    #[cfg(not(unix))]
+    {
+        dir.is_dir().then_some(dir)
+    }
+}
+
+/// Non-expired `*.failed` daemon start markers (`(key, reason)`), if any exist.
+pub fn recent_failures() -> Vec<(String, String)> {
+    let Some(dir) = existing_dir() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if !meta.is_file() || meta.uid() != uid() {
+                continue;
+            }
+        }
+        if path.extension().is_some_and(|e| e == "failed")
+            && let Some(key) = path.file_stem().and_then(|s| s.to_str())
+            && let Some(reason) = recent_failure(&path)
+        {
+            out.push((key.to_string(), reason));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 #[cfg(unix)]
@@ -289,6 +340,19 @@ pub(super) fn try_lock(path: &Path, create: bool) -> std::io::Result<Option<File
 #[cfg(unix)]
 pub(super) fn lock_held(path: &Path) -> bool {
     matches!(try_lock(path, false), Ok(None))
+}
+
+/// Whether a daemon (running or starting) holds the lock at `path`, without opening it for
+/// writing or creating it.
+#[cfg(unix)]
+pub(super) fn lock_held_read_only(path: &Path) -> bool {
+    use std::os::fd::AsRawFd;
+    let Ok(file) = fs::OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    // SAFETY: valid fd for the lifetime of `file`.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    rc != 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::WouldBlock
 }
 
 /// The last lines of a log, for error messages.

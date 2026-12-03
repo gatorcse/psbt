@@ -16,6 +16,7 @@ pub mod coord;
 pub mod credentials;
 pub mod daemon;
 pub mod diag;
+pub mod doctor;
 pub mod explain;
 pub mod fetch;
 pub mod filter;

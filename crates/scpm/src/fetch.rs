@@ -40,8 +40,11 @@ pub struct FetchItem {
     /// the challenge's wins.
     pub challenge: Vec<(Option<String>, Auth)>,
     /// `dest` may hold a file cached under another identity: trust it only if its sha256
-    /// matches the lock.
+    /// matches the lock (or matches a persisted verdict when `cache_verdict` is true).
     pub verify_cached: bool,
+    /// Persist and reuse a `(path, size, mtime) -> sha256` verdict file (`.scpm-sha256`) alongside
+    /// `dest` so repeated restores avoid re-hashing unchanged files outside `--verify`.
+    pub cache_verdict: bool,
     /// Other repositories the file may come from, tried in order when this one answers 404 or
     /// 410 (design §5.4: the lock's repository is a hint). Each has its own URL, cache path and
     /// credentials, and none has fallbacks of its own; the sha256 is checked either way.
@@ -168,43 +171,59 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
     let mut present = Vec::new();
     let mut missing = Vec::new();
     for item in items {
-        if fs::metadata(&item.dest).is_ok_and(|m| m.len() == item.size) {
-            present.push(item);
+        if let Ok(meta) = fs::metadata(&item.dest)
+            && meta.len() == item.size
+        {
+            present.push((item, meta));
         } else {
-            let had_verdict = take_verdict_flag(&item.dest);
-            missing.push((item, false, had_verdict));
+            let record_verdict = take_verdict_flag(&item.dest) || item.cache_verdict;
+            missing.push((item, false, record_verdict));
         }
     }
     if !opts.verify {
-        // Files possibly cached by another identity are only trusted after a hash check.
-        let (unverified, trusted): (Vec<_>, Vec<_>) = present.into_iter().partition(|i| i.verify_cached);
-        present = trusted;
-        let hashes = hash_files(unverified.iter().map(|i| i.dest.as_path()).collect());
-        for (item, hash) in unverified.into_iter().zip(hashes) {
-            if hash.as_deref().is_ok_and(|h| h == item.sha256) {
-                present.push(item);
+        // Files possibly cached by another identity (or pinned helpers) are trusted after a hash
+        // check, or a matching persisted `(path, size, mtime)` verdict when `cache_verdict` is set.
+        let mut checked_present = Vec::new();
+        let mut to_hash = Vec::new();
+        for (item, meta) in present {
+            if !item.verify_cached
+                || (item.cache_verdict && read_verdict(&item.dest, &meta).is_some_and(|h| h == item.sha256))
+            {
+                checked_present.push(item);
             } else {
-                let had_verdict = take_verdict_flag(&item.dest);
-                missing.push((item, true, had_verdict));
+                let before = item.cache_verdict.then(|| file_stamp_from_meta(&item.dest, &meta)).flatten();
+                to_hash.push((item, before));
             }
         }
-    }
-    if opts.verify {
+        let hashes = hash_files(to_hash.iter().map(|(i, _)| i.dest.as_path()).collect());
+        for ((item, before), hash) in to_hash.into_iter().zip(hashes) {
+            if hash.as_deref().is_ok_and(|h| h == item.sha256) {
+                if item.cache_verdict {
+                    write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
+                }
+                checked_present.push(item);
+            } else {
+                let record_verdict = take_verdict_flag(&item.dest) || item.cache_verdict;
+                missing.push((item, true, record_verdict));
+            }
+        }
+        report.present = checked_present.len();
+    } else {
         report.verified = present.len();
-        let before_stamps: Vec<Option<FileStamp>> =
-            present.iter().map(|i| has_verdict(&i.dest).then(|| file_stamp(&i.dest)).flatten()).collect();
-        let hashes = hash_files(present.iter().map(|i| i.dest.as_path()).collect());
-        for ((item, before), hash) in present.into_iter().zip(before_stamps).zip(hashes) {
+        let before_stamps: Vec<Option<FileStamp>> = present
+            .iter()
+            .map(|(i, m)| (i.cache_verdict || has_verdict(&i.dest)).then(|| file_stamp_from_meta(&i.dest, m)).flatten())
+            .collect();
+        let hashes = hash_files(present.iter().map(|(i, _)| i.dest.as_path()).collect());
+        for (((item, _), before), hash) in present.into_iter().zip(before_stamps).zip(hashes) {
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
                 write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
                 report.present += 1;
             } else {
-                let had_verdict = take_verdict_flag(&item.dest);
-                missing.push((item, true, had_verdict));
+                let record_verdict = take_verdict_flag(&item.dest) || item.cache_verdict;
+                missing.push((item, true, record_verdict));
             }
         }
-    } else {
-        report.present = present.len();
     }
     if missing.is_empty() {
         return Ok(report);
@@ -765,7 +784,7 @@ fn lock_path(dest: &Path) -> PathBuf {
 
 /// `<dir>/.<name>.scpm-sha256`: cached sha256 verdict for a verified artifact copy. Kept out
 /// of coursier's `.part`, `.lock` and `.sha1` naming so `cs` never touches or mistakes it.
-pub(crate) fn verdict_path(dest: &Path) -> PathBuf {
+pub fn verdict_path(dest: &Path) -> PathBuf {
     match dest.file_name() {
         Some(name) => {
             let mut file_name = std::ffi::OsString::from(".");
@@ -829,6 +848,14 @@ pub(crate) fn has_verdict(path: &Path) -> bool {
 
 pub(crate) fn remove_verdict(path: &Path) {
     let _ = fs::remove_file(verdict_path(path));
+}
+
+/// Whether `vpath` parses as a supported [`Sha256Verdict`] JSON document.
+pub(crate) fn is_valid_verdict_file(vpath: &Path) -> bool {
+    let Ok(bytes) = fs::read(vpath) else {
+        return false;
+    };
+    serde_json::from_slice::<Sha256Verdict>(&bytes).is_ok_and(|v| v.version == VERDICT_VERSION)
 }
 
 fn take_verdict_flag(path: &Path) -> bool {

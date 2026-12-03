@@ -28,7 +28,17 @@ Every `compile`, `test`, and `ci` run writes an NDJSON event log to `.scpm/runs/
 
 ## Example GitHub Actions workflow
 
-Until `scpm` is packaged in the `mise` / Aqua registry ([`#42`](https://github.com/gatorcse/scpm/issues/42), enabling a single `jdx/mise-action` step for both the JDK and `scpm`), cache `~/.cache/coursier/v1` (or `$COURSIER_CACHE`), `~/.cache/scpm/aot`, and `~/.cache/scpm/helpers`:
+Pair `scpm` with `mise` (`jdx/mise-action`) so one tool step provisions your JDK (and external linters like `scalafmt`) matching your local `mise.toml`:
+
+```toml
+# mise.toml
+[tools]
+java = "temurin-25"
+# Once v0.1.0 is published and added to the mise / Aqua registry (#42, #55):
+# scpm = "0.1.0"
+```
+
+Then in `.github/workflows/ci.yml`, cache `~/.cache/coursier/v1` (or `$COURSIER_CACHE`), `~/.cache/scpm/aot`, and `~/.cache/scpm/helpers`:
 
 ```yaml
 name: ci
@@ -41,21 +51,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0 # needed if using -F '...[origin/main]'
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '25'
+      - uses: jdx/mise-action@v2
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/coursier/v1
             ~/.cache/scpm/aot
             ~/.cache/scpm/helpers
-          key: scpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scpm-lock.yaml') }}
+          key: scpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scpm-lock.yaml', 'mise.toml') }}
           restore-keys: |
             scpm-${{ runner.os }}-${{ runner.arch }}-
-      # scpm is not installed by this workflow yet: no release is published.
-      # Build it from a git checkout first, or add an install step once it is packaged.
+      # Before v0.1.0 lands in the mise / Aqua registry (#55), install scpm
+      # from a release tarball or build from source in an earlier step.
       - run: scpm ci
 ```
 

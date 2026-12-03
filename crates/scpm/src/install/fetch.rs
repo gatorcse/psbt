@@ -192,6 +192,7 @@ pub(super) fn fetch_items_with_hasher(
                 auth: access.auth.clone(),
                 challenge: access.challenge.clone(),
                 verify_cached,
+                cache_verdict: false,
                 fallbacks: Vec::new(),
             });
         }

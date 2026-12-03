@@ -27,8 +27,8 @@ use crate::worker::{Worker, WorkerError};
 use super::lifecycle::{hold_unless_running, terminate, wait_gone};
 #[cfg(unix)]
 use super::{
-    NAME, Paths, RPC_TIMEOUT, START_TIMEOUT, STOP_WAIT, daemon_env, dir, jvm_options, key, lock_held, log_tail,
-    peer_is_us, ps, read_info, recent_failure, resolve_executable, setup, write_new,
+    NAME, Paths, RPC_TIMEOUT, START_TIMEOUT, STOP_WAIT, daemon_env, dir, existing_dir, jvm_options, key, lock_held,
+    lock_held_read_only, log_tail, peer_is_us, ps, read_info, recent_failure, resolve_executable, setup, write_new,
 };
 
 #[cfg(unix)]
@@ -208,9 +208,22 @@ fn request_typed<P: Serialize, R: DeserializeOwned>(sock: &Path, method: &str, p
 /// that holds its lock but doesn't answer (starting, or hung) is listed with its `state`.
 #[cfg(unix)]
 pub fn list() -> Vec<DaemonStatus> {
+    let Ok(dir) = dir() else { return Vec::new() };
+    list_in(&dir, true)
+}
+
+/// Read-only status of every known daemon in the existing daemon directory, without creating or
+/// modifying the directory, tightening permissions, or removing stale files.
+#[cfg(unix)]
+pub fn list_read_only() -> Vec<DaemonStatus> {
+    let Some(dir) = existing_dir() else { return Vec::new() };
+    list_in(&dir, false)
+}
+
+#[cfg(unix)]
+fn list_in(dir: &Path, cleanup: bool) -> Vec<DaemonStatus> {
     let mut out = Vec::new();
-    let Ok(dir) = dir() else { return out };
-    let keys: BTreeSet<String> = fs::read_dir(&dir)
+    let keys: BTreeSet<String> = fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
@@ -221,7 +234,7 @@ pub fn list() -> Vec<DaemonStatus> {
         })
         .collect();
     for key in keys {
-        let p = Paths::new(&dir, &key);
+        let p = Paths::new(dir, &key);
         match request_typed::<_, DaemonStatus>(&p.sock, "daemon/status", &Empty {}) {
             Ok(mut status) => {
                 if let Some(rss) = status.worker_pid.and_then(|pid| ps(pid as u32, "rss")) {
@@ -230,7 +243,7 @@ pub fn list() -> Vec<DaemonStatus> {
                 out.push(status);
             }
             Err(e) => {
-                let Some(_lock) = hold_unless_running(&p, |info| {
+                let mut push_running = |info: super::DaemonInfo| {
                     let state = match (p.sock.exists(), info.ready) {
                         (true, _) => "unresponsive",
                         (false, true) => "stopping",
@@ -257,7 +270,14 @@ pub fn list() -> Vec<DaemonStatus> {
                         worker: None,
                         error: Some(e.to_string()),
                     });
-                }) else {
+                };
+                if !cleanup {
+                    if lock_held_read_only(&p.lock) {
+                        push_running(read_info(&p.info));
+                    }
+                    continue;
+                }
+                let Some(_lock) = hold_unless_running(&p, push_running) else {
                     continue;
                 };
                 // No daemon: remove what it left behind (holding its lock, so none starts meanwhile).
@@ -282,6 +302,11 @@ pub fn list() -> Vec<DaemonStatus> {
 
 #[cfg(not(unix))]
 pub fn list() -> Vec<DaemonStatus> {
+    Vec::new()
+}
+
+#[cfg(not(unix))]
+pub fn list_read_only() -> Vec<DaemonStatus> {
     Vec::new()
 }
 

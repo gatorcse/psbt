@@ -27,9 +27,11 @@ Today, `toolchain.jdk` sets the default major version for:
 - Module `release` targets (when `release:` is omitted on a module)
 - IntelliJ `.idea/misc.xml` fallback when generating project files
 
-::: info Enforcement vs. Installation
-Checking your ambient JDK against `toolchain.jdk` (warning locally, erroring in `--frozen` / `scpm ci`) is planned in [`#39`](https://github.com/gatorcse/scpm/issues/39). Installing the JDK itself is left to your JDK manager of choice (`mise`, SDKMAN!, Homebrew, etc.).
-:::
+It is also enforced against your active JDK:
+- **Locally** (`scpm install`, `compile`, `test`, `run`): mismatches emit a warning pointing you to `mise` or `SCPM_JAVA_HOME` / `SCPM_JAVA`.
+- **In CI / frozen mode** (`scpm install --frozen`, `compile --frozen`, `test --frozen`, `run --frozen`, and `scpm ci`): mismatches fail the command (and emit file-anchored GitHub Actions `::error` annotations under `scpm ci`).
+
+Installing the JDK itself is delegated to your toolchain manager (`mise`, SDKMAN!, Homebrew, etc.). Run `scpm doctor` to inspect your detected JDK, architecture parity, `toolchain.jdk` match, and Project Leyden AOT readiness.
 
 ## Targeting an older Java release (`release:`)
 

@@ -93,6 +93,44 @@ fn cache_dir_from(override_dir: Option<&OsStr>, platform_cache: Option<PathBuf>)
     platform_cache.map(|c| c.join("scpm/aot"))
 }
 
+/// Summary of whether Project Leyden AOT caching can be used for `java`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AotAvailability {
+    Available { cache_dir: PathBuf, archives: usize },
+    DisabledByEnv,
+    JdkTooOld { detected: u32, min: u32 },
+    IncompatibleAmbientEnv { vars: Vec<String> },
+    NoCacheDir,
+}
+
+/// Inspects Leyden AOT readiness for `java` without training or creating directories.
+pub fn availability(java: &Java) -> AotAvailability {
+    if !enabled() {
+        return AotAvailability::DisabledByEnv;
+    }
+    if java.major < MIN_JAVA {
+        return AotAvailability::JdkTooOld { detected: java.major, min: MIN_JAVA };
+    }
+    let vars: Vec<String> = AMBIENT_JAVA_ENVS
+        .iter()
+        .filter(|name| std::env::var(name).is_ok_and(|v| v.split_whitespace().any(has_incompatible_option)))
+        .map(|s| (*s).to_string())
+        .collect();
+    if !vars.is_empty() {
+        return AotAvailability::IncompatibleAmbientEnv { vars };
+    }
+    let Some(dir) = cache_dir() else {
+        return AotAvailability::NoCacheDir;
+    };
+    let archives = fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "aot") && e.path().is_file())
+        .count();
+    AotAvailability::Available { cache_dir: dir, archives }
+}
+
 fn has_incompatible_option(opt: &str) -> bool {
     opt.starts_with("-XX:AOT")
         || opt.starts_with("-Xshare:")

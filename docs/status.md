@@ -28,6 +28,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 ### Compilation, Testing & Runtime
 - JVM builds for **Scala 3**, **Scala 2.13**, **Scala 2.12** (in workspace configs), and **Java-only** (`scala: none`)
 - Cross-building across multiple Scala versions on the JVM
+- `toolchain.jdk` enforcement: warns locally and fails under `--frozen` / `scpm ci` (with GitHub annotations) when the active JDK major version does not match
 - Rust SHA-256 input fingerprinting (skips unchanged variants with zero JVM launches)
 - Incremental compilation via Zinc `2.1.0` (`compile-worker`)
 - Forked plain-Java test runner auto-detecting MUnit, ScalaTest, Weaver, ZIO Test, uTest, Specs2, ScalaCheck, and JUnit 4 (`junit-interface`)
@@ -37,6 +38,8 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 ### Performance, Reporting & Tooling
 - Shared Unix compile daemon (`scpm daemon ls|stop|logs`) with 1-hour idle shutdown and ZGC heap cap
 - JDK 25+ Project Leyden AOT caching for `compile-worker` and `resolver`
+- Persisted `(path, size, mtime)` SHA-256 verdict caching for pinned helper JARs (`--verify` and metadata mismatches still re-hash in full)
+- `scpm doctor` read-only environment & workspace health diagnostics (`--json` supported)
 - Structured `.scpm/runs/*.ndjson` run logs, `--json` output mode, and automatic GitHub Actions annotations + step summaries
 - IDE integration: `scpm ide metals` (`.metals/mbt.json`), `scpm idea` (native `.idea/`), `scpm bsp` / `scpm bsp --setup` (BSP `2.1.0` with cached workspace stamp + `ide.semanticdb`)
 - MCP server (`scpm mcp`) with 9 read/build tools and 2 workspace/run resources
@@ -45,13 +48,14 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 
 ## Roadmap & open gaps
 
-### v0.1.0 — Phase 1 Release & Consolidation
+### Initial Release (`v0.1.0`)
 - **First release & distribution**: Ship `v0.1.0` binaries (`#55`), publish helper JARs to Maven Central (`#60`), sign/notarize macOS binaries (`#59`), ship third-party license notices (`#58`), and validate `scpm ci` on a real 10–30 module OSS project (`#56`).
 
 ### Toolchain & Platform Parity
-- **Enforce `toolchain.jdk`**: Warn locally and error under `--frozen` / `scpm ci` when the detected JDK major version doesn't match `toolchain.jdk` (`#39`).
+- **`mise` / Aqua registry packaging**: Publish `scpm` in the `mise` / Aqua registry once `v0.1.0` is released (`#42`, `#55`).
+
+### Windows Support
 - **Windows parity**: Named-pipe shared daemon transport and Windows CI/release artifacts (`#40`). Today Windows runs cold foreground workers.
-- **`scpm doctor` & `mise` packaging**: Health/diagnostics command plus `mise` / Aqua registry packaging (`#42`) and helper JAR hash caching (`#41`).
 
 ### Phase 2 — Daily Driver
 - **Dependency maintenance & MCP write tools**: `scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`, `versionScheme` conflict checks, and MCP write tools (`#44`).

@@ -201,25 +201,18 @@ pub fn cache_dir() -> Result<PathBuf, HelperError> {
 /// `helper`'s jars (see the module docs for where they come from). `machine` gives the proxy
 /// and `helperMirror` for a download; `None` loads the user's own settings, only when needed.
 pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperError> {
+    jars_with_verify(helper, machine, false)
+}
+
+/// Like [`jars`], with explicit control over bypassing cached SHA-256 verdicts (`verify`).
+pub fn jars_with_verify(helper: Helper, machine: Option<&Machine>, verify: bool) -> Result<Jars, HelperError> {
     if let Some(value) = std::env::var_os(helper.env_var()).filter(|v| !v.is_empty()) {
         // A debug build is a development build, where these variables are routine.
         let released =
             !cfg!(debug_assertions) && HelperList::parse(HELPER_LIST).ok().is_some_and(|l| l.release.is_some());
         return from_env(helper, &value, released);
     }
-    let test_list =
-        if cfg!(debug_assertions) { std::env::var_os(TEST_LIST_ENV).filter(|c| !c.is_empty()) } else { None };
-    let text = match &test_list {
-        Some(path) => std::fs::read_to_string(path)
-            .map_err(|e| HelperError::Setup(format!("{}: {e}", Path::new(&path).display())))?,
-        None => HELPER_LIST.to_string(),
-    };
-    let list = HelperList::parse(&text).map_err(|e| {
-        HelperError::Setup(match &test_list {
-            Some(path) => format!("the helper list {} is invalid: {e}", Path::new(path).display()),
-            None => format!("scpm's built-in list of helper jars is invalid: {e}"),
-        })
-    })?;
+    let (test_list, list) = active_list()?;
     // A debug build is a development build: it runs the checkout's own jars, which may be newer
     // than any release.
     if test_list.is_none()
@@ -250,8 +243,25 @@ pub fn jars(helper: Helper, machine: Option<&Machine>) -> Result<Jars, HelperErr
                 if helper == Helper::Resolver { "s' classpath" } else { "" },
             ))
         })?;
-    let paths = restore(helper, pinned, urls, machine)?;
+    let paths = restore(helper, pinned, urls, machine, verify)?;
     Ok(Jars { paths, notice: None, pinned: Some(pinned.iter().map(|j| j.sha256.clone()).collect()) })
+}
+
+fn active_list() -> Result<(Option<std::ffi::OsString>, HelperList), HelperError> {
+    let test_list =
+        if cfg!(debug_assertions) { std::env::var_os(TEST_LIST_ENV).filter(|c| !c.is_empty()) } else { None };
+    let text = match &test_list {
+        Some(path) => std::fs::read_to_string(path)
+            .map_err(|e| HelperError::Setup(format!("{}: {e}", Path::new(&path).display())))?,
+        None => HELPER_LIST.to_string(),
+    };
+    let list = HelperList::parse(&text).map_err(|e| {
+        HelperError::Setup(match &test_list {
+            Some(path) => format!("the helper list {} is invalid: {e}", Path::new(path).display()),
+            None => format!("scpm's built-in list of helper jars is invalid: {e}"),
+        })
+    })?;
+    Ok((test_list, list))
 }
 
 /// The jars an environment variable names, which aren't checked against any pin. The resolver's
@@ -314,37 +324,99 @@ pub(crate) fn find_jar(out: &Path, project: &str) -> Option<PathBuf> {
     found.pop()
 }
 
-/// Downloads what isn't cached yet, checking each jar's sha256 and size. A cached jar is hashed
-/// again on every use (they are small, and the resolver's only run on a re-lock): a corrupted
-/// or replaced jar is downloaded again rather than run, and the sha256 a compile fingerprint
-/// uses is always the one just checked. No credentials are ever sent: the assets are public,
-/// and a mirror must allow anonymous access.
+fn helper_fetch_item(helper: Helper, jar: &PinnedJar, url: String, dest: PathBuf) -> FetchItem {
+    FetchItem {
+        key: format!("{} {}", helper.name(), jar.name),
+        url,
+        dest,
+        sha256: jar.sha256.clone(),
+        size: jar.size,
+        auth: Ok(None),
+        challenge: Vec::new(),
+        verify_cached: true,
+        cache_verdict: true,
+        fallbacks: Vec::new(),
+    }
+}
+
+/// Downloads what isn't cached yet, checking each jar's sha256 and size. On first use or when a
+/// jar's `(path, size, mtime)` changes, the sha256 is verified and persisted to a sidecar verdict
+/// file (`.scpm-sha256`) so repeated launches skip re-hashing unchanged jars; downloads and
+/// `--verify` always perform a full sha256 check. No credentials are ever sent: the assets are
+/// public, and a mirror must allow anonymous access.
 fn restore(
     helper: Helper,
     pinned: &[PinnedJar],
     urls: Vec<String>,
     machine: &Machine,
+    verify: bool,
 ) -> Result<Vec<PathBuf>, HelperError> {
     let dir = cache_dir()?;
     let items: Vec<FetchItem> = pinned
         .iter()
         .zip(urls)
-        .map(|(jar, url)| FetchItem {
-            key: format!("{} {}", helper.name(), jar.name),
-            url,
-            dest: dir.join(format!("{}.jar", jar.sha256)),
-            sha256: jar.sha256.clone(),
-            size: jar.size,
-            auth: Ok(None),
-            challenge: Vec::new(),
-            verify_cached: true,
-            fallbacks: Vec::new(),
-        })
+        .map(|(jar, url)| helper_fetch_item(helper, jar, url, dir.join(format!("{}.jar", jar.sha256))))
         .collect();
     let paths = items.iter().map(|i| i.dest.clone()).collect();
-    fetch::fetch_all(items, FetchOptions { verify: false, proxy: machine.proxy.clone() })
-        .map_err(HelperError::Fetch)?;
+    fetch::fetch_all(items, FetchOptions { verify, proxy: machine.proxy.clone() }).map_err(HelperError::Fetch)?;
     Ok(paths)
+}
+
+/// Re-hashes cached helper jars present in `<cache>/scpm/helpers`, bypassing `.scpm-sha256`
+/// verdicts and repairing mismatched jars when download URLs are available. Used by
+/// `scpm install --verify`.
+pub fn verify_cached(machine: &Machine) -> Result<fetch::FetchReport, HelperError> {
+    let (_, list) = active_list()?;
+    let Ok(dir) = cache_dir() else {
+        return Ok(fetch::FetchReport::default());
+    };
+    if !dir.is_dir() {
+        return Ok(fetch::FetchReport::default());
+    }
+    let mut items = Vec::new();
+    let mut local_only = Vec::new();
+    for helper in Helper::ALL {
+        let Ok(pinned) = list.jars(helper) else { continue };
+        let urls = list.urls(helper, machine.helper_mirror.as_deref()).ok().flatten();
+        for (idx, jar) in pinned.iter().enumerate() {
+            let dest = dir.join(format!("{}.jar", jar.sha256));
+            if !dest.exists() && !fetch::has_verdict(&dest) {
+                continue;
+            }
+            if let Some(urls) = &urls {
+                items.push(helper_fetch_item(helper, jar, urls[idx].clone(), dest));
+            } else {
+                local_only.push((helper, jar, dest));
+            }
+        }
+    }
+    let mut report = if items.is_empty() {
+        fetch::FetchReport::default()
+    } else {
+        fetch::fetch_all(items, FetchOptions { verify: true, proxy: machine.proxy.clone() })
+            .map_err(HelperError::Fetch)?
+    };
+    for (helper, jar, dest) in local_only {
+        if !dest.is_file() {
+            fetch::remove_verdict(&dest);
+            continue;
+        }
+        report.verified += 1;
+        let len_ok = std::fs::metadata(&dest).is_ok_and(|m| m.len() == jar.size);
+        let hash = fetch::sha256_file(&dest);
+        if !len_ok || hash.as_deref().is_ok_and(|h| h != jar.sha256) || hash.is_err() {
+            fetch::remove_verdict(&dest);
+            return Err(HelperError::Setup(format!(
+                "cached {} jar {} ({}) failed sha256 verification against {}",
+                helper.name(),
+                jar.name,
+                dest.display(),
+                jar.sha256
+            )));
+        }
+        report.present += 1;
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

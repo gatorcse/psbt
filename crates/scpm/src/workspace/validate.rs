@@ -122,6 +122,17 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
     {
         diags.push(ctx.in_ws(d.at_key("toolchain.scala")));
     }
+    if let Some(jdk) = &config.toolchain.jdk
+        && crate::install::jdk_major(jdk).and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m == 0)
+    {
+        diags.push(
+            ctx.in_ws(
+                Diagnostic::new(format!("`{jdk}` is not a valid JDK specification"))
+                    .at_key("toolchain.jdk")
+                    .with_help("use a major version or distribution:version, e.g. `25` or `temurin:25`"),
+            ),
+        );
+    }
     if let Some(systems) = &config.lock.systems {
         if systems.is_empty() {
             diags.push(ctx.in_ws(Diagnostic::new("`lock.systems` is empty").at_key("lock.systems").with_help(

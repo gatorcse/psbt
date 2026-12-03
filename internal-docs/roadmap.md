@@ -17,7 +17,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - [x] **Resolve.** Check which parts of the resolution context (JDK, OS, arch) the native `cs` CLI can apply. Drive native `cs fetch -j` from Rust and turn the report into a draft `scpm-lock.yaml`, computing sha256 values. (Superseded by the default JVM resolver sidecar.)
 - [x] **Lock restore.** Rust fetches locked artifacts into a coursier-layout cache, run concurrently with `cs` against the same cache. This proves the lock and `.part` files interoperate, and seeds the Phase 1 compatibility suite.
 - [x] **Worker.** A minimal Scala JVM worker embedding Zinc 2.1, compiling one module over JSON lines on stdio (internal-docs/worker-protocol.md) and streaming diagnostics.
-- [x] **Startup economics & JDK 25 AOT caching on GitHub Actions runners:** Project Leyden AOT caching shipped for `resolver` and `compile-worker` (PR #79: 35–38% faster ARM64 CI shards, ~21% faster local `resolver`, ~46% faster local `compile-worker` init; CI caches AOT archives per OS/arch/JDK release hash).
+- [x] **Startup economics, JDK 25 AOT caching & helper verdict caching (`#41`):** Project Leyden AOT caching shipped for `resolver` and `compile-worker` (PR #79: 35–38% faster ARM64 CI shards, ~21% faster local `resolver`, ~46% faster local `compile-worker` init; CI caches AOT archives per OS/arch/JDK release hash), and pinned helper JARs cache persisted `(path, size, mtime)` SHA-256 verdicts outside `--verify`.
 - [ ] **Portable analysis.** Compile in worktree A, clone the outputs copy-on-write into worktree B, and confirm the next compile in B is incremental.
 - [x] **Metals v2.** Hand-write an `.metals/mbt.json` for a two-module project, one Scala 2.13 and one Scala 3.8.4+, and confirm v2.0.0-RC1 gives full navigation in both. (Implemented in `scpm ide metals`; full editor-session check remains in Phase 2.)
 - [ ] **IntelliJ baseline.** Import one real project as native sbt, sbt-BSP and bleep-BSP, and write down concretely what is worse in each. That tells us whether the problem is IntelliJ's BSP client or the server, and how early we need `scpm idea` or a plugin.
@@ -37,7 +37,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - [x] Stale lock: locally `compile`/`test`/`run` install first and print what changed; with `CI=true` or `--frozen` it is an error.
 - [x] `scpm ci` = `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), as one run with one summary. With an up-to-date lock it needs only a JDK: no `cs`, no resolver.
 - [x] Resolution through the resolver sidecar (universal multi-system locking, `why` graph, and `sources` fetching); legacy `cs` CLI fallback retired (`#37`).
-- [ ] **Toolchain enforcement (`#39`):** validate the active project JDK major version against configured `toolchain.jdk` (warning locally, erroring under `--frozen` / `scpm ci` with a hint pointing to `mise` / `SCPM_JAVA_HOME`). JDK provisioning itself is delegated to `mise`.
+- [x] **Toolchain enforcement (`#39`):** validate the active project JDK major version against configured `toolchain.jdk` (warning locally, erroring under `--frozen` / `scpm ci` with a hint pointing to `mise` / `SCPM_JAVA_HOME`). JDK provisioning itself is delegated to `mise`.
 - [x] Rust lock-restore fetcher: direct jar downloads into the coursier cache layout, no POMs, with repository `credentials` and coursier's `COURSIER_CREDENTIALS` / `credentials.properties`. Ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache.
 
 **Build commands**
@@ -60,7 +60,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 ## Phase 2 — Daily driver
 
 - [x] **M6:** Shared compile daemon with idle timeout and heap cap; `scpm daemon ls|stop|logs`. `scpm mcp` and `scpm bsp` use it. (Unix sockets only; `daemon top` and Windows transport still to do.)
-- `scpm doctor`: environment and config checks (JDKs, Leyden AOT availability, cache health, credentials, stale daemons, Scala 3 versions below the Metals v2 floor).
+- [x] **`scpm doctor` (`#42`):** environment and config checks (JDKs, Leyden AOT availability, cache health, credentials, stale daemons, Scala 3 versions below the Metals v2 floor). Remaining in `#42`: `mise`/Aqua registry packaging once `v0.1.0` releases (`#55`).
 - IDE: `.metals/mbt.json` generation, a narrow BSP server (`scpm bsp`) with solid run/test environments and source jars, and `scpm idea` to generate native IntelliJ project files.
   - [x] **M8:** `scpm ide metals` writes `.metals/mbt.json` (Metals v2 format as of v2.0.0-RC1), and `scpm idea` writes native IntelliJ project files. Sources jars are fetched on demand and are not locked. A non-frozen `scpm install` keeps both up to date when scpm owns them (an importer-owned `mbt.json` and IntelliJ files scpm didn't write are left alone; design §10).
   - [x] **M9:** `scpm bsp` is a narrow BSP 2.1 server, with `.bsp/scpm.json` written by `scpm bsp --setup`. It covers targets, sources, options, dependency sources and modules, JVM run and test environments, main and test classes, and compile, test and run on the shared daemon with diagnostics and cancellation (design §10.3). It was checked against bsp4j 2.1.1 with strict message validation, but not yet in an IntelliJ or Metals session.

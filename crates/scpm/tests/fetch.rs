@@ -33,6 +33,7 @@ fn item(url: String, dest: &Path, body: &[u8]) -> FetchItem {
         auth: Ok(None),
         challenge: Vec::new(),
         verify_cached: false,
+        cache_verdict: false,
         fallbacks: Vec::new(),
     }
 }
@@ -435,5 +436,53 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
     let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].dest, fallback_jar);
     let report = fetch_all(items, FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (0, 1));
+}
+
+#[test]
+fn cached_verdict_for_verify_cached_item_skips_rehash_until_change_or_verify() {
+    let server = Server::maven(hello_repo_files(JAR), None);
+    let cache = tempfile::tempdir().unwrap();
+    let dest = cache.path().join("helpers/hello-1.0.jar");
+    let mut fetch_item = item(server.url(HELLO_JAR_PATH), &dest, JAR);
+    fetch_item.verify_cached = true;
+    fetch_item.cache_verdict = true;
+
+    let report = fetch_all(vec![fetch_item.clone()], FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (1, 0));
+    assert_eq!(server.count(HELLO_JAR_PATH), 1);
+
+    // Second check trusts the persisted verdict without opening/hashing `dest`.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&dest);
+    let report = fetch_all(vec![fetch_item.clone()], FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.present), (0, 1));
+    assert_eq!(server.count(HELLO_JAR_PATH), 1);
+    #[cfg(unix)]
+    drop(_guard);
+
+    // Changing mtime invalidates the verdict, detects corrupt bytes, repairs, and refreshes verdict.
+    let mtime = fs::metadata(&dest).unwrap().modified().unwrap();
+    let mut corrupt = JAR.to_vec();
+    corrupt[0] ^= 0xff;
+    fs::write(&dest, &corrupt).unwrap();
+    fs::OpenOptions::new().write(true).open(&dest).unwrap().set_modified(mtime + Duration::from_secs(2)).unwrap();
+    let report = fetch_all(vec![fetch_item.clone()], FetchOptions::default()).unwrap();
+    assert_eq!((report.downloaded, report.repaired), (1, 1));
+    assert_eq!(server.count(HELLO_JAR_PATH), 2);
+    assert_eq!(fs::read(&dest).unwrap(), JAR);
+
+    // Preserving `(len, mtime)` after corruption still triggers repair under `--verify`.
+    let stamp_time = fs::metadata(&dest).unwrap().modified().unwrap();
+    fs::write(&dest, &corrupt).unwrap();
+    fs::OpenOptions::new().write(true).open(&dest).unwrap().set_modified(stamp_time).unwrap();
+    let report = fetch_all(vec![fetch_item.clone()], FetchOptions { verify: true, ..Default::default() }).unwrap();
+    assert_eq!((report.verified, report.repaired, report.downloaded), (1, 1, 1));
+    assert_eq!(fs::read(&dest).unwrap(), JAR);
+
+    // Repaired file has a fresh valid verdict and again skips reading `dest`.
+    #[cfg(unix)]
+    let _guard = make_unreadable(&dest);
+    let report = fetch_all(vec![fetch_item], FetchOptions::default()).unwrap();
     assert_eq!((report.downloaded, report.present), (0, 1));
 }
