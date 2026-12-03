@@ -5,7 +5,10 @@ import ch.epfl.scala.debugadapter.testing.SingleTestResult
 import munit.FunSuite
 
 import java.io.Closeable
-import scala.concurrent.{ExecutionContext, Future, Promise}
+import java.net.InetSocketAddress
+import java.nio.file.{Files, Paths}
+import scala.concurrent.duration.*
+import scala.concurrent.{Await, ExecutionContext, Future, Promise}
 import scala.util.{Failure, Try}
 
 class DebugMainSuite extends FunSuite:
@@ -120,4 +123,43 @@ class DebugMainSuite extends FunSuite:
       assert(server.serverSocket.getInetAddress.isLoopbackAddress, s"expected loopback, got ${server.serverSocket.getInetAddress}")
       assertEquals(server.uri.getHost, "127.0.0.1")
     finally server.close()
+  }
+
+  test("ScpmDebuggee fails promptly when the JVM exits before listening") {
+    val isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
+    val javaBin = Paths.get(System.getProperty("java.home"), "bin", if isWin then "java.exe" else "java")
+    assume(Files.isExecutable(javaBin), "java executable required")
+    val spec = DebugSpec(
+      mode = "main",
+      name = "bad-jvm",
+      scalaVersion = Some("3.9.0"),
+      javaHome = Some(System.getProperty("java.home")),
+      javaBin = javaBin.toString,
+      workingDirectory = System.getProperty("user.dir"),
+      env = Map.empty,
+      jvmOptions = List("-Xmxinvalid"),
+      mainClass = Some("unused.Main"),
+      arguments = Nil,
+      runtimeClasspath = Nil,
+      testRunnerClasspath = Nil,
+      testRun = None,
+      scalaCompilerClasspath = Nil,
+      modules = Nil,
+      libraries = Nil,
+      unmanagedEntries = Nil
+    )
+    val logger = new Logger:
+      def debug(msg: => String): Unit = ()
+      def info(msg: => String): Unit = ()
+      def warn(msg: => String): Unit = ()
+      def error(msg: => String): Unit = ()
+      def trace(t: => Throwable): Unit = ()
+    val listener = new DebuggeeListener:
+      def onListening(address: InetSocketAddress): Unit = ()
+      def out(line: String): Unit = ()
+      def err(line: String): Unit = ()
+      def testResult(data: ch.epfl.scala.debugadapter.testing.TestSuiteSummary): Unit = ()
+    val handle = new ScpmDebuggee(spec, logger, _ => ()).run(listener)
+    val err = Await.result(handle.future.failed, 10.seconds)
+    assert(err.getMessage.contains("exited before listening"), s"unexpected error: ${err.getMessage}")
   }

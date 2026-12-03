@@ -52,7 +52,7 @@ fn debug_adapter_deps() -> Vec<String> {
 
 pub(super) struct DebugSessionHandle {
     pub(super) id: u64,
-    pub(super) request_key: String,
+    pub(super) request_flag: Arc<AtomicBool>,
     pid: u32,
     stdin: Mutex<Option<ChildStdin>>,
     stopped: AtomicBool,
@@ -453,10 +453,11 @@ impl Server {
         }
     }
 
-    pub(super) fn stop_debug_sessions_for_key(&self, key: &str) {
+    pub(super) fn stop_debug_sessions_for_request(&self, flag: &Arc<AtomicBool>) {
         let matched: Vec<Arc<DebugSessionHandle>> = {
             let mut sessions = lock(&self.debug_sessions);
-            let ids: Vec<u64> = sessions.iter().filter(|(_, s)| s.request_key == key).map(|(id, _)| *id).collect();
+            let ids: Vec<u64> =
+                sessions.iter().filter(|(_, s)| Arc::ptr_eq(&s.request_flag, flag)).map(|(id, _)| *id).collect();
             ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
         };
         for s in matched {
@@ -573,7 +574,7 @@ impl Server {
         let exited = Arc::new(AtomicBool::new(false));
         let handle = Arc::new(DebugSessionHandle {
             id: session_id,
-            request_key: key.to_string(),
+            request_flag: flag.clone(),
             pid,
             stdin: Mutex::new(Some(stdin)),
             stopped: AtomicBool::new(false),
@@ -657,10 +658,9 @@ impl Server {
                 if !sent_listening {
                     let _ = listen_tx.send(Err("debug adapter exited before listening".into()));
                 }
-                if !handle.stopped.load(Ordering::SeqCst) {
-                    // Ensure no orphaned child debuggee outlives an unexpected adapter exit.
-                    kill_group(handle.pid);
-                }
+                // Reap any surviving child debuggees before waiting/reusing the PID, even if
+                // `stop()` raced with an abrupt adapter exit.
+                kill_group(handle.pid);
                 let _ = child.wait();
                 exited.store(true, Ordering::SeqCst);
                 lock(&server.debug_sessions).remove(&handle.id);

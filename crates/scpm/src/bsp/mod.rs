@@ -382,7 +382,7 @@ impl Server {
             .unwrap_or_else(|_| Err((INTERNAL_ERROR, format!("internal error in `{method}`"))));
         lock(&self.requests).remove(&key);
         let reply = if flag.load(Ordering::SeqCst) {
-            self.stop_debug_sessions_for_key(&key);
+            self.stop_debug_sessions_for_request(&flag);
             error_reply(id, REQUEST_CANCELLED, "request cancelled")
         } else {
             match result {

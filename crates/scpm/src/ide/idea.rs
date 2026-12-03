@@ -102,6 +102,9 @@ pub fn esc(s: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
+            '\t' => out.push_str("&#9;"),
+            '\n' => out.push_str("&#10;"),
+            '\r' => out.push_str("&#13;"),
             c => out.push(c),
         }
     }
@@ -806,7 +809,7 @@ mod tests {
         assert_eq!(paths.module(&root), "$MODULE_DIR$/../..");
         assert_eq!(paths.project(&home.join(".cache/x.jar")), "$USER_HOME$/.cache/x.jar");
         assert_eq!(paths.jar_url(&opt), format!("jar://{}!/", slash_path(&opt)));
-        assert_eq!(esc("a<\"&'>"), "a&lt;&quot;&amp;&apos;&gt;");
+        assert_eq!(esc("a<\"&'>\t\n\r"), "a&lt;&quot;&amp;&apos;&gt;&#9;&#10;&#13;");
         // Relative paths (`COURSIER_CACHE=./cache`) resolve against the current directory.
         let cwd = std::env::current_dir().unwrap();
         let here = Paths { root: cwd.clone(), home: None };
@@ -860,6 +863,46 @@ mod tests {
         out
     }
 
+    fn decode_xml_attr(raw: &str) -> String {
+        // XML 1.0 attribute-value normalization converts unescaped whitespace (#xD, #xA, #x9)
+        // to #x20 before character/entity references are expanded.
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    out.push(' ');
+                }
+                '\n' | '\t' => out.push(' '),
+                '&' => {
+                    let mut ent = String::new();
+                    for c in chars.by_ref() {
+                        if c == ';' {
+                            break;
+                        }
+                        ent.push(c);
+                    }
+                    match ent.as_str() {
+                        "amp" => out.push('&'),
+                        "lt" => out.push('<'),
+                        "gt" => out.push('>'),
+                        "quot" => out.push('"'),
+                        "apos" => out.push('\''),
+                        "#9" => out.push('\t'),
+                        "#10" => out.push('\n'),
+                        "#13" => out.push('\r'),
+                        other => panic!("unexpected XML entity: &{other};"),
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out
+    }
+
     #[test]
     fn javac_options_quoting_and_compiler_xml() {
         let cases = [
@@ -872,11 +915,19 @@ mod tests {
                 r"plain\slash".to_string(),
                 r#"foo\"bar"#.to_string(),
                 r"a b\\".to_string(),
+                "-Aseparator=\t".to_string(),
+                "-Amsg=line1\nline2\rline3".to_string(),
             ],
         ];
         for opts in cases {
             let joined = join_javac_options(&opts);
             assert_eq!(parse_javac_options_roundtrip(&joined), opts, "joined: {joined}");
+            let xml = compiler_xml(&[("app".into(), joined.clone())], &[]);
+            let marker = "<module name=\"app\" options=\"";
+            let start = xml.find(marker).expect("options attr") + marker.len();
+            let end = start + xml[start..].find("\" />").expect("closing quote");
+            let attr_decoded = decode_xml_attr(&xml[start..end]);
+            assert_eq!(parse_javac_options_roundtrip(&attr_decoded), opts, "xml attr: {xml}");
         }
         let xml = compiler_xml(&[("app".into(), "-parameters -Xlint:all".into())], &[("app".into(), "17".into())]);
         assert!(xml.contains("<component name=\"JavacSettings\">"));

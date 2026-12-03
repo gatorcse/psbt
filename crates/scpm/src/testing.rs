@@ -611,13 +611,19 @@ struct CachedTestClasses {
     suites: Vec<(String, Vec<String>)>,
 }
 
-fn test_runtime_hash(lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
+fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
     let mut h = Sha256::new();
     h.update(v.jvm_options.join("\0").as_bytes());
     if let Some(vlock) = lock.variants.get(&v.id) {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
             match entry {
-                ClasspathEntry::Module { module } => h.update(format!("M:{module}\n").as_bytes()),
+                ClasspathEntry::Module { module } => {
+                    h.update(format!("M:{module}\n").as_bytes());
+                    match fs::read_to_string(root.join(".scpm/out").join(module).join("fingerprint")) {
+                        Ok(fp) => h.update(format!("MF:{fp}\n").as_bytes()),
+                        Err(_) => h.update(b"MF:missing\n"),
+                    }
+                }
                 ClasspathEntry::Artifact(key) => h.update(format!("A:{key}\n").as_bytes()),
             }
         }
@@ -652,7 +658,7 @@ pub fn discover_tests_cached(
     let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
         return Ok(DiscoveryOutcome::Uncompiled);
     };
-    let runtime_hash = test_runtime_hash(tc.lock, v);
+    let runtime_hash = test_runtime_hash(&tc.ws.root, tc.lock, v);
     let cache_path = out_dir.join("test-classes.json");
     if let Ok(bytes) = fs::read(&cache_path)
         && let Ok(cached) = serde_json::from_slice::<CachedTestClasses>(&bytes)
@@ -688,7 +694,7 @@ pub fn read_cached_discovered_tests(
     let Ok(bytes) = fs::read(out_dir.join("test-classes.json")) else {
         return Vec::new();
     };
-    let runtime_hash = test_runtime_hash(lock, v);
+    let runtime_hash = test_runtime_hash(root, lock, v);
     match serde_json::from_slice::<CachedTestClasses>(&bytes) {
         Ok(cached) if cached.fingerprint == fingerprint && cached.runtime_hash == runtime_hash => cached.suites,
         _ => Vec::new(),
@@ -740,5 +746,39 @@ mod tests {
         token.cancel("first");
         token.cancel("second");
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn test_runtime_hash_tracks_runtime_module_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("scpm-workspace.yaml"), "modules:\n  - modules/*\n").unwrap();
+        for (m, body) in
+            [("app", "scala: none\nruntimeDependencies:\n  rtlib: workspace:*\n"), ("rtlib", "scala: none\n")]
+        {
+            let p = root.join("modules").join(m);
+            fs::create_dir_all(p.join("src/main/java")).unwrap();
+            fs::write(p.join("scpm.yaml"), body).unwrap();
+        }
+        let ws = crate::workspace::load(root).unwrap();
+        let v = ws.variant("app@jvm").unwrap();
+        let mut lock = crate::lockfile::Lockfile::default();
+        lock.variants.insert(
+            v.id.clone(),
+            crate::lockfile::VariantLock {
+                test_runtime_classpath: crate::lockfile::Classpath::plain([ClasspathEntry::Module {
+                    module: "rtlib@jvm".into(),
+                }]),
+                ..Default::default()
+            },
+        );
+        let before = test_runtime_hash(root, &lock, v);
+        fs::create_dir_all(root.join(".scpm/out/rtlib@jvm")).unwrap();
+        fs::write(root.join(".scpm/out/rtlib@jvm/fingerprint"), "fp-v1").unwrap();
+        let after_write = test_runtime_hash(root, &lock, v);
+        assert_ne!(before, after_write);
+        fs::write(root.join(".scpm/out/rtlib@jvm/fingerprint"), "fp-v2").unwrap();
+        let after_update = test_runtime_hash(root, &lock, v);
+        assert_ne!(after_write, after_update);
     }
 }

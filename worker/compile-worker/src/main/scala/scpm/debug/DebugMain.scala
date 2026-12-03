@@ -539,10 +539,15 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProces
             case Some(msg) if !cancelled.get() =>
               promise.tryFailure(new RuntimeException(msg))
             case _ =>
-              if exitCode != 0 && !cancelled.get() then
-                val msg = s"debuggee ${spec.name} exited with code $exitCode"
-                logger.warn(msg)
-              promise.trySuccess(())
+              if !cancelled.get() && !notifiedListening.get() then
+                val msg = s"debuggee ${spec.name} exited before listening for debugger (exit code $exitCode)"
+                logger.error(msg)
+                promise.tryFailure(new RuntimeException(msg))
+              else
+                if exitCode != 0 && !cancelled.get() then
+                  val msg = s"debuggee ${spec.name} exited with code $exitCode"
+                  logger.warn(msg)
+                promise.trySuccess(())
         catch
           case e: Throwable =>
             promise.tryFailure(e)

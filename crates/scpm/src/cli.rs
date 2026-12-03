@@ -1346,7 +1346,7 @@ fn print_launch_command(
             program: program.to_path_buf(),
             args: cmd_args.to_vec(),
             env,
-            stdin: stdin.map(str::to_string),
+            stdin: stdin.map(|line| format!("{line}\n")),
             keep_stdin_open: stdin.map(|_| true),
         })?;
         return Ok(());

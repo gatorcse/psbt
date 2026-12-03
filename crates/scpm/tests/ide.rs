@@ -708,8 +708,9 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
         test_print_doc["cwd"].as_str().unwrap().ends_with("modules/app"),
         "test cwd should be module dir: {test_print_doc:#}"
     );
-    let stdin_req: serde_json::Value =
-        serde_json::from_str(test_print_doc["stdin"].as_str().expect("test stdin request")).unwrap();
+    let stdin_text = test_print_doc["stdin"].as_str().expect("test stdin request");
+    assert!(stdin_text.ends_with('\n'), "test stdin request must include trailing newline: {test_print_doc:#}");
+    let stdin_req: serde_json::Value = serde_json::from_str(stdin_text).unwrap();
     assert_eq!(stdin_req["method"], "run");
     assert_eq!(stdin_req["params"]["filters"], serde_json::json!(["*MainSuite"]));
 
