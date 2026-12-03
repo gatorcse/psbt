@@ -19,11 +19,12 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 ### Dependency Locking & Restore
 - Default JVM resolver sidecar wrapping Coursier `2.1.27`
 - Universal `scpm-lock.yaml` (`lockfileVersion: 2`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
-- Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
-- Exclusive repository `groups:` routing
+- Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) with hints when hand-declared classifiers are covered, plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
+- Exclusive repository `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current
 - Machine-local user config (`credentials`, `mirrors`, `proxy`, `helperMirror`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
-- `scpm why` and `scpm classpath` (with `--system` cross-system inspection)
+- `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
+- Persistent lazy resolver sidecar per `scpm bsp` / `scpm mcp` server with 10-minute idle shutdown and automatic restart on crash or classpath change
 
 ### Compilation, Testing & Runtime
 - JVM builds for **Scala 3**, **Scala 2.13**, **Scala 2.12** (in workspace configs), and **Java-only** (`scala: none`)
@@ -64,7 +65,6 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`).
 - **Interactive REPL & sbt import**: `scpm console` (`#47`) and `scpm import sbt` (`#48`).
 - **IDE & daemon polish**: Real-session validation in IntelliJ and Metals v1/v2, BSP `debugSession/start`, per-module `javacOptions` in `scpm idea`, Metals v2 run/debug launcher, and `scpm daemon top` (`#49`).
-- **Repository & inspection follow-ups**: Non-exclusive `alsoServes:` alongside renamed exclusive `groups:` (`#62`), `scpm why` without restoring JARs (`#65`), and shared resolver sidecar lifecycle in BSP/MCP (`#61`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain
 - **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter, SARIF, and Dependency Submission (`#52`).

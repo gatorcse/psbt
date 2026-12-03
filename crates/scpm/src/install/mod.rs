@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -38,8 +38,8 @@ pub(crate) use upgrade::LazySidecar;
 use fetch::{fetch_items_of, restore_keys};
 use lock::{native_notes, record_artifacts, resolve_with_sidecar, unmarked_note};
 use plan::{
-    BootRoot, add_dependency, boot_inputs_hash, boot_roots, helper_roots, host_native_warnings, inputs_hash,
-    semanticdb_roots, versioned,
+    BootRoot, add_dependency, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots,
+    host_native_warnings, inputs_hash, semanticdb_roots, versioned,
 };
 use upgrade::{Selector, catalog_key, migrate_catalog_keys};
 
@@ -60,6 +60,9 @@ pub struct InstallOptions {
     /// Move a lock whose header came from an older default set to the current one (an explicit
     /// `scpm install`, not the install before `compile`, `test` or `run`); never when frozen.
     pub upgrade_systems: bool,
+    /// Optional persistent resolver sidecar shared across requests in `scpm bsp` / `scpm mcp`
+    /// (design §5.2.1, issue #61). When `None`, a one-shot sidecar is used for this command.
+    pub resolver: Option<Arc<crate::resolver::ResolverSlot>>,
 }
 
 /// Which systems' files a restore downloads.
@@ -74,6 +77,9 @@ pub enum RestoreSystems {
     /// This system's only, not the host's (`scpm classpath --system`): the host may well be
     /// outside the lock's set, as when packaging for Linux on a Mac.
     Only(String),
+    /// Restore no artifact files: only ensure the lockfile is up to date (`scpm why`, which
+    /// queries POMs via the resolver's `graph` method and works offline without cached JARs).
+    None,
 }
 
 #[derive(Debug, Serialize)]
@@ -330,7 +336,22 @@ pub struct ChosenSystems {
 }
 
 pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
-    ensure_for(ws, graph, frozen, None)
+    ensure_with_resolver(ws, graph, frozen, None)
+}
+
+/// [`ensure`] using a persistent [`crate::resolver::ResolverSlot`] (for `scpm bsp` / `scpm mcp`).
+pub fn ensure_with_resolver(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    resolver: Option<Arc<crate::resolver::ResolverSlot>>,
+) -> Result<(Lockfile, InstallSummary), InstallError> {
+    let opts =
+        InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::Host, resolver, ..Default::default() };
+    let summary = install(ws, graph, opts)?;
+    let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
+    let (lock, _) = projection(&lock, &crate::system::host().system)?;
+    Ok((lock, summary))
 }
 
 /// [`ensure`] for `system` instead of the host (`--system`): that system's files are restored
@@ -351,6 +372,35 @@ pub fn ensure_for(
     let system = system.unwrap_or(&crate::system::host().system);
     let (lock, _) = projection(&lock, system)?;
     Ok((lock, summary))
+}
+
+/// Ensures the lockfile is up to date without restoring any artifact files, returning `system`'s
+/// (or the host's) projection and any note about `system` being outside the lock's set.
+/// Used by `scpm why`, which only needs metadata (POMs) from the resolver's `graph` method.
+pub fn ensure_without_restore(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    system: Option<&str>,
+) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
+    ensure_without_restore_with_resolver(ws, graph, frozen, system, None)
+}
+
+/// [`ensure_without_restore`] using a persistent [`crate::resolver::ResolverSlot`].
+pub fn ensure_without_restore_with_resolver(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    system: Option<&str>,
+    resolver: Option<Arc<crate::resolver::ResolverSlot>>,
+) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
+    let opts =
+        InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::None, resolver, ..Default::default() };
+    let summary = install(ws, graph, opts)?;
+    let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
+    let system = system.unwrap_or(&crate::system::host().system);
+    let (lock, note) = projection(&lock, system)?;
+    Ok((lock, summary, note))
 }
 
 /// The host system's view of a lock ([`projection`]).
@@ -610,7 +660,7 @@ fn install_moving(
     };
     lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
 
-    let sidecar = LazySidecar::new(machine, &repos);
+    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref());
     let selector = Selector {
         repos: &repos,
         cache: &cache,
@@ -701,8 +751,7 @@ fn install_moving(
     let results = if all.is_empty() {
         Ok(HashMap::new())
     } else {
-        let s = sidecar.get()?;
-        resolve_with_sidecar(s, &all, &labels, &ctx, &repos, &cache)
+        resolve_with_sidecar(&sidecar, &all, &labels, &ctx, &repos, &cache)
     }
     .map_err(|e| with_notice(e, &repos, true))?;
 
@@ -723,6 +772,11 @@ fn install_moving(
     }
     if !errors.is_empty() {
         return Err(InstallError::Resolve(errors.join("\n")));
+    }
+    for note in hand_declared_native_notes(ws, &stale, &specifiers, table) {
+        if !notes.contains(&note) {
+            notes.push(note);
+        }
     }
     for (name, req) in &boot_requests {
         lock.boot.insert(name.clone(), results[req].classpath(Vec::new()));
@@ -799,9 +853,14 @@ fn install_moving(
     // Re-locking contacted the repositories.
     let resolved_any = !stale.is_empty() || !missing_boot.is_empty();
     let fetch_started = Instant::now();
-    let items = fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, opts.verify, &mut warnings)?;
-    let fetch = net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
-        .map_err(|f| with_notice(InstallError::Fetch(f), &repos, resolved_any))?;
+    let fetch = if matches!(opts.restore, RestoreSystems::None) {
+        FetchReport::default()
+    } else {
+        let items =
+            fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, opts.verify, &mut warnings)?;
+        net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
+            .map_err(|f| with_notice(InstallError::Fetch(f), &repos, resolved_any))?
+    };
     let contacted = resolved_any || fetch.downloaded > 0;
     let notices: Vec<String> =
         if contacted { crate::foreign::take_notice(&repos, resolved_any).into_iter().collect() } else { Vec::new() };
@@ -1344,13 +1403,16 @@ mod tests {
             boot_inputs_hash(&central, &LockContext { default_systems: None, ..ctx.clone() }),
             "where the set came from is not an input"
         );
-        // `groups` are an input; without them the hash is what it was before they existed.
-        let grouped = vec![Repo { groups: vec!["com.acme".into()], ..central[0].clone() }];
+        // `exclusiveGroups` and `alsoServes` are inputs; without them the hash is unchanged.
+        let grouped = vec![Repo { exclusive_groups: vec!["com.acme".into()], ..central[0].clone() }];
+        let also = vec![Repo { also_serves: vec!["org.apache.kafka".into()], ..central[0].clone() }];
         assert_ne!(base, boot_inputs_hash(&grouped, &ctx));
+        assert_ne!(base, boot_inputs_hash(&also, &ctx));
+        assert_ne!(boot_inputs_hash(&grouped, &ctx), boot_inputs_hash(&also, &ctx));
         assert_eq!(
             repo_inputs(&central),
             [serde_json::json!(["central", repo::CENTRAL_URL])],
-            "the shape locks without `groups` were hashed with"
+            "the shape locks without group routing were hashed with"
         );
     }
 
@@ -1469,7 +1531,7 @@ mod tests {
         let repo = |id: &str, groups: &[&str]| Repo {
             id: id.into(),
             url: format!("https://{id}.example/m/"),
-            groups: groups.iter().map(|g| g.to_string()).collect(),
+            exclusive_groups: groups.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
         };
         let repos = vec![repo("central", &[]), repo("other", &[]), repo("acme", &["com.acme"])];
@@ -1629,7 +1691,7 @@ mod tests {
             Repo {
                 id: "acme".into(),
                 url: "https://acme.example/".into(),
-                groups: vec!["com.acme".into()],
+                exclusive_groups: vec!["com.acme".into()],
                 ..Default::default()
             },
         ];
@@ -1649,13 +1711,13 @@ mod tests {
         assert!(err.contains("com.acme:x:1 was found in repository `public`"), "{err}");
         assert!(err.contains("may only come from `acme`") && err.contains("dependency confusion"), "{err}");
         assert!(lock.artifacts.is_empty());
-        // The other direction: an uncovered group served by a repository with `groups` (a combined
-        // URL that also proxies Central) is refused too, not relabelled.
+        // The other direction: an uncovered group served by a repository with `exclusiveGroups` (a
+        // combined URL that also proxies Central) is refused too, not relabelled.
         let err = record_artifacts(&mut lock, &[from("acme", "org.x:y:1", "org/x/y/1/y-1.jar")], &repos)
             .unwrap_err()
             .to_string();
         assert!(err.contains("org.x:y:1 was served by repository `acme`"), "{err}");
-        assert!(err.contains("may only come from the repositories without `groups` (`public`)"), "{err}");
+        assert!(err.contains("may only come from `public`"), "{err}");
         assert!(err.contains("internal-only repository URL") && err.contains("mirror of `central`"), "{err}");
         assert!(lock.artifacts.is_empty());
 
@@ -1691,17 +1753,19 @@ mod tests {
 
     #[test]
     fn groups_pick_repositories_by_longest_prefix() {
-        let repo = |id: &str, groups: &[&str]| Repo {
+        let repo = |id: &str, exclusive: &[&str], also: &[&str]| Repo {
             id: id.into(),
             url: format!("https://{id}.example/"),
-            groups: groups.iter().map(|g| g.to_string()).collect(),
+            exclusive_groups: exclusive.iter().map(|g| g.to_string()).collect(),
+            also_serves: also.iter().map(|g| g.to_string()).collect(),
             ..Default::default()
         };
         let repos = vec![
-            repo("central", &[]),
-            repo("acme", &["com.acme"]),
-            repo("internal", &["com.acme.internal"]),
-            repo("mirror-of-internal", &["com.acme.internal", "org.x"]),
+            repo("central", &[], &[]),
+            repo("acme", &["com.acme"], &[]),
+            repo("internal", &["com.acme.internal"], &[]),
+            repo("mirror-of-internal", &["com.acme.internal", "org.x"], &[]),
+            repo("confluent", &["io.confluent"], &["org.apache.kafka"]),
         ];
         let ids = |group: &str| -> Vec<String> {
             repo::allowed_repos(&repos, group).into_iter().map(|r| r.id.clone()).collect()
@@ -1712,6 +1776,9 @@ mod tests {
         assert_eq!(ids("com.acmes"), ["central"], "prefixes end at a dot");
         assert_eq!(ids("org.x"), ["mirror-of-internal"]);
         assert_eq!(ids("org.typelevel"), ["central"]);
+        assert_eq!(ids("io.confluent.kafka"), ["confluent"], "exclusiveGroups is exclusive");
+        assert_eq!(ids("org.apache.kafka"), ["central", "confluent"], "alsoServes is non-exclusive in declared order");
+        assert_eq!(ids("org.apache.kafka.clients"), ["central", "confluent"]);
     }
 
     #[test]
@@ -1875,13 +1942,13 @@ mod tests {
         // mirror that misses there asks the others (no lookup, no error).
         record_artifacts(&mut lock, &[via_mirror("g:z:1", "g/z/1/z-1.jar")], &repos).unwrap();
         assert_eq!(lock.artifacts["g:z:1"], ArtifactLock { repo: "central".into(), sha256: sha256.clone(), size });
-        // `groups` decide among the sharers of one mirror.
-        let grouped = vec![repos[0].clone(), Repo { groups: vec!["com.acme".into()], ..repos[1].clone() }];
+        // `exclusiveGroups` decide among the sharers of one mirror.
+        let grouped = vec![repos[0].clone(), Repo { exclusive_groups: vec!["com.acme".into()], ..repos[1].clone() }];
         record_artifacts(&mut lock, &[via_mirror("com.acme:w:1", "com/acme/w/1/w-1.jar")], &grouped).unwrap();
         assert_eq!(lock.artifacts["com.acme:w:1"].repo, "acme");
         record_artifacts(&mut lock, &[via_mirror("g:v:1", "g/v/1/v-1.jar")], &grouped).unwrap();
         assert_eq!(lock.artifacts["g:v:1"].repo, "central");
-        let only_acme = vec![Repo { groups: vec!["com.acme".into()], ..repos[1].clone() }];
+        let only_acme = vec![Repo { exclusive_groups: vec!["com.acme".into()], ..repos[1].clone() }];
         let err = record_artifacts(&mut lock, &[via_mirror("g:u:1", "g/u/1/u-1.jar")], &only_acme).unwrap_err();
         assert!(err.to_string().contains("no repository serves group `g`"), "{err}");
         // An id that no longer shares the mirror is re-derived.

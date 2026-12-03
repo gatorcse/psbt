@@ -17,7 +17,11 @@ object Fixtures:
       .find(_.isFile)
       .getOrElse(sys.error(s"fixture $name not found"))
 
-  final case class Repo(id: String, groups: Option[List[String]] = None)
+  final case class Repo(
+      id: String,
+      exclusiveGroups: Option[List[String]] = None,
+      alsoServes: Option[List[String]] = None
+  )
   final case class GroupsCase(repositories: List[Repo], expect: Map[String, List[String]])
   final case class GroupsFile(cases: List[GroupsCase])
   given JsonValueCodec[GroupsFile] = JsonCodecMaker.make
@@ -31,7 +35,7 @@ object Fixtures:
 class GroupsSuite extends munit.FunSuite:
   test("the shared routing fixture") {
     for c <- Fixtures.read[Fixtures.GroupsFile]("groups.json").cases; (group, ids) <- c.expect do
-      val repos = c.repositories.map(r => RepoSpec(r.id, s"https://${r.id}.example/", r.groups))
+      val repos = c.repositories.map(r => RepoSpec(r.id, s"https://${r.id}.example/", r.exclusiveGroups, r.alsoServes))
       assertEquals(Groups.allowed(repos, group).toList, ids, s"$group in ${c.repositories.map(_.id)}")
   }
 

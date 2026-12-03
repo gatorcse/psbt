@@ -22,33 +22,53 @@ pub(super) struct Selector<'a> {
 }
 
 /// The resolver sidecar, started at the first request that needs it and used for the rest of
-/// the command (design §5.2.1, "Lifecycle").
+/// the command (design §5.2.1, "Lifecycle"), or borrowed from a persistent [`ResolverSlot`] in
+/// `scpm bsp` / `scpm mcp` (issue #61).
 pub(crate) struct LazySidecar<'a> {
     machine: &'a crate::machine::Machine,
     repos: &'a [Repo],
+    slot: Option<&'a crate::resolver::ResolverSlot>,
     cell: std::cell::OnceCell<crate::resolver::Sidecar>,
 }
 
 impl<'a> LazySidecar<'a> {
-    pub(super) fn new(machine: &'a crate::machine::Machine, repos: &'a [Repo]) -> Self {
-        LazySidecar { machine, repos, cell: std::cell::OnceCell::new() }
+    pub(super) fn new(
+        machine: &'a crate::machine::Machine,
+        repos: &'a [Repo],
+        slot: Option<&'a crate::resolver::ResolverSlot>,
+    ) -> Self {
+        LazySidecar { machine, repos, slot, cell: std::cell::OnceCell::new() }
     }
 
-    pub(super) fn get(&self) -> Result<&crate::resolver::Sidecar, InstallError> {
-        if let Some(s) = self.cell.get() {
-            return Ok(s);
-        }
+    fn check_proxies(&self) -> Result<(), InstallError> {
         // A repository that needs an unusable environment proxy fails up front.
         if let Some(p) = &self.machine.proxy {
             for r in self.repos {
                 p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
             }
         }
-        let started = crate::resolver::Sidecar::start(self.machine)?;
-        Ok(self.cell.get_or_init(|| started))
+        Ok(())
     }
 
-    /// Stops the sidecar if it was started.
+    pub(super) fn run<T>(
+        &self,
+        mut f: impl FnMut(&crate::resolver::Sidecar) -> Result<T, crate::resolver::ResolverError>,
+    ) -> Result<T, InstallError> {
+        self.check_proxies()?;
+        if let Some(slot) = self.slot {
+            return slot.run(self.machine, f).map_err(InstallError::from);
+        }
+        let s = match self.cell.get() {
+            Some(s) => s,
+            None => {
+                let started = crate::resolver::Sidecar::start(self.machine)?;
+                self.cell.get_or_init(|| started)
+            }
+        };
+        f(s).map_err(InstallError::from)
+    }
+
+    /// Stops the one-shot sidecar if one was started; a persistent slot stays alive.
     pub(super) fn finish(self) {
         if let Some(sidecar) = self.cell.into_inner() {
             sidecar.shutdown();
@@ -95,12 +115,11 @@ impl Selector<'_> {
                         )));
                     }
                     // Contacting the repositories: an ignored setting of another tool may be why it fails.
-                    // The sidecar routes by `groups` itself, so it gets every repository.
+                    // The sidecar routes by `exclusiveGroups`/`alsoServes` itself, so it gets every repository.
                     let v = self
                         .sidecar
-                        .get()?
-                        .list_versions(&list_key, self.repos, self.cache)
-                        .map_err(|e| with_notice(e.into(), self.repos, true))?;
+                        .run(|s| s.list_versions(&list_key, self.repos, self.cache))
+                        .map_err(|e| with_notice(e, self.repos, true))?;
                     crate::lock(&self.listed).insert(list_key.clone(), v.clone());
                     v
                 }

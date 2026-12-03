@@ -6,21 +6,30 @@ import coursier.version.{ Version => Version0 }
 
 import scala.annotation.nowarn
 
-/** Which repositories serve a group (design §5.4, `groups:`), as Rust's `allowed_repos` decides. */
+/** Which repositories serve a group (design §5.4, `exclusiveGroups:` / `alsoServes:`), as Rust's
+  * `allowed_repos` decides. */
 object Groups:
   /** `prefix` covers `group` when equal, or when `group` continues it after a dot. */
   def covers(prefix: String, group: String): Boolean =
     group == prefix || group.startsWith(prefix + ".")
 
-  /** The ids of the repositories `group` comes from, in declared order: those whose `groups`
-    * have the longest prefix covering it (several on a tie), else every repository without
-    * `groups`. Empty when every repository has `groups` and none covers it. */
+  /** The ids of the repositories `group` comes from, in declared order: those whose
+    * `exclusiveGroups` have the longest prefix covering it (several on a tie); else every
+    * unrestricted repository (neither `exclusiveGroups` nor `alsoServes`) plus any whose
+    * `alsoServes` covers `group`. Empty when every repository restricts its groups and none covers
+    * it. */
   def allowed(repos: Seq[RepoSpec], group: String): Seq[String] =
-    def longest(r: RepoSpec): Option[Int] =
-      r.groups.getOrElse(Nil).filter(covers(_, group)).map(_.length).maxOption
-    repos.flatMap(longest).maxOption match
-      case Some(len) => repos.filter(r => longest(r).contains(len)).map(_.id)
-      case None      => repos.filter(_.groups.forall(_.isEmpty)).map(_.id)
+    def longestExclusive(r: RepoSpec): Option[Int] =
+      r.exclusiveGroups.getOrElse(Nil).filter(covers(_, group)).map(_.length).maxOption
+    repos.flatMap(longestExclusive).maxOption match
+      case Some(len) => repos.filter(r => longestExclusive(r).contains(len)).map(_.id)
+      case None =>
+        repos
+          .filter { r =>
+            val unrestricted = r.exclusiveGroups.forall(_.isEmpty) && r.alsoServes.forall(_.isEmpty)
+            unrestricted || r.alsoServes.getOrElse(Nil).exists(covers(_, group))
+          }
+          .map(_.id)
 
 /**
  * A repository that serves only the modules `allows` accepts (design §5.2.1, "`groups` inside

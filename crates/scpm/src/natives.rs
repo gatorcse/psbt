@@ -162,6 +162,23 @@ pub fn classifier<'t>(table: &'t Table, module: &str, version: &str, system: &st
         .find_map(|m| m.natives.iter().find(|(s, _)| *s == system).map(|(_, c)| *c))
 }
 
+/// If a built-in mapping for `module` at `version` produces `classifier` for at least one system,
+/// returns the full `(system -> classifier)` mapping active for `module` at `version`.
+pub fn covered_by<'t>(
+    table: &'t Table,
+    module: &str,
+    version: &str,
+    classifier: &str,
+) -> Option<BTreeMap<&'t str, &'t str>> {
+    let mut map: BTreeMap<&'t str, &'t str> = BTreeMap::new();
+    for m in table.mappings.iter().filter(|m| m.module == module && m.range.contains(version)) {
+        for &(sys, c) in m.natives {
+            map.entry(sys).or_insert(c);
+        }
+    }
+    map.values().any(|&c| c == classifier).then_some(map)
+}
+
 /// Whether a lock key (`g:a:v[:classifier][@type]`) is a module at a version inside a touched
 /// range of a change in `(from, to]` (design §5.4, the M > N rule).
 pub fn touched(table: &Table, from: u32, to: u32, key: &str) -> bool {
@@ -203,6 +220,16 @@ mod tests {
         assert_eq!(c(IO_URING, "4.2.1.Final", "linux-aarch64"), Some("linux-aarch_64"));
         assert_eq!(c("org.lwjgl:lwjgl", "3.3.6", "windows-aarch64"), Some("natives-windows-arm64"));
         assert_eq!(c("org.lwjgl:lwjgl", "3.2.3", "linux-x86_64"), None);
+    }
+
+    #[test]
+    fn covered_by_detects_hand_declared_native_classifiers() {
+        let epoll = covered_by(&BUILT_IN, EPOLL, "4.1.115.Final", "linux-x86_64").unwrap();
+        assert_eq!(epoll.get("linux-x86_64"), Some(&"linux-x86_64"));
+        assert_eq!(epoll.get("linux-aarch64"), Some(&"linux-aarch_64"));
+        assert!(covered_by(&BUILT_IN, EPOLL, "4.1.52.Final", "linux-aarch64").is_some());
+        assert!(covered_by(&BUILT_IN, EPOLL, "4.1.115.Final", "sources").is_none());
+        assert!(covered_by(&BUILT_IN, EPOLL, "4.0.56.Final", "linux-x86_64").is_none());
     }
 
     #[test]

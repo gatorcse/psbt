@@ -186,7 +186,7 @@ Errors carry `code`, `message` and `data`.
 
 ### `initialize`
 
-Params: `protocolVersion` (1), `proxy` (`{http?, https?, noProxy[]}`, each server `{host, port}`;
+Params: `protocolVersion` (2), `proxy` (`{http?, https?, noProxy[]}`, each server `{host, port}`;
 absent for a direct connection), `trust` (`{pemBundle}`: the system PEM bundle on Linux, `null`
 elsewhere, where the OS store is used), `userAgent`. Result: `protocolVersion`, `resolverVersion`,
 `coursierVersion`, `javaVersion`, `pid`. If the start-up check found a setting the sidecar must
@@ -196,7 +196,7 @@ answered `bad_environment` (`data.what`) and the process exits with status 2.
 
 ### `resolve`
 
-Params: `repositories` (`[{id, url, groups?, auth?: {user, password, realm?}, challenges?: [{user, password, realm}]}]`; `challenges` are realm-scoped entries, each sent only after a challenge naming its realm, in declared
+Params: `repositories` (`[{id, url, exclusiveGroups?, alsoServes?, auth?: {user, password, realm?}, challenges?: [{user, password, realm}]}]`; `challenges` are realm-scoped entries, each sent only after a challenge naming its realm, in declared
 order, mirrors applied), `cache`, `ttl` (seconds; absent: 24 h), `refresh`, `offline`, and
 `requests`: `[{label, systems[], jdk, natives[], roots[], boms[], forced[], artifactTypes[]}]`.
 A root is `{module: "org:name", version, classifier?, type?, exclusions: ["org:name"],

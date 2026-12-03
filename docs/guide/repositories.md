@@ -11,17 +11,28 @@ repositories:
   - central
   - id: company-internal
     url: https://artifacts.example.com/maven2
-    groups:
+    exclusiveGroups:
       - com.example
     credentials: env:MAVEN_TOKEN
+  - id: confluent
+    url: https://packages.confluent.io/maven/
+    exclusiveGroups:
+      - io.confluent
+    alsoServes:
+      - org.apache.kafka
 ```
 
-### Exclusive `groups:` routing
+### Exclusive `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 
-Listing `groups:` on a repository makes routing **strictly two-way exclusive** (by longest group-id prefix match, where `com.example` covers `com.example` and `com.example.*`):
-- Matching coordinates are resolved and restored **only** from repositories that claim that longest prefix.
-- Unrelated coordinates are **never** requested from a repository that sets `groups:`.
-- Repositories without `groups:` serve everything not claimed by any `groups:` rule.
+Both keys match group-id prefixes at dot boundaries (`com.example` covers `com.example` and `com.example.*`, not `com.examples`):
+
+- **`exclusiveGroups:`** is **strictly two-way exclusive** (longest matching prefix wins; ties stay in declared order):
+  - Matching coordinates are resolved and restored **only** from repositories that claim that longest prefix.
+  - Unrelated coordinates are **never** requested from a repository that sets `exclusiveGroups:` (unless also matched by `alsoServes:`).
+- **`alsoServes:`** is **non-exclusive**:
+  - Adds the repository as a candidate for matching groups in declared order without taking them away from unrestricted repositories such as `central` (unless another repository claims the group with `exclusiveGroups:`).
+  - Unrelated coordinates are **never** requested from a repository that sets `alsoServes:` (unless matched by `exclusiveGroups:`).
+- Repositories with neither `exclusiveGroups:` nor `alsoServes:` serve every group not claimed by any `exclusiveGroups:` rule.
 
 ### Workspace credentials
 

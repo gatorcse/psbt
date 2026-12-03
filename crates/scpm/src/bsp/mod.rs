@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use crate::compile::WorkerSlot;
 use crate::ide::bsp::BSP_VERSION;
 use crate::lock;
+use crate::resolver::ResolverSlot;
 use crate::testing::CancelToken;
 use crate::workspace;
 
@@ -112,6 +113,7 @@ pub struct Server {
     start: Mutex<PathBuf>,
     out: Out,
     slot: Arc<WorkerSlot>,
+    resolver: Arc<ResolverSlot>,
     model: Mutex<Option<Arc<Model>>>,
     stamp_cache: Mutex<Option<model::StampCache>>,
     #[cfg(test)]
@@ -147,6 +149,7 @@ impl Server {
             start: Mutex::new(start),
             out: Arc::new(Mutex::new(out)),
             slot: Arc::new(WorkerSlot::default()),
+            resolver: Arc::new(ResolverSlot::default()),
             model: Mutex::new(None),
             stamp_cache: Mutex::new(None),
             #[cfg(test)]
@@ -206,7 +209,19 @@ impl Server {
             }
         }
         server.slot.shutdown();
+        server.resolver.shutdown_for_exit(std::time::Duration::from_secs(1));
         Ok(if server.shutdown.load(Ordering::SeqCst) { 0 } else { 1 })
+    }
+
+    /// Configures the idle timeout of this server's persistent resolver sidecar (for tests).
+    pub fn with_resolver_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.resolver = Arc::new(ResolverSlot::with_idle_timeout(timeout));
+        self
+    }
+
+    /// The OS PID of this server's persistent resolver sidecar, if currently running.
+    pub fn resolver_pid(&self) -> Option<u32> {
+        self.resolver.pid()
     }
 
     fn dispatch(&self, msg: Value) -> Dispatch {

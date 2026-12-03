@@ -118,7 +118,7 @@ pub(super) fn interval_contains(interval: &str, version: &str) -> bool {
 /// Resolves every request in one sidecar call (it runs them concurrently, each for every
 /// system of the lock). `labels` names what each request is for, in errors.
 pub(super) fn resolve_with_sidecar<'a>(
-    sidecar: &crate::resolver::Sidecar,
+    sidecar: &super::LazySidecar<'_>,
     requests: &[&'a ResolveRequest],
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
@@ -131,7 +131,7 @@ pub(super) fn resolve_with_sidecar<'a>(
             distinct.push(r);
         }
     }
-    let results = sidecar.resolve(&distinct, &ctx.systems, &ctx.jdk, repos, cache)?;
+    let results = sidecar.run(|s| s.resolve(&distinct, &ctx.systems, &ctx.jdk, repos, cache))?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {
@@ -144,12 +144,13 @@ pub(super) fn resolve_with_sidecar<'a>(
     Ok(out)
 }
 
-/// Why the sidecar didn't look where a module may be, when `groups` decided it (design §5.4):
-/// it routes inside resolution, so a module of a restricted group was asked only of its own
-/// repositories, and one no rule covers only of those without `groups`. The sidecar only reports
-/// what it didn't find. Empty when `groups` played no part.
+/// Why the sidecar didn't look where a module may be, when `exclusiveGroups` or `alsoServes`
+/// decided it (design §5.4): it routes inside resolution, so a module of an exclusive group was
+/// asked only of its own repositories, and one no exclusive rule covers only of unrestricted
+/// repositories plus those whose `alsoServes` covers it. The sidecar only reports what it didn't
+/// find. Empty when no repository restricts its groups.
 fn groups_hint(msg: &str, repos: &[Repo]) -> String {
-    if repos.iter().all(|r| r.groups.is_empty()) {
+    if repos.iter().all(|r| !r.is_scoped()) {
         return String::new();
     }
     let mut groups: Vec<&str> = msg
@@ -169,16 +170,18 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
         }
         if repo::group_is_restricted(repos, group) {
             out.push_str(&format!(
-                "\n  note: group `{group}` may only come from {} (their `groups`), so no other repository was asked; a \
-                 copy of an internal name in another repository is never used, since it may be dependency confusion\n  \
-                 help: publish it there, or check the version; if another repository is meant to serve it, add the \
-                 group to that repository's `groups`",
+                "\n  note: group `{group}` may only come from {} (their `exclusiveGroups`), so no other repository was \
+                 asked; a copy of an internal name in another repository is never used, since it may be dependency \
+                 confusion\n  help: publish it there, or check the version; if another repository is meant to serve it \
+                 too, add the group to that repository's `exclusiveGroups` (or remove the existing `exclusiveGroups` \
+                 claim and use `alsoServes` for non-exclusive routing)",
                 ids(group)
             ));
         } else {
             out.push_str(&format!(
-                "\n  note: group `{group}` is covered by no `groups` rule, so only the repositories without `groups` \
-                 ({}) were asked\n  help: check the coordinates; if a repository with `groups` serves it through a \
+                "\n  note: group `{group}` is covered by no `exclusiveGroups` rule, so only {} were asked\n  \
+                 help: check the coordinates; if a scoped repository is also meant to serve `{group}`, add it to that \
+                 repository's `alsoServes`; if a repository with `exclusiveGroups` serves public artifacts through a \
                  combined URL that also proxies Central, point that repository at its internal-only URL (such as \
                  …/repository/acme-releases/), and reach Central through a mirror of `central` (in the user config)",
                 ids(group)
@@ -260,7 +263,7 @@ pub(super) fn record_artifacts<'a>(
                 ),
                 None => format!(
                     "publish it to {ids}, or check the version; if `{from}` is meant to serve it, add the group to that \
-                     repository's `groups`",
+                     repository's `exclusiveGroups`",
                     ids = ids.join(", "),
                     from = source.id,
                 ),
@@ -279,8 +282,9 @@ pub(super) fn record_artifacts<'a>(
         if allowed.is_empty() {
             return Err(InstallError::Resolve(format!("{}: {}", a.key, repo::no_repository_for(group))));
         }
-        // `groups` route both ways: a group no rule covers comes only from repositories without
-        // `groups`, so bytes a grouped repository served for it (a combined URL that also proxies
+        // Routing enforces both directions: a group no `exclusiveGroups` rule covers comes only
+        // from unrestricted repositories and those whose `alsoServes` covers it, so bytes a
+        // scoped repository served for an uncovered group (e.g. a combined URL that also proxies
         // Central) are not locked under another repository's name.
         if candidates.is_empty() {
             let ids: Vec<String> = allowed.iter().map(|r| format!("`{}`", r.id)).collect();
@@ -294,16 +298,18 @@ pub(super) fn record_artifacts<'a>(
                     from = source.id,
                 ),
                 None => format!(
-                    "point `{from}` at the internal-only repository URL (such as …/repository/acme-releases/), not a \
-                     combined one that also proxies Central; to reach Central through the company server, add a mirror \
-                     of `central` (in the user config)",
+                    "if `{from}` is meant to serve `{group}` alongside {ids}, add `{group}` to its `alsoServes`; \
+                     otherwise point `{from}` at the internal-only repository URL (such as …/repository/acme-releases/), \
+                     not a combined one that also proxies Central; to reach Central through the company server, add a \
+                     mirror of `central` (in the user config)",
                     from = source.id,
+                    ids = ids.join(", "),
                 ),
             };
             return Err(InstallError::Resolve(format!(
-                "{key} was served by repository `{from}`{via} ({url}), which has `groups`, but group `{group}` is \
-                 covered by no `groups` rule, so it may only come from the repositories without `groups` ({ids}); it is \
-                 not locked\n  help: {help}",
+                "{key} was served by repository `{from}`{via} ({url}), which restricts its groups (`exclusiveGroups` / \
+                 `alsoServes`) and does not cover `{group}`, so `{group}` may only come from {ids}; it is not locked\n  \
+                 help: {help}",
                 key = a.key,
                 from = source.id,
                 via = via.as_deref().unwrap_or_default(),

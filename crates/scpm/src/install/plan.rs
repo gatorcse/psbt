@@ -147,14 +147,15 @@ fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
     }
 }
 
-/// Each repository's id and URL, and its `groups` when it has any (left out otherwise, so
-/// locks written before `groups` existed stay fresh).
+/// Each repository's id and URL, plus its `exclusiveGroups` and `alsoServes` when set (left out
+/// otherwise, so locks written before they existed stay fresh).
 pub(super) fn repo_inputs(repos: &[Repo]) -> Vec<serde_json::Value> {
     repos
         .iter()
-        .map(|r| match r.groups.as_slice() {
-            [] => serde_json::json!([r.id, r.url]),
-            groups => serde_json::json!([r.id, r.url, groups]),
+        .map(|r| match (r.exclusive_groups.as_slice(), r.also_serves.as_slice()) {
+            ([], []) => serde_json::json!([r.id, r.url]),
+            (exclusive, []) => serde_json::json!([r.id, r.url, exclusive]),
+            (exclusive, also) => serde_json::json!([r.id, r.url, exclusive, also]),
         })
         .collect()
 }
@@ -354,6 +355,56 @@ pub(super) fn host_native_warnings(
                     if !out.contains(&w) {
                         out.push(w);
                     }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Notes for re-locked JVM variants that declare a native `classifier:` already covered by a
+/// built-in native mapping (design §5.4, issue #63): suggests removing the hand-declared
+/// classifier so scpm selects the right native jar per system.
+pub(super) fn hand_declared_native_notes(
+    ws: &Workspace,
+    stale: &[String],
+    specifiers: &BTreeMap<String, BTreeMap<String, crate::lockfile::Specifier>>,
+    table: &crate::natives::Table,
+) -> Vec<String> {
+    let ws_overridden: BTreeSet<&str> =
+        ws.config.lock.native_classifiers.iter().flatten().map(|n| n.module.as_str()).collect();
+    let mut out = Vec::new();
+    for id in stale {
+        let Some(v) = ws.variant(id) else { continue };
+        if v.platform != Platform::Jvm {
+            continue;
+        }
+        let variant_overridden: BTreeSet<String> = v
+            .dependencies
+            .iter()
+            .filter(|d| d.natives.is_some())
+            .map(|d| format!("{}:{}", d.coord.org, artifact_name(v, &d.coord)))
+            .collect();
+        for dep in &v.dependencies {
+            let Some(classifier) = dep.classifier.as_deref() else { continue };
+            let module = format!("{}:{}", dep.coord.org, artifact_name(v, &dep.coord));
+            if ws_overridden.contains(module.as_str()) || variant_overridden.contains(&module) {
+                continue;
+            }
+            let Some(version) =
+                specifiers.get(id).and_then(|s| s.get(&specifier_key(v, dep))).and_then(|s| s.version.as_deref())
+            else {
+                continue;
+            };
+            if let Some(mapping) = crate::natives::covered_by(table, &module, version, classifier) {
+                let covered = mapping.iter().map(|(s, c)| format!("{s}: {c}")).collect::<Vec<_>>().join(", ");
+                let note = format!(
+                    "{id}: `{module}` declares `classifier: {classifier}`, which scpm's built-in native mapping for \
+                     `{module}` covers ({covered}); you can remove the hand-declared `classifier` so scpm selects \
+                     the native jar per system"
+                );
+                if !out.contains(&note) {
+                    out.push(note);
                 }
             }
         }

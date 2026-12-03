@@ -42,8 +42,10 @@ pub struct Repo {
     /// `allowInsecureCredentials`: credentials may go to this `http://` repository's origin
     /// (its mirror's, when mirrored).
     pub allow_insecure_credentials: bool,
-    /// `groups`: the group-id prefixes this repository is restricted to ([`allowed_repos`]).
-    pub groups: Vec<String>,
+    /// `exclusiveGroups`: group-id prefixes routed exclusively to this repository ([`allowed_repos`]).
+    pub exclusive_groups: Vec<String>,
+    /// `alsoServes`: non-exclusive group-id prefixes this repository may also serve ([`allowed_repos`]).
+    pub also_serves: Vec<String>,
 }
 
 /// The group id of a lock key or coordinate (`g:a:v…`).
@@ -58,26 +60,32 @@ fn covers_group(prefix: &str, group: &str) -> bool {
 }
 
 /// The repositories `group`'s artifacts come from, in declared order (design §5.4): those whose
-/// `groups` has the longest prefix covering it (several on a tie), else every repository without
-/// `groups`. Empty when every repository has `groups` and none covers it.
+/// `exclusiveGroups` has the longest prefix covering it (several on a tie); else every
+/// unrestricted repository (neither `exclusiveGroups` nor `alsoServes`) plus any repository whose
+/// `alsoServes` covers `group`. Empty when every repository restricts its groups and none covers
+/// it.
 pub fn allowed_repos<'a>(repos: &'a [Repo], group: &str) -> Vec<&'a Repo> {
-    let longest = |r: &Repo| r.groups.iter().filter(|p| covers_group(p, group)).map(String::len).max();
-    match repos.iter().filter_map(longest).max() {
-        Some(len) => repos.iter().filter(|r| longest(r) == Some(len)).collect(),
-        None => repos.iter().filter(|r| r.groups.is_empty()).collect(),
+    let longest_exclusive =
+        |r: &Repo| r.exclusive_groups.iter().filter(|p| covers_group(p, group)).map(String::len).max();
+    match repos.iter().filter_map(longest_exclusive).max() {
+        Some(len) => repos.iter().filter(|r| longest_exclusive(r) == Some(len)).collect(),
+        None => {
+            repos.iter().filter(|r| !r.is_scoped() || r.also_serves.iter().any(|p| covers_group(p, group))).collect()
+        }
     }
 }
 
-/// Whether some repository's `groups` covers `group`, restricting it to those repositories.
+/// Whether some repository's `exclusiveGroups` covers `group`, restricting it to those repositories.
 pub fn group_is_restricted(repos: &[Repo], group: &str) -> bool {
-    repos.iter().any(|r| r.groups.iter().any(|p| covers_group(p, group)))
+    repos.iter().any(|r| r.exclusive_groups.iter().any(|p| covers_group(p, group)))
 }
 
 /// Why `group` has no repository, for an error.
 pub fn no_repository_for(group: &str) -> String {
     format!(
-        "no repository serves group `{group}`: every repository has `groups` and none covers it; \
-         add a repository without `groups` (such as `central`), or a prefix that covers it"
+        "no repository serves group `{group}`: every repository restricts its groups (`exclusiveGroups` or \
+         `alsoServes`) and none covers it; add an unrestricted repository (such as `central`), or a prefix that \
+         covers it"
     )
 }
 
@@ -218,6 +226,11 @@ impl Auth {
 }
 
 impl Repo {
+    /// Whether this repository restricts which groups it serves (`exclusiveGroups` or `alsoServes`).
+    pub fn is_scoped(&self) -> bool {
+        !self.exclusive_groups.is_empty() || !self.also_serves.is_empty()
+    }
+
     /// Where artifacts are downloaded from: the mirror's URL, else the repository's. Ends with `/`.
     pub fn fetch_url(&self) -> &str {
         self.mirror.as_ref().map_or(&self.url, |m| &m.url)
@@ -333,25 +346,31 @@ pub fn repositories(config: &[Repository]) -> Result<Vec<Repo>, RepoError> {
                 let url = if def.url.ends_with('/') { def.url.clone() } else { format!("{}/", def.url) };
                 // `com.acme`: dot-separated segments of what a Maven group id may hold.
                 let segment = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_".contains(c));
-                let groups = def.groups.clone().unwrap_or_default();
-                if def.groups.as_ref().is_some_and(Vec::is_empty) {
-                    return Err(RepoError::Config(format!(
-                        "repository `{}`: `groups` is empty; list group-id prefixes such as `com.acme`, or leave it out",
-                        def.id
-                    )));
-                }
-                if let Some(bad) = groups.iter().find(|g| !g.split('.').all(segment)) {
-                    return Err(RepoError::Config(format!(
-                        "repository `{}`: `groups` entry `{bad}` is not a group-id prefix; write dot-separated names such as `com.acme`",
-                        def.id
-                    )));
-                }
+                let check_prefixes = |key: &str, example: &str, opt: &Option<Vec<String>>| -> Result<Vec<String>, RepoError> {
+                    if opt.as_ref().is_some_and(Vec::is_empty) {
+                        return Err(RepoError::Config(format!(
+                            "repository `{}`: `{key}` is empty; list group-id prefixes such as `{example}`, or leave it out",
+                            def.id
+                        )));
+                    }
+                    let list = opt.clone().unwrap_or_default();
+                    if let Some(bad) = list.iter().find(|g| !g.split('.').all(segment)) {
+                        return Err(RepoError::Config(format!(
+                            "repository `{}`: `{key}` entry `{bad}` is not a group-id prefix; write dot-separated names such as `{example}`",
+                            def.id
+                        )));
+                    }
+                    Ok(list)
+                };
+                let exclusive_groups = check_prefixes("exclusiveGroups", "com.acme", &def.exclusive_groups)?;
+                let also_serves = check_prefixes("alsoServes", "org.apache.kafka", &def.also_serves)?;
                 Ok(Repo {
                     id: def.id.clone(),
                     url,
                     credentials,
                     allow_insecure_credentials: def.allow_insecure_credentials,
-                    groups,
+                    exclusive_groups,
+                    also_serves,
                     ..Default::default()
                 })
             }
@@ -522,22 +541,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_are_group_id_prefixes() {
-        let def = |groups: Option<Vec<&str>>| {
+    fn exclusive_groups_and_also_serves_are_group_id_prefixes() {
+        let def = |exclusive_groups: Option<Vec<&str>>, also_serves: Option<Vec<&str>>| {
             repositories(&[Repository::Full(crate::config::RepositoryDef {
                 id: "acme".into(),
                 url: "https://acme.example/maven".into(),
                 credentials: None,
                 allow_insecure_credentials: false,
-                groups: groups.map(|g| g.into_iter().map(String::from).collect()),
+                exclusive_groups: exclusive_groups.map(|g| g.into_iter().map(String::from).collect()),
+                also_serves: also_serves.map(|g| g.into_iter().map(String::from).collect()),
             })])
         };
-        assert_eq!(def(Some(vec!["com.acme", "org.acme-x.internal_2"])).unwrap()[0].groups.len(), 2);
-        assert!(def(None).unwrap()[0].groups.is_empty());
-        assert!(def(Some(vec![])).unwrap_err().to_string().contains("`groups` is empty"));
+        let ok = def(Some(vec!["com.acme", "org.acme-x.internal_2"]), Some(vec!["org.apache.kafka"])).unwrap();
+        assert_eq!(ok[0].exclusive_groups.len(), 2);
+        assert_eq!(ok[0].also_serves, ["org.apache.kafka"]);
+        let empty = def(None, None).unwrap();
+        assert!(empty[0].exclusive_groups.is_empty() && empty[0].also_serves.is_empty());
+        assert!(def(Some(vec![]), None).unwrap_err().to_string().contains("`exclusiveGroups` is empty"));
+        assert!(def(None, Some(vec![])).unwrap_err().to_string().contains("`alsoServes` is empty"));
         for bad in ["com.", ".com", "com..acme", "com.*", "com acme", ""] {
-            let err = def(Some(vec![bad])).unwrap_err().to_string();
+            let err = def(Some(vec![bad]), None).unwrap_err().to_string();
             assert!(err.contains("is not a group-id prefix"), "{bad}: {err}");
+            let err = def(None, Some(vec![bad])).unwrap_err().to_string();
+            assert!(err.contains("`alsoServes`") && err.contains("is not a group-id prefix"), "{bad}: {err}");
         }
     }
 
@@ -549,7 +575,8 @@ mod tests {
                 url: url.into(),
                 credentials: None,
                 allow_insecure_credentials: false,
-                groups: None,
+                exclusive_groups: None,
+                also_serves: None,
             })])
         };
         let err = repo("https://alice:hunter2@acme.example/maven").unwrap_err().to_string();
@@ -680,7 +707,8 @@ mod tests {
             url: "https://acme.example/maven".into(),
             credentials: Some(credentials),
             allow_insecure_credentials: false,
-            groups: None,
+            exclusive_groups: None,
+            also_serves: None,
         })])
     }
 
@@ -692,7 +720,8 @@ mod tests {
                 url: url.into(),
                 credentials: Some(Credentials::Bearer("env:NEXUS_TOKEN".into())),
                 allow_insecure_credentials: allow,
-                groups: None,
+                exclusive_groups: None,
+                also_serves: None,
             })])
         };
         let err = def("http://nexus.local:8081/repo?token=s3cret", false).unwrap_err().to_string();
