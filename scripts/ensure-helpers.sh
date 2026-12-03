@@ -158,9 +158,6 @@ populate_cache() {
   staging=$(mktemp -d "$cache_base/.staging.XXXXXX" 2>/dev/null) || return 0
   if copy_dir_deref "$src" "$staging" 2>/dev/null; then
     rm -f "$staging/.worker-tree-sha"
-    if [[ -d "$cache_entry" ]]; then
-      rm -rf "$cache_entry" 2>/dev/null || true
-    fi
     if [[ ! -e "$cache_entry" ]]; then
       mv "$staging" "$cache_entry" 2>/dev/null || rm -rf "$staging"
     else
@@ -224,6 +221,7 @@ if (( clean_worker == 1 )); then
         worker_is_clean "$wt" || continue
         wt_sha=$(git -C "$wt" rev-parse HEAD:worker 2>/dev/null || true)
         [[ "$wt_sha" == "$tree_sha" ]] || continue
+        [[ -f "$wt_jvm/.worker-tree-sha" ]] && [[ "$(<"$wt_jvm/.worker-tree-sha")" == "$tree_sha" ]] || continue
         valid_helpers_dir "$wt_jvm" || continue
 
         if (( print_env == 1 )); then
@@ -242,6 +240,7 @@ if (( clean_worker == 1 )); then
 fi
 
 # 4. Fallback: build locally with sbt.
+rm -f "$jvm_dir/.worker-tree-sha"
 run_sbt_build
 valid_helpers_dir "$jvm_dir" || {
   echo "ensure-helpers: sbt build completed, but expected helper JARs are missing under $jvm_dir" >&2

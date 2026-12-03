@@ -1102,7 +1102,6 @@ fn concurrent_installs_with_different_edits_both_land() {
             .env("SCPM_TEST_SKIP_BOOT", "1")
             .env_remove("CI")
             .env_remove("COURSIER_CREDENTIALS")
-            .env_remove("SCPM_RESOLVER_CLASSPATH")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()

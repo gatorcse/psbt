@@ -151,6 +151,10 @@ fn cache_key(fixture: &str, fixture_src: &Path) -> String {
         "src/coord.rs",
         "src/platform.rs",
         "src/config.rs",
+        "src/workspace/mod.rs",
+        "src/workspace/expand.rs",
+        "src/workspace/discover.rs",
+        "src/graph.rs",
     ] {
         hasher.update(rel.as_bytes());
         hasher.update([0]);
