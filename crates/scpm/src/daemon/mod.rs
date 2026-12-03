@@ -114,6 +114,39 @@ pub fn dir() -> Result<PathBuf, WorkerError> {
     Ok(dir)
 }
 
+/// The daemon directory path if it already exists on disk (read-only lookup without creating it).
+pub fn existing_dir() -> Option<PathBuf> {
+    let configured = configured_dir().ok()?;
+    let probe = configured.join(format!("{}.sock", "0".repeat(KEY_LEN)));
+    let fallback = probe.as_os_str().len() > MAX_SOCKET_PATH;
+    let dir = if fallback {
+        let dir = fallback_dir();
+        std::path::absolute(&dir).ok()?
+    } else {
+        configured
+    };
+    dir.is_dir().then_some(dir)
+}
+
+/// Non-expired `*.failed` daemon start markers (`(key, reason)`), if any exist.
+pub fn recent_failures() -> Vec<(String, String)> {
+    let Some(dir) = existing_dir() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "failed")
+            && let Some(key) = path.file_stem().and_then(|s| s.to_str())
+            && let Some(reason) = recent_failure(&path)
+        {
+            out.push((key.to_string(), reason));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
 #[cfg(unix)]
 fn uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.

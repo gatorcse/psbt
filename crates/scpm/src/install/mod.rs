@@ -798,6 +798,20 @@ fn install_moving(
             if fetch.repaired == 1 { "was" } else { "were" }
         ));
     }
+    if opts.verify {
+        let helper_report = crate::helpers::verify_cached(machine).map_err(|e| match e {
+            crate::helpers::HelperError::Fetch(f) => with_notice(InstallError::Fetch(f), &repos, resolved_any),
+            crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
+        })?;
+        if helper_report.repaired > 0 {
+            warnings.push(format!(
+                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
+                helper_report.repaired,
+                if helper_report.repaired == 1 { "" } else { "s" },
+                if helper_report.repaired == 1 { "was" } else { "were" }
+            ));
+        }
+    }
     Ok(InstallSummary {
         relocked: stale.clone(),
         boot_relocked: missing_boot.iter().map(|b| b.name.clone()).collect(),

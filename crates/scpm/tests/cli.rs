@@ -1710,3 +1710,212 @@ fn init_makes_a_single_module_project_that_converts_to_a_workspace() {
         .code(2)
         .stderr(predicate::str::contains("is already a workspace"));
 }
+
+#[test]
+fn invalid_toolchain_jdk_is_a_config_error() {
+    let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\ntoolchain:\n  jdk: temurin\n")]);
+    let err = config_error(dir.path(), &["ls"]);
+    once(&err, "scpm.yaml: toolchain.jdk: `temurin` is not a valid JDK specification");
+}
+
+#[cfg(unix)]
+#[test]
+fn toolchain_jdk_enforcement_errors_in_ci_and_frozen_install() {
+    if !resolver_available() {
+        return;
+    }
+    let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\ntoolchain:\n  jdk: '99'\nlock:\n  jdk: '25'\n")]);
+    let cache = tempfile::tempdir().unwrap();
+
+    // Non-frozen install warns locally and still succeeds.
+    let out = scpm(dir.path())
+        .args(["--json", "install"])
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let install_doc: Value = serde_json::from_slice(&out).unwrap();
+    assert!(
+        install_doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("toolchain.jdk in scpm.yaml requires JDK 99"))),
+        "{install_doc:#}"
+    );
+
+    // Frozen install fails with actionable guidance naming scpm.yaml and mise / SCPM_JAVA_HOME.
+    scpm(dir.path())
+        .args(["install", "--frozen"])
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("toolchain.jdk in scpm.yaml requires JDK 99")
+                .and(predicate::str::contains("mise"))
+                .and(predicate::str::contains("SCPM_JAVA_HOME")),
+        );
+
+    // `scpm ci` fails with file-anchored GitHub annotation and valid single-document JSON under --json.
+    let summary = dir.path().join("ci-summary.md");
+    let gh_out = scpm(dir.path())
+        .arg("ci")
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env("GITHUB_ACTIONS", "true")
+        .env("GITHUB_STEP_SUMMARY", &summary)
+        .env_remove("CI")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let gh_out = String::from_utf8_lossy(&gh_out);
+    assert!(gh_out.contains("::error file=scpm.yaml,title=scpm ci::"), "{gh_out}");
+
+    let json_out = scpm(dir.path())
+        .args(["--json", "ci"])
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("COURSIER_CACHE", cache.path())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let ci_doc: Value = serde_json::from_slice(&json_out).unwrap();
+    assert_eq!(ci_doc["ok"], false);
+    assert!(
+        ci_doc["error"].as_str().is_some_and(|m| m.contains("toolchain.jdk in scpm.yaml requires JDK 99")),
+        "{ci_doc:#}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_reports_workspace_outside_and_warnings() {
+    if scpm::worker::java().is_err() {
+        support::skip("needs a JDK");
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let cache = home.path().join("coursier");
+    let daemon_dir = home.path().join("daemons");
+    let doctor_json = |dir: &Path, expect_ok: bool| -> Value {
+        let assert = scpm(dir)
+            .args(["--json", "doctor"])
+            .env("HOME", home.path())
+            .env("XDG_CACHE_HOME", home.path().join(".cache"))
+            .env("COURSIER_CACHE", &cache)
+            .env("SCPM_AOT_DIR", home.path().join("aot"))
+            .env("SCPM_DAEMON_DIR", &daemon_dir)
+            .env("SCPM_DAEMON_FALLBACK_DIR", home.path().join("daemon-fb"))
+            .assert();
+        let assert = if expect_ok { assert.success() } else { assert.code(1) };
+        let out = assert.get_output().stdout.clone();
+        serde_json::from_slice(&out)
+            .unwrap_or_else(|e| panic!("expected single JSON doc ({e}): {}", String::from_utf8_lossy(&out)))
+    };
+
+    // Outside a workspace: machine checks run and workspace check is cleanly skipped.
+    let empty = tempfile::tempdir().unwrap();
+    let outside = doctor_json(empty.path(), true);
+    assert_eq!(outside["ok"], true, "{outside:#}");
+    let checks = outside["checks"].as_array().unwrap();
+    for id in ["jdk", "jdk.arch", "aot", "cache.coursier", "cache.helpers", "cache.aot", "daemons", "workspace"] {
+        assert!(checks.iter().any(|c| c["id"] == id), "missing {id}: {outside:#}");
+    }
+    assert!(
+        checks.iter().any(|c| c["id"] == "workspace"
+            && c["status"] == "ok"
+            && c["message"].as_str().is_some_and(|m| m.contains("no workspace found"))),
+        "{outside:#}"
+    );
+
+    // Inside a healthy workspace: workspace, lockfile, credentials, and Metals v2 floor pass.
+    let healthy = workspace(&[
+        ("scpm-workspace.yaml", "modules: ['modules/*']\ntoolchain:\n  scala: '3.9.0'\nrepositories:\n  - central\n"),
+        ("modules/app/scpm.yaml", "{}\n"),
+        (
+            "scpm-lock.yaml",
+            "lockfileVersion: 2\nsystems: [linux-x86_64]\ndefaultSystems: 2\njdk: '25'\nvariants: {}\nboot: {}\n",
+        ),
+    ]);
+    let report = doctor_json(healthy.path(), true);
+    assert_eq!(report["ok"], true, "{report:#}");
+    assert_eq!(report["summary"]["errors"], 0, "{report:#}");
+    let checks = report["checks"].as_array().unwrap();
+    for id in ["workspace", "lockfile", "credentials", "metals.scala3"] {
+        assert!(checks.iter().any(|c| c["id"] == id && c["status"] == "ok"), "expected {id} ok: {report:#}");
+    }
+
+    // Warn on toolchain.jdk mismatch, Scala 3 below Metals v2 floor, and unset credential env var.
+    let warned = workspace(&[
+        (
+            "scpm-workspace.yaml",
+            "modules: ['modules/*']\ntoolchain:\n  scala: '3.3.6'\n  jdk: '99'\nrepositories:\n  - id: priv\n    url: https://repo.example/maven\n    credentials:\n      user: env:MISSING_DOCTOR_USER\n      password: env:MISSING_DOCTOR_TOKEN\n",
+        ),
+        ("modules/app/scpm.yaml", "{}\n"),
+    ]);
+    let warn_report = scpm(warned.path())
+        .args(["--json", "doctor"])
+        .env_remove("MISSING_DOCTOR_USER")
+        .env_remove("MISSING_DOCTOR_TOKEN")
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("COURSIER_CACHE", &cache)
+        .env("SCPM_AOT_DIR", home.path().join("aot"))
+        .env("SCPM_DAEMON_DIR", &daemon_dir)
+        .env("SCPM_DAEMON_FALLBACK_DIR", home.path().join("daemon-fb"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let warn_doc: Value = serde_json::from_slice(&warn_report).unwrap();
+    assert_eq!(warn_doc["ok"], true, "{warn_doc:#}");
+    let warn_checks = warn_doc["checks"].as_array().unwrap();
+    for (id, needle) in [
+        ("jdk.toolchain", "JDK 99"),
+        ("metals.scala3", "Metals v2"),
+        ("credentials", "MISSING_DOCTOR_TOKEN"),
+        ("lockfile", "not found"),
+    ] {
+        let found = warn_checks.iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("missing {id}: {warn_doc:#}"));
+        assert_eq!(found["status"], "warn", "{found:#}");
+        let haystack = format!("{} {}", found["message"], found["detail"]);
+        assert!(haystack.contains(needle), "expected {needle} in {found:#}");
+    }
+
+    // Missing explicit SCPM_JAVA fails `doctor` with exit code 1 and valid single-document JSON.
+    let out = scpm(empty.path())
+        .args(["--json", "doctor"])
+        .env("HOME", home.path())
+        .env("XDG_CACHE_HOME", home.path().join(".cache"))
+        .env("COURSIER_CACHE", &cache)
+        .env("SCPM_AOT_DIR", home.path().join("aot"))
+        .env("SCPM_DAEMON_DIR", &daemon_dir)
+        .env("SCPM_DAEMON_FALLBACK_DIR", home.path().join("daemon-fb"))
+        .env("SCPM_JAVA", home.path().join("missing-java"))
+        .assert()
+        .code(1)
+        .get_output()
+        .stdout
+        .clone();
+    let err_doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(err_doc["ok"], false, "{err_doc:#}");
+    assert!(err_doc["summary"]["errors"].as_u64().unwrap() >= 1, "{err_doc:#}");
+    assert!(
+        err_doc["checks"].as_array().unwrap().iter().any(|c| c["id"] == "jdk" && c["status"] == "error"),
+        "{err_doc:#}"
+    );
+}

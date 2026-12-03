@@ -1693,35 +1693,68 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     assert_eq!(doc["tests"]["passed"], 2, "{doc:#}");
     let gets = |s: &support::Server| s.requests.lock().unwrap().iter().filter(|r| r.method == "GET").count();
     assert_eq!(gets(&server), 2, "one download per jar");
-    // Cached by sha256: a second run downloads nothing.
+    // Cached by sha256 with a sidecar verdict file: a second run reuses them without downloading
+    // or re-hashing unchanged jars.
+    let cached_jars = |home: &Path| {
+        walk_files(home)
+            .into_iter()
+            .filter(|p| {
+                p.parent().is_some_and(|d| d.ends_with("scpm/helpers")) && p.extension().is_some_and(|e| e == "jar")
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        cached_jars(home.path()).iter().filter(|j| scpm::fetch::verdict_path(j).is_file()).count(),
+        2,
+        "each restored helper jar persists a .scpm-sha256 verdict"
+    );
     fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
     run(&["--json", "test", "app"]);
     assert_eq!(gets(&server), 2, "the cached jars are reused");
-    // A cached jar is checked on every use: one corrupted in place (same size) is downloaded
-    // again rather than run.
-    let cached = |home: &Path| {
-        walk_files(home)
-            .into_iter()
-            .filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers")))
-            .collect::<Vec<_>>()
-    };
-    let victim = cached(home.path()).into_iter().next().expect("cached jars");
+    // A jar whose metadata/mtime changed with corrupt bytes is re-hashed, repaired, and downloaded again.
+    let victim = cached_jars(home.path()).into_iter().next().expect("cached jars");
+    let mtime = fs::metadata(&victim).unwrap().modified().unwrap();
     let mut bytes = fs::read(&victim).unwrap();
     bytes.reverse();
     fs::write(&victim, bytes).unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&victim)
+        .unwrap()
+        .set_modified(mtime + std::time::Duration::from_secs(2))
+        .unwrap();
     run(&["--json", "test", "app"]);
     assert_eq!(gets(&server), 3, "the corrupted jar, and only it, is fetched again");
+
+    // Corrupting the jar while preserving `(len, mtime)` is caught and repaired by `scpm install --verify`.
+    let mtime = fs::metadata(&victim).unwrap().modified().unwrap();
+    let mut bytes = fs::read(&victim).unwrap();
+    bytes.reverse();
+    fs::write(&victim, bytes).unwrap();
+    fs::OpenOptions::new().write(true).open(&victim).unwrap().set_modified(mtime).unwrap();
+    let out = run(&["--json", "install", "--verify"]);
+    let install_doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        install_doc["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains("cached helper jar"))),
+        "{install_doc:#}"
+    );
+    assert_eq!(gets(&server), 4, "--verify bypasses helper verdict and repairs");
+
     // A pinned jar is fingerprinted by its sha256, not when it was downloaded: with the cache
     // cleared (a fresh CI runner), unchanged variants stay up to date, and only the compile
     // worker's jar is fetched again (for the fingerprint), with no worker started.
-    for p in cached(home.path()) {
+    for p in walk_files(home.path()).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers"))) {
         fs::remove_file(p).unwrap();
     }
     let out = run(&["--json", "compile", "--tests", "app"]);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let tasks = statuses(&doc);
     assert!(!tasks.is_empty() && tasks.iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
-    assert_eq!(gets(&server), 4, "the worker jar again, nothing else");
+    assert_eq!(gets(&server), 5, "the worker jar again, nothing else");
 }
 
 #[test]
@@ -1794,6 +1827,37 @@ fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
         !aot_files(aot_dir.path()).iter().any(|p| p.file_name().unwrap().to_string_lossy().starts_with("test-runner-")),
         "test-runner must never use AOT"
     );
+}
+
+#[test]
+fn toolchain_jdk_warns_locally_on_compile_and_errors_when_frozen() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let ws_file = ws.path().join("scpm-workspace.yaml");
+    let yaml = fs::read_to_string(&ws_file).unwrap();
+    // Preserve `lock.jdk: 25` (the fixture lock context) and keep `javalib`'s target `--release 17`
+    // while declaring an unmatched `toolchain.jdk`.
+    let updated = yaml.replace("toolchain:\n", "toolchain:\n  jdk: '99'\n") + "\nlock:\n  jdk: 25\n";
+    fs::write(&ws_file, updated).unwrap();
+    fs::write(ws.path().join("modules/javalib/scpm.yaml"), "scala: none\nrelease: 17\n").unwrap();
+
+    // Local (non-frozen) compile warns on stderr and continues.
+    let out = cold_scpm(ws.path()).args(["--json", "compile", "javalib"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("warning: toolchain.jdk in scpm-workspace.yaml requires JDK 99"), "{stderr}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], true, "{doc:#}");
+
+    // Frozen compile fails with a single JSON error document naming scpm-workspace.yaml and mise.
+    let out = cold_scpm(ws.path()).args(["--json", "compile", "--frozen", "javalib"]).output().unwrap();
+    assert!(!out.status.success());
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false, "{doc:#}");
+    let msg = doc["error"]["message"].as_str().unwrap_or("");
+    assert!(msg.contains("toolchain.jdk in scpm-workspace.yaml requires JDK 99") && msg.contains("mise"), "{doc:#}");
 }
 
 fn walk_files(dir: &Path) -> Vec<PathBuf> {

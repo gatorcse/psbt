@@ -247,6 +247,7 @@ const CLI_PAGES = [
   { file: 'cli/schema.md', marker: 'CLI:schema', calls: [['schema']] },
   { file: 'cli/ide.md', marker: 'CLI:ide', calls: [['ide'], ['ide', 'metals'], ['ide', 'idea']] },
   { file: 'cli/idea.md', marker: 'CLI:idea', calls: [['idea']] },
+  { file: 'cli/doctor.md', marker: 'CLI:doctor', calls: [['doctor']] },
 ]
 
 function renderCliSections(bin) {

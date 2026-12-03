@@ -29,6 +29,7 @@ Commands:
   schema     Print the JSON Schema of a configuration file
   ide        Generate IDE project files from the workspace and the lockfile (installs first if the lock is stale). A non-frozen `scpm install` keeps generated files up to date
   idea       Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`)
+  doctor     Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -64,6 +65,7 @@ Options:
 | [`scpm schema`](/cli/schema) | Print the JSON Schema of a configuration file |
 | [`scpm ide`](/cli/ide) | Generate IDE project files from the workspace and the lockfile (installs first if the lock is stale). A non-frozen `scpm install` keeps generated files up to date |
 | [`scpm idea`](/cli/idea) | Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`) |
+| [`scpm doctor`](/cli/doctor) | Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health |
 <!-- END:CLI:command-table -->
 
 ## Exit codes
