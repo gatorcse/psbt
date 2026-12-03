@@ -402,7 +402,8 @@ impl Server {
             reporter.emit(Event::RunStart { run, command: title.to_string() });
             let started = std::time::Instant::now();
             let result = Toolchain::new(&model.ws, &model.lock).map_err(|e| e.to_string()).and_then(|tc| {
-                let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
+                let handle =
+                    WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false).with_cancel(flag.clone());
                 let build = Build {
                     server: self,
                     model: &model,
@@ -536,11 +537,6 @@ impl Server {
                 .map(|r| r.variant)
                 .filter(|v| !only_listed || selection.contains_key(v))
                 .collect();
-            let runner_cp = if testing::may_have_tests(b.tc, &variants).map_err(|e| e.to_string())? {
-                testing::runner_classpath(b.tc).map_err(|e| e.to_string())?
-            } else {
-                Vec::new()
-            };
             testing::clear_reports_of(&b.model.ws.root, variants.iter().map(String::as_str));
             let scope = compile::Scope { tests: true, runtime: true };
             if !compile::compile(b.tc, &b.model.graph, &variants, scope, b.handle).map_err(|e| e.to_string())? {
@@ -551,6 +547,7 @@ impl Server {
                 b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
                 return Ok(true);
             }
+            let runner_cp = testing::runner_classpath(b.tc).map_err(|e| e.to_string())?;
             let mut ok = true;
             for v in with_tests {
                 if b.flag.load(Ordering::SeqCst) {

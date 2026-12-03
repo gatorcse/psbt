@@ -247,6 +247,27 @@ pub(super) fn expand_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, Diagnos
             }
         }
     }
+    let mut seen_gen_names: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for v in &variants {
+        for gen_name in v.generators.keys() {
+            let lower = gen_name.to_ascii_lowercase();
+            if let Some(first) = seen_gen_names.get(&lower) {
+                if first != gen_name {
+                    diags.push(
+                        Diagnostic::new(format!(
+                            "generator `{gen_name}` collides with `{first}` on case-insensitive filesystems"
+                        ))
+                        .in_file(&file)
+                        .at_key(format!("generators.{gen_name}"))
+                        .with_help("use generator names that differ beyond ASCII letter case"),
+                    );
+                }
+            } else {
+                seen_gen_names.insert(lower, gen_name.clone());
+            }
+        }
+    }
+    reconcile_variant_generators(&name, &mut variants);
     let all_ids: Vec<String> = platforms
         .iter()
         .flat_map(|&p| scalas.iter().map(move |s| (p, s)))
@@ -525,7 +546,7 @@ fn build_variant(
     let variant_suffix = id.split_once('@').map_or(id.as_str(), |(_, s)| s);
     let mut generators = IndexMap::new();
     for (gen_name, def) in &cfg.generators {
-        match resolve_generator(ctx, name, variant_suffix, gen_name, def, scala.is_some()) {
+        match resolve_generator(ctx, name, variant_suffix, gen_name, def, scala.as_ref()) {
             Ok(resolved) => {
                 generators.insert(gen_name.clone(), resolved);
             }
@@ -674,13 +695,62 @@ fn references_variant_var(
         || env.values().any(|s| has_variant_var(s))
 }
 
+fn same_generator_def(a: &ResolvedGenerator, b: &ResolvedGenerator) -> bool {
+    a.run == b.run
+        && a.tool == b.tool
+        && a.args == b.args
+        && a.inputs == b.inputs
+        && a.upstream_inputs == b.upstream_inputs
+        && a.env == b.env
+        && a.cache == b.cache
+        && a.depfile == b.depfile
+        && a.scope == b.scope
+        && a.kind == b.kind
+}
+
+/// Promotes a module's generator to `per_variant` (separate `.scpm/gen/<module>/<gen>/<variant>/`
+/// directories) whenever its resolved definition differs across variants or any variant marks it
+/// `per_variant`, so distinct variant definitions never collide on one output directory and a
+/// shared directory never overlaps a per-variant subdirectory. Identical non-per-variant
+/// definitions across variants keep their shared `.scpm/gen/<module>/<gen>` output directory.
+fn reconcile_variant_generators(module_name: &str, variants: &mut [Variant]) {
+    let mut needs_per_variant: BTreeSet<String> = BTreeSet::new();
+    let mut first_def: std::collections::HashMap<String, ResolvedGenerator> = std::collections::HashMap::new();
+    for v in variants.iter() {
+        for (gen_name, g) in &v.generators {
+            if g.per_variant {
+                needs_per_variant.insert(gen_name.clone());
+            }
+            if let Some(first) = first_def.get(gen_name) {
+                if !same_generator_def(first, g) {
+                    needs_per_variant.insert(gen_name.clone());
+                }
+            } else {
+                first_def.insert(gen_name.clone(), g.clone());
+            }
+        }
+    }
+    if needs_per_variant.is_empty() {
+        return;
+    }
+    for v in variants.iter_mut() {
+        let suffix = v.variant_suffix().to_string();
+        for (gen_name, g) in v.generators.iter_mut() {
+            if needs_per_variant.contains(gen_name) && !g.per_variant {
+                g.per_variant = true;
+                g.out_dir = PathBuf::from(".scpm").join("gen").join(module_name).join(gen_name).join(&suffix);
+            }
+        }
+    }
+}
+
 fn resolve_generator(
     ctx: &Ctx,
     module_name: &str,
     variant_suffix: &str,
     gen_name: &str,
     def: &GeneratorDef,
-    is_scala: bool,
+    scala: Option<&ScalaVersion>,
 ) -> Result<ResolvedGenerator, Diagnostic> {
     let at = format!("generators.{gen_name}");
     let run = def.run.as_ref().map(|r| match r {
@@ -688,7 +758,7 @@ fn resolve_generator(
         OneOrMany::Many(argv) => GeneratorRun::Argv { argv: argv.clone() },
     });
     let tool = match &def.tool {
-        Some(tool) => Some(resolve_generator_tool(ctx, tool, is_scala).map_err(|d| d.at_key(format!("{at}.tool")))?),
+        Some(tool) => Some(resolve_generator_tool(ctx, tool, scala).map_err(|d| d.at_key(format!("{at}.tool")))?),
         None => None,
     };
     if run.is_none() && tool.is_none() {
@@ -730,7 +800,7 @@ fn resolve_generator(
 fn resolve_generator_tool(
     ctx: &Ctx,
     tool: &GeneratorTool,
-    is_scala: bool,
+    scala: Option<&ScalaVersion>,
 ) -> Result<ResolvedGeneratorTool, Diagnostic> {
     let (coord_str, ver, main_class, jvm_options, args) = match tool {
         GeneratorTool::Compact(s) => {
@@ -741,10 +811,10 @@ fn resolve_generator_tool(
             (d.coord.clone(), d.version.clone(), d.main_class.clone(), d.jvm_options.clone(), d.args.clone())
         }
     };
-    let coord = Coord::parse(&coord_str).map_err(|e| Diagnostic::new(e.to_string()))?;
-    if !is_scala && coord.cross != CrossKind::Java {
+    let parsed_coord = Coord::parse(&coord_str).map_err(|e| Diagnostic::new(e.to_string()))?;
+    if scala.is_none() && parsed_coord.cross != CrossKind::Java {
         return Err(Diagnostic::new(format!(
-            "`{coord}` needs a Scala version, but this module is Java-only (`scala: none`)"
+            "`{parsed_coord}` needs a Scala version, but this module is Java-only (`scala: none`)"
         ))
         .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"));
     }
@@ -752,6 +822,17 @@ fn resolve_generator_tool(
     if let VersionSpec::Workspace { .. } = version {
         return Err(Diagnostic::new("a generator tool's version cannot be `workspace:`"));
     }
+    // Generator tools run on the JVM regardless of the owning variant's platform (`js`/`native`),
+    // so resolve any Scala-cross coordinate against `Platform::Jvm`.
+    let coord = match (parsed_coord.cross, scala) {
+        (CrossKind::Java, _) => parsed_coord,
+        (_, Some(s)) => Coord {
+            org: parsed_coord.org.clone(),
+            name: parsed_coord.artifact_name(&s.full, Platform::Jvm),
+            cross: CrossKind::Java,
+        },
+        (_, None) => unreachable!("checked above"),
+    };
     let dependency = Dependency {
         scope: Scope::Provided,
         coord,

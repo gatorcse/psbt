@@ -772,6 +772,8 @@ pub struct WorkerHandle<'a> {
     reporter: Arc<Reporter>,
     slot: Arc<WorkerSlot>,
     owned: bool,
+    /// Optional request-level cancellation flag (e.g. BSP `$/cancelRequest`).
+    cancel: Option<Arc<AtomicBool>>,
     /// Why the worker couldn't start (not retried within one command).
     failed: Mutex<Option<String>>,
 }
@@ -791,7 +793,18 @@ impl<'a> WorkerHandle<'a> {
             route.root = tc.ws.root.clone();
         }
         slot.begin_command();
-        WorkerHandle { tc, reporter, slot, owned, failed: Mutex::new(None) }
+        WorkerHandle { tc, reporter, slot, owned, cancel: None, failed: Mutex::new(None) }
+    }
+
+    /// Attaches a request cancellation flag (used by BSP builds so running generators stop on
+    /// `$/cancelRequest`).
+    pub fn with_cancel(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(flag);
+        self
+    }
+
+    fn cancel_flag(&self) -> &AtomicBool {
+        self.cancel.as_deref().unwrap_or(&self.slot.cancelled)
     }
 
     fn get(&self) -> Result<Arc<Worker>, String> {
@@ -894,21 +907,42 @@ pub fn compile(
             frontier.extend(install::upstream_variants(graph, t, kind).iter().map(|u| Node::main(u)));
         }
     }
-    // Run stale declarative generators for all variants in the compile closure (in dependency
-    // order) before scanning source files so generated sources and test sources exist on disk.
-    let mut gen_set: BTreeSet<String> = targets.clone();
-    for t in targets {
-        gen_set.extend(install::upstream_variants(graph, t, ClasspathKind::Compile));
-        if with_tests {
-            gen_set.extend(install::upstream_variants(graph, t, ClasspathKind::TestCompile));
-        }
-        if scope.runtime {
-            let kind = if with_tests { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
-            gen_set.extend(install::upstream_variants(graph, t, kind));
+    // Run stale declarative generators for every variant the compile scheduler will build (in
+    // dependency order) before scanning source files so generated sources and test sources exist
+    // on disk. Follow the same recursive main-node `Compile` closure as the scheduler below,
+    // seeded with targets plus applicable runtime and test roots.
+    let mut gen_set: BTreeSet<String> = BTreeSet::new();
+    let mut gen_frontier: Vec<String> = targets.iter().cloned().collect();
+    if scope.runtime {
+        let kind = if with_tests { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
+        for t in targets {
+            gen_frontier.extend(install::upstream_variants(graph, t, kind));
         }
     }
+    if with_tests {
+        for t in targets {
+            let Some(v) = tc.ws.variant(t) else { continue };
+            if v.has_test_generators() || !source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() {
+                gen_frontier.extend(install::upstream_variants(graph, t, ClasspathKind::TestCompile));
+            }
+        }
+    }
+    while let Some(id) = gen_frontier.pop() {
+        if !gen_set.insert(id.clone()) {
+            continue;
+        }
+        gen_frontier.extend(install::upstream_variants(graph, &id, ClasspathKind::Compile));
+    }
     let gen_order: Vec<String> = graph.order.iter().filter(|id| gen_set.contains(*id)).cloned().collect();
-    if !crate::generators::run_for_compile(tc, graph, &gen_order, targets, with_tests, &worker.reporter)? {
+    if !crate::generators::run_for_compile(
+        tc,
+        graph,
+        &gen_order,
+        targets,
+        with_tests,
+        &worker.reporter,
+        Some(worker.cancel_flag()),
+    )? {
         return Ok(false);
     }
 
