@@ -645,16 +645,21 @@ mod tests {
         assert_eq!(err.status, CheckStatus::Error, "{err:?}");
         assert!(err.message.contains("not a directory"), "{err:?}");
 
-        // Missing cache beneath a mode-0600 parent (writable but not searchable) must fail;
-        // mode-0700 parent passes.
+        // Missing cache beneath a mode-0600 parent (writable but not searchable) must fail for
+        // non-root users; root bypasses DAC permissions via `access(W_OK | X_OK)`. Mode-0700 passes.
         let parent = tmp.path().join("parent-perm");
         fs::create_dir(&parent).unwrap();
         let missing_child = parent.join("nested/cache");
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o600)).unwrap();
-        let err = check_coursier_cache_dir(&missing_child);
+        let check_0600 = check_coursier_cache_dir(&missing_child);
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
-        assert_eq!(err.status, CheckStatus::Error, "{err:?}");
-        assert!(err.message.contains("read-only"), "{err:?}");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() != 0 } {
+            assert_eq!(check_0600.status, CheckStatus::Error, "{check_0600:?}");
+            assert!(check_0600.message.contains("read-only"), "{check_0600:?}");
+        } else {
+            assert_eq!(check_0600.status, CheckStatus::Ok, "{check_0600:?}");
+        }
 
         let ok = check_coursier_cache_dir(&missing_child);
         assert_eq!(ok.status, CheckStatus::Ok, "{ok:?}");
