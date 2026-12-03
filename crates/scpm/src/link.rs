@@ -38,15 +38,26 @@ pub fn js_module_kind(v: &Variant) -> JsModuleKind {
     v.js.as_ref().and_then(|j| j.module_kind).unwrap_or_default()
 }
 
+/// Strips Windows `\\?\` verbatim prefixes for drive paths (`\\?\C:\...` -> `C:\...`) and
+/// UNC paths (`\\?\UNC\server\share` -> `\\server\share`).
+fn strip_windows_verbatim(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+        let unc = &rest[4..];
+        return (!unc.is_empty()).then(|| format!(r"\\{unc}"));
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return Some(rest.to_string());
+    }
+    None
+}
+
 /// Clean absolute path for passing to external tools and JVMs (no Windows `\\?\` verbatim prefix).
 fn clean_path(path: &Path) -> PathBuf {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     if cfg!(windows)
-        && let Some(plain) = abs.to_str().and_then(|s| {
-            let rest = s.strip_prefix(r"\\?\")?;
-            let b = rest.as_bytes();
-            (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
-        })
+        && let Some(plain) = abs.to_str().and_then(strip_windows_verbatim)
     {
         return PathBuf::from(plain);
     }
@@ -58,9 +69,15 @@ fn launch_key(payload: &serde_json::Value) -> String {
     fetch::hex(&digest)[..16].to_string()
 }
 
-/// Isolated output subdirectory under `.scpm/out/<id>/(link|test-link)/<key>` for a Scala.js
-/// launch configuration so concurrent runs with different main classes, args, or modes do not
-/// overwrite each other's linked artifacts.
+/// Fingerprint-scoped output subdirectory `.scpm/out/<id>/(link|test-link)/<launch_key>/<fp_prefix>`
+/// so cache hits reuse the exact directory and re-linking after input changes never overwrites a
+/// previously published directory that a concurrent launcher may still be executing.
+fn fp_output_dir(launch_dir: &Path, fp: &str) -> PathBuf {
+    launch_dir.join(&fp[..fp.len().min(16)])
+}
+
+/// Isolated launch directory under `.scpm/out/<id>/(link|test-link)/<key>` for a Scala.js launch
+/// configuration (each fingerprint gets its own subdirectory via [`fp_output_dir`]).
 fn js_launch_dir(
     root: &Path,
     id: &str,
@@ -242,8 +259,9 @@ fn check_cached_link(
             let sjs = install::scala_js_version(tc.ws);
             let linker_cp = tc.boot(&install::scalajs_linker_boot(sjs))?;
             let (module_kind, optimize) = effective_js_opts(v.js.as_ref(), test, full_override);
-            let out_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
+            let launch_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
             let fp = js_fingerprint(v, &cp, &linker_cp, main_class, args, test, module_kind, optimize)?;
+            let out_dir = fp_output_dir(&launch_dir, &fp);
             (out_dir, fp)
         }
         Platform::Native => {
@@ -252,10 +270,11 @@ fn check_cached_link(
             let tools_cp = tc.boot(&install::scalanative_tools_boot(sn))?;
             let (clang, clang_pp) = find_clang()?;
             let (mode, gc, lto, c_opts, l_opts) = effective_native_opts(v.native.as_ref(), test, full_override);
-            let out_dir = native_launch_dir(&tc.ws.root, &v.id, test, main_class, mode, gc, lto, &c_opts, &l_opts);
+            let launch_dir = native_launch_dir(&tc.ws.root, &v.id, test, main_class, mode, gc, lto, &c_opts, &l_opts);
             let fp = native_fingerprint(
                 v, &cp, &tools_cp, main_class, test, mode, gc, lto, &clang, &clang_pp, &c_opts, &l_opts,
             )?;
+            let out_dir = fp_output_dir(&launch_dir, &fp);
             (out_dir, fp)
         }
     };
@@ -300,8 +319,9 @@ fn link_js(
     let sjs = install::scala_js_version(tc.ws);
     let linker_classpath = tc.boot(&install::scalajs_linker_boot(sjs))?;
     let (module_kind, optimize) = effective_js_opts(v.js.as_ref(), test, full_override);
-    let out_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
+    let launch_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
     let fp = js_fingerprint(v, &classpath, &linker_classpath, main_class, args, test, module_kind, optimize)?;
+    let out_dir = fp_output_dir(&launch_dir, &fp);
     if let Some(cached) = read_cached(&out_dir, &fp) {
         return Ok(LinkedOutput { path: cached, noop: true });
     }
@@ -349,7 +369,7 @@ fn link_native(
     let tools_classpath = tc.boot(&install::scalanative_tools_boot(sn))?;
     let (mode, gc, lto, compile_options, linking_options) =
         effective_native_opts(v.native.as_ref(), test, full_override);
-    let out_dir =
+    let launch_dir =
         native_launch_dir(&tc.ws.root, &v.id, test, main_class, mode, gc, lto, &compile_options, &linking_options);
     let fp = native_fingerprint(
         v,
@@ -365,6 +385,7 @@ fn link_native(
         &compile_options,
         &linking_options,
     )?;
+    let out_dir = fp_output_dir(&launch_dir, &fp);
     if let Some(cached) = read_cached(&out_dir, &fp) {
         return Ok(LinkedOutput { path: cached, noop: true });
     }
@@ -601,5 +622,52 @@ mod tests {
         let rel = Path::new("Cargo.toml");
         let cleaned = clean_path(rel);
         assert!(cleaned.is_absolute(), "expected absolute path, got {}", cleaned.display());
+    }
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_and_unc_paths() {
+        assert_eq!(strip_windows_verbatim(r"\\?\C:\llvm\bin\clang.exe").as_deref(), Some(r"C:\llvm\bin\clang.exe"));
+        assert_eq!(strip_windows_verbatim(r"\\?\d:\tools\node.exe").as_deref(), Some(r"d:\tools\node.exe"));
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\UNC\server\share\llvm\clang.exe").as_deref(),
+            Some(r"\\server\share\llvm\clang.exe")
+        );
+        assert_eq!(
+            strip_windows_verbatim(r"\\?\unc\server\share\node.exe").as_deref(),
+            Some(r"\\server\share\node.exe")
+        );
+        assert_eq!(strip_windows_verbatim(r"\\?\C:"), None);
+        assert_eq!(strip_windows_verbatim(r"\\?\UNC\"), None);
+        assert_eq!(strip_windows_verbatim(r"\\?\Volume{1234}\foo"), None);
+        assert_eq!(strip_windows_verbatim(r"C:\plain\path"), None);
+    }
+
+    #[test]
+    fn fp_output_dir_isolates_fingerprints_and_preserves_previous_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let launch_dir = js_launch_dir(dir.path(), "app@js-3", false, Some("app.Main"), &[], JsModuleKind::None, false);
+        let fp1 = "1111111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let fp2 = "2222222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        let out_dir_1 = fp_output_dir(&launch_dir, fp1);
+        let out_dir_2 = fp_output_dir(&launch_dir, fp2);
+        assert_eq!(out_dir_1.parent(), Some(launch_dir.as_path()));
+        assert_eq!(out_dir_2.parent(), Some(launch_dir.as_path()));
+        assert_eq!(out_dir_1, fp_output_dir(&launch_dir, fp1));
+        assert_ne!(out_dir_1, out_dir_2);
+
+        fs::create_dir_all(&out_dir_1).unwrap();
+        let js1 = out_dir_1.join("main.js");
+        fs::write(&js1, "// v1").unwrap();
+        write_cached(&out_dir_1, fp1, &js1).unwrap();
+
+        fs::create_dir_all(&out_dir_2).unwrap();
+        let js2 = out_dir_2.join("main.js");
+        fs::write(&js2, "// v2").unwrap();
+        write_cached(&out_dir_2, fp2, &js2).unwrap();
+
+        assert_eq!(read_cached(&out_dir_1, fp1), Some(js1.clone()));
+        assert_eq!(read_cached(&out_dir_2, fp2), Some(js2.clone()));
+        assert_eq!(fs::read_to_string(&js1).unwrap(), "// v1");
     }
 }

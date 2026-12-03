@@ -41,156 +41,157 @@ final class Linkers(capacity: Int = 4):
         val reflect = Reflect(loader)
         val outputDir = Path.of(params.outputDir).toAbsolutePath.normalize
         val stageDir = Linkers.createStageDir(outputDir)
-        val pool = Linkers.newLinkerPool(s"linkJs-$id")
+        val fatalError = AtomicReference[Throwable]()
+        val pool = Linkers.newLinkerPool(s"linkJs-$id", fatalError)
         val onCancel = () => { val _ = pool.shutdownNow() }
         try
           val linked = Linkers.runCancellable(s"linkJs-job-$id", cancelled, onCancel) {
-            try
-              Linkers.checkCancelled(cancelled)
+            Linkers.checkCancelled(cancelled)
 
-              // StandardConfig()
-              val stdConfigCls = reflect.cls("org.scalajs.linker.interface.StandardConfig")
-              var config: AnyRef = reflect.invokeCompanion("org.scalajs.linker.interface.StandardConfig", "apply")
+            // StandardConfig()
+            val stdConfigCls = reflect.cls("org.scalajs.linker.interface.StandardConfig")
+            var config: AnyRef = reflect.invokeCompanion("org.scalajs.linker.interface.StandardConfig", "apply")
 
-              val moduleKindCls = reflect.cls("org.scalajs.linker.interface.ModuleKind")
-              val moduleKind = params.moduleKind match
-                case "commonjs" => reflect.module("org.scalajs.linker.interface.ModuleKind$CommonJSModule$")
-                case "esmodule" => reflect.module("org.scalajs.linker.interface.ModuleKind$ESModule$")
-                case _          => reflect.module("org.scalajs.linker.interface.ModuleKind$NoModule$")
-              config = stdConfigCls.getMethod("withModuleKind", moduleKindCls).invoke(config, moduleKind)
-              config = stdConfigCls.getMethod("withOptimizer", classOf[Boolean]).invoke(config, Boolean.box(params.optimize))
-              config = stdConfigCls.getMethod("withMinify", classOf[Boolean]).invoke(config, Boolean.box(params.optimize))
-              config = stdConfigCls.getMethod("withClosureCompilerIfAvailable", classOf[Boolean]).invoke(config, Boolean.box(false))
-              config = stdConfigCls.getMethod("withSourceMap", classOf[Boolean]).invoke(config, Boolean.box(true))
+            val moduleKindCls = reflect.cls("org.scalajs.linker.interface.ModuleKind")
+            val moduleKind = params.moduleKind match
+              case "commonjs" => reflect.module("org.scalajs.linker.interface.ModuleKind$CommonJSModule$")
+              case "esmodule" => reflect.module("org.scalajs.linker.interface.ModuleKind$ESModule$")
+              case _          => reflect.module("org.scalajs.linker.interface.ModuleKind$NoModule$")
+            config = stdConfigCls.getMethod("withModuleKind", moduleKindCls).invoke(config, moduleKind)
+            config = stdConfigCls.getMethod("withOptimizer", classOf[Boolean]).invoke(config, Boolean.box(params.optimize))
+            val withMinify =
+              try Some(stdConfigCls.getMethod("withMinify", classOf[Boolean]))
+              catch case _: NoSuchMethodException => None
+            withMinify.foreach(m => config = m.invoke(config, Boolean.box(params.optimize)))
+            config = stdConfigCls.getMethod("withClosureCompilerIfAvailable", classOf[Boolean]).invoke(config, Boolean.box(false))
+            config = stdConfigCls.getMethod("withSourceMap", classOf[Boolean]).invoke(config, Boolean.box(true))
 
-              // ModuleInitializers
-              val initClassName = "org.scalajs.linker.interface.ModuleInitializer"
-              val initializers: Seq[AnyRef] =
-                if params.test then
-                  val tai = reflect.module("org.scalajs.testing.adapter.TestAdapterInitializer$")
-                  val modName = tai.getClass.getMethod("ModuleClassName").invoke(tai).asInstanceOf[String]
-                  val mainName = tai.getClass.getMethod("MainMethodName").invoke(tai).asInstanceOf[String]
-                  Seq(
-                    reflect.invokeCompanion(
-                      initClassName,
-                      "mainMethod",
-                      Array(classOf[String], classOf[String]),
-                      modName,
-                      mainName
-                    )
+            // ModuleInitializers
+            val initClassName = "org.scalajs.linker.interface.ModuleInitializer"
+            val initializers: Seq[AnyRef] =
+              if params.test then
+                val tai = reflect.module("org.scalajs.testing.adapter.TestAdapterInitializer$")
+                val modName = tai.getClass.getMethod("ModuleClassName").invoke(tai).asInstanceOf[String]
+                val mainName = tai.getClass.getMethod("MainMethodName").invoke(tai).asInstanceOf[String]
+                Seq(
+                  reflect.invokeCompanion(
+                    initClassName,
+                    "mainMethod",
+                    Array(classOf[String], classOf[String]),
+                    modName,
+                    mainName
                   )
-                else
-                  params.mainClass match
-                    case Some(mc) if params.args.isEmpty =>
-                      Seq(
-                        reflect.invokeCompanion(
-                          initClassName,
-                          "mainMethodWithArgs",
-                          Array(classOf[String], classOf[String]),
-                          mc,
-                          "main"
-                        )
+                )
+              else
+                params.mainClass match
+                  case Some(mc) if params.args.isEmpty =>
+                    Seq(
+                      reflect.invokeCompanion(
+                        initClassName,
+                        "mainMethodWithArgs",
+                        Array(classOf[String], classOf[String]),
+                        mc,
+                        "main"
                       )
-                    case Some(mc) =>
-                      val scalaListCls = reflect.cls("scala.collection.immutable.List")
-                      val scalaArgs = reflect.scalaList(params.args)
-                      Seq(
-                        reflect.invokeCompanion(
-                          initClassName,
-                          "mainMethodWithArgs",
-                          Array(classOf[String], classOf[String], scalaListCls),
-                          mc,
-                          "main",
-                          scalaArgs
-                        )
+                    )
+                  case Some(mc) =>
+                    val scalaListCls = reflect.cls("scala.collection.immutable.List")
+                    val scalaArgs = reflect.scalaList(params.args)
+                    Seq(
+                      reflect.invokeCompanion(
+                        initClassName,
+                        "mainMethodWithArgs",
+                        Array(classOf[String], classOf[String], scalaListCls),
+                        mc,
+                        "main",
+                        scalaArgs
                       )
-                    case None => Seq.empty
-
-              val ec = reflect.fromExecutorService(pool)
-              val ecCls = reflect.cls("scala.concurrent.ExecutionContext")
-              val seqCls = reflect.cls("scala.collection.immutable.Seq")
-
-              Linkers.checkCancelled(cancelled)
-
-              // PathIRContainer.fromClasspath(classpath, ec)
-              val existingCp = params.classpath.map(Path.of(_)).filter(Files.exists(_))
-              val containersFuture = reflect.invokeCompanion(
-                "org.scalajs.linker.PathIRContainer",
-                "fromClasspath",
-                Array(seqCls, ecCls),
-                reflect.scalaList(existingCp),
-                ec
-              )
-              val containersTuple = reflect.awaitCancellable(containersFuture, cancelled, onCancel)
-              val containers = containersTuple.getClass.getMethod("_1").invoke(containersTuple)
-
-              Linkers.checkCancelled(cancelled)
-
-              // StandardImpl.irFileCache().newCache.cached(containers, ec)
-              val irCache = reflect.invokeCompanion("org.scalajs.linker.StandardImpl", "irFileCache")
-              val cache = irCache.getClass.getMethod("newCache").invoke(irCache)
-              val irFiles =
-                try
-                  val irFuture = cache.getClass.getMethod("cached", seqCls, ecCls).invoke(cache, containers, ec)
-                  reflect.awaitCancellable(irFuture, cancelled, onCancel)
-                finally
-                  val _ = cache.getClass.getMethod("free").invoke(cache)
-
-              Linkers.checkCancelled(cancelled)
-
-              // StandardImpl.linker(config).link(irFiles, initializers, PathOutputDirectory(stageDir), logger, ec)
-              val linker = reflect.invokeCompanion("org.scalajs.linker.StandardImpl", "linker", Array(stdConfigCls), config)
-              val outDirObj =
-                reflect.invokeCompanion("org.scalajs.linker.PathOutputDirectory", "apply", Array(classOf[Path]), stageDir)
-              val outDirCls = reflect.cls("org.scalajs.linker.interface.OutputDirectory")
-              val loggerCls = reflect.cls("org.scalajs.logging.Logger")
-              val levelCls = reflect.cls("org.scalajs.logging.Level")
-              val warnLevel = reflect.module("org.scalajs.logging.Level$Warn$")
-              val logger = reflect.cls("org.scalajs.logging.ScalaConsoleLogger").getConstructor(levelCls).newInstance(warnLevel)
-
-              val linkMethod = linker.getClass.getMethod("link", seqCls, seqCls, outDirCls, loggerCls, ecCls)
-              val reportFuture = linkMethod.invoke(linker, irFiles, reflect.scalaList(initializers), outDirObj, logger, ec)
-              val report = reflect.awaitCancellable(reportFuture, cancelled, onCancel)
-
-              Linkers.checkCancelled(cancelled)
-
-              // Select the public module matching the initializer's module ID (or the emitted module
-              // for export-only libraries), failing explicitly if no matching module was emitted.
-              val publicModules = reflect.iterableToSeq(report.getClass.getMethod("publicModules").invoke(report))
-              val requestedModuleId =
-                initializers.headOption.map(i => i.getClass.getMethod("moduleID").invoke(i).asInstanceOf[String])
-              def moduleIdOf(m: AnyRef): String = m.getClass.getMethod("moduleID").invoke(m).asInstanceOf[String]
-              def jsFileNameOf(m: AnyRef): String = m.getClass.getMethod("jsFileName").invoke(m).asInstanceOf[String]
-
-              val selectedModule: Either[String, String] = requestedModuleId match
-                case Some(reqId) =>
-                  publicModules
-                    .find(m => moduleIdOf(m) == reqId)
-                    .map(jsFileNameOf)
-                    .toRight(
-                      if publicModules.isEmpty then
-                        s"Scala.js linker emitted no public modules (expected module '$reqId')"
-                      else
-                        val emitted = publicModules.map(moduleIdOf).mkString(", ")
-                        s"Scala.js linker did not emit expected public module '$reqId' (emitted: $emitted)"
                     )
-                case None =>
-                  publicModules
-                    .find(m => moduleIdOf(m) == "main")
-                    .orElse(publicModules.headOption)
-                    .map(jsFileNameOf)
-                    .toRight(
-                      "Scala.js linker emitted no public modules; set `mainClass` or add `@JSExportTopLevel` exports"
-                    )
+                  case None => Seq.empty
 
-              selectedModule.map { jsFileName =>
-                // Ensure Node.js knows ES modules are ESM when running the emitted JS file.
-                val pkgJson = stageDir.resolve("package.json")
-                if params.moduleKind == "esmodule" then Files.writeString(pkgJson, "{\"type\": \"module\"}\n")
-                jsFileName
-              }
-            finally
-              if cancelled.get then Linkers.deleteRecursively(stageDir)
+            val ec = reflect.fromExecutorService(pool)
+            val ecCls = reflect.cls("scala.concurrent.ExecutionContext")
+            val seqCls = reflect.cls("scala.collection.immutable.Seq")
+
+            Linkers.checkCancelled(cancelled)
+
+            // PathIRContainer.fromClasspath(classpath, ec)
+            val existingCp = params.classpath.map(Path.of(_)).filter(Files.exists(_))
+            val containersFuture = reflect.invokeCompanion(
+              "org.scalajs.linker.PathIRContainer",
+              "fromClasspath",
+              Array(seqCls, ecCls),
+              reflect.scalaList(existingCp),
+              ec
+            )
+            val containersTuple = reflect.awaitCancellable(containersFuture, cancelled, onCancel, fatalError)
+            val containers = containersTuple.getClass.getMethod("_1").invoke(containersTuple)
+
+            Linkers.checkCancelled(cancelled)
+
+            // StandardImpl.irFileCache().newCache.cached(containers, ec)
+            val irCache = reflect.invokeCompanion("org.scalajs.linker.StandardImpl", "irFileCache")
+            val cache = irCache.getClass.getMethod("newCache").invoke(irCache)
+            val irFiles =
+              try
+                val irFuture = cache.getClass.getMethod("cached", seqCls, ecCls).invoke(cache, containers, ec)
+                reflect.awaitCancellable(irFuture, cancelled, onCancel, fatalError)
+              finally
+                val _ = cache.getClass.getMethod("free").invoke(cache)
+
+            Linkers.checkCancelled(cancelled)
+
+            // StandardImpl.linker(config).link(irFiles, initializers, PathOutputDirectory(stageDir), logger, ec)
+            val linker = reflect.invokeCompanion("org.scalajs.linker.StandardImpl", "linker", Array(stdConfigCls), config)
+            val outDirObj =
+              reflect.invokeCompanion("org.scalajs.linker.PathOutputDirectory", "apply", Array(classOf[Path]), stageDir)
+            val outDirCls = reflect.cls("org.scalajs.linker.interface.OutputDirectory")
+            val loggerCls = reflect.cls("org.scalajs.logging.Logger")
+            val levelCls = reflect.cls("org.scalajs.logging.Level")
+            val warnLevel = reflect.module("org.scalajs.logging.Level$Warn$")
+            val logger = reflect.cls("org.scalajs.logging.ScalaConsoleLogger").getConstructor(levelCls).newInstance(warnLevel)
+
+            val linkMethod = linker.getClass.getMethod("link", seqCls, seqCls, outDirCls, loggerCls, ecCls)
+            val reportFuture = linkMethod.invoke(linker, irFiles, reflect.scalaList(initializers), outDirObj, logger, ec)
+            val report = reflect.awaitCancellable(reportFuture, cancelled, onCancel, fatalError)
+
+            Linkers.checkCancelled(cancelled)
+
+            // Select the public module matching the initializer's module ID (or the emitted module
+            // for export-only libraries), failing explicitly if no matching module was emitted.
+            val publicModules = reflect.iterableToSeq(report.getClass.getMethod("publicModules").invoke(report))
+            val requestedModuleId =
+              initializers.headOption.map(i => i.getClass.getMethod("moduleID").invoke(i).asInstanceOf[String])
+            def moduleIdOf(m: AnyRef): String = m.getClass.getMethod("moduleID").invoke(m).asInstanceOf[String]
+            def jsFileNameOf(m: AnyRef): String = m.getClass.getMethod("jsFileName").invoke(m).asInstanceOf[String]
+
+            val selectedModule: Either[String, String] = requestedModuleId match
+              case Some(reqId) =>
+                publicModules
+                  .find(m => moduleIdOf(m) == reqId)
+                  .map(jsFileNameOf)
+                  .toRight(
+                    if publicModules.isEmpty then
+                      s"Scala.js linker emitted no public modules (expected module '$reqId')"
+                    else
+                      val emitted = publicModules.map(moduleIdOf).mkString(", ")
+                      s"Scala.js linker did not emit expected public module '$reqId' (emitted: $emitted)"
+                  )
+              case None =>
+                publicModules
+                  .find(m => moduleIdOf(m) == "main")
+                  .orElse(publicModules.headOption)
+                  .map(jsFileNameOf)
+                  .toRight(
+                    "Scala.js linker emitted no public modules; set `mainClass` or add `@JSExportTopLevel` exports"
+                  )
+
+            selectedModule.map { jsFileName =>
+              // Ensure Node.js knows ES modules are ESM when running the emitted JS file.
+              val pkgJson = stageDir.resolve("package.json")
+              if params.moduleKind == "esmodule" then Files.writeString(pkgJson, "{\"type\": \"module\"}\n")
+              jsFileName
+            }
           }
 
           Linkers.checkCancelled(cancelled)
@@ -205,7 +206,7 @@ final class Linkers(capacity: Int = 4):
               emit(Event.Log(id, params.target, "info", s"linked ${jsFile.getFileName} in ${elapsed}ms"))
               LinkJsResult(CompileStatus.Ok, elapsed, Some(jsFile.toString))
         finally
-          if cancelled.get then
+          if cancelled.get || fatalError.get != null then
             val _ = pool.shutdownNow()
             try
               val _ = pool.awaitTermination(250L, TimeUnit.MILLISECONDS)
@@ -238,7 +239,8 @@ final class Linkers(capacity: Int = 4):
         val reflect = Reflect(loader)
         val outputDir = Path.of(params.outputDir).toAbsolutePath.normalize
         val stageDir = Linkers.createStageDir(outputDir)
-        val pool = Linkers.newLinkerPool(s"linkNative-$id")
+        val fatalError = AtomicReference[Throwable]()
+        val pool = Linkers.newLinkerPool(s"linkNative-$id", fatalError)
         val onCancel = () =>
           val _ = pool.shutdownNow()
           Linkers.terminateChildProcesses(stageDir)
@@ -268,7 +270,8 @@ final class Linkers(capacity: Int = 4):
               val lto = reflect.invokeCompanion("scala.scalanative.build.LTO", "apply", Array(classOf[String]), params.lto)
               nativeConfig = nativeConfigCls.getMethod("withLTO", ltoCls).invoke(nativeConfig, lto)
 
-              nativeConfig = nativeConfigCls.getMethod("withBaseName", classOf[String]).invoke(nativeConfig, params.baseName)
+              val baseName = Linkers.safeNativeBaseName(params.baseName)
+              nativeConfig = nativeConfigCls.getMethod("withBaseName", classOf[String]).invoke(nativeConfig, baseName)
 
               if params.compileOptions.nonEmpty then
                 val existing = reflect.iterableToSeq(nativeConfigCls.getMethod("compileOptions").invoke(nativeConfig))
@@ -317,13 +320,11 @@ final class Linkers(capacity: Int = 4):
                   scope,
                   ec
                 )
-                reflect.awaitCancellable(future, cancelled, onCancel).asInstanceOf[Path]
+                reflect.awaitCancellable(future, cancelled, onCancel, fatalError).asInstanceOf[Path]
               finally
                 val _ = scopeCls.getMethod("close").invoke(scope)
             finally
-              if cancelled.get then
-                Linkers.terminateChildProcesses(stageDir)
-                Linkers.deleteRecursively(stageDir)
+              if cancelled.get then Linkers.terminateChildProcesses(stageDir)
           }
 
           Linkers.checkCancelled(cancelled)
@@ -344,7 +345,7 @@ final class Linkers(capacity: Int = 4):
           emit(Event.Log(id, params.target, "info", s"linked ${finalBinary.getFileName} in ${elapsed}ms"))
           LinkNativeResult(CompileStatus.Ok, elapsed, Some(finalBinary.toString))
         finally
-          if cancelled.get then
+          if cancelled.get || fatalError.get != null then
             val _ = pool.shutdownNow()
             Linkers.terminateChildProcesses(stageDir)
             try
@@ -379,18 +380,32 @@ private final class LinkCancelledException extends RuntimeException("link cancel
 private object Linkers:
   private val StackSize = 64L * 1024 * 1024
 
+  def safeNativeBaseName(baseName: String): String =
+    if baseName.equalsIgnoreCase("native") then "native-app" else baseName
+
   def checkCancelled(cancelled: AtomicBoolean): Unit =
     if cancelled.get then throw LinkCancelledException()
 
-  def newLinkerPool(name: String): ForkJoinPool =
+  def newLinkerPool(name: String, fatalError: AtomicReference[Throwable]): ForkJoinPool =
     val counter = AtomicInteger(0)
+    val ueh: Thread.UncaughtExceptionHandler = (_, t) =>
+      val _ = fatalError.compareAndSet(null, t)
     val factory = new ForkJoinPool.ForkJoinWorkerThreadFactory:
       def newThread(pool: ForkJoinPool): ForkJoinWorkerThread =
         val t = ForkJoinPool.defaultForkJoinWorkerThreadFactory.newThread(pool)
         t.setName(s"$name-${counter.incrementAndGet()}")
         t.setDaemon(true)
+        t.setUncaughtExceptionHandler(ueh)
         t
-    ForkJoinPool(math.max(2, Runtime.getRuntime.availableProcessors), factory, null, true)
+    new ForkJoinPool(math.max(2, Runtime.getRuntime.availableProcessors), factory, ueh, true):
+      override def execute(task: Runnable): Unit =
+        super.execute(() =>
+          try task.run()
+          catch
+            case vme: VirtualMachineError =>
+              val _ = fatalError.compareAndSet(null, vme)
+              throw vme
+        )
 
   def runCancellable[A](name: String, cancelled: AtomicBoolean, onCancel: () => Unit)(body: => A): A =
     if cancelled.get then
@@ -407,22 +422,33 @@ private object Linkers:
     )
     worker.setDaemon(true)
     worker.start()
-    while worker.isAlive do
-      if cancelled.get then
+
+    def awaitWorkerExitAfterCancel(): Nothing =
+      var interrupted = false
+      while worker.isAlive do
         worker.interrupt()
-        onCancel()
-        worker.join(250L)
-        throw LinkCancelledException()
+        try onCancel()
+        catch case _: Throwable => ()
+        try worker.join(50L)
+        catch case _: InterruptedException => interrupted = true
+      if interrupted then Thread.currentThread.interrupt()
+      result.get() match
+        case Left(vme: VirtualMachineError) => throw vme
+        case _                              => throw LinkCancelledException()
+
+    while worker.isAlive do
+      if cancelled.get then awaitWorkerExitAfterCancel()
       try worker.join(50L)
       catch
         case _: InterruptedException =>
-          worker.interrupt()
-          onCancel()
-          worker.join(250L)
-          throw LinkCancelledException()
+          cancelled.set(true)
+          awaitWorkerExitAfterCancel()
     if cancelled.get then
-      onCancel()
-      throw LinkCancelledException()
+      try onCancel()
+      catch case _: Throwable => ()
+      result.get() match
+        case Left(vme: VirtualMachineError) => throw vme
+        case _                              => throw LinkCancelledException()
     result.get() match
       case Right(v)  => v
       case Left(err) => throw err
@@ -524,7 +550,12 @@ private final class Reflect(loader: ClassLoader):
     val ecModule = module("scala.concurrent.ExecutionContext$")
     ecModule.getClass.getMethod("fromExecutorService", classOf[ExecutorService]).invoke(ecModule, executor)
 
-  def awaitCancellable(future: AnyRef, cancelled: AtomicBoolean, onCancel: () => Unit): AnyRef =
+  def awaitCancellable(
+      future: AnyRef,
+      cancelled: AtomicBoolean,
+      onCancel: () => Unit,
+      fatalError: AtomicReference[Throwable]
+  ): AnyRef =
     val durModule = module("scala.concurrent.duration.Duration$")
     val step =
       durModule.getClass
@@ -534,9 +565,24 @@ private final class Reflect(loader: ClassLoader):
     val awaitableCls = cls("scala.concurrent.Awaitable")
     val durationCls = cls("scala.concurrent.duration.Duration")
     val resultMethod = awaitModule.getClass.getMethod("result", awaitableCls, durationCls)
+
+    def checkFatal(): Unit =
+      Option(fatalError.get).foreach {
+        case vme: VirtualMachineError =>
+          try onCancel()
+          catch case _: Throwable => ()
+          throw vme
+        case err if !cancelled.get =>
+          try onCancel()
+          catch case _: Throwable => ()
+          throw err
+        case _ => ()
+      }
+
     var done = false
     var value: AnyRef = null
     while !done do
+      checkFatal()
       if cancelled.get then
         onCancel()
         throw LinkCancelledException()
@@ -547,14 +593,19 @@ private final class Reflect(loader: ClassLoader):
         case e: Throwable =>
           Reflect.unwrap(e) match
             case _: TimeoutException =>
+              checkFatal()
               if cancelled.get then
                 onCancel()
                 throw LinkCancelledException()
-            case _: InterruptedException if cancelled.get =>
-              onCancel()
-              throw LinkCancelledException()
+            case ie: InterruptedException =>
+              checkFatal()
+              if cancelled.get then
+                onCancel()
+                throw LinkCancelledException()
+              else throw ie
             case vme: VirtualMachineError => throw vme
             case other                    => throw other
+    checkFatal()
     if cancelled.get then
       onCancel()
       throw LinkCancelledException()

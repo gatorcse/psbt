@@ -2,7 +2,7 @@
 //! dependency resolution, linking, `scpm run`, `scpm test`, and `scpm ci` (Issue #46).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use assert_cmd::Command;
 use serde_json::Value;
@@ -21,6 +21,23 @@ fn write_files(dir: &Path, files: &[(&str, &str)]) {
         }
         fs::write(path, content).unwrap();
     }
+}
+
+/// Collects `<link_root>/<launch_key>/<fp_prefix>` directories containing `filename`.
+fn fp_dirs_with_file(link_root: &Path, filename: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for launch in fs::read_dir(link_root).unwrap().flatten() {
+        if !launch.path().is_dir() {
+            continue;
+        }
+        for fp in fs::read_dir(launch.path()).unwrap().flatten() {
+            let p = fp.path();
+            if p.join(filename).is_file() {
+                found.push(p);
+            }
+        }
+    }
+    found
 }
 
 fn plain_scpm(dir: &Path) -> Command {
@@ -329,9 +346,13 @@ fn scala_js_end_to_end_compile_link_run_and_test() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello scpm-js from js");
     let link_root = dir.path().join(".scpm/out/app@js-3/link");
-    let subdirs_1: Vec<_> =
-        fs::read_dir(&link_root).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("main.js").is_file()).collect();
-    assert_eq!(subdirs_1.len(), 1, "expected 1 isolated launch subdir with main.js under {}", link_root.display());
+    let subdirs_1 = fp_dirs_with_file(&link_root, "main.js");
+    assert_eq!(
+        subdirs_1.len(),
+        1,
+        "expected 1 fingerprint-scoped output dir with main.js under {}",
+        link_root.display()
+    );
 
     // Running with different args uses a distinct isolated launch subdir without clobbering the first.
     let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@js-3", "--", "other-js"]).output().unwrap();
@@ -342,9 +363,9 @@ fn scala_js_end_to_end_compile_link_run_and_test() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello other-js from js");
-    let subdirs_2: Vec<_> =
-        fs::read_dir(&link_root).unwrap().flatten().map(|e| e.path()).filter(|p| p.join("main.js").is_file()).collect();
-    assert_eq!(subdirs_2.len(), 2, "expected 2 isolated launch subdirs under {}", link_root.display());
+    let subdirs_2 = fp_dirs_with_file(&link_root, "main.js");
+    assert_eq!(subdirs_2.len(), 2, "expected 2 isolated launch/fingerprint subdirs under {}", link_root.display());
+    assert_ne!(subdirs_2[0].parent(), subdirs_2[1].parent(), "expected distinct launch keys for different args");
 
     // 3. `scpm run app@jvm-3 -- scpm-jvm` verifies JVM cross-build still runs cleanly.
     let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "app@jvm-3", "--", "scpm-jvm"]).output().unwrap();
@@ -382,10 +403,33 @@ fn scala_js_end_to_end_compile_link_run_and_test() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 6. `scpm link app@js-3` links and prints path.
+    // 6. `scpm link app@js-3` links and prints path; editing a source creates a new fingerprint dir
+    // under the same launch key without clobbering the previous fingerprint's linked output.
+    let parse_linked_path = |stdout: &[u8]| -> PathBuf {
+        let line = String::from_utf8_lossy(stdout);
+        let (_, path_str) = line.trim().split_once("  ").expect("expected `<id>  <path>` from `scpm link`");
+        PathBuf::from(path_str.trim())
+    };
     let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["link", "app@js-3"]).output().unwrap();
     assert!(out.status.success(), "link failed: {}", String::from_utf8_lossy(&out.stderr));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("main.js"));
+    let first_js = parse_linked_path(&out.stdout);
+    assert!(first_js.is_file() && first_js.file_name().and_then(|n| n.to_str()) == Some("main.js"), "{first_js:?}");
+    let first_fp_dir = first_js.parent().unwrap().to_path_buf();
+    let launch_dir = first_fp_dir.parent().unwrap().to_path_buf();
+
+    fs::write(
+        dir.path().join("modules/app/src/main/scala/app/Main.scala"),
+        "package app\nobject Main:\n  def main(args: Array[String]): Unit =\n    val who = args.headOption.getOrElse(\"world-v2\")\n    println(core.Greeting.greet(who))\n",
+    )
+    .unwrap();
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["link", "app@js-3"]).output().unwrap();
+    assert!(out.status.success(), "re-link failed: {}", String::from_utf8_lossy(&out.stderr));
+    let second_js = parse_linked_path(&out.stdout);
+    assert!(second_js.is_file(), "{second_js:?}");
+    let second_fp_dir = second_js.parent().unwrap().to_path_buf();
+    assert_eq!(second_fp_dir.parent(), Some(launch_dir.as_path()), "expected same launch key directory");
+    assert_ne!(first_fp_dir, second_fp_dir, "expected distinct fingerprint directory after source change");
+    assert!(first_js.is_file(), "previous fingerprint output must not be overwritten or deleted");
 
     // 7. Missing Node.js reports a clear error.
     let out = e2e_scpm(dir.path(), daemon_dir.path())
@@ -448,6 +492,11 @@ fn scala_native_end_to_end_compile_link_run_and_test() {
                 "modules/app/src/test/scala-native/app/NativeOnlySuite.scala",
                 "package app\nclass NativeOnlySuite extends munit.FunSuite:\n  test(\"runs on native\"):\n    assertEquals(core.PlatformInfo.name, \"native\")\n",
             ),
+            ("modules/native/scpm.yaml", "platforms: [native]\nmainClass: nativemod.Main\n"),
+            (
+                "modules/native/src/main/scala/nativemod/Main.scala",
+                "package nativemod\nobject Main:\n  def main(args: Array[String]): Unit = println(\"named-native-ok\")\n",
+            ),
         ],
     );
 
@@ -504,7 +553,17 @@ fn scala_native_end_to_end_compile_link_run_and_test() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    // 5. Missing clang reports a clear error.
+    // 5. A module literally named `native` links and runs without colliding with Scala Native's `native/` work dir.
+    let out = e2e_scpm(dir.path(), daemon_dir.path()).args(["run", "native@native-3"]).output().unwrap();
+    assert!(
+        out.status.success(),
+        "run native@native-3 failed\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "named-native-ok");
+
+    // 6. Missing clang reports a clear error.
     let out = e2e_scpm(dir.path(), daemon_dir.path())
         .env("CLANG_PATH", "/nonexistent/clang")
         .args(["link", "app@native-3"])
@@ -551,8 +610,8 @@ fn scala_js_scala213_auto_compiler_plugin_compile_and_run() {
     let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
     assert!(lock.contains(&format!("scalajs-compiler@{SCALA_213}+")), "lock missing scalajs-compiler:\n{lock}");
     let link_root = dir.path().join(".scpm/out/app@js-2.13/link");
-    let has_pkg_json = fs::read_dir(&link_root).unwrap().flatten().any(|e| e.path().join("package.json").is_file());
-    assert!(has_pkg_json, "missing package.json in isolated launch subdir under {}", link_root.display());
+    let has_pkg_json = !fp_dirs_with_file(&link_root, "package.json").is_empty();
+    assert!(has_pkg_json, "missing package.json in isolated launch/fingerprint subdir under {}", link_root.display());
 }
 
 #[test]
