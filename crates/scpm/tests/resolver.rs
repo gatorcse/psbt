@@ -835,7 +835,6 @@ fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
     sha2::Sha256::digest(bytes).to_vec()
 }
 
-#[cfg(all(debug_assertions, unix))]
 fn walk(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
@@ -847,4 +846,506 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Issue #65: `why --system S` restores no JARs, so offline graph queries work when only POMs
+/// are cached and S's JARs are absent.
+#[test]
+fn why_system_works_offline_without_cached_jars() {
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    workspace(ws.path(), &server, FOUR);
+    let cache = tempfile::tempdir().unwrap();
+    json_install(ws.path(), cache.path());
+    // Delete every `.jar` from the cache (keeping only cached POMs) and shut down the server.
+    let mut removed_jars = 0usize;
+    for file in walk(cache.path()) {
+        if file.extension().is_some_and(|e| e == "jar") {
+            fs::remove_file(&file).unwrap();
+            removed_jars += 1;
+        }
+    }
+    assert!(removed_jars > 0, "expected locked jars in cache before deletion");
+    drop(server);
+
+    // Offline `why --system windows-x86_64` succeeds without restoring any JARs.
+    let out = scpm(ws.path(), cache.path())
+        .args(["--json", "why", "winonly", "--system", "windows-x86_64"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(
+        doc["paths"],
+        serde_json::json!([{"variant": "a@jvm", "declaredBy": "a@jvm", "chain": ["org.fix:app:1.0", "org.fix:winonly:1.0"]}]),
+        "{doc}"
+    );
+    let remaining_jars: Vec<PathBuf> =
+        walk(cache.path()).into_iter().filter(|p| p.extension().is_some_and(|e| e == "jar")).collect();
+    assert!(remaining_jars.is_empty(), "why must not restore JARs: {remaining_jars:?}");
+}
+
+/// Issue #65: `why` prints evictions (`requested <req>, got <got>`) and reports truncated chains
+/// past `MAX_CHAINS` in both text and `--json`.
+#[test]
+fn why_shows_evictions_and_truncated_chains() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:base:0.1", &[], &[], &[])
+        .module("org.fix:base:1.0", &[], &[], &[])
+        .module("org.fix:old:1.0", &["org.fix:base:0.1"], &[], &[])
+        .module("org.fix:new:1.0", &["org.fix:base:1.0"], &[], &[])
+        .module("org.fix:shared:1.0", &[], &[], &[]);
+    let mut wide_deps = String::new();
+    for i in 0..55 {
+        let coord = format!("org.fix:r{i:02}:1.0");
+        r.module(&coord, &["org.fix:shared:1.0"], &[], &[]);
+        wide_deps.push_str(&format!("  org.fix:r{i:02}: '1.0'\n"));
+    }
+    let server = Server::maven(r.files, None);
+    let ws = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  org.fix:old: '1.0'\n  org.fix:new: '1.0'\n{wide_deps}",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    json_install(ws.path(), cache.path());
+
+    // Evictions: text and JSON.
+    let text = String::from_utf8(
+        scpm(ws.path(), cache.path())
+            .args(["why", "org.fix:base", "--system", "linux-x86_64"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(
+        text.contains("org.fix:old:1.0 → org.fix:base:1.0 (requested 0.1, got 1.0)"),
+        "expected eviction in text output:\n{text}"
+    );
+    assert!(text.contains("org.fix:new:1.0 → org.fix:base:1.0\n"), "non-evicted edge must stay plain:\n{text}");
+    let json_ev: Value = serde_json::from_slice(
+        &scpm(ws.path(), cache.path())
+            .args(["--json", "why", "org.fix:base", "--system", "linux-x86_64"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    let paths = json_ev["paths"].as_array().unwrap();
+    let old_path = paths.iter().find(|p| p["chain"][0] == "org.fix:old:1.0").unwrap();
+    assert_eq!(
+        old_path["evictions"],
+        serde_json::json!([{"from": "org.fix:old", "to": "org.fix:base", "requested": "0.1", "resolved": "1.0"}]),
+        "{old_path}"
+    );
+    let new_path = paths.iter().find(|p| p["chain"][0] == "org.fix:new:1.0").unwrap();
+    assert!(new_path.get("evictions").is_none(), "{new_path}");
+
+    // Truncated chains: 55 roots -> 50 shown, 5 omitted.
+    let trunc_text = String::from_utf8(
+        scpm(ws.path(), cache.path())
+            .args(["why", "org.fix:shared", "--system", "linux-x86_64"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(trunc_text.contains("5 more chains to org.fix:shared omitted"), "{trunc_text}");
+    let trunc_json: Value = serde_json::from_slice(
+        &scpm(ws.path(), cache.path())
+            .args(["--json", "why", "org.fix:shared", "--system", "linux-x86_64"])
+            .assert()
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(trunc_json["paths"].as_array().unwrap().len(), 50);
+    assert_eq!(
+        trunc_json["truncated"],
+        serde_json::json!([{"variant": "app@jvm", "module": "org.fix:shared", "omitted": 5}]),
+        "{trunc_json}"
+    );
+}
+
+/// Issue #63: re-locking a workspace that declares `netty-transport-native-epoll` with
+/// `classifier: linux-x86_64` by hand emits a note naming the dependency and its built-in mapping.
+#[test]
+fn hand_declared_native_classifier_emits_note_on_relock() {
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  jdk: 25\nruntimeDependencies:\n  io.netty:netty-transport-native-epoll:\n    version: 4.1.115.Final\n    classifier: linux-x86_64\n",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let summary = json_install(ws.path(), cache.path());
+    let notes: Vec<&str> = summary["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(
+        notes.iter().any(|n| n.contains("io.netty:netty-transport-native-epoll")
+            && n.contains("linux-x86_64")
+            && n.contains("linux-aarch64: linux-aarch_64")
+            && n.contains("built-in native mapping")),
+        "expected hand-declared native classifier hint in notes: {notes:#?}"
+    );
+
+    // Removing the hand-declared classifier clears the hint.
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  jdk: 25\nruntimeDependencies:\n  io.netty:netty-transport-native-epoll: 4.1.115.Final\n",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    let clean = json_install(ws.path(), cache.path());
+    let clean_notes: Vec<&str> = clean["notes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert!(
+        !clean_notes.iter().any(|n| n.contains("hand-declared")),
+        "unexpected hint after removing classifier: {clean_notes:#?}"
+    );
+}
+
+/// Issue #62: `groups:` fails at load time with a clear rename error pointing to
+/// `exclusiveGroups:` / `alsoServes:`, and `alsoServes:` routes non-exclusively in both
+/// directions (Confluent-style vendor repo alongside public).
+#[test]
+fn groups_rename_error_and_also_serves_routing() {
+    // 1. Old `groups:` key is a load-time config error (exit code 2) directing to the new keys.
+    let bad = tempfile::tempdir().unwrap();
+    fs::write(
+        bad.path().join("scpm.yaml"),
+        "name: app\nscala: none\nrepositories:\n  - {id: acme, url: 'https://acme.example/maven', groups: [com.acme]}\n",
+    )
+    .unwrap();
+    let out = scpm(bad.path(), tempfile::tempdir().unwrap().path())
+        .args(["--json", "ls"])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(doc["error"]["kind"], "config", "{doc}");
+    let msg = doc["error"]["diagnostics"][0]["message"].as_str().unwrap_or_default();
+    assert!(
+        msg.contains("exclusiveGroups") && msg.contains("alsoServes"),
+        "rename error should name both new keys: {doc}"
+    );
+
+    if stage().is_none() {
+        return;
+    }
+    // 2. Confluent-style `alsoServes:` alongside `exclusiveGroups:` and unrestricted `public`.
+    let mut pub_repo = Repo::default();
+    pub_repo.module("org.fix:base:1.0", &[], &[], &[]).module("org.apache.kafka:kafka-clients:3.7.0", &[], &[], &[]);
+    let public = Server::maven(pub_repo.files, None);
+
+    let mut vendor_repo = Repo::default();
+    vendor_repo.module("org.apache.kafka:kafka-clients:3.7.0-ccs", &[], &[], &[]).module(
+        "io.confluent:kafka-avro:7.7.0",
+        &["org.apache.kafka:kafka-clients:3.7.0-ccs", "org.fix:base:1.0"],
+        &[],
+        &[],
+    );
+    let vendor = Server::maven(vendor_repo.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "modules: ['modules/*']\nrepositories:\n  - {{id: public, url: '{}'}}\n  - {{id: vendor, url: '{}', exclusiveGroups: [io.confluent], alsoServes: [org.apache.kafka]}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
+            public.url("/maven"),
+            vendor.url("/maven"),
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/confluent")).unwrap();
+    fs::write(
+        ws.path().join("modules/confluent/scpm.yaml"),
+        "scala: none\ndependencies:\n  io.confluent:kafka-avro: 7.7.0\n",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/apache")).unwrap();
+    fs::write(
+        ws.path().join("modules/apache/scpm.yaml"),
+        "scala: none\ndependencies:\n  org.apache.kafka:kafka-clients: 3.7.0\n",
+    )
+    .unwrap();
+
+    let cache = tempfile::tempdir().unwrap();
+    json_install(ws.path(), cache.path());
+    let l = lock(ws.path());
+    assert_eq!(l["artifacts"]["io.confluent:kafka-avro:7.7.0"]["repo"], "vendor");
+    assert_eq!(l["artifacts"]["org.apache.kafka:kafka-clients:3.7.0-ccs"]["repo"], "vendor");
+    assert_eq!(l["artifacts"]["org.apache.kafka:kafka-clients:3.7.0"]["repo"], "public");
+    assert_eq!(l["artifacts"]["org.fix:base:1.0"]["repo"], "public");
+
+    // Both routing directions verified on the HTTP servers:
+    let pub_reqs: Vec<String> = public.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    let vendor_reqs: Vec<String> = vendor.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert!(!pub_reqs.iter().any(|p| p.contains("io/confluent")), "public saw exclusive io.confluent: {pub_reqs:?}");
+    assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "vendor saw unrelated org.fix: {vendor_reqs:?}");
+
+    // Frozen restore into a clean cache works for both repos without leaking groups either way.
+    let fresh_cache = tempfile::tempdir().unwrap();
+    scpm(ws.path(), fresh_cache.path()).args(["install", "--frozen", "--system", "linux-x86_64"]).assert().success();
+    let pub_reqs: Vec<String> = public.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    let vendor_reqs: Vec<String> = vendor.requests.lock().unwrap().iter().map(|r| r.path.clone()).collect();
+    assert!(!pub_reqs.iter().any(|p| p.contains("io/confluent")), "restore leaked io.confluent: {pub_reqs:?}");
+    assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "restore leaked org.fix: {vendor_reqs:?}");
+}
+
+/// Issue #61: `scpm mcp` keeps one resolver sidecar alive across two installs (same PID),
+/// stops it after the idle timeout, restarts on subsequent install or crash, and stops it when
+/// stdin closes.
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let manifest = |dep: &str| {
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
+            server.url("/maven")
+        )
+    };
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let pid_log = ws.path().join("resolver-pids.log");
+    let config = ws.path().join(".user-config.yaml");
+    fs::write(&config, "").unwrap();
+
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
+        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
+        .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("SCPM_CONFIG", &config)
+        .env("SCPM_TEST_RESOLVER_IDLE_MS", "800")
+        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS")
+        .env_remove("SCPM_RESOLVER_CLASSPATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send_and_recv = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    // Initialize MCP; sidecar must NOT be started eagerly (lazy start).
+    let init = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
+    }));
+    assert!(init.get("result").is_some(), "{init}");
+    assert!(!pid_log.exists(), "sidecar must start lazily");
+
+    // 1st install starts the sidecar.
+    let r1 = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "install", "arguments": {}}
+    }));
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+
+    // Edit manifest and run 2nd install right away -> must reuse the SAME sidecar PID.
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
+    let r2 = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "install", "arguments": {}}
+    }));
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+
+    let events =
+        || -> Vec<String> { fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect() };
+    let ev_after_two = events();
+    let starts: Vec<&str> = ev_after_two.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+    let reuses: Vec<&str> = ev_after_two.iter().filter_map(|l| l.strip_prefix("reuse ")).collect();
+    assert_eq!(starts.len(), 1, "expected exactly 1 sidecar start across two installs: {ev_after_two:?}");
+    assert!(
+        !reuses.is_empty() && reuses.iter().all(|p| *p == starts[0]),
+        "expected reuse of {}: {ev_after_two:?}",
+        starts[0]
+    );
+    let pid1 = starts[0].to_string();
+
+    // Wait for idle timeout (800ms; give generous headroom for CI).
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !events().iter().any(|l| l == &format!("idle-stop {pid1}")) {
+        assert!(Instant::now() < deadline, "sidecar {pid1} did not stop on idle timeout: {:?}", events());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3rd install after idle stop starts a fresh sidecar (different PID).
+    fs::write(ws.path().join("scpm.yaml"), manifest("com.example:hello: '1.0'")).unwrap();
+    let r3 = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "install", "arguments": {}}
+    }));
+    assert_eq!(r3["result"]["isError"], false, "{r3}");
+    let ev_after_three = events();
+    let starts3: Vec<&str> = ev_after_three.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+    assert_eq!(starts3.len(), 2, "expected a new sidecar after idle stop: {ev_after_three:?}");
+    assert_ne!(starts3[0], starts3[1], "expected a fresh PID after idle stop: {ev_after_three:?}");
+    let mut live_pid = starts3[1].to_string();
+
+    // Crash recovery: killing the sidecar externally causes the next install to restart it.
+    #[cfg(unix)]
+    {
+        let _ = StdCommand::new("kill").args(["-9", &live_pid]).status();
+        // Give the OS a moment to reap the killed child so `is_alive` or retry catches it.
+        std::thread::sleep(Duration::from_millis(100));
+        fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
+        let r4 = send_and_recv(serde_json::json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "install", "arguments": {}}
+        }));
+        assert_eq!(r4["result"]["isError"], false, "expected crash recovery: {r4}");
+        let ev_after_crash = events();
+        let starts4: Vec<&str> = ev_after_crash.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+        assert_eq!(starts4.len(), 3, "expected restart after crash: {ev_after_crash:?}");
+        assert_ne!(starts4[2], live_pid, "restarted sidecar should have a new PID: {ev_after_crash:?}");
+        live_pid = starts4[2].to_string();
+    }
+
+    // Closing stdin stops the running sidecar cleanly before MCP exits.
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "mcp server exited with {status}");
+    let ev_final = events();
+    assert!(
+        ev_final.iter().any(|l| l == &format!("stop {live_pid}") || l == &format!("idle-stop {live_pid}")),
+        "sidecar {live_pid} should be stopped on server exit: {ev_final:?}"
+    );
+}
+
+/// Issue #61: `ResolverSlot` restarts the sidecar when a jar on its helper classpath changes.
+#[cfg(debug_assertions)]
+#[test]
+fn resolver_slot_restarts_when_helper_classpath_changes() {
+    let Some(stage_dir) = stage() else {
+        return;
+    };
+    let server = fixture();
+    let cache = tempfile::tempdir().unwrap();
+    // Copy the staged classpath into a private temp directory so we can safely touch a jar's mtime.
+    let cp_dir = tempfile::tempdir().unwrap();
+    let cp_text = fs::read_to_string(stage_dir.join("classpath.txt")).unwrap();
+    let mut copied_jars = Vec::new();
+    for entry in cp_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let src = stage_dir.join(entry);
+        let dst = cp_dir.path().join(src.file_name().unwrap());
+        fs::copy(&src, &dst).unwrap();
+        copied_jars.push(dst);
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let cp_env = copied_jars.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(sep);
+
+    let ws = tempfile::tempdir().unwrap();
+    let manifest = |dep: &str| {
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
+            server.url("/maven")
+        )
+    };
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
+    let pid_log = ws.path().join("cp-pids.log");
+    let config = ws.path().join(".user-config.yaml");
+    fs::write(&config, "").unwrap();
+
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
+        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
+        .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("SCPM_CONFIG", &config)
+        .env("SCPM_RESOLVER_CLASSPATH", &cp_env)
+        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut call = |id: u64, msg: Value| -> Value {
+        let mut req = msg;
+        req["id"] = id.into();
+        writeln!(stdin, "{req}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let r1 = call(
+        1,
+        serde_json::json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "install", "arguments": {}}}),
+    );
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+
+    // Touch the first jar's mtime (+5s) to simulate a rebuilt helper jar.
+    let first_jar = &copied_jars[0];
+    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    fs::OpenOptions::new().write(true).open(first_jar).unwrap().set_modified(bumped).unwrap();
+
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
+    let r2 = call(
+        2,
+        serde_json::json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "install", "arguments": {}}}),
+    );
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    #[cfg(debug_assertions)]
+    {
+        let ev: Vec<String> = fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect();
+        let starts: Vec<&str> = ev.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+        assert_eq!(starts.len(), 2, "changed helper classpath must restart sidecar: {ev:?}");
+        assert_ne!(starts[0], starts[1], "{ev:?}");
+    }
 }

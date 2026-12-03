@@ -171,7 +171,7 @@ class ServiceSuite extends munit.FunSuite:
     assertEquals(resolve(cache, a, b).map(keys), alone.map(keys), "one call with both")
   }
 
-  test("groups route both ways: no repository is asked about a module it may not serve") {
+  test("exclusiveGroups route both ways: no repository is asked about a module it may not serve") {
     val cache = Files.createTempDirectory("resolver-cache").toFile
     server.requests.clear()
     val Seq(r) = resolve(cache, request(List("linux-x86_64"), root = "com.acme:lib", natives = Nil)): @unchecked
@@ -181,6 +181,32 @@ class ServiceSuite extends munit.FunSuite:
     assert(seen.exists(_.startsWith("/acme/com/acme/")), seen)
     assert(!seen.exists(p => p.startsWith("/acme/") && !p.startsWith("/acme/com/acme/")), s"acme asked about a public name: $seen")
     assert(!seen.exists(_.startsWith("/public/com/acme")), s"public asked about an internal name: $seen")
+  }
+
+  test("alsoServes adds a repository non-exclusively without exposing unrelated groups to it") {
+    // Confluent-style setup: vendor serves io.confluent exclusively and also serves org.apache.kafka
+    // alongside public, while unrelated groups (org.fix) never hit vendor.
+    server.module("public", "org.apache.kafka", "kafka-clients", "3.7.0")
+    server.module("vendor", "org.apache.kafka", "kafka-clients", "3.7.0-ccs")
+    server.module("vendor", "io.confluent", "kafka-avro", "7.7.0", deps = Seq("org.apache.kafka:kafka-clients:3.7.0-ccs", "org.fix:base:1.0"))
+    val mixedRepos = List(
+      RepoSpec("public", server.url("public")),
+      RepoSpec("vendor", server.url("vendor"), exclusiveGroups = Some(List("io.confluent")), alsoServes = Some(List("org.apache.kafka")))
+    )
+    val cache = Files.createTempDirectory("resolver-cache").toFile
+    server.requests.clear()
+    val reqs = List(
+      ResolveRequestSpec("confluent", List("linux-x86_64"), "25", roots = List(RootSpec("io.confluent:kafka-avro", "7.7.0")), artifactTypes = List("jar")),
+      ResolveRequestSpec("apache", List("linux-x86_64"), "25", roots = List(RootSpec("org.apache.kafka:kafka-clients", "3.7.0")), artifactTypes = List("jar"))
+    )
+    val Seq(confluentRes, apacheRes) = service.resolve(ResolveParams(mixedRepos, cache.getPath, requests = reqs)).results: @unchecked
+    assertEquals(keys(confluentRes), List("io.confluent:kafka-avro:7.7.0", "org.apache.kafka:kafka-clients:3.7.0-ccs", "org.fix:base:1.0"))
+    assertEquals(confluentRes.classpath.get.map(_.repository), List("vendor", "vendor", "public"))
+    assertEquals(keys(apacheRes), List("org.apache.kafka:kafka-clients:3.7.0"))
+    assertEquals(apacheRes.classpath.get.map(_.repository), List("public"))
+    val seen = server.requests.asScala.toList
+    assert(!seen.exists(_.startsWith("/public/io/confluent/")), s"public asked about exclusive io.confluent: $seen")
+    assert(!seen.exists(_.startsWith("/vendor/org/fix/")), s"vendor asked about unrelated org.fix: $seen")
   }
 
   test("graph gives one system's edges and evictions, without excluded ones, and downloads no artifacts") {

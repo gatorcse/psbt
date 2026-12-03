@@ -1,12 +1,12 @@
 {
-  "comment": "Which repositories serve a group (design §5.4, `groups:`). Run by both scpm's Rust tests (coursier::allowed_repos) and the resolver's (Groups.allowed), so the two matchers stay alike.",
+  "comment": "Which repositories serve a group (design §5.4, `exclusiveGroups:` and `alsoServes:`). Run by both scpm's Rust tests (repo::allowed_repos) and the resolver's (Groups.allowed), so the two matchers stay alike.",
   "cases": [
     {
       "repositories": [
         { "id": "central" },
-        { "id": "acme", "groups": ["com.acme"] },
-        { "id": "internal", "groups": ["com.acme.internal"] },
-        { "id": "mirror-of-internal", "groups": ["com.acme.internal", "org.x"] }
+        { "id": "acme", "exclusiveGroups": ["com.acme"] },
+        { "id": "internal", "exclusiveGroups": ["com.acme.internal"] },
+        { "id": "mirror-of-internal", "exclusiveGroups": ["com.acme.internal", "org.x"] }
       ],
       "expect": {
         "com.acme": ["acme"],
@@ -19,8 +19,8 @@
     },
     {
       "repositories": [
-        { "id": "a", "groups": ["com.a"] },
-        { "id": "b", "groups": ["com.b"] }
+        { "id": "a", "exclusiveGroups": ["com.a"] },
+        { "id": "b", "exclusiveGroups": ["com.b"] }
       ],
       "expect": {
         "com.a.x": ["a"],
@@ -30,13 +30,50 @@
     {
       "repositories": [
         { "id": "first" },
-        { "id": "grouped", "groups": ["io"] },
+        { "id": "grouped", "exclusiveGroups": ["io"] },
         { "id": "second" }
       ],
       "expect": {
         "io.netty": ["grouped"],
         "iox": ["first", "second"],
         "org.scala-lang": ["first", "second"]
+      }
+    },
+    {
+      "repositories": [
+        { "id": "central" },
+        { "id": "confluent", "exclusiveGroups": ["io.confluent"], "alsoServes": ["org.apache.kafka"] }
+      ],
+      "expect": {
+        "io.confluent": ["confluent"],
+        "io.confluent.kafka": ["confluent"],
+        "org.apache.kafka": ["central", "confluent"],
+        "org.apache.kafka.clients": ["central", "confluent"],
+        "org.apache.kafkas": ["central"],
+        "org.typelevel": ["central"]
+      }
+    },
+    {
+      "repositories": [
+        { "id": "vendor-first", "alsoServes": ["org.apache.kafka"] },
+        { "id": "central" },
+        { "id": "acme-only", "exclusiveGroups": ["org.apache.kafka.internal"] }
+      ],
+      "expect": {
+        "org.apache.kafka": ["vendor-first", "central"],
+        "org.apache.kafka.clients": ["vendor-first", "central"],
+        "org.apache.kafka.internal": ["acme-only"],
+        "org.apache.kafka.internal.rpc": ["acme-only"],
+        "org.typelevel": ["central"]
+      }
+    },
+    {
+      "repositories": [
+        { "id": "only-also", "alsoServes": ["org.apache.kafka"] }
+      ],
+      "expect": {
+        "org.apache.kafka": ["only-also"],
+        "org.typelevel": []
       }
     }
   ]

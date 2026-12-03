@@ -93,7 +93,8 @@ final case class AuthSpec(user: String, password: String, realm: Option[String] 
 final case class RepoSpec(
     id: String,
     url: String,
-    groups: Option[List[String]] = None,
+    exclusiveGroups: Option[List[String]] = None,
+    alsoServes: Option[List[String]] = None,
     auth: Option[AuthSpec] = None,
     challenges: List[AuthSpec] = Nil
 )

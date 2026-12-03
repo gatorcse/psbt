@@ -17,6 +17,20 @@ use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::version::VersionSpec;
 use crate::workspace::{Dependency, Variant, Workspace};
 
+/// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Eviction {
+    /// The module whose dependency edge asked for a different version (`org:name`).
+    pub from: String,
+    /// The evicted module (`org:name`).
+    pub to: String,
+    /// The version `from` requested.
+    pub requested: String,
+    /// The version selected in the resolved graph.
+    pub resolved: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WhyPath {
@@ -25,6 +39,9 @@ pub struct WhyPath {
     pub declared_by: String,
     /// Coordinates from the direct dependency to the match, as coursier reports them.
     pub chain: Vec<String>,
+    /// Edges in `chain` whose requested version differed from the resolved version.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evictions: Vec<Eviction>,
 }
 
 /// A variant whose classpath holds a matching artifact that coursier found no chain to.
@@ -34,16 +51,79 @@ pub struct Unexplained {
     pub artifacts: Vec<String>,
 }
 
+/// Chains omitted because a module exceeded [`crate::resolver::DependencyGraph::MAX_CHAINS`] or
+/// [`crate::resolver::DependencyGraph::MAX_STEPS`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Truncated {
+    pub variant: String,
+    pub module: String,
+    pub omitted: usize,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub step_limit_hit: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub struct WhyReport {
     pub paths: Vec<WhyPath>,
     pub unexplained: Vec<Unexplained>,
+    /// Modules whose chains were truncated by the chain or step limit.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub truncated: Vec<Truncated>,
     /// Settings of other tools that touch the repositories and that scpm ignored (design §5.9).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<String>,
     /// Problems with the machine settings (design §5.9), e.g. a user config others can read.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Formats one [`WhyPath`] for human-readable output, annotating evicted edges with
+/// `(requested <req>, got <got>)`.
+pub fn format_path(p: &WhyPath) -> String {
+    let via = if p.declared_by == p.variant { String::new() } else { format!(" (via {})", p.declared_by) };
+    let mut parts = Vec::with_capacity(p.chain.len());
+    for (i, coord) in p.chain.iter().enumerate() {
+        if i > 0
+            && let Some(ev) =
+                p.evictions.iter().find(|e| e.from == module_of(&p.chain[i - 1]) && e.to == module_of(coord))
+        {
+            parts.push(format!("{coord} (requested {}, got {})", ev.requested, ev.resolved));
+        } else {
+            parts.push(coord.clone());
+        }
+    }
+    format!("{}{via}: {}", p.variant, parts.join(" → "))
+}
+
+/// Formats one [`Truncated`] entry for human-readable output.
+pub fn format_truncated(t: &Truncated) -> String {
+    let plural = if t.omitted == 1 { "chain" } else { "chains" };
+    if t.omitted > 0 && t.step_limit_hit {
+        format!(
+            "{}: at least {} more {plural} to {} omitted (reached {} chains / {} steps limit)",
+            t.variant,
+            t.omitted,
+            t.module,
+            crate::resolver::DependencyGraph::MAX_CHAINS,
+            crate::resolver::DependencyGraph::MAX_STEPS
+        )
+    } else if t.omitted > 0 {
+        format!(
+            "{}: {} more {plural} to {} omitted (showing first {})",
+            t.variant,
+            t.omitted,
+            t.module,
+            crate::resolver::DependencyGraph::MAX_CHAINS
+        )
+    } else {
+        format!(
+            "{}: search stopped after {} steps for {} (additional chains may have been omitted)",
+            t.variant,
+            crate::resolver::DependencyGraph::MAX_STEPS,
+            t.module
+        )
+    }
 }
 
 /// Does `key` (`g:a:v[...]`) match `pattern` (`org:name`, `org::name`, or an artifact name)?
@@ -74,11 +154,25 @@ pub fn why(
     selected: &[String],
     system: &str,
 ) -> Result<WhyReport, InstallError> {
+    why_with_resolver(ws, graph, lock, pattern, selected, system, None)
+}
+
+/// [`why`] using an optional persistent [`crate::resolver::ResolverSlot`].
+pub fn why_with_resolver(
+    ws: &Workspace,
+    graph: &Graph,
+    lock: &Lockfile,
+    pattern: &str,
+    selected: &[String],
+    system: &str,
+    resolver: Option<&crate::resolver::ResolverSlot>,
+) -> Result<WhyReport, InstallError> {
     let (repos, machine) = crate::install::repositories(ws)?;
     let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
-    // Started on the first variant that needs it, and stopped at the end.
+    // Started on the first variant that needs it, and stopped at the end (when one-shot).
     let sidecar: std::cell::OnceCell<crate::resolver::Sidecar> = std::cell::OnceCell::new();
+    let mut ran_sidecar = false;
     for id in selected {
         let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variants.get(id)) else { continue };
         let found: Vec<&str> = ClasspathKind::TestRuntime
@@ -111,27 +205,53 @@ pub fn why(
         let mut owners = vec![id.clone()];
         owners.extend(upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
-        let s = match sidecar.get() {
-            Some(s) => s,
+        ran_sidecar = true;
+        let dependency_graph = match resolver {
+            Some(slot) => slot.run(machine, |s| s.graph(&req, system, &lock.jdk, &repos, &cache)),
             None => {
-                let started = crate::resolver::Sidecar::start(machine)?;
-                sidecar.get_or_init(|| started)
+                let s = match sidecar.get() {
+                    Some(s) => s,
+                    None => {
+                        let started = crate::resolver::Sidecar::start(machine)?;
+                        sidecar.get_or_init(|| started)
+                    }
+                };
+                s.graph(&req, system, &lock.jdk, &repos, &cache)
             }
-        };
-        let dependency_graph = s
-            .graph(&req, system, &lock.jdk, &repos, &cache)
-            .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
+        }
+        .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
         for module in &modules {
-            let chains = dependency_graph.chains_to(module);
-            if chains.is_empty() {
+            let result = dependency_graph.chains_to(module);
+            if result.chains.is_empty() {
                 unexplained.extend(found.iter().filter(|k| module_of(k) == *module).map(|k| k.to_string()));
             }
-            for chain in chains {
+            for chain in result.chains {
                 let declared_by = declared_by(ws, id, &owners, &module_of(&chain[0]));
-                let path = WhyPath { variant: id.clone(), declared_by, chain };
+                let evictions: Vec<Eviction> = chain
+                    .windows(2)
+                    .filter_map(|w| {
+                        let from = module_of(&w[0]);
+                        let to = module_of(&w[1]);
+                        dependency_graph.eviction(&from, &to).map(|(requested, resolved)| Eviction {
+                            from,
+                            to,
+                            requested: requested.to_string(),
+                            resolved: resolved.to_string(),
+                        })
+                    })
+                    .collect();
+                let path = WhyPath { variant: id.clone(), declared_by, chain, evictions };
                 if !report.paths.contains(&path) {
                     report.paths.push(path);
                 }
+            }
+            if result.omitted > 0 || result.step_limit_hit {
+                report.truncated.push(Truncated {
+                    variant: id.clone(),
+                    module: module.clone(),
+                    omitted: result.omitted,
+                    step_limit_hit: result.step_limit_hit,
+                });
             }
         }
         if !unexplained.is_empty() {
@@ -139,7 +259,6 @@ pub fn why(
         }
     }
     // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
-    let ran_sidecar = sidecar.get().is_some();
     if let Some(s) = sidecar.into_inner() {
         s.shutdown();
     }
@@ -210,5 +329,34 @@ mod tests {
         assert!(matches(key, "cats-kernel"));
         assert!(!matches(key, "cats"));
         assert!(!matches(key, "org.other::cats-kernel"));
+    }
+
+    #[test]
+    fn formats_evictions_and_truncation() {
+        let p = WhyPath {
+            variant: "core@jvm-3".into(),
+            declared_by: "util@jvm-3".into(),
+            chain: vec![
+                "io.circe:circe-core_3:0.14.14".into(),
+                "org.typelevel:cats-core_3:2.13.0".into(),
+                "org.typelevel:cats-kernel_3:2.13.0".into(),
+            ],
+            evictions: vec![Eviction {
+                from: "io.circe:circe-core_3".into(),
+                to: "org.typelevel:cats-core_3".into(),
+                requested: "2.9.0".into(),
+                resolved: "2.13.0".into(),
+            }],
+        };
+        assert_eq!(
+            format_path(&p),
+            "core@jvm-3 (via util@jvm-3): io.circe:circe-core_3:0.14.14 → org.typelevel:cats-core_3:2.13.0 (requested 2.9.0, got 2.13.0) → org.typelevel:cats-kernel_3:2.13.0"
+        );
+        let t1 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 12, step_limit_hit: false };
+        assert!(format_truncated(&t1).contains("12 more chains to g:x omitted"), "{}", format_truncated(&t1));
+        let t2 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 1, step_limit_hit: true };
+        assert!(format_truncated(&t2).contains("at least 1 more chain to g:x omitted"), "{}", format_truncated(&t2));
+        let t3 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 0, step_limit_hit: true };
+        assert!(format_truncated(&t3).contains("100000 steps"), "{}", format_truncated(&t3));
     }
 }

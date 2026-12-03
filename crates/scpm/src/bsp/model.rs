@@ -263,14 +263,19 @@ const TRANSIENT_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Loads the workspace, installs (re-locking a stale lock, as every CLI command does) and
 /// derives the build targets. Warnings go to `warn`.
-fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<(Model, StampCache), LoadError> {
+fn load_model(
+    start: &Path,
+    resolver: Arc<crate::resolver::ResolverSlot>,
+    warn: &dyn Fn(String),
+) -> Result<(Model, StampCache), LoadError> {
     let config = |d: crate::diag::Diagnostics| LoadError { message: d.to_string(), transient: false };
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
     ws.warnings.iter().for_each(|w| warn(w.clone()));
     let graph = Graph::build(&ws).map_err(config)?;
-    let (lock, summary) = install::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
+    let (lock, summary) =
+        install::ensure_with_resolver(&ws, &graph, false, Some(resolver)).map_err(|e| transient(e.to_string()))?;
     // The lock revision this model is built from (`ensure` may just have written it).
     let lock_seen =
         std::fs::metadata(ws.root.join(LOCK_FILE)).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));
@@ -470,27 +475,28 @@ impl Server {
         }
         let start = lock(&self.start).clone();
         let before = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
-        let (model, cache) = match load_model(&start, &|w| self.log_message(MSG_WARNING, w, None)) {
-            Ok((m, cache)) => (Arc::new(m), cache),
-            Err(LoadError { message: e, transient }) => {
-                // The revision that failed: if the files changed during the attempt, the new
-                // revision stays eligible for the next request.
-                let after = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
-                let stamp = before.filter(|b| Some(b) == after.as_ref());
-                let mut failed = lock(&self.failed);
-                if explicit || failed.as_ref().is_none_or(|f| f.error != e) {
-                    let kept = if previous.is_some() { " (still serving the last good configuration)" } else { "" };
-                    let message = format!("scpm: cannot load the workspace{kept}:\n{e}");
-                    eprintln!("scpm bsp: {message}");
-                    self.notify("build/showMessage", json!({"type": MSG_ERROR, "message": message}));
+        let (model, cache) =
+            match load_model(&start, self.resolver.clone(), &|w| self.log_message(MSG_WARNING, w, None)) {
+                Ok((m, cache)) => (Arc::new(m), cache),
+                Err(LoadError { message: e, transient }) => {
+                    // The revision that failed: if the files changed during the attempt, the new
+                    // revision stays eligible for the next request.
+                    let after = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
+                    let stamp = before.filter(|b| Some(b) == after.as_ref());
+                    let mut failed = lock(&self.failed);
+                    if explicit || failed.as_ref().is_none_or(|f| f.error != e) {
+                        let kept = if previous.is_some() { " (still serving the last good configuration)" } else { "" };
+                        let message = format!("scpm: cannot load the workspace{kept}:\n{e}");
+                        eprintln!("scpm bsp: {message}");
+                        self.notify("build/showMessage", json!({"type": MSG_ERROR, "message": message}));
+                    }
+                    *failed = Some(LoadFailure { stamp, error: e.clone(), at: std::time::Instant::now(), transient });
+                    return match previous {
+                        Some(m) if !explicit => Ok(m),
+                        _ => Err(internal(e)),
+                    };
                 }
-                *failed = Some(LoadFailure { stamp, error: e.clone(), at: std::time::Instant::now(), transient });
-                return match previous {
-                    Some(m) if !explicit => Ok(m),
-                    _ => Err(internal(e)),
-                };
-            }
-        };
+            };
         #[cfg(test)]
         {
             let mut stats = lock(&self.stamp_stats);

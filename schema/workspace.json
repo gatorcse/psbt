@@ -633,6 +633,17 @@
           "description": "Send credentials to this `http://` repository although plain HTTP exposes them on the\nnetwork. Without it, credentials only ever go over HTTPS. They are then sent to exactly\nthis URL's scheme, host and port.",
           "type": "boolean"
         },
+        "alsoServes": {
+          "description": "Non-exclusive group-id prefixes (`org.apache.kafka` covers `org.apache.kafka` and\n`org.apache.kafka.*`): adds this repository as a candidate for these groups in declared\norder without taking them away from other repositories (unless an `exclusiveGroups` rule\nclaims them). Other groups are not requested from this repository unless matched by\n`exclusiveGroups`.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
         "credentials": {
           "description": "Omit to use coursier's credentials (`COURSIER_CREDENTIALS`, `credentials.properties`).",
           "anyOf": [
@@ -644,8 +655,8 @@
             }
           ]
         },
-        "groups": {
-          "description": "Group-id prefixes (`com.acme` covers `com.acme` and `com.acme.*`) served only by this\nrepository and any other that lists the same longest prefix: those artifacts are\nrestored from nowhere else, and nothing else is restored from here. Without it, the\nrepository serves every group no repository claims.",
+        "exclusiveGroups": {
+          "description": "Exclusive group-id prefixes (`com.acme` covers `com.acme` and `com.acme.*`): covered\ngroups come only from repositories listing the longest matching prefix, and this\nrepository serves nothing else unless `alsoServes` lists it. Without `exclusiveGroups` or\n`alsoServes`, the repository serves every group no `exclusiveGroups` rule claims.",
           "type": [
             "array",
             "null"

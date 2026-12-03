@@ -263,7 +263,8 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
 
   // -------------------------------------------------------------------------------------------
 
-  /** Repositories in declared order, one coursier repository per URL, each routed by `groups`. */
+  /** Repositories in declared order, one coursier repository per URL, each routed by
+    * `exclusiveGroups` and `alsoServes`. */
   private def routed(specs: List[RepoSpec]): Seq[Routed] =
     val byUrl = specs.groupBy(s => Service.normalized(s.url))
     specs.map(s => Service.normalized(s.url)).distinct.map { url =>

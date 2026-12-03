@@ -266,7 +266,9 @@ pub mod resolver {
         pub id: String,
         pub url: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub groups: Option<Vec<String>>,
+        pub exclusive_groups: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub also_serves: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub auth: Option<AuthSpec>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -747,7 +749,8 @@ mod tests {
             repositories: vec![resolver::RepoSpec {
                 id: "central".into(),
                 url: "https://repo1.maven.org/maven2/".into(),
-                groups: None,
+                exclusive_groups: None,
+                also_serves: None,
                 auth: None,
                 challenges: vec![resolver::AuthSpec {
                     user: "u".into(),
@@ -778,7 +781,8 @@ mod tests {
             }],
         };
         let resolve_wire = serde_json::to_value(&resolve).unwrap();
-        assert_eq!(resolve_wire["repositories"][0].get("groups"), None);
+        assert_eq!(resolve_wire["repositories"][0].get("exclusiveGroups"), None);
+        assert_eq!(resolve_wire["repositories"][0].get("alsoServes"), None);
         assert_eq!(resolve_wire["requests"][0]["roots"][0]["type"], "aar");
         assert_eq!(serde_json::from_value::<resolver::ResolveParams>(resolve_wire).unwrap(), resolve);
 

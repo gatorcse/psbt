@@ -278,8 +278,13 @@ impl Server {
         let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
         // Cached sources jars, plus one resolver call for missing ones (as `scpm ide …`).
         let mut warnings = Vec::new();
-        let (sources, _) =
-            ide::sources_jars(&tc, &all, ide::SourcesOptions { fetch: true, refresh: false }, &mut warnings);
+        let (sources, _) = ide::sources_jars_with_resolver(
+            &tc,
+            &all,
+            ide::SourcesOptions { fetch: true, refresh: false },
+            Some(&self.resolver),
+            &mut warnings,
+        );
         warnings.into_iter().for_each(|w| self.log_message(MSG_WARNING, w, None));
         let items: Vec<Value> = refs
             .iter()

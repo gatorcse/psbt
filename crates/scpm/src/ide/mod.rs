@@ -167,13 +167,31 @@ pub fn sources_jars(
     opts: SourcesOptions,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
+    sources_jars_with_resolver(tc, keys, opts, None, warnings)
+}
+
+/// [`sources_jars`] using an optional persistent [`crate::resolver::ResolverSlot`].
+pub fn sources_jars_with_resolver(
+    tc: &Toolchain,
+    keys: &BTreeSet<String>,
+    opts: SourcesOptions,
+    resolver: Option<&crate::resolver::ResolverSlot>,
+    warnings: &mut Vec<String>,
+) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
-        let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
-        let got = sidecar.sources(modules, &crate::system::host().system, &tc.lock.jdk, &repos, &cache);
-        sidecar.shutdown();
+        let host = crate::system::host().system.clone();
+        let got = match resolver {
+            Some(slot) => slot.run(machine, |s| s.sources(modules, &host, &tc.lock.jdk, &repos, &cache)),
+            None => {
+                let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
+                let got = sidecar.sources(modules, &host, &tc.lock.jdk, &repos, &cache);
+                sidecar.shutdown();
+                got
+            }
+        };
         got.map_err(|e| e.to_string())
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };

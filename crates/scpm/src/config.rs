@@ -210,13 +210,21 @@ pub struct RepositoryDef {
     /// this URL's scheme, host and port.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_credentials: bool,
-    /// Group-id prefixes (`com.acme` covers `com.acme` and `com.acme.*`) served only by this
-    /// repository and any other that lists the same longest prefix: those artifacts are
-    /// restored from nowhere else, and nothing else is restored from here. Without it, the
-    /// repository serves every group no repository claims.
+    /// Exclusive group-id prefixes (`com.acme` covers `com.acme` and `com.acme.*`): covered
+    /// groups come only from repositories listing the longest matching prefix, and this
+    /// repository serves nothing else unless `alsoServes` lists it. Without `exclusiveGroups` or
+    /// `alsoServes`, the repository serves every group no `exclusiveGroups` rule claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
-    pub groups: Option<Vec<String>>,
+    pub exclusive_groups: Option<Vec<String>>,
+    /// Non-exclusive group-id prefixes (`org.apache.kafka` covers `org.apache.kafka` and
+    /// `org.apache.kafka.*`): adds this repository as a candidate for these groups in declared
+    /// order without taking them away from other repositories (unless an `exclusiveGroups` rule
+    /// claims them). Other groups are not requested from this repository unless matched by
+    /// `exclusiveGroups`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1))]
+    pub also_serves: Option<Vec<String>>,
 }
 
 /// `env:VAR` (bearer token) or `{user: env:U, password: env:P}` (basic auth).
@@ -251,7 +259,15 @@ impl<'de> Deserialize<'de> for Repository {
         let value = serde_yaml_ng::Value::deserialize(d)?;
         match value {
             serde_yaml_ng::Value::String(s) => Ok(Repository::Named(s)),
-            other => serde_yaml_ng::from_value(other).map(Repository::Full).map_err(D::Error::custom),
+            other => {
+                if other.as_mapping().is_some_and(|m| m.contains_key("groups")) {
+                    return Err(D::Error::custom(
+                        "`groups` was renamed to `exclusiveGroups` (exclusive both ways); use `exclusiveGroups` for \
+                         exclusive routing, or `alsoServes` for non-exclusive routing",
+                    ));
+                }
+                serde_yaml_ng::from_value(other).map(Repository::Full).map_err(D::Error::custom)
+            }
         }
     }
 }

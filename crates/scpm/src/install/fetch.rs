@@ -16,6 +16,9 @@ pub(super) fn restore_keys(
     restore: &RestoreSystems,
     notes: &mut Vec<String>,
 ) -> Result<BTreeSet<String>, InstallError> {
+    if matches!(restore, RestoreSystems::None) {
+        return Ok(BTreeSet::new());
+    }
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if !matches!(restore, RestoreSystems::Only(_)) {
         let (view, outside) = projection(lock, host)?;
@@ -23,7 +26,7 @@ pub(super) fn restore_keys(
         keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
     }
     let others: Vec<&String> = match restore {
-        RestoreSystems::Host => Vec::new(),
+        RestoreSystems::Host | RestoreSystems::None => Vec::new(),
         RestoreSystems::Also(others) => others.iter().collect(),
         RestoreSystems::All => lock.systems.iter().collect(),
         RestoreSystems::Only(system) => vec![system],

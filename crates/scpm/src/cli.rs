@@ -555,7 +555,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let mut summary = install::install(
                 &ws,
                 &graph,
-                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, resolver: None },
             )?;
             summary.warnings.splice(0..0, ws.warnings.iter().cloned());
             if let Some(warning) = toolchain_jdk_warning {
@@ -897,19 +897,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 check_system_name(s)?;
             }
             let target = system.unwrap_or_else(|| host.clone());
-            // Another system's projection, installed for that system rather than the host (which
-            // may be outside the lock's set); a note when it is outside the set itself.
-            let mut outside_note = None;
-            let (lock, install_notices) = if target == host {
-                ensure_installed(&ws, &graph, false)?
-            } else {
-                let (lock, summary) = install::ensure_for(&ws, &graph, false, Some(&target))?;
-                report_ensure(&summary);
-                if let Some(raw) = crate::lockfile::Lockfile::read(&ws.root).map_err(install::InstallError::from)? {
-                    outside_note = install::projection(&raw, &target)?.1;
-                }
-                (lock, summary.notices)
-            };
+            // Query-only install: re-locks if stale, restores no JARs (graph needs POMs only,
+            // so `why --system S` works offline without cached JARs).
+            let (lock, summary, outside_note) = install::ensure_without_restore(&ws, &graph, false, Some(&target))?;
+            report_ensure(&summary);
+            let install_notices = summary.notices;
             let selected: Vec<String> =
                 filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?.into_iter().collect();
             let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target)?;
@@ -925,13 +917,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     eprintln!("note: {n}");
                 }
                 let mut out = io::stdout().lock();
-                if report.paths.is_empty() && report.unexplained.is_empty() {
+                if report.paths.is_empty() && report.unexplained.is_empty() && report.truncated.is_empty() {
                     writeln!(out, "`{artifact}` is not on any selected classpath")?;
                 }
                 for p in &report.paths {
-                    let via =
-                        if p.declared_by == p.variant { String::new() } else { format!(" (via {})", p.declared_by) };
-                    writeln!(out, "{}{via}: {}", p.variant, p.chain.join(" → "))?;
+                    writeln!(out, "{}", crate::why::format_path(p))?;
+                }
+                for t in &report.truncated {
+                    writeln!(out, "{}", crate::why::format_truncated(t))?;
                 }
                 for u in &report.unexplained {
                     writeln!(

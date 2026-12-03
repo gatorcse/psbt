@@ -769,7 +769,7 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
     let public = Server::maven(hello_repo_files(b"someone else's jar"), None);
     let ws = tempfile::tempdir().unwrap();
     let repos = format!(
-        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', groups: [com.example]}}\n",
+        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', exclusiveGroups: [com.example]}}\n",
         public.url("/maven"),
         acme.url("/maven")
     );
@@ -794,13 +794,13 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
     let acme = Server::maven(hello_repo_files(b"hello jar"), None);
     let ws = tempfile::tempdir().unwrap();
     let repos = format!(
-        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', groups: [com.acme]}}\n",
+        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', exclusiveGroups: [com.acme]}}\n",
         public.url("/maven"),
         acme.url("/maven")
     );
     java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
     let err = stderr_of(scpm_no_boot(ws.path(), tempfile::tempdir().unwrap().path()).arg("install"));
-    assert!(err.contains("only the repositories without `groups` (`public`) were asked"), "{err}");
+    assert!(err.contains("covered by no `exclusiveGroups` rule, so only `public` were asked"), "{err}");
     assert!(err.contains("internal-only URL") && err.contains("mirror of `central`"), "{err}");
     assert!(!ws.path().join("scpm-lock.yaml").exists(), "nothing was locked");
 }
@@ -815,7 +815,7 @@ fn groups_keep_internal_artifacts_away_from_other_repositories() {
     let acme = Server::maven(hello_repo_files(b"hello jar"), None);
     let ws = tempfile::tempdir().unwrap();
     let repos = format!(
-        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', groups: [com.example]}}\n",
+        "repositories:\n  - {{id: public, url: '{}'}}\n  - {{id: acme, url: '{}', exclusiveGroups: [com.example]}}\n",
         public.url("/maven"),
         acme.url("/maven")
     );
