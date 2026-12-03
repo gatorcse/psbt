@@ -220,13 +220,13 @@ async fn fetch_metadata_url(
         }
     };
     let resp = apply_auth(client.get(url), auth).send().await.map_err(|e| e.to_string())?;
-    let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED && auth.is_none() && !challenges.is_empty() {
-        // Retry with first matching realm/wildcard basic credential.
-        if let Some((_, cand)) = challenges.first() {
-            apply_auth(client.get(url), Some(cand)).send().await.map_err(|e| e.to_string())?
-        } else {
-            resp
-        }
+    let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED
+        && auth.is_none()
+        && let Some(challenge_auth) = crate::fetch::basic_realms(&resp)
+            .iter()
+            .find_map(|realm| challenges.iter().find(|(r, _)| r.as_deref().is_none_or(|r| r == realm)).map(|(_, a)| a))
+    {
+        apply_auth(client.get(url), Some(challenge_auth)).send().await.map_err(|e| e.to_string())?
     } else {
         resp
     };
@@ -243,9 +243,7 @@ async fn fetch_metadata_url(
 
 /// Converts a `file:///path` URL to a local [`PathBuf`].
 fn file_url_to_path(url: &str) -> Option<PathBuf> {
-    let rest = url.strip_prefix("file://")?;
-    let path = rest.strip_prefix("localhost").unwrap_or(rest);
-    Some(PathBuf::from(path))
+    reqwest::Url::parse(url).ok()?.to_file_path().ok()
 }
 
 #[cfg(test)]

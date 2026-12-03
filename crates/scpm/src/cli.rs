@@ -685,18 +685,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let target = start.join(&path);
             let output = output.map(|o| start.join(o));
             let opts = crate::import_sbt::ImportOptions { dry_run, force, output };
-            let report = crate::import_sbt::import_sbt(&target, &opts).map_err(|e| {
-                let message = e.to_string();
-                match e {
-                    crate::import_sbt::ImportError::Invalid(d) => {
-                        if !cli.json {
-                            eprintln!("error: {message}");
-                        }
-                        Failure::Config(d)
-                    }
-                    crate::import_sbt::ImportError::Io(_) => Failure::Command(message),
-                    crate::import_sbt::ImportError::Usage(_) => Failure::Usage(message),
-                }
+            let report = crate::import_sbt::import_sbt(&target, &opts).map_err(|e| match e {
+                crate::import_sbt::ImportError::Invalid(d) => Failure::Config(d),
+                crate::import_sbt::ImportError::Io(_) => Failure::Command(e.to_string()),
+                crate::import_sbt::ImportError::Usage(_) => Failure::Usage(e.to_string()),
             })?;
             if cli.json {
                 print_json(&report)?;
@@ -1635,7 +1627,13 @@ fn compile_and_test(
             handle.shutdown();
             return Ok(Ok(false));
         }
-        let variants = testing::with_tests(&tc, selected)?;
+        let variants = match testing::with_tests(&tc, selected) {
+            Ok(v) => v,
+            Err(e) => {
+                handle.shutdown();
+                return Err(e);
+            }
+        };
         if variants.is_empty() {
             handle.shutdown();
             if filtered {
@@ -1647,12 +1645,16 @@ fn compile_and_test(
         // Pre-link Scala.js and Scala Native test targets on the same warm worker before
         // shutting it down (JVM variants need no linking).
         let mut link_ok = true;
+        let mut link_setup_err = None;
         for v in &variants {
             if v.platform == crate::platform::Platform::Jvm {
                 continue;
             }
-            if v.platform == crate::platform::Platform::Js {
-                crate::link::find_node()?;
+            if v.platform == crate::platform::Platform::Js
+                && let Err(e) = crate::link::find_node()
+            {
+                link_setup_err = Some(e);
+                break;
             }
             if crate::link::link_variant_reported(&tc, v, None, &[], true, false, &handle, reporter).is_err() {
                 link_ok = false;
@@ -1660,6 +1662,9 @@ fn compile_and_test(
         }
         // The compile worker isn't needed while tests run.
         handle.shutdown();
+        if let Some(e) = link_setup_err {
+            return Err(e);
+        }
         if !link_ok {
             return Ok(Ok(false));
         }

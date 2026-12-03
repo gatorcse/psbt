@@ -595,7 +595,7 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
 }
 
 /// The realms of every `WWW-Authenticate: Basic realm="…"` challenge, in order.
-fn basic_realms(resp: &reqwest::Response) -> Vec<String> {
+pub(crate) fn basic_realms(resp: &reqwest::Response) -> Vec<String> {
     resp.headers()
         .get_all(reqwest::header::WWW_AUTHENTICATE)
         .iter()

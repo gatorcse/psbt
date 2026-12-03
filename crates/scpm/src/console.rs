@@ -218,7 +218,7 @@ fn console_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<Path
 
     if test {
         let test_classes = test_classes_dir(&ws.root, &v.id);
-        let has_test_sources = !compile::source_files(&ws.root, &v.test_sources)?.is_empty();
+        let has_test_sources = !compile::source_files(&ws.root, &v.all_test_sources())?.is_empty();
         if has_test_sources && !test_classes.exists() {
             return Err(CompileError::Setup(format!(
                 "{} is missing; run `scpm compile --tests`",
@@ -228,7 +228,7 @@ fn console_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<Path
         if test_classes.is_dir() {
             push_unique(test_classes);
         }
-        for r in resources(&v.test_resources) {
+        for r in resources(&v.all_test_resources()) {
             push_unique(r);
         }
     }
@@ -238,7 +238,7 @@ fn console_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<Path
         return Err(CompileError::Setup(format!("{} is missing; run `scpm compile`", main_classes.display())));
     }
     push_unique(main_classes);
-    for r in resources(&v.resources) {
+    for r in resources(&v.all_resources()) {
         push_unique(r);
     }
 
@@ -254,7 +254,7 @@ fn console_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<Path
                     }
                     push_unique(dir);
                     if let Some(up) = ws.variant(module) {
-                        for r in resources(&up.resources) {
+                        for r in resources(&up.all_resources()) {
                             push_unique(r);
                         }
                     }
