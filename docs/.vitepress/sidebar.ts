@@ -35,6 +35,7 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'IDE Overview', link: '/ide/' },
       { text: 'Metals', link: '/ide/metals' },
       { text: 'IntelliJ IDEA', link: '/ide/intellij' },
+      { text: 'IntelliJ Baseline Spike', link: '/ide/intellij-baseline' },
       { text: 'Build Server Protocol (BSP)', link: '/ide/bsp' },
       { text: 'AI Agents & MCP', link: '/ide/mcp' },
     ],

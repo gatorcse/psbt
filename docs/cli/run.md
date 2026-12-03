@@ -11,6 +11,10 @@ scpm run -- hello world
 # Multi-module workspace
 scpm run app -- --port 8080
 scpm run app@jvm-2.13 --main com.example.AdminMain -- --dry-run
+
+# Debug with JDWP suspended on port 5005 (or 0 for an ephemeral port)
+scpm run app --debug -- --port 8080
+scpm run app --jvm-opt=-Xmx2g --debug=5005
 ```
 
 ## Reference
@@ -28,10 +32,12 @@ Arguments:
 Options:
   -C, --dir <DIR>          Run as if started in this directory
       --main <MAIN>        Main class (default: the module's `mainClass`)
-      --frozen             
       --json               Machine-readable JSON output (including errors)
+      --jvm-opt <OPT>      Extra JVM option for the launched JVM (repeatable), e.g. `--jvm-opt=-Xmx2g`
+      --debug [<PORT>]     Start the JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use 0 for an ephemeral port)
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --frozen             
   -h, --help               Print help
 ```
 <!-- END:CLI:run -->

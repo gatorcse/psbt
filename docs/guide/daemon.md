@@ -19,6 +19,7 @@ One daemon is keyed by `(scpm binary stamp, JDK, worker classpath, JVM options, 
 
 ```bash
 scpm daemon ls             # show running daemons, PIDs, RSS, heap, and attached workspaces
+scpm daemon top            # live monitoring view of running daemons (--once / --json for snapshots)
 scpm daemon logs --tail 50 # view logs from the most recently active daemon
 scpm daemon stop           # graceful shutdown (waits up to 30s for active compiles)
 scpm daemon stop --force   # cancel active compiles and stop immediately
@@ -27,7 +28,7 @@ scpm daemon stop --force   # cancel active compiles and stop immediately
 Opt out for a single command with `--no-daemon`, or for a shell session with `SCPM_NO_DAEMON=1`. Override the socket/log directory with `SCPM_DAEMON_DIR` (useful for isolated tests or sandboxes).
 
 ::: info Platform Note
-The shared daemon currently runs on Unix systems (macOS, Linux, BSD). On Windows, `scpm` runs a foreground compile worker instead. `scpm daemon top` is not implemented yet.
+The shared daemon currently runs on Unix systems (macOS, Linux, BSD). On Windows, `scpm` runs a foreground compile worker instead.
 :::
 
 ## Project Leyden AOT caching (JDK 25+)

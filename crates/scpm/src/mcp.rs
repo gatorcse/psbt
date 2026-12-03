@@ -458,6 +458,8 @@ impl Server {
         let opts = testing::TestOptions {
             filters: strings("suites"),
             test_names: strings("tests"),
+            jvm_options: Vec::new(),
+            env: Vec::new(),
             timeout: Some(std::time::Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(1800)))
                 .filter(|d| !d.is_zero()),
             report_name: None,

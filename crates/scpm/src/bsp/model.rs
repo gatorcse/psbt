@@ -349,7 +349,7 @@ fn load_model(start: &Path, warn: &dyn Fn(String)) -> Result<(Model, StampCache)
             "tags": tags,
             "languageIds": languages,
             "dependencies": deps,
-            "capabilities": {"canCompile": true, "canTest": *test, "canRun": !*test, "canDebug": false},
+            "capabilities": {"canCompile": true, "canTest": *test, "canRun": !*test, "canDebug": true},
             "dataKind": data_kind,
             "data": data,
         });

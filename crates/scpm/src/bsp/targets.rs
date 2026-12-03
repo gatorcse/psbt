@@ -16,7 +16,7 @@ use super::model::{Model, TargetRef};
 use super::protocol::{bsp_diagnostic, classpath_uri, dir_uri, internal, uri_to_path};
 use super::{INVALID_PARAMS, MSG_ERROR, MSG_WARNING, Rpc, Server};
 
-pub(super) fn scan_main_classes(dir: &Path) -> Vec<String> {
+pub(crate) fn scan_main_classes(dir: &Path) -> Vec<String> {
     let mut found = Vec::new();
     for entry in ignore::WalkBuilder::new(dir).standard_filters(false).build().flatten() {
         let p = entry.path();

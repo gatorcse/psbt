@@ -1860,6 +1860,72 @@ fn toolchain_jdk_warns_locally_on_compile_and_errors_when_frozen() {
     assert!(msg.contains("toolchain.jdk in scpm-workspace.yaml requires JDK 99") && msg.contains("mise"), "{doc:#}");
 }
 
+#[test]
+fn daemon_top_reports_empty_and_running_daemon_snapshots() {
+    if !daemon_prerequisites() {
+        return;
+    }
+    let daemons = tempfile::tempdir().unwrap();
+    let run_top = |args: &[&str]| {
+        Command::cargo_bin("scpm")
+            .unwrap()
+            .args(args)
+            .env("SCPM_DAEMON_DIR", daemons.path())
+            .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+            .env_remove("SCPM_NO_DAEMON")
+            .env_remove("CI")
+            .output()
+            .unwrap()
+    };
+
+    // Validation: --interval 0 is a usage error (exit 2).
+    let bad = run_top(&["daemon", "top", "--once", "--interval", "0"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", String::from_utf8_lossy(&bad.stderr));
+
+    // Empty daemon dir: clean snapshot without creating files.
+    let empty_text = run_top(&["daemon", "top", "--once"]);
+    assert!(empty_text.status.success(), "{}", String::from_utf8_lossy(&empty_text.stderr));
+    assert!(String::from_utf8_lossy(&empty_text.stdout).contains("no daemons running"));
+
+    let empty_json = run_top(&["--json", "daemon", "top"]);
+    assert!(empty_json.status.success());
+    let snap: Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(snap["totals"]["running"], 0, "{snap:#}");
+    assert_eq!(snap["daemons"], serde_json::json!([]));
+
+    // Start a private daemon by compiling a locked workspace.
+    let ws = locked_workspace();
+    let out = scpm(ws.path())
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .env("SCPM_DAEMON_IDLE_SECS", "120")
+        .env_remove("SCPM_NO_DAEMON")
+        .args(["compile", "javalib"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+
+    // Snapshot now shows the live daemon with worker PID, RSS, and workspace path.
+    let live_json = run_top(&["--json", "daemon", "top"]);
+    assert!(live_json.status.success(), "{}", String::from_utf8_lossy(&live_json.stderr));
+    let snap: Value = serde_json::from_slice(&live_json.stdout).unwrap();
+    assert_eq!(snap["totals"]["running"], 1, "{snap:#}");
+    assert_eq!(snap["daemons"][0]["state"], "running", "{snap:#}");
+    assert!(snap["daemons"][0]["workerPid"].is_u64(), "{snap:#}");
+    assert!(snap["daemons"][0]["workerRssKb"].is_u64(), "{snap:#}");
+    assert!(snap["totals"]["requests"].as_u64().unwrap_or(0) >= 1, "{snap:#}");
+
+    let live_text = run_top(&["daemon", "top", "--once"]);
+    assert!(live_text.status.success());
+    let text = String::from_utf8_lossy(&live_text.stdout);
+    assert!(text.contains("scpm daemon top"), "{text}");
+    assert!(text.contains("running"), "{text}");
+    assert!(text.contains("KEY"), "{text}");
+
+    // Stop the private daemon cleanly.
+    let _ = run_top(&["daemon", "stop", "--force"]);
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

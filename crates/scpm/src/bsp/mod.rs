@@ -34,10 +34,11 @@ use crate::lock;
 use crate::testing::CancelToken;
 use crate::workspace;
 
+mod debug;
 mod exec;
 mod model;
 mod protocol;
-mod targets;
+pub(crate) mod targets;
 
 use exec::kill_group;
 use model::{LoadFailure, Model};
@@ -73,7 +74,7 @@ pub(super) const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_s
 pub(super) const TEST_TIMEOUT_SECS: u64 = 1800;
 
 /// The requests served on their own threads (lifecycle requests are answered inline).
-const METHODS: [&str; 18] = [
+const METHODS: [&str; 19] = [
     "workspace/buildTargets",
     "workspace/reload",
     "buildTarget/sources",
@@ -92,6 +93,7 @@ const METHODS: [&str; 18] = [
     "buildTarget/test",
     "buildTarget/run",
     "buildTarget/cleanCache",
+    "debugSession/start",
 ];
 
 pub(super) type Rpc<T> = Result<T, (i64, String)>;
@@ -125,6 +127,8 @@ pub struct Server {
     current: Mutex<Option<(String, Arc<CancelToken>)>>,
     /// The process group of a program started by `buildTarget/run`.
     program: Mutex<Option<u32>>,
+    /// Active DAP debug sessions started by `debugSession/start`.
+    debug_sessions: Mutex<Vec<std::sync::Weak<debug::DebugSessionHandle>>>,
     /// The last load failure: the config/lock stamp it happened at (empty without a model) and
     /// the error, so it is reported once and not retried until something changes.
     failed: Mutex<Option<LoadFailure>>,
@@ -156,6 +160,7 @@ impl Server {
             requests: Mutex::new(HashMap::new()),
             current: Mutex::new(None),
             program: Mutex::new(None),
+            debug_sessions: Mutex::new(Vec::new()),
             failed: Mutex::new(None),
             metals: AtomicBool::new(false),
             semanticdb_hinted: AtomicBool::new(false),
@@ -200,6 +205,7 @@ impl Server {
             // once; a request that can't be cancelled (a resolve in progress) is not waited for
             // beyond a short grace period: the process exits under it.
             server.cancel_all();
+            server.stop_debug_sessions();
             let deadline = std::time::Instant::now() + EXIT_GRACE;
             while !lock(&server.requests).is_empty() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -255,10 +261,11 @@ impl Server {
                     self.shutdown.store(true, Ordering::SeqCst);
                     current.clone()
                 };
-                // Stop a running build; queries in flight still get their answers.
+                // Stop a running build and any active debug sessions; queries in flight still get their answers.
                 if let Some((key, _)) = running {
                     self.cancel_key(&key);
                 }
+                self.stop_debug_sessions();
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
             }
             _ if self.shutdown.load(Ordering::SeqCst) => {
@@ -296,7 +303,7 @@ impl Server {
                 "compileProvider": languages,
                 "testProvider": languages,
                 "runProvider": languages,
-                "debugProvider": {"languageIds": []},
+                "debugProvider": languages,
                 "inverseSourcesProvider": true,
                 "dependencySourcesProvider": true,
                 "dependencyModulesProvider": true,
@@ -327,6 +334,13 @@ impl Server {
         let ids: Vec<String> = lock(&self.requests).keys().cloned().collect();
         for id in ids {
             self.cancel_key(&id);
+        }
+    }
+
+    fn stop_debug_sessions(&self) {
+        let mut sessions = lock(&self.debug_sessions);
+        for s in sessions.drain(..).filter_map(|w| w.upgrade()) {
+            s.stop();
         }
     }
 
@@ -424,6 +438,7 @@ impl Server {
             "buildTarget/test" => self.test(params, key, flag),
             "buildTarget/run" => self.run(params, key, flag),
             "buildTarget/cleanCache" => self.clean_cache(params, key, flag),
+            "debugSession/start" => self.debug_session_start(params, key, flag),
             _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
         }
     }

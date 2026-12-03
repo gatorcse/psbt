@@ -72,11 +72,21 @@ pub struct TestOptions {
     pub filters: Vec<String>,
     /// Only these test cases.
     pub test_names: Vec<String>,
+    /// Extra JVM options appended after the variant's own `jvmOptions` (e.g., JDWP debug flags).
+    pub jvm_options: Vec<String>,
+    /// Extra environment variables merged over the variant's own `env`.
+    pub env: Vec<(String, String)>,
     /// Per-variant timeout for the forked test JVM (`None`: no limit).
     pub timeout: Option<Duration>,
     /// The JUnit report's file name in `test-reports/` (`None`: `junit.xml`). Several runs of
     /// one variant in one request (per-suite selections) each need their own.
     pub report_name: Option<String>,
+}
+
+/// Formats a standard JDWP debug agent JVM option listening on loopback.
+pub fn jdwp_agent_option(port: u16, suspend: bool) -> String {
+    let suspend_flag = if suspend { "y" } else { "n" };
+    format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend={suspend_flag},address=127.0.0.1:{port}")
 }
 
 /// `.scpm/out/<id>/test-classes`.
@@ -266,12 +276,17 @@ fn fork_runner(
     let mut classpath = runner_cp.to_vec();
     classpath.extend(runtime_classpath(tc, v, true)?);
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let mut jvm_options = v.jvm_options.clone();
+    jvm_options.extend(opts.jvm_options.iter().cloned());
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> =
+        v.env.iter().map(|(k, val)| (k.into(), val.into())).collect();
+    env.extend(opts.env.iter().map(|(k, val)| (k.into(), val.into())));
     let spec = worker::Spawn {
         name: "the test JVM",
         classpath: &classpath,
         main: "scpm.testrunner.Main",
-        jvm_options: &v.jvm_options,
-        env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
+        jvm_options: &jvm_options,
+        env,
         cwd: Some(&module_dir),
         log_file: None,
         initialize: false,
@@ -452,12 +467,20 @@ fn esc(s: &str) -> String {
 /// Runs a main class on `v`'s runtime classpath with inherited stdio. On Unix the scpm process
 /// is replaced by the JVM, so signals and exit codes behave exactly as for `java` itself;
 /// elsewhere the exit code is passed back.
-pub fn exec_main(tc: &Toolchain, v: &Variant, main_class: Option<&str>, args: &[String]) -> Result<i32, CompileError> {
+pub fn exec_main(
+    tc: &Toolchain,
+    v: &Variant,
+    main_class: Option<&str>,
+    extra_jvm_options: &[String],
+    extra_env: &[(String, String)],
+    args: &[String],
+) -> Result<i32, CompileError> {
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
         CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
     })?;
     let java = worker::java()?;
-    let mut cmd = main_command(tc, v, main, &[], args)?;
+    let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
+    cmd.envs(extra_env.iter().map(|(k, val)| (k, val)));
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -527,7 +550,40 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
             result.message.as_deref().unwrap_or("the test runner crashed")
         )));
     }
-    Ok(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect())
+    let suites: Vec<(String, Vec<String>)> = result.suites.into_iter().map(|s| (s.framework, s.classes)).collect();
+    write_discovered_tests_cache(&tc.ws.root, &v.id, &suites);
+    Ok(suites)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct DiscoveredTestsCache {
+    fingerprint: String,
+    suites: Vec<(String, Vec<String>)>,
+}
+
+fn write_discovered_tests_cache(root: &Path, variant: &str, suites: &[(String, Vec<String>)]) {
+    let out = root.join(".scpm/out").join(variant);
+    let Ok(fingerprint) = fs::read_to_string(out.join("test-fingerprint")) else { return };
+    let payload = DiscoveredTestsCache { fingerprint, suites: suites.to_vec() };
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = fs::write(out.join("test-classes.json"), bytes);
+    }
+}
+
+/// Cached test classes from the last [`discover_tests`] call for `variant`, if its
+/// `test-fingerprint` still matches (zero JVM cost, safe during `scpm install` IDE refreshes).
+pub fn cached_discovered_tests(root: &Path, variant: &str) -> Vec<(String, Vec<String>)> {
+    let out = root.join(".scpm/out").join(variant);
+    let Ok(fingerprint) = fs::read_to_string(out.join("test-fingerprint")) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(out.join("test-classes.json")) else {
+        return Vec::new();
+    };
+    let Ok(cache) = serde_json::from_slice::<DiscoveredTestsCache>(&bytes) else {
+        return Vec::new();
+    };
+    if cache.fingerprint == fingerprint { cache.suites } else { Vec::new() }
 }
 
 #[cfg(test)]

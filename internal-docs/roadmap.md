@@ -59,16 +59,14 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 
 ## Phase 2 — Daily driver
 
-- [x] **M6:** Shared compile daemon with idle timeout and heap cap; `scpm daemon ls|stop|logs`. `scpm mcp` and `scpm bsp` use it. (Unix sockets only; `daemon top` and Windows transport still to do.)
+- [x] **M6:** Shared compile daemon with idle timeout and heap cap; `scpm daemon ls|top|stop|logs`. `scpm mcp` and `scpm bsp` use it. (Unix sockets only; Windows transport still to do.)
 - [x] **`scpm doctor` (`#42`):** environment and config checks (JDKs, Leyden AOT availability, cache health, credentials, stale daemons, Scala 3 versions below the Metals v2 floor). Remaining in `#42`: `mise`/Aqua registry packaging once `v0.1.0` releases (`#55`).
 - IDE: `.metals/mbt.json` generation, a narrow BSP server (`scpm bsp`) with solid run/test environments and source jars, and `scpm idea` to generate native IntelliJ project files.
   - [x] **M8:** `scpm ide metals` writes `.metals/mbt.json` (Metals v2 format as of v2.0.0-RC1), and `scpm idea` writes native IntelliJ project files. Sources jars are fetched on demand and are not locked. A non-frozen `scpm install` keeps both up to date when scpm owns them (an importer-owned `mbt.json` and IntelliJ files scpm didn't write are left alone; design §10).
   - [x] **M9:** `scpm bsp` is a narrow BSP 2.1 server, with `.bsp/scpm.json` written by `scpm bsp --setup`. It covers targets, sources, options, dependency sources and modules, JVM run and test environments, main and test classes, and compile, test and run on the shared daemon with diagnostics and cancellation (design §10.3). It was checked against bsp4j 2.1.1 with strict message validation, but not yet in an IntelliJ or Metals session.
+  - [x] **IDE Polish (`#49`):** BSP debugging (`debugSession/start` via DAP/JDWP for main, test, and attach-remote targets), per-module `javacOptions` & bytecode target levels in `.idea/compiler.xml`, Metals v2 run/debug launcher (`scpm ide launch`, `scpm ide metals --write-importer`, `--jvm-opt` / `--debug` on `run`/`test`, `testClasses` + `projectPath` + `configurations` in `mbt.json`), and `scpm daemon top` live monitoring view.
   - [ ] Still to do:
-    - an end-to-end check in IntelliJ (BSP import and the generated `.idea/`), in Metals v1 over BSP, and in a Metals v2 editor session;
-    - BSP debugging (`debugSession/start`);
-    - per-module javac options for IntelliJ;
-    - run/debug from Metals v2, which needs a build-tool launcher.
+    - manual interactive GUI sign-off in live IntelliJ (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (automated protocol/E2E verification and headless `sbt`/`bleep`/`scpm` baseline analysis in `docs/ide/intellij-baseline.md` are complete).
 - **Declarative per-module `generators:` (`#51`):**
   - Any module (pure schema or hybrid, since `src/main/scala` is optional) declares out-of-process `generators:` in `scpm.yaml`; downstream modules simply declare `workspace:*`.
   - Stage 1: generic `run:` command or locked Maven/Coursier `tool:` (resolved in `scpm-lock.yaml` `boot:` for sha256 restore + JDK 25 Leyden AOT), Rust-owned input hashing over `inputs` globs/config/tool sha256/upstream schemas (`cache: false` and depfile escape hatches), `scpm`-owned `.scpm/gen/` directory with atomic staging/sync, module-scoped by default with opt-in per-variant scoping, and automatic generated source-root registration in `.metals/mbt.json`, `.idea`, and BSP.

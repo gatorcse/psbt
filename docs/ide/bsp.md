@@ -28,11 +28,17 @@ This writes `.bsp/scpm.json` using the exact `scpm` path you invoked (preserving
 |---|---|
 | Lifecycle | `build/initialize`, `build/initialized`, `build/shutdown`, `build/exit`, `$/cancelRequest` |
 | Queries | `workspace/buildTargets`, `workspace/reload`, `buildTarget/sources`, `buildTarget/resources`, `buildTarget/outputPaths`, `buildTarget/inverseSources`, `buildTarget/scalacOptions`, `buildTarget/javacOptions`, `buildTarget/dependencySources`, `buildTarget/dependencyModules`, `buildTarget/jvmRunEnvironment`, `buildTarget/jvmTestEnvironment`, `buildTarget/scalaMainClasses`, `buildTarget/scalaTestClasses` |
-| Actions | `buildTarget/compile`, `buildTarget/test`, `buildTarget/run`, `buildTarget/cleanCache` |
+| Actions | `buildTarget/compile`, `buildTarget/test`, `buildTarget/run`, `buildTarget/cleanCache`, `debugSession/start` |
 | Notifications | `build/taskStart`, `build/taskProgress`, `build/taskFinish`, `build/publishDiagnostics`, `build/logMessage`, `build/showMessage`, `buildTarget/didChange` |
+
+## Debugging (`debugSession/start`)
+
+`scpm bsp` advertises `debugProvider` for `scala` and `java` and sets `canDebug: true` on all build targets:
+- Supports `scala-main-class`, `scala-test-suites`, `scala-test-suites-selection`, and `scala-attach-remote`.
+- Pre-compiles the requested target(s), binds a local ephemeral DAP TCP listener (`tcp://127.0.0.1:<port>`), and speaks Debug Adapter Protocol (DAP) backed by a built-in JDWP client (breakpoints, stepping, threads, stack traces, local variables, `noDebug` execution, stdout/stderr streaming, and clean session teardown on `disconnect`/`terminate`/`build/shutdown`).
 
 ## Current limitations
 
-- **Debugging (`debugSession/start`) is not implemented**: `debugProvider.languageIds` is empty (`[]`).
 - **No `jvmCompileClasspathProvider`**: `jvmCompileClasspathProvider` is `false`.
-- **Live editor sessions**: verified against `bsp4j 2.1.1` strict message validation; end-to-end validation in live IntelliJ and Metals sessions is still pending.
+- **Expression evaluation in DAP**: `evaluate` / conditional breakpoints are not implemented yet; line breakpoints, stepping, threads, stack frames, and local variables are supported.
+- **Live editor sessions**: verified automatically against BSP framing, `bsp4j` schemas, and live JDWP/DAP debug sessions; interactive GUI verification in IntelliJ and Metals sessions remains open for manual sign-off.

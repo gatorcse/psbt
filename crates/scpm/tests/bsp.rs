@@ -315,7 +315,7 @@ fn lifecycle_framing_and_setup_without_resolution() {
     ] {
         assert_eq!(caps[key], true, "{key}: {caps}");
     }
-    assert_eq!(caps["debugProvider"]["languageIds"], json!([]));
+    assert_eq!(caps["debugProvider"]["languageIds"], json!(["scala", "java"]));
     let unknown = c.request("buildTarget/nope", json!({}));
     assert_eq!(unknown["error"]["code"], -32601);
     c.shutdown();
@@ -353,7 +353,7 @@ fn targets_options_and_environments() {
     assert_eq!(app["id"], c.target("app@jvm-3"));
     assert_eq!(app["baseDirectory"], format!("{}/", c.uri("modules/app")));
     assert_eq!(app["tags"], json!(["application"]));
-    assert_eq!(app["capabilities"], json!({"canCompile": true, "canTest": false, "canRun": true, "canDebug": false}));
+    assert_eq!(app["capabilities"], json!({"canCompile": true, "canTest": false, "canRun": true, "canDebug": true}));
     assert_eq!(app["dataKind"], "scala");
     assert_eq!(app["data"]["scalaVersion"], "3.9.0");
     assert_eq!(app["data"]["scalaBinaryVersion"], "3");
@@ -1106,5 +1106,278 @@ fn read_only_queries_reuse_discovery_cache_while_edits_and_builds_invalidate() {
             .unwrap()
             .contains(&json!({"target": c.target("extra3@jvm"), "kind": 1}))
     );
+    c.shutdown();
+}
+
+/// Minimal DAP TCP client for exercising `debugSession/start` end to end.
+struct DapClient {
+    writer: std::net::TcpStream,
+    rx: Receiver<Value>,
+    events: Vec<Value>,
+    next_seq: u64,
+}
+
+impl DapClient {
+    fn connect(uri: &str) -> Self {
+        let addr = uri.strip_prefix("tcp://").unwrap_or_else(|| panic!("expected tcp:// URI, got {uri}"));
+        let stream = std::net::TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut length = None;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(v.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut body = vec![0; length.expect("Content-Length")];
+                if reader.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let msg: Value = serde_json::from_slice(&body).unwrap();
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { writer: stream, rx, events: Vec::new(), next_seq: 0 }
+    }
+
+    fn request(&mut self, command: &str, arguments: Value) -> Value {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let mut msg = json!({ "seq": seq, "type": "request", "command": command });
+        if !arguments.is_null() {
+            msg["arguments"] = arguments;
+        }
+        let body = msg.to_string();
+        write!(self.writer, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        self.writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let msg = self.rx.recv_timeout(left).unwrap_or_else(|e| panic!("no DAP response to {command}: {e}"));
+            if msg["type"] == "response" && msg["request_seq"] == seq {
+                return msg;
+            }
+            self.events.push(msg);
+        }
+    }
+
+    fn wait_event(&mut self, limit: Duration, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(ev) = self.events.iter().find(|e| pred(e)) {
+            return ev.clone();
+        }
+        let deadline = Instant::now() + limit;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let msg = self
+                .rx
+                .recv_timeout(left)
+                .unwrap_or_else(|e| panic!("DAP event never arrived ({e}); events so far:\n{:#?}", self.events));
+            let hit = pred(&msg);
+            self.events.push(msg.clone());
+            if hit {
+                return msg;
+            }
+        }
+    }
+
+    fn drain_events(&mut self) -> Vec<Value> {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.events.push(msg);
+        }
+        self.events.clone()
+    }
+}
+
+#[test]
+fn debug_session_start_for_main_tests_and_attach() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let dbg_file = ws.path().join("modules/app/src/main/scala/app/DebugMe.scala");
+    fs::write(
+        &dbg_file,
+        "package app\n\nobject DebugMe:\n  def main(args: Array[String]): Unit =\n    val answer = 42\n    val label = \"debug-ok\"\n    println(s\"$label:$answer\")\n",
+    )
+    .unwrap();
+
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let (t_app, t_test) = (c.target("app@jvm-3"), c.target("app@jvm-3:test"));
+
+    // Validation errors: empty targets, unknown target, unsupported dataKind.
+    assert_eq!(c.request("debugSession/start", json!({"targets": []}))["error"]["code"], -32602);
+    assert_eq!(
+        c.request("debugSession/start", json!({"targets": [{"uri": "file:///nope?id=x"}]}))["error"]["code"],
+        -32602
+    );
+    assert_eq!(
+        c.request("debugSession/start", json!({"targets": [t_app], "dataKind": "bogus", "data": {}}))["error"]["code"],
+        -32602
+    );
+
+    // 1. `scala-main-class` with `noDebug: true` runs and streams output + exit code.
+    let addr = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.Main", "arguments": ["Dap"], "jvmOptions": [], "environmentVariables": []}
+        }),
+    );
+    let uri = addr["uri"].as_str().expect("DebugSessionAddress.uri");
+    assert!(uri.starts_with("tcp://127.0.0.1:"), "{addr}");
+    let mut dap = DapClient::connect(uri);
+    let init = dap.request("initialize", json!({"adapterID": "scpm"}));
+    assert_eq!(init["success"], true, "{init}");
+    assert_eq!(init["body"]["supportsConfigurationDoneRequest"], true);
+    dap.wait_event(Duration::from_secs(10), |e| e["event"] == "initialized");
+    assert_eq!(dap.request("launch", json!({"noDebug": true}))["success"], true);
+    assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
+    let exited = dap.wait_event(Duration::from_secs(30), |e| e["event"] == "exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    dap.wait_event(Duration::from_secs(10), |e| e["event"] == "terminated");
+    let all_output: String = dap
+        .drain_events()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["body"]["output"].as_str())
+        .collect();
+    assert!(all_output.contains("HELLO, DAP!"), "{all_output:?}");
+
+    // 2. Real JDWP debugging on a Scala main class: set breakpoint, hit it, inspect stackTrace & locals, continue!
+    let addr = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.DebugMe", "arguments": [], "jvmOptions": [], "environmentVariables": []}
+        }),
+    );
+    let mut dap = DapClient::connect(addr["uri"].as_str().unwrap());
+    assert_eq!(dap.request("initialize", json!({"adapterID": "scpm"}))["success"], true);
+    dap.wait_event(Duration::from_secs(10), |e| e["event"] == "initialized");
+    assert_eq!(dap.request("launch", json!({"noDebug": false}))["success"], true);
+    let bp_resp = dap.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": dbg_file.to_string_lossy(), "name": "DebugMe.scala"},
+            "breakpoints": [{"line": 7}]
+        }),
+    );
+    assert_eq!(bp_resp["success"], true, "{bp_resp}");
+    assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
+
+    let stopped = dap.wait_event(Duration::from_secs(30), |e| e["event"] == "stopped");
+    assert_eq!(stopped["body"]["reason"], "breakpoint", "{stopped}");
+    let thread_id = stopped["body"]["threadId"].as_i64().unwrap();
+
+    let threads = dap.request("threads", json!({}));
+    assert_eq!(threads["success"], true);
+    assert!(threads["body"]["threads"].as_array().unwrap().iter().any(|t| t["id"] == thread_id), "{threads}");
+
+    let stack = dap.request("stackTrace", json!({"threadId": thread_id, "startFrame": 0, "levels": 5}));
+    assert_eq!(stack["success"], true, "{stack}");
+    let top = &stack["body"]["stackFrames"][0];
+    assert_eq!(top["line"], 7, "{stack:#}");
+    assert!(top["source"]["path"].as_str().is_some_and(|p| p.ends_with("DebugMe.scala")), "{top:#}");
+
+    let scopes = dap.request("scopes", json!({"frameId": top["id"]}));
+    assert_eq!(scopes["success"], true, "{scopes}");
+    let vars_ref = scopes["body"]["scopes"][0]["variablesReference"].as_i64().unwrap();
+    let vars = dap.request("variables", json!({"variablesReference": vars_ref}));
+    assert_eq!(vars["success"], true, "{vars}");
+    let var_list = vars["body"]["variables"].as_array().unwrap();
+    assert!(
+        var_list.iter().any(|v| v["name"] == "answer" && v["value"] == "42"),
+        "expected local `answer = 42`: {var_list:#?}"
+    );
+    assert!(
+        var_list.iter().any(|v| v["name"] == "label" && v["value"] == "\"debug-ok\""),
+        "expected local `label = \"debug-ok\"`: {var_list:#?}"
+    );
+
+    assert_eq!(dap.request("continue", json!({"threadId": thread_id}))["success"], true);
+    let exited = dap.wait_event(Duration::from_secs(30), |e| e["event"] == "exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    let dbg_out: String = dap
+        .drain_events()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["body"]["output"].as_str())
+        .collect();
+    assert!(dbg_out.contains("debug-ok:42"), "{dbg_out:?}");
+
+    // 3. Test suite debugging via `scala-test-suites-selection`.
+    let addr = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_test],
+            "dataKind": "scala-test-suites-selection",
+            "data": {"suites": [{"className": "app.MainSuite", "tests": ["greets"]}], "jvmOptions": [], "environmentVariables": []}
+        }),
+    );
+    let mut dap = DapClient::connect(addr["uri"].as_str().unwrap());
+    assert_eq!(dap.request("initialize", json!({"adapterID": "scpm"}))["success"], true);
+    assert_eq!(dap.request("launch", json!({"noDebug": false}))["success"], true);
+    assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
+    let exited = dap.wait_event(Duration::from_secs(30), |e| e["event"] == "exited");
+    assert_eq!(exited["body"]["exitCode"], 0, "{exited}");
+    let test_out: String = dap
+        .drain_events()
+        .iter()
+        .filter(|e| e["event"] == "output")
+        .filter_map(|e| e["body"]["output"].as_str())
+        .collect();
+    assert!(test_out.contains("app.MainSuite.greets: passed"), "{test_out:?}");
+
+    // 4. Remote attach via `scala-attach-remote` against a suspended `scpm run --debug=0` JVM.
+    let mut target_proc = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+        .args(["-C"])
+        .arg(ws.path())
+        .args(["run", "app", "--debug=0", "--", "Attach"])
+        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+        .envs(shared_daemon::env())
+        .env_remove("CI")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut proc_out = BufReader::new(target_proc.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut jdwp_port = None;
+    while proc_out.read_line(&mut line).unwrap() > 0 {
+        if let Some(rest) = line.trim().strip_prefix("Listening for transport dt_socket at address:") {
+            jdwp_port = rest.trim().rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+            break;
+        }
+        line.clear();
+    }
+    let jdwp_port = jdwp_port.expect("suspended JVM printed JDWP port");
+
+    let addr = c.ok("debugSession/start", json!({"targets": [t_app], "dataKind": "scala-attach-remote", "data": {}}));
+    let mut dap = DapClient::connect(addr["uri"].as_str().unwrap());
+    assert_eq!(dap.request("initialize", json!({"adapterID": "scpm"}))["success"], true);
+    assert_eq!(dap.request("attach", json!({"hostName": "127.0.0.1", "port": jdwp_port}))["success"], true);
+    let threads = dap.request("threads", json!({}));
+    assert!(!threads["body"]["threads"].as_array().unwrap().is_empty(), "{threads}");
+    assert_eq!(dap.request("continue", json!({}))["success"], true);
+    assert_eq!(dap.request("disconnect", json!({"terminateDebuggee": false}))["success"], true);
+    let status = target_proc.wait().unwrap();
+    assert!(status.success(), "attached JVM exited cleanly: {status:?}");
+
     c.shutdown();
 }

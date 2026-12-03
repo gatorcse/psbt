@@ -12,7 +12,22 @@ scpm ide metals
 
 What this writes:
 - `dependencyModules` (`id`, `jar`, and cached/fetched `-sources.jar`)
-- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, and `mainClasses`
+- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, `projectPath`, `configurations`, `mainClasses` (configured `mainClass` plus discovered compiled main classes), and `testClasses` (from cached test discovery when compiled)
+
+### Metals v2 importer script & run/debug launcher
+
+- Generate an executable `scpm.mbt.sh` script importer for Metals v2 (`ScriptMbtImporter`):
+  ```bash
+  scpm ide metals --write-importer
+  ```
+- Compile, run, test, or debug any MBT namespace (`core@jvm-3`, `core@jvm-3:test`, or `mbt://namespace/core@jvm-3`) via `scpm ide launch` (aligned with Metals v2's `MbtDebugLauncher` contract):
+  ```bash
+  scpm ide launch app@jvm-3 --mode run -- hello
+  scpm ide launch app@jvm-3 --mode debug --debug-port 5005
+  scpm ide launch app@jvm-3:test --suite app.MainSuite --debug-port 5006
+  scpm ide launch app@jvm-3:test --mode test-debug --debug-port 5006 --print-command --json
+  ```
+- Direct CLI commands also accept `--jvm-opt` and `--debug [PORT]` (`scpm run app --debug=5005`, `scpm test app --debug=5005`).
 
 ### Sources JARs
 
@@ -48,5 +63,5 @@ With `ide.semanticdb: true`:
 - Both `scpm compile` and `scpm bsp` apply the same setting so they share outputs cleanly.
 
 ::: info Status Note
-`.metals/mbt.json` matches Metals `main-v2` (`v2.0.0-RC1`+), and `scpm bsp` passes `bsp4j 2.1.1` strict protocol tests. Full end-to-end validation in live Metals v1/v2 editor sessions (plus a Metals v2 build-tool launcher for run/debug) is still listed as pending in `internal-docs/roadmap.md`.
+`.metals/mbt.json` matches Metals `main-v2` (`v2.0.0-RC1`+), `scpm ide launch` and `scpm ide metals --write-importer` provide run/debug launcher and script importer integration, and `scpm bsp` passes automated protocol and DAP/JDWP debug tests. Manual interactive editor-session verification in a live Metals v1/v2 GUI remains open for user sign-off.
 :::
