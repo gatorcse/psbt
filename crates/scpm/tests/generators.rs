@@ -875,3 +875,502 @@ generators:
         fs::read_to_string(dir.path().join(".scpm/gen/service/client/ApiClient.scala")).unwrap().contains("\"v2\"")
     );
 }
+
+#[test]
+fn rejects_case_insensitive_generator_name_collisions() {
+    // 1. Same module file.
+    let same_file = tempfile::tempdir().unwrap();
+    write_files(
+        same_file.path(),
+        &[
+            ("scpm-workspace.yaml", "modules: [modules/*]\ntoolchain: {scala: 3.9.0}\n"),
+            (
+                "modules/app/scpm.yaml",
+                r#"generators:
+  Schema:
+    run: 'echo a'
+  schema:
+    run: 'echo b'
+"#,
+            ),
+        ],
+    );
+    let out = plain_scpm(same_file.path()).arg("ls").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("collides with") && err.contains("case-insensitive"), "{err}");
+
+    // 2. Inherited from a preset + module's own generator.
+    let preset_collision = tempfile::tempdir().unwrap();
+    write_files(
+        preset_collision.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                r#"modules: [modules/*]
+toolchain: {scala: 3.9.0}
+presets:
+  base:
+    generators:
+      Schema:
+        run: 'echo from-preset'
+"#,
+            ),
+            (
+                "modules/app/scpm.yaml",
+                r#"extends: [base]
+generators:
+  schema:
+    run: 'echo from-module'
+"#,
+            ),
+        ],
+    );
+    let out = plain_scpm(preset_collision.path()).arg("ls").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("collides with") && err.contains("case-insensitive"), "{err}");
+
+    // 3. Across variant overrides of the same module.
+    let variant_collision = tempfile::tempdir().unwrap();
+    write_files(
+        variant_collision.path(),
+        &[
+            ("scpm-workspace.yaml", "modules: [modules/*]\n"),
+            (
+                "modules/app/scpm.yaml",
+                r#"scala: ['3.9.0', '2.13.18']
+variants:
+  '3':
+    generators:
+      Schema:
+        run: 'echo s3'
+  '2.13':
+    generators:
+      schema:
+        run: 'echo s213'
+"#,
+            ),
+        ],
+    );
+    let out = plain_scpm(variant_collision.path()).arg("ls").output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("collides with") && err.contains("case-insensitive"), "{err}");
+}
+
+#[test]
+#[cfg(unix)]
+fn differing_variant_generator_definitions_promote_to_per_variant() {
+    if !prerequisites() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let lib_yaml = format!(
+        r#"scala: ['{SCALA3}', '{SCALA213}']
+generators:
+  shared:
+    run: |
+      echo hit >> "${{workspaceDir}}/shared.log"
+      printf 'package lib\nobject Shared {{ val ok = true }}\n' > "${{outDir}}/Shared.scala"
+  varied:
+    run: 'printf "package lib\nobject Varied {{ val tag = \"%s\" }}\n" "$1" > "${{outDir}}/Varied.scala"'
+    args: ['default']
+variants:
+  '3':
+    generators:
+      varied:
+        args: !replace ['scala3-only']
+"#
+    );
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", "modules: [modules/*]\n"),
+            ("modules/lib/scpm.yaml", &lib_yaml),
+            (
+                "modules/lib/src/main/scala/lib/Use.scala",
+                "package lib\nobject Use { val pair = (Shared.ok, Varied.tag) }\n",
+            ),
+        ],
+    );
+
+    // Config reports `varied` promoted to perVariant with distinct output dirs, while `shared` stays shared.
+    let cfg_out = plain_scpm(dir.path()).args(["--json", "config", "lib"]).output().unwrap();
+    assert!(cfg_out.status.success(), "stderr: {}", String::from_utf8_lossy(&cfg_out.stderr));
+    let cfg: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    let arr = cfg.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    for v in arr {
+        assert_eq!(v["generators"]["shared"]["perVariant"], false);
+        assert_eq!(v["generators"]["shared"]["outDir"], ".scpm/gen/lib/shared");
+        assert_eq!(v["generators"]["varied"]["perVariant"], true);
+    }
+
+    let (ok, doc) = compile_json(dir.path(), &[]);
+    assert!(ok, "{doc:#}");
+    assert_eq!(line_count(&dir.path().join("shared.log")), 1, "identical generator stays deduplicated");
+    let v3 = fs::read_to_string(dir.path().join(".scpm/gen/lib/varied/jvm-3/Varied.scala")).unwrap();
+    let v213 = fs::read_to_string(dir.path().join(".scpm/gen/lib/varied/jvm-2.13/Varied.scala")).unwrap();
+    assert!(v3.contains("\"scala3-only\""), "{v3}");
+    assert!(v213.contains("\"default\""), "{v213}");
+}
+
+#[test]
+fn scala_cross_generator_tool_resolves_for_jvm_on_js_and_native_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                r#"modules: [modules/*]
+toolchain: {scala: 3.9.0}
+catalog:
+  com.example::my-tool: ^1.0.0
+"#,
+            ),
+            (
+                "modules/web/scpm.yaml",
+                r#"platforms: [jvm, js, native]
+generators:
+  gen:
+    tool:
+      coord: com.example::my-tool
+      version: catalog
+      mainClass: com.example.Gen
+"#,
+            ),
+        ],
+    );
+
+    let ws = scpm::workspace::load(dir.path()).unwrap();
+    for v in ws.variants() {
+        let generator = v.generators.get("gen").expect("gen present");
+        let tool = generator.tool.as_ref().expect("tool present");
+        assert_eq!(tool.dependency.coord.to_string(), "com.example:my-tool_3", "variant {}", v.id);
+        assert_eq!(
+            scpm::install::generator_tool_boot_name(v, &tool.dependency, "1.2.3"),
+            "generator-tool@com.example:my-tool_3@1.2.3",
+            "variant {}",
+            v.id
+        );
+        // Also verify un-normalized Scala-cross coordinates resolve with Platform::Jvm.
+        let mut cross_dep = tool.dependency.clone();
+        cross_dep.coord = scpm::coord::Coord::parse("com.example::my-tool").unwrap();
+        assert_eq!(
+            scpm::install::generator_tool_boot_name(v, &cross_dep, "1.2.3"),
+            "generator-tool@com.example:my-tool_3@1.2.3",
+            "un-normalized cross coord on variant {}",
+            v.id
+        );
+        // Because all three platforms resolve the exact same JVM tool artifact, the generator
+        // stays shared across `jvm-3`, `js-3`, and `native-3`!
+        assert!(!generator.per_variant, "variant {} should share generator output", v.id);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn compiles_target_with_generator_on_transitive_provided_upstream() {
+    if !prerequisites() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA3}}}\n")),
+            (
+                "modules/base/scpm.yaml",
+                r#"generators:
+  gen:
+    run: 'printf "package base\nobject GenBase { val value = 42 }\n" > "${outDir}/GenBase.scala"'
+"#,
+            ),
+            (
+                "modules/mid/scpm.yaml",
+                r#"providedDependencies:
+  base: 'workspace:*'
+"#,
+            ),
+            (
+                "modules/mid/src/main/scala/mid/Mid.scala",
+                "package mid\nobject Mid { val n: Int = base.GenBase.value }\n",
+            ),
+            (
+                "modules/app/scpm.yaml",
+                r#"dependencies:
+  mid: 'workspace:*'
+"#,
+            ),
+            ("modules/app/src/main/scala/app/App.scala", "package app\nobject App { val n: Int = mid.Mid.n }\n"),
+        ],
+    );
+
+    // Compiling only `app` must run `base`'s generator because the scheduler compiles `mid` -> `base`.
+    let (ok, doc) = compile_json(dir.path(), &["app"]);
+    assert!(ok, "{doc:#}");
+    assert_eq!(task_status(&doc, "base#gen:gen").as_deref(), Some("ok"));
+    assert_eq!(task_status(&doc, "base@jvm-3#compile").as_deref(), Some("ok"));
+    assert_eq!(task_status(&doc, "mid@jvm-3#compile").as_deref(), Some("ok"));
+    assert_eq!(task_status(&doc, "app@jvm-3#compile").as_deref(), Some("ok"));
+}
+
+#[test]
+#[cfg(unix)]
+fn bsp_cancel_request_stops_running_generator_without_publishing() {
+    if !prerequisites() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", &format!("modules: [modules/*]\ntoolchain: {{scala: {SCALA3}}}\n")),
+            (
+                "modules/app/scpm.yaml",
+                r#"generators:
+  slow:
+    run: |
+      printf 'started\n' > "${workspaceDir}/started.flag"
+      printf 'package app\nobject Partial { val x = 1 }\n' > "${outDir}/Partial.scala"
+      sleep 30
+"#,
+            ),
+            ("modules/app/src/main/scala/app/App.scala", "package app\nobject App\n"),
+        ],
+    );
+
+    let out = scpm(dir.path()).arg("install").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let root = dir.path().canonicalize().unwrap();
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+        .arg("bsp")
+        .current_dir(&root)
+        .env("COURSIER_CACHE", cache_dir())
+        .env("SCPM_WORKER_JAR", worker_jar())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .envs(shared_daemon::env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = msg.to_string();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let read_reply = |reader: &mut BufReader<std::process::ChildStdout>, id: u64| -> Value {
+        loop {
+            let mut len: Option<usize> = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected BSP EOF");
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = Some(v.trim().parse().unwrap());
+                }
+            }
+            let mut buf = vec![0u8; len.expect("Content-Length")];
+            reader.read_exact(&mut buf).unwrap();
+            let msg: Value = serde_json::from_slice(&buf).unwrap();
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                return msg;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
+            "params": {
+                "displayName": "test", "version": "1", "bspVersion": "2.1.0",
+                "rootUri": scpm::ide::file_uri(&root),
+                "capabilities": {"languageIds": ["scala", "java"]}
+            }
+        }),
+    );
+    assert!(read_reply(&mut reader, 1)["result"].is_object());
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/initialized"}));
+
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
+    let targets = read_reply(&mut reader, 2)["result"]["targets"].as_array().unwrap().clone();
+    let main_uri =
+        targets.iter().find(|t| t["displayName"] == "app@jvm-3").unwrap()["id"]["uri"].as_str().unwrap().to_string();
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/compile", "params": {"targets": [{"uri": main_uri}]}}),
+    );
+
+    // Wait for the generator shell process to start, then cancel the BSP compile request.
+    let flag = root.join("started.flag");
+    let wait_start = std::time::Instant::now();
+    while !flag.is_file() && wait_start.elapsed() < Duration::from_secs(15) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(flag.is_file(), "generator never started");
+
+    let cancel_started = std::time::Instant::now();
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 3}}));
+    let reply = read_reply(&mut reader, 3);
+    assert_eq!(reply["error"]["code"], -32800, "expected REQUEST_CANCELLED: {reply:#}");
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(10),
+        "cancelling generator took too long: {:?}",
+        cancel_started.elapsed()
+    );
+    assert!(
+        !root.join(".scpm/gen/app/slow/Partial.scala").exists(),
+        "cancelled generator must not publish staged output"
+    );
+
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 4, "method": "build/shutdown"}));
+    let _ = read_reply(&mut reader, 4);
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/exit"}));
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}
+
+#[test]
+#[cfg(unix)]
+fn bsp_test_runs_newly_generated_test_sources() {
+    use scpm::helpers::Helper;
+    if !prerequisites() || scpm::worker::helper_jar(Helper::TestRunner).is_err() {
+        support::skip("needs test-runner jar in addition to compile-worker and resolver");
+        return;
+    }
+    let test_runner_jar = scpm::worker::helper_jar(Helper::TestRunner).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                &format!(
+                    r#"modules: [modules/*]
+toolchain: {{scala: {SCALA3}}}
+"#
+                ),
+            ),
+            (
+                "modules/app/scpm.yaml",
+                r#"testDependencies:
+  org.scalameta::munit: 1.2.1
+generators:
+  genTests:
+    scope: test
+    run: |
+      cat > "${outDir}/GenSuite.scala" <<'EOF'
+      package app
+      class GenSuite extends munit.FunSuite:
+        test("generated test passes"):
+          assertEquals(1 + 1, 2)
+      EOF
+"#,
+            ),
+            ("modules/app/src/main/scala/app/App.scala", "package app\nobject App\n"),
+        ],
+    );
+
+    let out = scpm(dir.path()).arg("install").output().unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+
+    let root = dir.path().canonicalize().unwrap();
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+        .arg("bsp")
+        .current_dir(&root)
+        .env("COURSIER_CACHE", cache_dir())
+        .env("SCPM_WORKER_JAR", worker_jar())
+        .env("SCPM_TEST_RUNNER_JAR", test_runner_jar)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .envs(shared_daemon::env())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
+        let body = msg.to_string();
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+    };
+    let read_reply = |reader: &mut BufReader<std::process::ChildStdout>, id: u64| -> Value {
+        loop {
+            let mut len: Option<usize> = None;
+            loop {
+                let mut line = String::new();
+                assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected BSP EOF");
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.eq_ignore_ascii_case("content-length")
+                {
+                    len = Some(v.trim().parse().unwrap());
+                }
+            }
+            let mut buf = vec![0u8; len.expect("Content-Length")];
+            reader.read_exact(&mut buf).unwrap();
+            let msg: Value = serde_json::from_slice(&buf).unwrap();
+            if msg.get("id").and_then(Value::as_u64) == Some(id) {
+                return msg;
+            }
+        }
+    };
+
+    send(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
+            "params": {
+                "displayName": "test", "version": "1", "bspVersion": "2.1.0",
+                "rootUri": scpm::ide::file_uri(&root),
+                "capabilities": {"languageIds": ["scala", "java"]}
+            }
+        }),
+    );
+    assert!(read_reply(&mut reader, 1)["result"].is_object());
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/initialized"}));
+
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
+    let targets = read_reply(&mut reader, 2)["result"]["targets"].as_array().unwrap().clone();
+    let test_uri = targets.iter().find(|t| t["displayName"] == "app@jvm-3:test").unwrap()["id"]["uri"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    send(
+        &mut stdin,
+        &json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/test", "params": {"targets": [{"uri": test_uri}]}}),
+    );
+    let reply = read_reply(&mut reader, 3);
+    assert_eq!(reply["result"]["statusCode"], 1, "BSP test with generated suite failed: {reply:#}");
+    assert!(root.join(".scpm/gen/app/genTests/GenSuite.scala").is_file());
+
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 4, "method": "build/shutdown"}));
+    let _ = read_reply(&mut reader, 4);
+    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/exit"}));
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

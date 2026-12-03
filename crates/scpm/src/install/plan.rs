@@ -720,14 +720,21 @@ pub(super) fn bom_string(v: &Variant, bom: &Dependency, version: &str) -> String
     format!("{}:{}:{version}", bom.coord.org, artifact_name(v, &bom.coord))
 }
 
+fn generator_tool_artifact_name(v: &Variant, coord: &Coord) -> String {
+    match &v.scala {
+        Some(s) => coord.artifact_name(&s.full, Platform::Jvm),
+        None => coord.name.clone(),
+    }
+}
+
 /// Boot entry name for a generator `tool:` dependency (`generator-tool@<org>:<artifact>@<version>`).
 pub fn generator_tool_boot_name(v: &Variant, dep: &Dependency, version: &str) -> String {
-    format!("generator-tool@{}:{}@{version}", dep.coord.org, artifact_name(v, &dep.coord))
+    format!("generator-tool@{}:{}@{version}", dep.coord.org, generator_tool_artifact_name(v, &dep.coord))
 }
 
 /// Coursier root dependency string for a generator `tool:` dependency at `version`.
 pub fn generator_tool_root(v: &Variant, dep: &Dependency, version: &str) -> String {
-    format!("{}:{}:{version}", dep.coord.org, artifact_name(v, &dep.coord))
+    format!("{}:{}:{version}", dep.coord.org, generator_tool_artifact_name(v, &dep.coord))
 }
 
 /// Specifier key for a generator `tool:` dependency in `VariantLock.specifiers`.

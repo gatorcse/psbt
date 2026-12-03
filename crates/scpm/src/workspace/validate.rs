@@ -393,6 +393,7 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
     if !m.generated_sources.is_empty() {
         out.push(legacy_generated_sources_error(at("generatedSources")));
     }
+    let mut seen_gen_names: HashMap<String, &str> = HashMap::new();
     for (gen_name, generator) in &m.generators {
         let gkey = at(&format!("generators.{gen_name}"));
         if !valid_generator_name(gen_name) {
@@ -401,6 +402,21 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
                     .at_key(&gkey)
                     .with_help("generator names use ASCII letters, digits, `-`, `_`, and `.` (no `..`), starting with a letter or digit"),
             );
+        } else {
+            let lower = gen_name.to_ascii_lowercase();
+            if let Some(&first) = seen_gen_names.get(&lower) {
+                if first != gen_name.as_str() {
+                    out.push(
+                        Diagnostic::new(format!(
+                            "generator `{gen_name}` collides with `{first}` on case-insensitive filesystems"
+                        ))
+                        .at_key(&gkey)
+                        .with_help("use generator names that differ beyond ASCII letter case"),
+                    );
+                }
+            } else {
+                seen_gen_names.insert(lower, gen_name.as_str());
+            }
         }
         if let Some(OneOrMany::Many(argv)) = &generator.run
             && argv.is_empty()
@@ -478,6 +494,29 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
                     Some(help) => d.with_help(help),
                     None => d,
                 });
+            }
+            let mut variant_gen_names = Vec::new();
+            for gen_name in entry.generators.keys() {
+                if !valid_generator_name(gen_name) {
+                    continue;
+                }
+                let lower = gen_name.to_ascii_lowercase();
+                if let Some(&first) = seen_gen_names.get(&lower) {
+                    if first != gen_name.as_str() {
+                        out.push(
+                            Diagnostic::new(format!(
+                                "generator `{gen_name}` collides with `{first}` on case-insensitive filesystems"
+                            ))
+                            .at_key(at(&format!("variants.{selector}.generators.{gen_name}")))
+                            .with_help("use generator names that differ beyond ASCII letter case"),
+                        );
+                    }
+                } else {
+                    variant_gen_names.push((lower, gen_name.as_str()));
+                }
+            }
+            for (lower, orig) in variant_gen_names {
+                seen_gen_names.entry(lower).or_insert(orig);
             }
             out.extend(module_checks(entry, &format!("{prefix}variants.{selector}."), Kind::Variant, depth));
         }

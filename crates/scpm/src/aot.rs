@@ -492,6 +492,28 @@ impl Drop for ToolAotTraining {
     }
 }
 
+fn env_key_matches(a: &str, b: &str) -> bool {
+    if cfg!(windows) { a.eq_ignore_ascii_case(b) } else { a == b }
+}
+
+fn effective_java_options_from(
+    ambient: Vec<(&'static str, String)>,
+    env_overrides: &[(String, String)],
+) -> Vec<(&'static str, String)> {
+    AMBIENT_JAVA_ENVS
+        .iter()
+        .filter_map(|&name| {
+            let val = env_overrides
+                .iter()
+                .rev()
+                .find(|(k, _)| env_key_matches(k, name))
+                .map(|(_, v)| v.clone())
+                .or_else(|| ambient.iter().find(|(k, _)| *k == name).map(|(_, v)| v.clone()))?;
+            (!val.is_empty()).then_some((name, val))
+        })
+        .collect()
+}
+
 /// Checks Leyden AOT eligibility for a locked generator `tool:` JVM and returns its cache plan.
 pub fn plan_tool_cache(
     tool_id: &str,
@@ -499,19 +521,45 @@ pub fn plan_tool_cache(
     jvm_options: &[String],
     classpath: &[PathBuf],
     main: &str,
+    env_overrides: &[(String, String)],
 ) -> Option<ToolAotPlan> {
-    if !enabled() || java.major < MIN_JAVA || classpath.is_empty() || !classpath.iter().all(|p| p.is_file()) {
+    let dir = cache_dir()?;
+    plan_tool_cache_in(
+        &dir,
+        enabled(),
+        tool_id,
+        java,
+        jvm_options,
+        classpath,
+        main,
+        ambient_java_options(false),
+        env_overrides,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plan_tool_cache_in(
+    dir: &Path,
+    enabled: bool,
+    tool_id: &str,
+    java: &Java,
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    main: &str,
+    ambient: Vec<(&'static str, String)>,
+    env_overrides: &[(String, String)],
+) -> Option<ToolAotPlan> {
+    if !enabled || java.major < MIN_JAVA || classpath.is_empty() || !classpath.iter().all(|p| p.is_file()) {
         return None;
     }
-    let ambient_owned = ambient_java_options(false);
-    let ambient: Vec<(&str, &str)> = ambient_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let effective_owned = effective_java_options_from(ambient, env_overrides);
+    let effective: Vec<(&str, &str)> = effective_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
     if jvm_options.iter().any(|o| has_incompatible_option(o))
-        || ambient.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
+        || effective.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
     {
         return None;
     }
-    let dir = cache_dir()?;
-    fs::create_dir_all(&dir).ok()?;
+    fs::create_dir_all(dir).ok()?;
     let mut h = Sha256::new();
     h.update(format!(
         "{CACHE_VERSION}\nos={}\narch={}\nhelper=generator-tool\ntool={tool_id}\nmain={main}\n",
@@ -522,7 +570,7 @@ pub fn plan_tool_cache(
     for opt in jvm_options {
         h.update(format!("opt={}\n", normalize_jvm_option(opt)));
     }
-    for (k, v) in &ambient {
+    for (k, v) in &effective {
         h.update(format!("env={k}={v}\n"));
     }
     for p in classpath {
@@ -756,5 +804,72 @@ mod tests {
             ambient_java_opts: &[],
         });
         assert_ne!(base, updated_jar);
+    }
+
+    #[test]
+    fn tool_cache_plan_respects_effective_java_env_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("aot-cache");
+        let jar = dummy_jar(tmp.path(), "tool.jar", b"tool-bytes");
+        let j25 = fake_java(tmp.path(), 25, "25.0.5.1");
+        let cp = vec![jar];
+        let opts = vec!["-Xmx128m".into()];
+
+        let base = plan_tool_cache_in(
+            &cache,
+            true,
+            "generator-tool@com.example:gen@1.0.0",
+            &j25,
+            &opts,
+            &cp,
+            "com.example.Gen",
+            Vec::new(),
+            &[],
+        )
+        .expect("clean tool launch is AOT eligible");
+
+        // An incompatible option injected via generator `env:` disqualifies AOT.
+        let blocked = plan_tool_cache_in(
+            &cache,
+            true,
+            "generator-tool@com.example:gen@1.0.0",
+            &j25,
+            &opts,
+            &cp,
+            "com.example.Gen",
+            Vec::new(),
+            &[("JAVA_TOOL_OPTIONS".into(), "-javaagent:/tmp/agent.jar".into())],
+        );
+        assert!(blocked.is_none(), "incompatible generator env JAVA_TOOL_OPTIONS must disable AOT");
+
+        // Clearing an incompatible ambient option via generator `env:` restores eligibility.
+        let cleared = plan_tool_cache_in(
+            &cache,
+            true,
+            "generator-tool@com.example:gen@1.0.0",
+            &j25,
+            &opts,
+            &cp,
+            "com.example.Gen",
+            vec![("JAVA_TOOL_OPTIONS", "-javaagent:/tmp/agent.jar".into())],
+            &[("JAVA_TOOL_OPTIONS".into(), String::new())],
+        )
+        .expect("clearing ambient JAVA_TOOL_OPTIONS restores eligibility");
+        assert_eq!(cleared.aot_path, base.aot_path);
+
+        // Compatible Java env overrides alter the cache key so archives never collide.
+        let with_env = plan_tool_cache_in(
+            &cache,
+            true,
+            "generator-tool@com.example:gen@1.0.0",
+            &j25,
+            &opts,
+            &cp,
+            "com.example.Gen",
+            Vec::new(),
+            &[("JDK_JAVA_OPTIONS".into(), "-Dgen.mode=strict".into())],
+        )
+        .expect("compatible env override remains eligible");
+        assert_ne!(with_env.aot_path, base.aot_path);
     }
 }
