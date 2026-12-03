@@ -56,12 +56,12 @@ impl<'a> LazySidecar<'a> {
     ) -> Result<T, InstallError> {
         self.check_proxies()?;
         if let Some(slot) = self.slot {
-            return slot.run(self.machine, f).map_err(InstallError::from);
+            return slot.run(self.machine, self.repos, f).map_err(InstallError::from);
         }
         let s = match self.cell.get() {
             Some(s) => s,
             None => {
-                let started = crate::resolver::Sidecar::start(self.machine)?;
+                let started = crate::resolver::Sidecar::start(self.machine, self.repos)?;
                 self.cell.get_or_init(|| started)
             }
         };

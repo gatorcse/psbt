@@ -1640,43 +1640,21 @@ fn a_single_module_project_runs_tests_and_converts_with_its_lock() {
     assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["tests"]["passed"], 1);
 }
 
-/// Without `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, and outside a checkout's own build, the
-/// compile worker's and test runner's jars are downloaded from the helper list's release (here a
-/// `helperMirror`) into `<cache>/scpm/helpers`, once, and checked against their sha256.
-// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
-// user cache directory the test isolates.
-#[cfg(all(debug_assertions, unix))]
+/// Without `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, a development build uses the checkout's
+/// own helper jars (`worker/target/out/jvm`), and `scpm install --verify` works cleanly.
 #[test]
-fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
+fn dev_build_discovers_local_worker_and_test_runner_jars() {
     if !prerequisites() {
         return;
     }
-    let Ok(runner) = scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner) else {
+    if scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_err() {
         support::skip("needs the test runner jar (run `sbt package` in worker/)");
         return;
-    };
-    let mut files = std::collections::HashMap::new();
-    let mut list = String::from("release none\n");
-    for (section, jar) in [("compile-worker", worker_jar()), ("test-runner", runner)] {
-        let bytes = fs::read(&jar).unwrap();
-        let sha = scpm::fetch::sha256_file(&jar).unwrap();
-        let name = jar.file_name().unwrap().to_string_lossy();
-        list.push_str(&format!("[{section}]\n{sha} {} {name}\n", bytes.len()));
-        files.insert(format!("/jars/{sha}.jar"), bytes);
     }
-    let server = support::Server::maven(files, None);
     let ws = locked_workspace();
-    let home = tempfile::tempdir().unwrap();
-    fs::write(home.path().join("list.txt"), &list).unwrap();
-    fs::write(home.path().join("config.yaml"), format!("helperMirror: {}\n", server.url("/jars/"))).unwrap();
     let run = |args: &[&str]| {
         let mut cmd = cold_scpm(ws.path());
-        cmd.env_remove("SCPM_WORKER_JAR")
-            .env_remove("SCPM_TEST_RUNNER_JAR")
-            .env("SCPM_TEST_HELPER_LIST", home.path().join("list.txt"))
-            .env("SCPM_CONFIG", home.path().join("config.yaml"))
-            .env("HOME", home.path())
-            .env("XDG_CACHE_HOME", home.path().join(".cache"));
+        cmd.env_remove("SCPM_WORKER_JAR").env_remove("SCPM_TEST_RUNNER_JAR");
         let out = cmd.args(args).output().unwrap();
         assert!(
             out.status.success(),
@@ -1689,70 +1667,15 @@ fn the_worker_and_test_runner_jars_come_from_the_pinned_list() {
     let out = run(&["--json", "test", "app"]);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(doc["tests"]["passed"], 2, "{doc:#}");
-    let gets = |s: &support::Server| s.requests.lock().unwrap().iter().filter(|r| r.method == "GET").count();
-    assert_eq!(gets(&server), 2, "one download per jar");
-    // Cached by sha256 with a sidecar verdict file: a second run reuses them without downloading
-    // or re-hashing unchanged jars.
-    let cached_jars = |home: &Path| {
-        walk_files(home)
-            .into_iter()
-            .filter(|p| {
-                p.parent().is_some_and(|d| d.ends_with("scpm/helpers")) && p.extension().is_some_and(|e| e == "jar")
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        cached_jars(home.path()).iter().filter(|j| scpm::fetch::verdict_path(j).is_file()).count(),
-        2,
-        "each restored helper jar persists a .scpm-sha256 verdict"
-    );
-    fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
-    run(&["--json", "test", "app"]);
-    assert_eq!(gets(&server), 2, "the cached jars are reused");
-    // A jar whose metadata/mtime changed with corrupt bytes is re-hashed, repaired, and downloaded again.
-    let victim = cached_jars(home.path()).into_iter().next().expect("cached jars");
-    let mtime = fs::metadata(&victim).unwrap().modified().unwrap();
-    let mut bytes = fs::read(&victim).unwrap();
-    bytes.reverse();
-    fs::write(&victim, bytes).unwrap();
-    fs::OpenOptions::new()
-        .write(true)
-        .open(&victim)
-        .unwrap()
-        .set_modified(mtime + std::time::Duration::from_secs(2))
-        .unwrap();
-    run(&["--json", "test", "app"]);
-    assert_eq!(gets(&server), 3, "the corrupted jar, and only it, is fetched again");
 
-    // Corrupting the jar while preserving `(len, mtime)` is caught and repaired by `scpm install --verify`.
-    let mtime = fs::metadata(&victim).unwrap().modified().unwrap();
-    let mut bytes = fs::read(&victim).unwrap();
-    bytes.reverse();
-    fs::write(&victim, bytes).unwrap();
-    fs::OpenOptions::new().write(true).open(&victim).unwrap().set_modified(mtime).unwrap();
     let out = run(&["--json", "install", "--verify"]);
     let install_doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(
-        install_doc["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().is_some_and(|s| s.contains("cached helper jar"))),
-        "{install_doc:#}"
-    );
-    assert_eq!(gets(&server), 4, "--verify bypasses helper verdict and repairs");
+    assert!(install_doc["warnings"].as_array().unwrap().is_empty(), "{install_doc:#}");
 
-    // A pinned jar is fingerprinted by its sha256, not when it was downloaded: with the cache
-    // cleared (a fresh CI runner), unchanged variants stay up to date, and only the compile
-    // worker's jar is fetched again (for the fingerprint), with no worker started.
-    for p in walk_files(home.path()).into_iter().filter(|p| p.parent().is_some_and(|d| d.ends_with("scpm/helpers"))) {
-        fs::remove_file(p).unwrap();
-    }
     let out = run(&["--json", "compile", "--tests", "app"]);
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     let tasks = statuses(&doc);
     assert!(!tasks.is_empty() && tasks.iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
-    assert_eq!(gets(&server), 5, "the worker jar again, nothing else");
 }
 
 #[test]

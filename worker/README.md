@@ -9,17 +9,19 @@ The JVM processes the Rust CLI drives over the [worker protocol](../internal-doc
 
 The resolver sidecar (`resolver/`, design §5.2.1) is the third helper.
 
-Each ships as a plain jar. A release pins the three helpers' own jars (and the resolver's whole
-closure) by sha256 in [`helpers.txt`](helpers.txt), written by `sbt helperList`
-(`sbt "helperList v…"` for a release) and built into the scpm binary, which downloads them from
-the GitHub release. `sbt helperAssets` copies the jars to `target/helper-assets/<sha256>.jar`,
-the release's asset names. The list must match a clean build of the sources: after changing a
-helper, run `scripts/helper-list.sh` (a clean `helperList`; an incremental build's jars can
-differ) and commit the result. CI rebuilds the jars and checks it; see
-[internal-docs/releasing.md](../internal-docs/releasing.md). The `deps/*.txt` files list each helper's third-party dependencies as
-`org:name:version`, one per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The
-CLI resolves them with coursier. `build.sbt` reads the same files, so the build and the CLI cannot
-drift apart.
+Each ships as a plain jar. Release binaries embed the three helpers' own jars
+(`scpm-compile-worker.jar`, `scpm-test-runner.jar`, `scpm-resolver.jar`, staged by
+`sbt embedHelpers` into `target/embed-helpers/` and passed via `SCPM_EMBED_HELPERS_DIR`) and
+materialize them into `<cache>/scpm/helpers/<sha256>.jar` with zero network. The resolver
+sidecar's third-party Maven dependencies are pinned by sha256, size, and coordinate in
+[`helpers.txt`](helpers.txt), written by `sbt helperList` (`scripts/helper-list.sh`); `scpm`
+fetches missing resolver dependencies into the shared Coursier cache through configured Maven
+repositories and mirrors. After changing resolver dependencies in `deps/resolver.txt` or
+`build.sbt`, run `scripts/helper-list.sh` and commit the updated [`helpers.txt`](helpers.txt);
+CI runs `sbt helperList` and fails on any mismatch. See [internal-docs/releasing.md](../internal-docs/releasing.md).
+The `deps/*.txt` files list each helper's third-party dependencies as `org:name:version`, one
+per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The CLI resolves them
+with coursier. `build.sbt` reads the same files, so the build and the CLI cannot drift apart.
 
 ## Build
 

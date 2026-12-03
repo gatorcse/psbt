@@ -34,12 +34,6 @@ pub struct UserConfigFile {
     /// The proxy for every download. Set, it replaces `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyEntry>,
-    /// A base URL to download scpm's own helper jars (the compile worker, the test runner and
-    /// the resolver sidecar) from instead of the scpm GitHub release; each jar's asset name,
-    /// `<sha256>.jar`, is appended. Every jar stays pinned by the sha256 built into scpm, and no
-    /// credentials are sent, so it must allow anonymous access.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub helper_mirror: Option<String>,
 }
 
 /// `{url, token}` (bearer) or `{url, user, password}` (basic auth). Each value is `env:VAR`,
@@ -138,8 +132,6 @@ pub struct Machine {
     pub proxy: ProxyChoice,
     /// Problems worth a warning (e.g. a user config with secrets that others can read).
     pub warnings: Vec<String>,
-    /// `helperMirror`, ending in `/`.
-    pub helper_mirror: Option<String>,
 }
 
 impl Machine {
@@ -152,7 +144,6 @@ impl Machine {
             mirrors: Vec::new(),
             proxy: None,
             warnings: Vec::new(),
-            helper_mirror: None,
         }
     }
 
@@ -266,22 +257,6 @@ impl Machine {
             },
             None => proxy_from_env(&|var| std::env::var(var).ok()),
         };
-        // The same checks as every other URL here (no credentials or other `@`, never echoed);
-        // no credentials are sent to it, so a user in the URL would be a mistake either way.
-        let helper_mirror = match &config.helper_mirror {
-            Some(url) => match check_url(url) {
-                Err(m) => {
-                    err("helperMirror".to_string(), m);
-                    None
-                }
-                Ok(_) if url.contains(['?', '#']) => {
-                    err("helperMirror".to_string(), "a base URL can't have a query or fragment (`?`, `#`)".into());
-                    None
-                }
-                Ok(_) => Some(if url.ends_with('/') { url.clone() } else { format!("{url}/") }),
-            },
-            None => None,
-        };
         diags.into_result(Machine {
             path: Some(file.to_path_buf()),
             exists: true,
@@ -289,7 +264,6 @@ impl Machine {
             mirrors,
             proxy,
             warnings: Vec::new(),
-            helper_mirror,
         })
     }
 
@@ -783,17 +757,6 @@ mod tests {
     }
 
     #[test]
-    fn helper_mirrors_are_checked_like_other_urls() {
-        let m = machine("helperMirror: https://artifacts.example/scpm\n").unwrap();
-        assert_eq!(m.helper_mirror.as_deref(), Some("https://artifacts.example/scpm/"));
-        for bad in ["https://bob:s3cret@artifacts.example/", "ftp://artifacts.example/", "https://a.example/?x=1"] {
-            let err = machine(&format!("helperMirror: '{bad}'\n")).err().unwrap().to_string();
-            assert!(err.contains("helperMirror"), "{err}");
-            assert!(!err.contains("s3cret"), "never echoed: {err}");
-        }
-    }
-
-    #[test]
     fn missing_or_empty_files_mean_no_settings() {
         let dir = tempfile::tempdir().unwrap();
         let m = Machine::from_file(&dir.path().join("nope.yaml")).unwrap();
@@ -820,6 +783,8 @@ mod tests {
     fn unknown_keys_and_bad_entries_are_errors() {
         let err = machine("mirror: []\n").unwrap_err().to_string();
         assert!(err.contains("mirror") && err.contains("mirrors"), "{err}");
+        let err = machine("helperMirror: https://artifacts.example/scpm\n").unwrap_err().to_string();
+        assert!(err.contains("unknown key `helperMirror`"), "{err}");
         let err = machine("credentials:\n  - {url: 'https://h', tokn: 'env:X'}\n").unwrap_err().to_string();
         assert!(err.contains("tokn"), "{err}");
         let err = machine("credentials:\n  - {url: 'https://h', token: 'env:X', user: u, password: p}\n")

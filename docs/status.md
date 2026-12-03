@@ -22,7 +22,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) with hints when hand-declared classifiers are covered, plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
 - Exclusive repository `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current
-- Machine-local user config (`credentials`, `mirrors`, `proxy`, `helperMirror`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
+- Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
 - `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
 - Persistent lazy resolver sidecar per `scpm bsp` / `scpm mcp` server with 10-minute idle shutdown and automatic restart on crash or classpath change
 

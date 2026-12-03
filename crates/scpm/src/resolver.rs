@@ -1,8 +1,8 @@
 //! The resolver sidecar (design §5.2.1): coursier as a library in a JVM scpm starts itself,
 //! sealed from every ambient setting, speaking JSON lines, one process per command.
 //!
-//! Its own jars can't be resolved by it, so they are pinned in the list of scpm's helper jars
-//! ([`crate::helpers`]) and restored straight from the release (or `helperMirror`).
+//! Its own jar is embedded in release builds ([`crate::helpers`]), and its third-party Maven
+//! dependencies are restored into the shared Coursier cache through scpm's repository pipeline.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -109,8 +109,8 @@ pub fn cache_dir() -> Result<PathBuf, ResolverError> {
 }
 
 /// The resolver's classpath, and a notice when it isn't pinned by the built-in list.
-pub fn classpath(machine: &Machine) -> Result<(Vec<PathBuf>, Option<String>), ResolverError> {
-    let jars = crate::helpers::jars(Helper::Resolver, Some(machine)).map_err(|e| match e {
+pub fn classpath(machine: &Machine, repos: &[Repo]) -> Result<(Vec<PathBuf>, Option<String>), ResolverError> {
+    let jars = crate::helpers::jars_for(Helper::Resolver, Some(repos), Some(machine)).map_err(|e| match e {
         HelperError::Setup(m) => ResolverError::Setup(m),
         HelperError::Fetch(f) => ResolverError::Fetch(f),
     })?;
@@ -188,12 +188,13 @@ fn proxy_spec(machine: &Machine) -> Option<wire::ProxySpec> {
 
 impl Sidecar {
     /// Starts a one-shot sidecar on the JDK `detect_java` finds (JDK 17 or newer) and initializes it.
-    pub fn start(machine: &Machine) -> Result<Sidecar, ResolverError> {
-        Self::start_with(machine, false, None)
+    pub fn start(machine: &Machine, repos: &[Repo]) -> Result<Sidecar, ResolverError> {
+        Self::start_with(machine, repos, false, None)
     }
 
     fn start_with(
         machine: &Machine,
+        repos: &[Repo],
         persistent: bool,
         precomputed_classpath: Option<(Vec<PathBuf>, Option<String>)>,
     ) -> Result<Sidecar, ResolverError> {
@@ -219,7 +220,7 @@ impl Sidecar {
         let java = crate::worker::java_in_home(&home, "the detected JDK home")?;
         let (classpath, notice) = match precomputed_classpath {
             Some(cp) => cp,
-            None => classpath(machine)?,
+            None => classpath(machine, repos)?,
         };
         // Said when the sidecar starts, so a failing command shows it too.
         if let Some(n) = &notice {
@@ -630,15 +631,16 @@ impl ResolverSlot {
     pub fn run<T>(
         &self,
         machine: &Machine,
+        repos: &[Repo],
         mut f: impl FnMut(&Sidecar) -> Result<T, ResolverError>,
     ) -> Result<T, ResolverError> {
-        let lease = self.lease(machine)?;
+        let lease = self.lease(machine, repos)?;
         let res = f(lease.sidecar());
         if matches!(res, Err(ResolverError::Worker(WorkerError::Exited(_)))) && lease.reused {
             let dead_gen = lease.generation;
             drop(lease);
             self.discard(dead_gen);
-            let fresh = self.lease(machine)?;
+            let fresh = self.lease(machine, repos)?;
             return f(fresh.sidecar());
         }
         res
@@ -653,8 +655,8 @@ impl ResolverSlot {
         }
     }
 
-    fn lease(&self, machine: &Machine) -> Result<SidecarLease, ResolverError> {
-        let (cp, notice) = classpath(machine)?;
+    fn lease(&self, machine: &Machine, repos: &[Repo]) -> Result<SidecarLease, ResolverError> {
+        let (cp, notice) = classpath(machine, repos)?;
         let key = SidecarKey { classpath: classpath_stamp(&cp), proxy: proxy_spec(machine) };
 
         // Fast path: reuse an alive sidecar with matching configuration.
@@ -716,7 +718,7 @@ impl ResolverSlot {
             log_sidecar_event("stop", pid);
         }
 
-        let started = Arc::new(Sidecar::start_with(machine, true, Some((cp, notice)))?);
+        let started = Arc::new(Sidecar::start_with(machine, repos, true, Some((cp, notice)))?);
         log_sidecar_event("start", started.pid());
         let generation = {
             let mut st = crate::lock(&self.inner.state);

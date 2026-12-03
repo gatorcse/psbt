@@ -17,13 +17,6 @@
         "$ref": "#/$defs/CredentialEntry"
       }
     },
-    "helperMirror": {
-      "description": "A base URL to download scpm's own helper jars (the compile worker, the test runner and\nthe resolver sidecar) from instead of the scpm GitHub release; each jar's asset name,\n`<sha256>.jar`, is appended. Every jar stays pinned by the sha256 built into scpm, and no\ncredentials are sent, so it must allow anonymous access.",
-      "type": [
-        "string",
-        "null"
-      ]
-    },
     "mirrors": {
       "description": "Mirrors, applied at download time and never recorded in the lock.",
       "type": "array",

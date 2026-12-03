@@ -17,7 +17,7 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 
 - **Mise:** Never run `mise trust`. Run pinned tools via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
 - **Processes:** Other agents may run `scpm` daemons on this machine. Always use a private `SCPM_DAEMON_DIR`, kill only PIDs you started (never broad `pkill`), and stop any `sbt` servers you start (`sbt --server -batch` runs in the foreground, or stop with `sbt -batch shutdown`).
-- **Worker jars & linters:** After changing `worker/`, rebuild before running Rust tests (see `scpm-dev-loop`) and re-pin `worker/helpers.txt` in the same commit via `scripts/helper-list.sh` (see `scpm-helper-jars`). In fresh worktrees that do not modify `worker/`, run `scripts/ensure-helpers.sh` to reuse matching helper JARs instead of running a redundant `sbt` build. Run `jactionlint` before pushing `.github/` changes and `shellcheck scripts/*.sh` before pushing script changes.
+- **Worker jars & linters:** After changing `worker/`, rebuild before running Rust tests (see `scpm-dev-loop`) and re-pin `worker/helpers.txt` in the same commit via `scripts/helper-list.sh` if resolver dependencies changed (see `scpm-helper-jars`). In fresh worktrees that do not modify `worker/`, run `scripts/ensure-helpers.sh` to reuse matching helper JARs instead of running a redundant `sbt` build. Run `jactionlint` before pushing `.github/` changes and `shellcheck scripts/*.sh` before pushing script changes.
 
 ## Code Invariants
 
@@ -33,7 +33,7 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 Do not relitigate these without user direction:
 
 - **Terminology:** "systems" = OS/arch (`lock.systems`, `--system`, `natives:`); "platform" = `jvm` / `js` / `native`. Universal 5-system locking via the Coursier resolver sidecar is the default.
-- **Helper JARs:** `compile-worker`, `test-runner`, and `resolver` stay plain JARs distributed via jar repositories / GitHub release assets (`worker/helpers.txt`), **not** bundled into the Rust binary (future target: Maven Central, `#60`).
+- **Helper JARs:** `compile-worker`, `test-runner`, and `resolver`'s own JAR remain plain JARs (embedded into release binaries at build time via `SCPM_EMBED_HELPERS_DIR` and materialized into `<cache>/scpm/helpers/<sha256>.jar` at runtime, rather than fetched from GitHub Release assets). The resolver's third-party Maven dependencies are pinned by coordinate and SHA-256 in `worker/helpers.txt` and fetched into the shared Coursier cache through `scpm`'s configured Maven repositories/mirrors (future target: publishing `scpm`'s own helper JARs to Maven Central, `#60`).
 - **Test runner:** `test-runner` stays plain Java (shared flat classpath with code under test; no Scala library). Tests run forked by default.
 - **JVM startup caching:** JDK 25 Leyden AOT caching is used (`aot.rs`). `-XX:TieredStopAtLevel=1` (C1-only) is for short-lived/no-daemon workers only, not the kept-alive daemon.
 - **Repository & dependency rules:** `allowInsecureCredentials: true` is strictly opt-in per repository (and per user-config mirror for its own origin only). Artifact identity = coordinates + sha256 (`repo` is a hint; restore falls back to other allowed repos with cached fallback verdicts). Repository `groups:` routes exclusively both ways (planned `#62`: clarify exclusivity + non-exclusive `alsoServes:`). Same coordinate in two scopes with different versions is a load-time config error.

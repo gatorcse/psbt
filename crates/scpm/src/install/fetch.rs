@@ -54,7 +54,7 @@ pub(super) fn repo_for_url<'a>(repos: &'a [Repo], url: &str) -> Option<&'a Repo>
 
 /// How the fetcher reaches a repository: its credentials (read lazily; an error only matters
 /// if something must be downloaded) and the `user@` segment coursier uses in cache paths.
-pub(super) struct RepoAccess {
+pub(crate) struct RepoAccess {
     auth: Result<Option<Auth>, String>,
     /// Coursier credentials sent only after a Basic challenge (see [`FetchItem::challenge`]).
     challenge: Vec<(Option<String>, Auth)>,
@@ -92,6 +92,118 @@ pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCre
         Some(c) => RepoAccess { auth: Ok(Some(basic(c))), challenge, cache_user: CacheUser::Known(c.user.clone()) },
         None => RepoAccess { auth: Ok(None), challenge, cache_user: CacheUser::Anonymous },
     }
+}
+
+/// Builds per-repository [`RepoAccess`] for `repos`, applying plain-HTTP credential restrictions
+/// and origin credential sharing.
+pub(crate) fn repo_access_map<'a>(
+    repos: &'a [Repo],
+    creds: &CoursierCredentials,
+    warnings: Option<&mut Vec<String>>,
+) -> HashMap<&'a str, RepoAccess> {
+    // Coursier's own credentials go over plain HTTP only to repositories that opt in.
+    let creds = creds.restricted(&repo::insecure_credential_origins(repos));
+    // Origins with different credentials stop resolution; here each repository on such an origin
+    // keeps its own, and every other origin still shares its credentials.
+    let found = repo::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
+    if let Some(warnings) = warnings {
+        for clash in &found.clashes {
+            warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
+        }
+    }
+    repos
+        .iter()
+        .zip(found.sources)
+        .map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth), &creds)))
+        .collect()
+}
+
+/// Builds deduplicated [`FetchItem`] sources for `maven_path` across `repos_in_order`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn repo_sources<'a>(
+    key: &str,
+    maven_path: &str,
+    sha256: &str,
+    size: u64,
+    repos_in_order: impl Iterator<Item = &'a Repo>,
+    access: &HashMap<&str, RepoAccess>,
+    cache: &Path,
+    verify_cached: bool,
+    cache_verdict: bool,
+) -> Result<Vec<FetchItem>, String> {
+    let mut sources: Vec<FetchItem> = Vec::new();
+    for repo in repos_in_order {
+        // A mirror only changes where the bytes come from; repositories sharing one are one source.
+        let url = format!("{}{maven_path}", repo.fetch_url());
+        if sources.iter().any(|s| s.url == url) {
+            continue;
+        }
+        let bad_url = || format!("{key}: {url} has no place in the coursier cache");
+        let access = &access[repo.id.as_str()];
+        let mut item_verify_cached = verify_cached;
+        let dest = match &access.cache_user {
+            CacheUser::Anonymous => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+            CacheUser::Known(user) => cache::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
+            CacheUser::Unknown => match cache::cached_with_any_user(cache, &url) {
+                Some(found) => {
+                    item_verify_cached = true;
+                    found
+                }
+                None => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
+            },
+        };
+        sources.push(FetchItem {
+            key: key.to_string(),
+            url,
+            dest,
+            sha256: sha256.to_string(),
+            size,
+            auth: access.auth.clone(),
+            challenge: access.challenge.clone(),
+            verify_cached: item_verify_cached,
+            cache_verdict,
+            fallbacks: Vec::new(),
+        });
+    }
+    Ok(sources)
+}
+
+/// Picks an already-cached copy from `sources` (promoting it to index 0) when present and valid.
+/// Returns `true` if a cached copy was chosen.
+pub(crate) fn promote_cached_source(
+    sources: &mut Vec<FetchItem>,
+    sha256: &str,
+    size: u64,
+    verify: bool,
+    trust_primary_by_size: bool,
+    mut hash_file: impl FnMut(&Path) -> std::io::Result<String>,
+) -> bool {
+    let mut chosen = None;
+    for (i, s) in sources.iter_mut().enumerate() {
+        let Ok(meta) = std::fs::metadata(&s.dest) else {
+            continue;
+        };
+        if meta.len() != size {
+            if (i > 0 || !trust_primary_by_size) && fetch::has_verdict(&s.dest) {
+                fetch::remove_verdict(&s.dest);
+            }
+            continue;
+        }
+        if (i == 0 && trust_primary_by_size)
+            || fetch::verify_cached_sha256_with(&s.dest, &meta, sha256, verify, &mut hash_file)
+        {
+            chosen = Some(i);
+            break;
+        }
+        // A same-size copy at a fallback path did not match: never trust it by size alone.
+        s.verify_cached = true;
+    }
+    if let Some(i) = chosen {
+        let cached = sources.remove(i);
+        sources.insert(0, cached);
+        return true;
+    }
+    false
 }
 
 /// Every artifact the lock references, as download instructions. For a projection
@@ -132,19 +244,7 @@ pub(super) fn fetch_items_with_hasher(
     warnings: &mut Vec<String>,
     mut hash_file: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
-    // Coursier's own credentials go over plain HTTP only to repositories that opt in.
-    let creds = creds.restricted(&repo::insecure_credential_origins(repos));
-    // Origins with different credentials stop resolution; here each repository on such an origin
-    // keeps its own, and every other origin still shares its credentials.
-    let found = repo::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
-    for clash in &found.clashes {
-        warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
-    }
-    let access: HashMap<&str, RepoAccess> = repos
-        .iter()
-        .zip(found.sources)
-        .map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth), &creds)))
-        .collect();
+    let access = repo_access_map(repos, creds, Some(warnings));
     let mut items = Vec::new();
     for key in keys.iter().map(String::as_str) {
         let art = lock.artifacts.get(key).ok_or_else(|| {
@@ -164,68 +264,19 @@ pub(super) fn fetch_items_with_hasher(
         if allowed.is_empty() {
             return Err(InstallError::Resolve(format!("{key}: {}", repo::no_repository_for(group))));
         }
-        let order = allowed.iter().filter(|r| r.id == art.repo).chain(allowed.iter().filter(|r| r.id != art.repo));
-        let mut sources: Vec<FetchItem> = Vec::new();
-        for repo in order {
-            // A mirror only changes where the bytes come from; repositories sharing one are one source.
-            let url = format!("{}{path}", repo.fetch_url());
-            if sources.iter().any(|s| s.url == url) {
-                continue;
-            }
-            let bad_url = || InstallError::Resolve(format!("{key}: {url} has no place in the coursier cache"));
-            let access = &access[repo.id.as_str()];
-            let mut verify_cached = false;
-            let dest = match &access.cache_user {
-                CacheUser::Anonymous => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
-                CacheUser::Known(user) => cache::cache_path(cache, &url, Some(user)).ok_or_else(bad_url)?,
-                CacheUser::Unknown => match cache::cached_with_any_user(cache, &url) {
-                    Some(found) => {
-                        verify_cached = true;
-                        found
-                    }
-                    None => cache::cache_path(cache, &url, None).ok_or_else(bad_url)?,
-                },
-            };
-            sources.push(FetchItem {
-                key: key.to_string(),
-                url,
-                dest,
-                sha256: art.sha256.clone(),
-                size: art.size,
-                auth: access.auth.clone(),
-                challenge: access.challenge.clone(),
-                verify_cached,
-                cache_verdict: false,
-                fallbacks: Vec::new(),
-            });
-        }
+        let order = allowed
+            .iter()
+            .copied()
+            .filter(|r| r.id == art.repo)
+            .chain(allowed.iter().copied().filter(|r| r.id != art.repo));
+        let mut sources = repo_sources(key, &path, &art.sha256, art.size, order, &access, cache, false, false)
+            .map_err(InstallError::Resolve)?;
         // A copy already cached from any of them is the one used, and the one classpaths name.
         // One from a repository other than the first is used only once its sha256 matches (or
         // has a matching cached verdict for its current path, size and mtime): another
         // repository's file of the same name may differ, and a mismatching copy must not
         // displace the first source (its repair would ask the wrong repository).
-        let mut chosen = None;
-        for (i, s) in sources.iter_mut().enumerate() {
-            let Ok(meta) = std::fs::metadata(&s.dest) else {
-                continue;
-            };
-            if meta.len() != art.size {
-                if i > 0 && fetch::has_verdict(&s.dest) {
-                    fetch::remove_verdict(&s.dest);
-                }
-                continue;
-            }
-            if i == 0 || fetch::verify_cached_sha256_with(&s.dest, &meta, &art.sha256, verify, &mut hash_file) {
-                chosen = Some(i);
-                break;
-            }
-            // A same-size copy at a fallback path did not match: never trust it by size alone.
-            s.verify_cached = true;
-        }
-        if let Some(i) = chosen {
-            let cached = sources.remove(i);
-            sources.insert(0, cached);
-        }
+        promote_cached_source(&mut sources, &art.sha256, art.size, verify, true, &mut hash_file);
         let mut item = sources.remove(0);
         item.fallbacks = sources;
         items.push(item);

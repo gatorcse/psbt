@@ -44,14 +44,14 @@ Plain `http://` repositories refuse to send credentials unless `allowInsecureCre
 
 ## Machine-local user config
 
-Store developer-specific mirrors, personal credentials, proxies, and helper mirrors in your user config file (never committed):
+Store developer-specific mirrors, personal credentials, and proxies in your user config file (never committed):
 
 - **Linux**: `~/.config/scpm/config.yaml`
 - **macOS**: `~/Library/Application Support/scpm/config.yaml`
 - **Windows**: `%APPDATA%\scpm\config.yaml`
 - **Override**: `$SCPM_CONFIG`
 
-See [User Config](/configuration/user-config) for the full schema (`credentials`, `mirrors`, `proxy`, `helperMirror`).
+See [User Config](/configuration/user-config) for the full schema (`credentials`, `mirrors`, `proxy`).
 
 ### Credential precedence
 

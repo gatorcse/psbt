@@ -38,8 +38,8 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt` and `clippy`, Java 25, `cou
 - **sbt 2 quirks:**
   - Pass multiple commands as one quoted string (`sbt -batch package testFull` fails with `"Expected whitespace character"`).
   - `test` runs `testQuick`; use `testFull` or `resolver/testFull`.
-  - Prefer `sbt --server -batch "…"` (runs in foreground and leaves no daemon). Plain `sbt -batch` starts a background server that outlives the command and ignores updated environment variables; stop one with `sbt -batch shutdown`. Pass values as task arguments (`sbt --server -batch "helperList v0.2.0"`).
-- Changed a helper jar? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
+  - Prefer `sbt --server -batch "…"` (runs in foreground and leaves no daemon). Plain `sbt -batch` starts a background server that outlives the command and ignores updated environment variables; stop one with `sbt -batch shutdown`.
+- Changed resolver dependencies in `worker/`? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
 
 ## Cross-Worktree Rust Caching (`mr-boxington` / `mbx`)
 - `mr-boxington` (`mbx`) is evaluated as an opt-in user-global tool (`mise use --global --tool-option mr_boxington=true rust mr-boxington`):

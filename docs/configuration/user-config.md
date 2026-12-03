@@ -1,6 +1,6 @@
 # User Config
 
-Machine-local settings (personal credentials, repository mirrors, HTTP proxies, and helper JAR mirrors) live outside your git repository in the user config file:
+Machine-local settings (personal credentials, repository mirrors, and HTTP proxies) live outside your git repository in the user config file:
 
 | OS | Default path |
 |---|---|
@@ -37,7 +37,6 @@ proxy:
 |---|---|---|---|
 | `$schema` | string | — | — |
 | `credentials` | CredentialEntry[] | — | Credentials, matched against a repository's (or its mirror's) URL by scheme, host and port; a path narrows the match to URLs under it. |
-| `helperMirror` | string | — | A base URL to download scpm's own helper jars (the compile worker, the test runner and the resolver sidecar) from instead of the scpm GitHub release; each jar's asset name, `<sha256>.jar`, is appended. Every jar stays pinned by the sha256 built into scpm, and no credentials are sent, so it must allow anonymous access. |
 | `mirrors` | MirrorEntry[] | — | Mirrors, applied at download time and never recorded in the lock. |
 | `proxy` | ProxyEntry | — | The proxy for every download. Set, it replaces `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`. |
 <!-- END:SCHEMA:user-top -->

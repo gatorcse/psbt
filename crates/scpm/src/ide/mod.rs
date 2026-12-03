@@ -319,9 +319,9 @@ pub fn sources_jars_with_resolver(
         let cache = cache::cache_dir();
         let host = crate::system::host().system.clone();
         let got = match resolver {
-            Some(slot) => slot.run(machine, |s| s.sources(modules, &host, &tc.lock.jdk, &repos, &cache)),
+            Some(slot) => slot.run(machine, &repos, |s| s.sources(modules, &host, &tc.lock.jdk, &repos, &cache)),
             None => {
-                let sidecar = crate::resolver::Sidecar::start(machine).map_err(|e| e.to_string())?;
+                let sidecar = crate::resolver::Sidecar::start(machine, &repos).map_err(|e| e.to_string())?;
                 let got = sidecar.sources(modules, &host, &tc.lock.jdk, &repos, &cache);
                 sidecar.shutdown();
                 got

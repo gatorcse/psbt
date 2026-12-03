@@ -771,13 +771,13 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 /// `<dir>/.<name>.part` (coursier's `CachePath.temporaryFile`).
-fn part_path(dest: &Path) -> PathBuf {
+pub(crate) fn part_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!(".{name}.part"))
 }
 
 /// `<dir>/<name>.lock` (coursier's `CachePath.lockFile`).
-fn lock_path(dest: &Path) -> PathBuf {
+pub(crate) fn lock_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!("{name}.lock"))
 }
@@ -809,7 +809,7 @@ struct Sha256Verdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     path: PathBuf,
     len: u64,
     modified_secs: i64,
@@ -827,7 +827,7 @@ fn system_time_parts(t: SystemTime) -> Option<(i64, u32)> {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     file_stamp_from_meta(path, &meta)
 }
@@ -889,7 +889,7 @@ fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
     }
 }
 
-fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
+pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     use std::io::Write;
     let vpath = verdict_path(path);
     let dir = vpath.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -960,7 +960,7 @@ pub(crate) fn verify_cached_sha256_with(
 
 /// Takes the per-file lock, waiting (polling, like coursier's retries) while another process
 /// holds it.
-fn acquire(lock_path: &Path, key: &str) -> Result<File, FetchError> {
+pub(crate) fn acquire(lock_path: &Path, key: &str) -> Result<File, FetchError> {
     let started = Instant::now();
     loop {
         let file = OpenOptions::new()
@@ -1005,7 +1005,7 @@ fn is_current(_file: &File, path: &Path) -> bool {
     path.exists()
 }
 
-fn release(lock: File, lock_path: &Path) {
+pub(crate) fn release(lock: File, lock_path: &Path) {
     // Coursier deletes the lock file after use; do the same, then drop (unlock) the handle.
     let _ = fs::remove_file(lock_path);
     drop(lock);

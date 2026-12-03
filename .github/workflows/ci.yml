@@ -73,14 +73,12 @@ jobs:
         # `resolver/stage` copies the resolver sidecar's closure into target/out/jvm, where the
         # scpm binary of this checkout finds it (tests/integration/resolver.rs, which fail in CI without it);
         # `resolver/testFull` runs all of its own tests (sbt 2's `test` is `testQuick`), which
-        # need no network. `helperList` rewrites helpers.txt (keeping the release it names),
-        # which must not change: its pins are what a release build of this commit downloads,
-        # and the release workflow uploads these very jars (see internal-docs/releasing.md).
+        # need no network. `helperList` rewrites helpers.txt with the resolver's third-party Maven
+        # dependencies, which must match worker/build.sbt / worker/deps/resolver.txt.
         run: |
-          release=$(sed -n 's/^release //p' helpers.txt)
-          sbt -batch "package; resolver/stage; resolver/testFull; helperList $release"
+          sbt --server -batch "package; resolver/stage; resolver/testFull; helperList"
           if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::helpers.txt doesn't match a clean build of worker/: run scripts/helper-list.sh $release (or apply the diff above) and commit the result"
+            echo "::error file=worker/helpers.txt::helpers.txt doesn't match worker/build.sbt / worker/deps/resolver.txt: run scripts/helper-list.sh (or apply the diff above) and commit the result"
             exit 1
           fi
           test -f target/out/jvm/resolver-stage/classpath.txt

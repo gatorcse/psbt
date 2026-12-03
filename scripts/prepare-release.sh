@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Prepares the release of scpm VERSION (e.g. 0.2.0) in this checkout: sets the version in
-# Cargo.toml and Cargo.lock, and rewrites worker/helpers.txt to name the release vVERSION with
-# jars from a clean build (scripts/helper-list.sh). It commits nothing and pushes nothing; internal-docs/releasing.md has the rest.
+# Cargo.toml and Cargo.lock, and verifies worker/helpers.txt is up to date. It commits nothing
+# and pushes nothing; internal-docs/releasing.md has the rest.
 set -euo pipefail
 
 version=${1:?usage: scripts/prepare-release.sh VERSION (e.g. 0.2.0)}
@@ -26,8 +26,7 @@ grep -q "^version = \"$version\"$" Cargo.toml || { echo "error: could not set th
 # Updates only the workspace's own entries in Cargo.lock.
 cargo update --workspace --offline --quiet
 
-scripts/helper-list.sh "v$version"
-grep -qx "release v$version" worker/helpers.txt || { echo "error: worker/helpers.txt doesn't name v$version" >&2; exit 1; }
+scripts/helper-list.sh
 
 git --no-pager diff --stat
 cat <<EOF
