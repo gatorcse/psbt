@@ -256,6 +256,29 @@ pub enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Launch an interactive Scala REPL on a variant's classpath (compiles the module and its
+    /// dependencies first).
+    Console {
+        /// Variant id or a module with a single variant; may be left out when there is only one
+        /// module.
+        target: Option<String>,
+        /// Include test classes and test dependencies on the REPL classpath.
+        #[arg(long)]
+        test: bool,
+        #[arg(long)]
+        frozen: bool,
+        /// Print the resolved REPL command without launching it (supported with `--json`).
+        #[arg(long)]
+        print_command: bool,
+        /// Arguments passed directly to the Scala REPL (after `--`).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
+    /// Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs.
+    Worktree {
+        #[command(subcommand)]
+        action: WorktreeAction,
+    },
     /// Manage the shared compile daemon.
     Daemon {
         #[command(subcommand)]
@@ -393,6 +416,38 @@ pub enum ConfigCommand {
     /// Show where each repository's credentials, mirror and proxy come from (machine-local
     /// settings), and which settings of other tools are ignored.
     Explain,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorktreeAction {
+    /// Create a git worktree and copy-on-write seed `.scpm/out/` from the nearest sibling worktree.
+    Add {
+        /// Path where the new worktree will be created.
+        path: PathBuf,
+        /// Existing branch or commit to check out.
+        branch: Option<String>,
+        /// Create a new branch at the starting point.
+        #[arg(short = 'b', value_name = "NEW_BRANCH", conflicts_with_all = ["force_branch", "detach"])]
+        new_branch: Option<String>,
+        /// Create or reset a branch at the starting point.
+        #[arg(short = 'B', value_name = "BRANCH", conflicts_with_all = ["new_branch", "detach"])]
+        force_branch: Option<String>,
+        /// Detach HEAD in the new worktree.
+        #[arg(long, conflicts_with_all = ["new_branch", "force_branch"])]
+        detach: bool,
+        /// Do not seed `.scpm/out/` from an existing worktree.
+        #[arg(long)]
+        no_seed: bool,
+        /// Seed `.scpm/out/` from this worktree instead of auto-selecting the nearest one.
+        #[arg(long, value_name = "WORKTREE", conflicts_with = "no_seed")]
+        from: Option<PathBuf>,
+    },
+    /// Prune stale git worktrees, scpm worktree metadata, and stale daemon workspace entries.
+    Prune {
+        /// Report what would be pruned without removing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1064,6 +1119,123 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Err(e) => Err(Failure::Command(e.to_string())),
             }
         }
+        Command::Console { target, test, frozen, print_command, args } => {
+            if cli.json && !print_command {
+                return Err(Failure::Usage(
+                    "`scpm console` is interactive and cannot be used with `--json`; pass `--print-command` with `--json` to inspect the REPL command"
+                        .into(),
+                ));
+            }
+            let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
+            let target = match (target, &ws.modules[..]) {
+                (Some(t), _) => t,
+                (None, [only]) => only.name.clone(),
+                (None, []) => return Err(Failure::Usage("the workspace has no modules to open a console for".into())),
+                (None, modules) => {
+                    let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+                    return Err(Failure::Usage(format!(
+                        "the workspace has {} modules; name the one to open a console for: {}",
+                        names.len(),
+                        names.join(", ")
+                    )));
+                }
+            };
+            let cwd = invocation_dir(&start)?;
+            let mut selected = filter::select(&ws, &graph, std::slice::from_ref(&target), &cwd)?;
+            if !cli.filter.is_empty() {
+                let allowed = filter::select(&ws, &graph, &cli.filter, &cwd)?;
+                selected.retain(|id| allowed.contains(id));
+                if selected.is_empty() {
+                    return Err(Failure::Usage(format!("`{target}` is excluded by --filter")));
+                }
+            }
+            let [id] = selected.iter().collect::<Vec<_>>()[..] else {
+                return Err(Failure::Usage(format!(
+                    "`{target}` matches {} variants; name one: {}",
+                    selected.len(),
+                    selected.iter().cloned().collect::<Vec<_>>().join(", ")
+                )));
+            };
+            let v = ws.variant(id).expect("selected ids exist");
+            if v.scala.is_none() {
+                return Err(Failure::Usage(crate::console::ConsoleError::JavaOnly(v.id.clone()).to_string()));
+            }
+            let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
+            let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+            {
+                let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+                // Build output stays off stdout (Mode::Text writes to stderr; Mode::Quiet for --json).
+                let mode = if cli.json { Mode::Quiet } else { Mode::Text };
+                let reporter = std::sync::Arc::new(Reporter::new(mode, &ws.root, &run_id()));
+                let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+                let target_set: std::collections::BTreeSet<String> = [v.id.clone()].into();
+                let compiled =
+                    compile::compile(&tc, &graph, &target_set, compile::Scope { tests: test, runtime: true }, &handle);
+                handle.shutdown();
+                if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                    return if cli.json {
+                        Err(Failure::Command(format!("compilation failed for `{}`", v.id)))
+                    } else {
+                        Err(Failure::Silent)
+                    };
+                }
+            }
+            let spec = crate::console::build_spec(&tc, v, test, &args).map_err(|e| match e {
+                crate::console::ConsoleError::JavaOnly(_) => Failure::Usage(e.to_string()),
+                other => Failure::Command(other.to_string()),
+            })?;
+            if print_command {
+                if cli.json {
+                    print_json(&spec)?;
+                } else {
+                    let mut out = io::stdout().lock();
+                    writeln!(out, "{}", crate::console::render_command(&spec))?;
+                    out.flush()?;
+                }
+                return Ok(());
+            }
+            match crate::console::exec(&spec) {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
+                Err(e) => Err(Failure::Command(e.to_string())),
+            }
+        }
+        Command::Worktree { action } => match action {
+            WorktreeAction::Add { path, branch, new_branch, force_branch, detach, no_seed, from } => {
+                let opts =
+                    crate::worktree::AddOptions { path, branch, new_branch, force_branch, detach, no_seed, from };
+                let report = crate::worktree::add(&start, &opts).map_err(|e| match e {
+                    crate::worktree::WorktreeError::Usage(m) => Failure::Usage(m),
+                    crate::worktree::WorktreeError::Command(m) => Failure::Command(m),
+                })?;
+                if cli.json {
+                    print_json(&report)?;
+                } else {
+                    let mut out = io::stdout().lock();
+                    out.write_all(crate::worktree::render_add(&report).as_bytes())?;
+                    out.flush()?;
+                }
+                Ok(())
+            }
+            WorktreeAction::Prune { dry_run } => {
+                let report =
+                    crate::worktree::prune(&start, crate::worktree::PruneOptions { dry_run }).map_err(|e| match e {
+                        crate::worktree::WorktreeError::Usage(m) => Failure::Usage(m),
+                        crate::worktree::WorktreeError::Command(m) => Failure::Command(m),
+                    })?;
+                if cli.json {
+                    print_json(&report)?;
+                } else {
+                    let mut out = io::stdout().lock();
+                    out.write_all(crate::worktree::render_prune(&report).as_bytes())?;
+                    out.flush()?;
+                }
+                Ok(())
+            }
+        },
         Command::Daemon { action } => match action {
             DaemonAction::Ls => {
                 let daemons = crate::daemon::list();

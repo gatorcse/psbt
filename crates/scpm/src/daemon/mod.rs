@@ -25,7 +25,7 @@ mod client;
 mod lifecycle;
 mod server;
 
-pub use client::{connect_or_start, list, list_read_only, stop_all};
+pub use client::{connect_or_start, list, list_read_only, prune_workspaces, stop_all};
 pub use server::{ServeArgs, serve};
 
 use crate::worker::{self, WorkerError};

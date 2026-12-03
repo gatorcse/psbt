@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use crate::rpc::daemon::DaemonStatus;
 #[cfg(unix)]
-use crate::rpc::daemon::{StopParams, StopResult};
+use crate::rpc::daemon::{PruneWorkspacesResult, StopParams, StopResult};
 #[cfg(unix)]
 use crate::rpc::envelope::Empty;
 #[cfg(unix)]
@@ -360,4 +360,40 @@ pub fn stop_all(force: bool, notify: impl Fn(&str)) -> (usize, Vec<String>) {
 #[cfg(not(unix))]
 pub fn stop_all(_: bool, _: impl Fn(&str)) -> (usize, Vec<String>) {
     (0, Vec::new())
+}
+
+/// Removes stale (non-existent) workspace registrations from running daemons (and cleans up
+/// stale dead-daemon files when `!dry_run`). Returns the removed (or removable) workspace paths.
+#[cfg(unix)]
+pub fn prune_workspaces(dry_run: bool) -> Vec<String> {
+    let Some(dir) = existing_dir() else { return Vec::new() };
+    let statuses = list_in(&dir, !dry_run);
+    let mut removed = Vec::new();
+    for entry in statuses {
+        if entry.state != "running" {
+            continue;
+        }
+        if dry_run {
+            for ws in entry.workspaces.into_iter().flatten() {
+                if !Path::new(&ws).exists() && !removed.contains(&ws) {
+                    removed.push(ws);
+                }
+            }
+            continue;
+        }
+        let p = Paths::new(&dir, &entry.key);
+        if let Ok(res) = request_typed::<_, PruneWorkspacesResult>(&p.sock, "daemon/pruneWorkspaces", &Empty {}) {
+            for ws in res.removed {
+                if !removed.contains(&ws) {
+                    removed.push(ws);
+                }
+            }
+        }
+    }
+    removed
+}
+
+#[cfg(not(unix))]
+pub fn prune_workspaces(_dry_run: bool) -> Vec<String> {
+    Vec::new()
 }

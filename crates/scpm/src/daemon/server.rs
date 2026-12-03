@@ -22,7 +22,7 @@ use serde_json::Value;
 #[cfg(unix)]
 use crate::rpc::compile::{CancelParams, InitializeParams};
 #[cfg(unix)]
-use crate::rpc::daemon::{DaemonStatus, StopParams, StopResult};
+use crate::rpc::daemon::{DaemonStatus, PruneWorkspacesResult, StopParams, StopResult};
 #[cfg(unix)]
 use crate::rpc::envelope::{Empty, ErrorBody, ErrorResponse, Notification, ResultResponse};
 use crate::worker::WorkerError;
@@ -479,6 +479,19 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
             }
             "shutdown" => client.send(&ResultResponse { id: cid, result: Empty {} }),
             "daemon/status" => client.send(&ResultResponse { id: cid, result: state.status() }),
+            "daemon/pruneWorkspaces" => {
+                let mut w = crate::lock(&state.workspaces);
+                let mut removed = Vec::new();
+                w.retain(|path| {
+                    if Path::new(path).exists() {
+                        true
+                    } else {
+                        removed.push(path.clone());
+                        false
+                    }
+                });
+                client.send(&ResultResponse { id: cid, result: PruneWorkspacesResult { removed } });
+            }
             "daemon/stop" => {
                 let active = state.active.load(Ordering::SeqCst);
                 client.send(&ResultResponse { id: cid, result: StopResult { active_requests: active } });

@@ -402,6 +402,13 @@ pub mod daemon {
         pub active_requests: u64,
     }
 
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct PruneWorkspacesResult {
+        #[serde(default)]
+        pub removed: Vec<String>,
+    }
+
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct DaemonStatus {
