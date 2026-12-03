@@ -48,11 +48,27 @@ pub struct OutdatedEntry {
     pub variants: Vec<String>,
 }
 
+/// A dependency whose available versions could not be checked (repository error or no metadata).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UncheckedEntry {
+    pub coord: String,
+    pub artifact: String,
+    pub current: String,
+    pub spec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog: Option<String>,
+    pub reason: String,
+    pub variants: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutdatedReport {
     pub outdated: Vec<OutdatedEntry>,
     pub up_to_date: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unchecked: Vec<UncheckedEntry>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -90,7 +106,7 @@ pub(crate) fn pick_latest_for(available: &[String], current: &str, include_prere
     }
 }
 
-/// Resolves the current locked (or declared exact) version for `dep` in `variant`.
+/// Resolves the current locked (or declared exact) version for `dep` in `variant`, for reporting.
 pub(crate) fn current_version_of(lock: Option<&Lockfile>, variant: &Variant, dep: &Dependency) -> Option<String> {
     if let Some(l) = lock
         && let Some(vl) = l.variants.get(&variant.id)
@@ -105,11 +121,22 @@ pub(crate) fn current_version_of(lock: Option<&Lockfile>, variant: &Variant, dep
     }
 }
 
+/// Resolves the lower-bound baseline version for update planning: uses the manifest's current
+/// effective exact pin (not a stale locked version) when exact, else falls back to the locked
+/// version for ranged dependencies.
+pub(crate) fn update_baseline_of(lock: Option<&Lockfile>, variant: &Variant, dep: &Dependency) -> Option<String> {
+    match &dep.version {
+        VersionSpec::Exact { version } => Some(version.clone()),
+        _ => current_version_of(lock, variant, dep),
+    }
+}
+
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct DepGroupKey {
     coord: String,
     artifact: String,
     effective: String,
+    catalog: Option<String>,
     current: String,
 }
 
@@ -144,7 +171,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
         }
     };
 
-    // Group dependencies by `(coord_str, artifact, effective_spec, current)`.
+    // Group dependencies by `(coord_str, artifact, effective_spec, catalog, current)`.
     let mut grouped: BTreeMap<DepGroupKey, (GroupInfo, BTreeSet<String>)> = BTreeMap::new();
     let mut query_pairs: Vec<(String, String)> = Vec::new();
 
@@ -163,6 +190,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
                 coord: dep.coord.to_string(),
                 artifact: artifact.clone(),
                 effective: effective_str.clone(),
+                catalog: catalog.clone(),
                 current,
             };
             let pair = (dep.coord.org.clone(), artifact.clone());
@@ -191,19 +219,58 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
     let fetched = fetch_versions_batch(&query_pairs, &repos, machine).map_err(DepsError::Command)?;
 
     let mut entries: Vec<OutdatedEntry> = Vec::new();
+    let mut unchecked: Vec<UncheckedEntry> = Vec::new();
     let mut up_to_date = 0usize;
 
     for (DepGroupKey { coord: coord_str, current, .. }, (info, variants)) in grouped {
         let pair = (info.coord.org.clone(), info.artifact.clone());
-        let available = match fetched.get(&pair) {
-            Some(Ok(v)) => v.as_slice(),
-            Some(Err(e)) => {
-                warnings.push(format!("{}:{}: {e}", info.coord.org, info.artifact));
-                continue;
-            }
-            None => continue,
+        let artifact_display = format!("{}:{}", info.coord.org, info.artifact);
+        let variant_list: Vec<String> = variants.into_iter().collect();
+        let Some(res) = fetched.get(&pair) else {
+            unchecked.push(UncheckedEntry {
+                coord: coord_str,
+                artifact: artifact_display,
+                current,
+                spec: info.spec_display,
+                catalog: info.catalog,
+                reason: "metadata query did not complete".into(),
+                variants: variant_list,
+            });
+            continue;
         };
+        if !res.errors.is_empty() {
+            let msg = format!("{artifact_display}: {}", res.errors.join("; "));
+            if !warnings.contains(&msg) {
+                warnings.push(msg);
+            }
+        }
+        if res.failed_completely() {
+            unchecked.push(UncheckedEntry {
+                coord: coord_str,
+                artifact: artifact_display,
+                current,
+                spec: info.spec_display,
+                catalog: info.catalog,
+                reason: res.errors.join("; "),
+                variants: variant_list,
+            });
+            continue;
+        }
+        let available = res.versions.as_slice();
         if available.is_empty() {
+            unchecked.push(UncheckedEntry {
+                coord: coord_str,
+                artifact: artifact_display,
+                current,
+                spec: info.spec_display,
+                catalog: info.catalog,
+                reason: if res.errors.is_empty() {
+                    "no version metadata found in configured repositories".into()
+                } else {
+                    res.errors.join("; ")
+                },
+                variants: variant_list,
+            });
             continue;
         }
         let cur_mv = MavenVersion::parse(&current);
@@ -234,7 +301,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
 
         entries.push(OutdatedEntry {
             coord: coord_str,
-            artifact: format!("{}:{}", info.coord.org, info.artifact),
+            artifact: artifact_display,
             current,
             wanted,
             latest,
@@ -242,64 +309,81 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
             catalog: info.catalog,
             version_scheme: scheme,
             compatible,
-            variants: variants.into_iter().collect(),
+            variants: variant_list,
         });
     }
 
-    Ok(OutdatedReport { outdated: entries, up_to_date, warnings })
+    Ok(OutdatedReport { outdated: entries, up_to_date, unchecked, warnings })
 }
 
 pub fn render_outdated(report: &OutdatedReport) -> String {
-    if report.outdated.is_empty() {
-        return format!("All {} checked dependencies are up to date.\n", report.up_to_date);
-    }
-    let headers = ["Coordinate", "Current", "Wanted", "Latest", "Spec", "Scheme", "Compatible"];
-    let rows: Vec<[String; 7]> = report
-        .outdated
-        .iter()
-        .map(|e| {
-            let spec = match &e.catalog {
-                Some(c) => format!("{} ({c})", e.spec),
-                None => e.spec.clone(),
-            };
-            [
-                e.coord.clone(),
-                e.current.clone(),
-                e.wanted.clone(),
-                e.latest.clone(),
-                spec,
-                scheme_name(e.version_scheme).to_string(),
-                if e.compatible { "yes".into() } else { "breaking".into() },
-            ]
-        })
-        .collect();
-    let mut widths = [0usize; 7];
-    for (i, h) in headers.iter().enumerate() {
-        widths[i] = h.len();
-    }
-    for r in &rows {
-        for (i, cell) in r.iter().enumerate() {
-            widths[i] = widths[i].max(cell.len());
-        }
-    }
     let mut out = String::new();
-    let write_row = |out: &mut String, cols: &[&str; 7]| {
-        for (i, c) in cols.iter().enumerate() {
-            if i > 0 {
-                out.push_str("  ");
-            }
-            if i + 1 == cols.len() {
-                out.push_str(c);
-            } else {
-                out.push_str(&format!("{:<width$}", c, width = widths[i]));
+    if report.outdated.is_empty() {
+        if report.unchecked.is_empty() {
+            return format!("All {} checked dependencies are up to date.\n", report.up_to_date);
+        }
+        out.push_str(&format!(
+            "All {} checked dependencies are up to date ({} unchecked).\n",
+            report.up_to_date,
+            report.unchecked.len()
+        ));
+    } else {
+        let headers = ["Coordinate", "Current", "Wanted", "Latest", "Spec", "Scheme", "Compatible"];
+        let rows: Vec<[String; 7]> = report
+            .outdated
+            .iter()
+            .map(|e| {
+                let spec = match &e.catalog {
+                    Some(c) => format!("{} ({c})", e.spec),
+                    None => e.spec.clone(),
+                };
+                [
+                    e.coord.clone(),
+                    e.current.clone(),
+                    e.wanted.clone(),
+                    e.latest.clone(),
+                    spec,
+                    scheme_name(e.version_scheme).to_string(),
+                    if e.compatible { "yes".into() } else { "breaking".into() },
+                ]
+            })
+            .collect();
+        let mut widths = [0usize; 7];
+        for (i, h) in headers.iter().enumerate() {
+            widths[i] = h.len();
+        }
+        for r in &rows {
+            for (i, cell) in r.iter().enumerate() {
+                widths[i] = widths[i].max(cell.len());
             }
         }
-        out.push('\n');
-    };
-    write_row(&mut out, &headers);
-    for r in &rows {
-        let refs = [&r[0] as &str, &r[1], &r[2], &r[3], &r[4], &r[5], &r[6]];
-        write_row(&mut out, &refs);
+        let write_row = |out: &mut String, cols: &[&str; 7]| {
+            for (i, c) in cols.iter().enumerate() {
+                if i > 0 {
+                    out.push_str("  ");
+                }
+                if i + 1 == cols.len() {
+                    out.push_str(c);
+                } else {
+                    out.push_str(&format!("{:<width$}", c, width = widths[i]));
+                }
+            }
+            out.push('\n');
+        };
+        write_row(&mut out, &headers);
+        for r in &rows {
+            let refs = [&r[0] as &str, &r[1], &r[2], &r[3], &r[4], &r[5], &r[6]];
+            write_row(&mut out, &refs);
+        }
+    }
+    if !report.unchecked.is_empty() {
+        if !report.outdated.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("Unchecked dependencies (no version metadata / lookup failed):\n");
+        for u in &report.unchecked {
+            out.push_str(&format!("  {} ({}): {}\n", u.coord, u.artifact, u.reason));
+        }
     }
     out
 }

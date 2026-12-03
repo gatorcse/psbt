@@ -100,9 +100,9 @@ The shorthand string `'central'` expands to Maven Central (`https://repo1.maven.
 | `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
 <!-- END:SCHEMA:workspace-ide -->
 
-## `policy` <Badge type="warning" text="Planned (Phase 3)" />
+## `policy`
 
-All `policy.*` keys are accepted by the JSON Schema but currently fail validation at load time until Phase 3 lands.
+`policy.versionConflicts` is active now (`error`, `warn`, or `off`). Other `policy.*` keys (`minimumReleaseAge`, `minimumReleaseAgeExclude`, `securityBypass`) are accepted by the JSON Schema but currently fail validation at load time until Phase 3 lands.
 
 <!-- BEGIN:SCHEMA:workspace-policy -->
 | Key | Type | Default | Description |

@@ -18,8 +18,19 @@ enum Op {
     Created(PathBuf),
     /// A file appended to, with its previous content.
     Appended(PathBuf, Vec<u8>),
-    /// An existing file whose content was replaced, with its previous content.
-    Replaced(PathBuf, Vec<u8>),
+    /// An existing file whose content was replaced, with its previous content and (if write
+    /// succeeded) the bytes written so rollback can avoid clobbering concurrent external edits.
+    Replaced {
+        path: PathBuf,
+        original: Vec<u8>,
+        expected_on_undo: Option<Vec<u8>>,
+    },
+    /// A snapshot of a file (or its absence) taken before an external operation (such as
+    /// `scpm install` writing `scpm-lock.yaml`), restored on [`Writer::undo`].
+    Snapshot {
+        path: PathBuf,
+        original: Option<Vec<u8>>,
+    },
     Renamed {
         from: PathBuf,
         to: PathBuf,
@@ -70,8 +81,41 @@ impl Writer {
     /// restores them cleanly.
     pub fn replace(&mut self, path: &Path, content: &str) -> Result<(), WriteError> {
         let original = fs::read(path).map_err(|e| io_error("read", path, e))?;
-        self.ops.push(Op::Replaced(path.to_path_buf(), original));
-        fs::write(path, content).map_err(|e| io_error("write", path, e))
+        self.replace_checked(path, &original, content)
+    }
+
+    /// Replaces an existing file's content only if its current bytes match `expected_original`,
+    /// failing instead of clobbering concurrent external edits. On [`Self::undo`], the original
+    /// bytes are restored only if the file still holds what this write wrote (or if the write
+    /// failed mid-way).
+    pub fn replace_checked(&mut self, path: &Path, expected_original: &[u8], content: &str) -> Result<(), WriteError> {
+        let current = fs::read(path).map_err(|e| io_error("read", path, e))?;
+        if current != expected_original {
+            return Err(WriteError(format!(
+                "{} was modified concurrently before changes could be written; re-run the command",
+                path.display()
+            )));
+        }
+        let idx = self.ops.len();
+        self.ops.push(Op::Replaced { path: path.to_path_buf(), original: current, expected_on_undo: None });
+        fs::write(path, content).map_err(|e| io_error("write", path, e))?;
+        if let Op::Replaced { expected_on_undo, .. } = &mut self.ops[idx] {
+            *expected_on_undo = Some(content.as_bytes().to_vec());
+        }
+        Ok(())
+    }
+
+    /// Records the current state of `path` (its bytes, or its absence) so [`Self::undo`] restores
+    /// it if a subsequent operation (such as `scpm install` writing `scpm-lock.yaml`) modifies or
+    /// creates it and then fails.
+    pub fn snapshot_file(&mut self, path: &Path) -> Result<(), WriteError> {
+        let original = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(io_error("read", path, e)),
+        };
+        self.ops.push(Op::Snapshot { path: path.to_path_buf(), original });
+        Ok(())
     }
 
     /// Moves a file or directory to a path that doesn't exist yet.
@@ -124,9 +168,30 @@ impl Writer {
                 Op::Created(path) => {
                     let _ = fs::remove_file(&path);
                 }
-                Op::Appended(path, original) | Op::Replaced(path, original) | Op::Removed(path, original) => {
+                Op::Appended(path, original) | Op::Removed(path, original) => {
                     let _ = fs::write(path, original);
                 }
+                Op::Replaced { path, original, expected_on_undo } => {
+                    let safe_to_restore = match expected_on_undo {
+                        Some(written) => fs::read(&path).ok().as_deref() == Some(written.as_slice()),
+                        None => true,
+                    };
+                    if safe_to_restore {
+                        let _ = fs::write(path, original);
+                    }
+                }
+                Op::Snapshot { path, original } => match original {
+                    Some(bytes) => {
+                        if fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
+                            let _ = fs::write(path, bytes);
+                        }
+                    }
+                    None => {
+                        if path.exists() {
+                            let _ = fs::remove_file(path);
+                        }
+                    }
+                },
                 Op::Renamed { from, to } => {
                     let _ = fs::rename(to, from);
                 }
@@ -172,5 +237,42 @@ mod tests {
         assert!(tmp.path().join("bar").is_dir() && tmp.path().join("foo").is_dir());
         w.undo();
         assert!(!tmp.path().join("bar").exists() && !tmp.path().join("foo").exists());
+    }
+
+    #[test]
+    fn replace_checked_detects_concurrent_edit_and_undo_protects_external_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scpm.yaml");
+        fs::write(&p, "v1\n").unwrap();
+
+        let mut w = Writer::default();
+        // Concurrent change between read and write is rejected.
+        fs::write(&p, "v1-other\n").unwrap();
+        assert!(w.replace_checked(&p, b"v1\n", "v2\n").is_err());
+        assert_eq!(fs::read_to_string(&p).unwrap(), "v1-other\n");
+
+        // Matching original succeeds; if externally modified afterwards, undo won't clobber it.
+        w.replace_checked(&p, b"v1-other\n", "v2\n").unwrap();
+        fs::write(&p, "v3-external\n").unwrap();
+        w.undo();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "v3-external\n");
+    }
+
+    #[test]
+    fn snapshot_file_restores_previous_or_removes_new_file_on_undo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let existing = tmp.path().join("scpm-lock.yaml");
+        let created = tmp.path().join("new-lock.yaml");
+        fs::write(&existing, "old-lock\n").unwrap();
+
+        let mut w = Writer::default();
+        w.snapshot_file(&existing).unwrap();
+        w.snapshot_file(&created).unwrap();
+        fs::write(&existing, "new-lock\n").unwrap();
+        fs::write(&created, "created-lock\n").unwrap();
+
+        w.undo();
+        assert_eq!(fs::read_to_string(&existing).unwrap(), "old-lock\n");
+        assert!(!created.exists());
     }
 }

@@ -223,53 +223,242 @@ fn maven_interval_contains(interval: &str, version: &str) -> bool {
     false
 }
 
-/// Extracts `<info.versionScheme>` from a POM's `<properties>` section, ignoring XML comments.
+/// Extracts `<info.versionScheme>` from a POM's top-level `<project><properties>` section,
+/// handling XML comments, CDATA sections, and strict tag nesting without external entity expansion.
 pub fn extract_pom_version_scheme(pom_xml: &str) -> Option<VersionScheme> {
-    let cleaned = strip_xml_comments(pom_xml);
-    let props = extract_xml_element(&cleaned, "properties")?;
-    let raw = extract_xml_element(props, "info.versionScheme")?;
-    parse_scheme(raw)
+    let values = extract_xml_texts_at_path(pom_xml, &["project", "properties", "info.versionScheme"]).ok()?;
+    values.into_iter().find_map(|raw| parse_scheme(&raw))
 }
 
-/// Strips `<!-- ... -->` XML comments from `xml`.
-fn strip_xml_comments(xml: &str) -> String {
-    let mut out = String::with_capacity(xml.len());
-    let mut rest = xml;
-    while let Some(start) = rest.find("<!--") {
-        out.push_str(&rest[..start]);
-        match rest[start + 4..].find("-->") {
-            Some(end) => rest = &rest[start + 4 + end + 3..],
-            None => return out,
+/// Strict, dependency-free XML parser that extracts text (including CDATA) of all elements matching
+/// `target_path` (compared by local element name, ignoring XML namespace prefixes).
+///
+/// Validates tag nesting, comments, CDATA, processing instructions, and DOCTYPE syntax without
+/// expanding external or custom entities. Returns `Err` on malformed XML.
+pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Result<Vec<String>, String> {
+    let s = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<String> = Vec::new();
+    let mut current_text: Option<String> = None;
+    let mut results: Vec<String> = Vec::new();
+    let mut saw_root = false;
+
+    let path_matches = |stack: &[String]| -> bool {
+        stack.len() == target_path.len() && stack.iter().zip(target_path).all(|(a, b)| a == b)
+    };
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if s[i..].starts_with("<!--") {
+                let Some(end) = s[i + 4..].find("-->") else {
+                    return Err("unclosed XML comment".into());
+                };
+                i += 4 + end + 3;
+            } else if s[i..].starts_with("<![CDATA[") {
+                let Some(end) = s[i + 9..].find("]]>") else {
+                    return Err("unclosed XML CDATA section".into());
+                };
+                if let Some(buf) = current_text.as_mut() {
+                    buf.push_str(&s[i + 9..i + 9 + end]);
+                }
+                i += 9 + end + 3;
+            } else if s[i..].starts_with("<?") {
+                let Some(end) = s[i + 2..].find("?>") else {
+                    return Err("unclosed XML processing instruction".into());
+                };
+                i += 2 + end + 2;
+            } else if s[i..].starts_with("<!") {
+                // Skip <!DOCTYPE ...> or other declarations safely without resolving entities.
+                i = skip_xml_declaration(s, i)?;
+            } else if s[i..].starts_with("</") {
+                i += 2;
+                let name_start = i;
+                while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' && bytes[i] != b'<' {
+                    i += 1;
+                }
+                let raw_name = &s[name_start..i];
+                if raw_name.is_empty() {
+                    return Err("empty XML closing tag".into());
+                }
+                while i < len && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i >= len || bytes[i] != b'>' {
+                    return Err(format!("unclosed XML closing tag `</{raw_name}>`"));
+                }
+                i += 1;
+                let local = xml_local_name(raw_name);
+                let is_target = path_matches(&stack);
+                match stack.pop() {
+                    Some(open) if open == local => {
+                        if is_target && let Some(text) = current_text.take() {
+                            results.push(text);
+                        }
+                    }
+                    Some(open) => {
+                        return Err(format!("mismatched XML closing tag `</{raw_name}>` (expected `</{open}>`)"));
+                    }
+                    None => return Err(format!("unexpected XML closing tag `</{raw_name}>`")),
+                }
+            } else {
+                // Start tag `<name ...>` or self-closing `<name .../>`.
+                i += 1;
+                let name_start = i;
+                while i < len
+                    && !bytes[i].is_ascii_whitespace()
+                    && bytes[i] != b'>'
+                    && bytes[i] != b'/'
+                    && bytes[i] != b'<'
+                {
+                    i += 1;
+                }
+                let raw_name = &s[name_start..i];
+                if raw_name.is_empty() || raw_name.starts_with(['-', '.', ':']) {
+                    return Err("invalid XML start tag name".into());
+                }
+                let (next_i, self_closing) = scan_xml_tag_end(s, i, raw_name)?;
+                i = next_i;
+                saw_root = true;
+                let local = xml_local_name(raw_name).to_string();
+                if self_closing {
+                    // Self-closing element contributes empty text if it matches `target_path`.
+                    if stack.len() + 1 == target_path.len()
+                        && stack.iter().zip(target_path).all(|(a, b)| a == b)
+                        && target_path[stack.len()] == local
+                    {
+                        results.push(String::new());
+                    }
+                } else {
+                    stack.push(local);
+                    if path_matches(&stack) {
+                        current_text = Some(String::new());
+                    }
+                }
+            }
+        } else {
+            let text_start = i;
+            while i < len && bytes[i] != b'<' {
+                i += 1;
+            }
+            if let Some(buf) = current_text.as_mut()
+                && path_matches(&stack)
+            {
+                buf.push_str(&unescape_xml_text(&s[text_start..i]));
+            }
         }
+    }
+
+    if let Some(unclosed) = stack.last() {
+        return Err(format!("unclosed XML element `<{unclosed}>`"));
+    }
+    if !saw_root {
+        return Err("empty XML document".into());
+    }
+    Ok(results)
+}
+
+fn xml_local_name(raw: &str) -> &str {
+    raw.rsplit_once(':').map_or(raw, |(_, local)| local)
+}
+
+/// Scans attributes of an XML start tag starting at `start` (right after tag name) until `>` or
+/// `/>`, returning `(index_after_gt, self_closing)`.
+fn scan_xml_tag_end(s: &str, start: usize, tag_name: &str) -> Result<(usize, bool), String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    let mut quote: Option<u8> = None;
+    let mut last_non_ws: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+                last_non_ws = Some(b);
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                quote = Some(b);
+            }
+            b'<' => return Err(format!("unexpected `<` inside XML tag `<{tag_name}>`")),
+            b'>' => return Ok((i + 1, last_non_ws == Some(b'/'))),
+            b if b.is_ascii_whitespace() => {}
+            other => last_non_ws = Some(other),
+        }
+        i += 1;
+    }
+    Err(format!("unclosed XML start tag `<{tag_name}>`"))
+}
+
+/// Skips an XML `<!...>` declaration (such as `<!DOCTYPE ... [...]>`), respecting quotes and
+/// nested `[...]` brackets without expanding entities.
+fn skip_xml_declaration(s: &str, start: usize) -> Result<usize, String> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 2;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => quote = Some(b),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b'>' if bracket_depth == 0 => return Ok(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    Err("unclosed XML declaration".into())
+}
+
+/// Unescapes standard XML predefined and numeric character entities only (never custom/external entities).
+fn unescape_xml_text(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';') {
+            let entity = &after[..semi];
+            let decoded = match entity {
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "amp" => Some('&'),
+                "apos" => Some('\''),
+                "quot" => Some('"'),
+                s if s.starts_with("#x") || s.starts_with("#X") => {
+                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32)
+                }
+                s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+                _ => None,
+            };
+            if let Some(ch) = decoded {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
     }
     out.push_str(rest);
     out
-}
-
-/// Returns the inner text of the first `<tag ...>...</tag>` element in `xml`.
-fn extract_xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
-    let open_prefix = format!("<{tag}");
-    let close_tag = format!("</{tag}>");
-    let mut search = xml;
-    while let Some(start) = search.find(&open_prefix) {
-        let after_name = &search[start + open_prefix.len()..];
-        let next = after_name.chars().next()?;
-        if next != '>' && !next.is_ascii_whitespace() && next != '/' {
-            search = after_name;
-            continue;
-        }
-        let gt = after_name.find('>')?;
-        if after_name[..gt].trim_end().ends_with('/') {
-            // Self-closing tag `<tag/>`.
-            search = &after_name[gt + 1..];
-            continue;
-        }
-        let content_start = start + open_prefix.len() + gt + 1;
-        let rest = &search[content_start..];
-        let end = rest.find(&close_tag)?;
-        return Some(&rest[..end]);
-    }
-    None
 }
 
 /// Looks up `info.versionScheme` for `group:artifact:version` from its cached POM file.
@@ -327,6 +516,16 @@ pub struct VersionConflict {
     pub resolved_by: Vec<String>,
 }
 
+/// Unwraps a Maven exact-pin range `[1.2.3]` to `1.2.3`; returns all other strings trimmed.
+fn unwrap_exact_maven_pin(requested: &str) -> &str {
+    let trimmed = requested.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') && !trimmed.contains(',') {
+        trimmed[1..trimmed.len() - 1].trim()
+    } else {
+        trimmed
+    }
+}
+
 /// Extracts `(org:name, version)` from a coursier dependency string such as
 /// `org.typelevel:cats-core_3:2.13.0,exclude=org%x`.
 fn root_module_version(dep: &str) -> Option<(String, String)> {
@@ -373,7 +572,10 @@ pub fn find_conflicts(
 
     // Cache scheme lookups per `org:name:version`.
     let mut scheme_cache: HashMap<(String, String), Option<VersionScheme>> = HashMap::new();
-    let mut lookup_scheme = |module: &str, version: &str| -> Option<VersionScheme> {
+    let mut lookup_scheme = |module: &str,
+                             version: &str,
+                             fallback_jar_version: Option<&str>|
+     -> Option<VersionScheme> {
         let key = (module.to_string(), version.to_string());
         if let Some(cached) = scheme_cache.get(&key) {
             return *cached;
@@ -381,7 +583,26 @@ pub fn find_conflicts(
         let (group, artifact) = module.split_once(':')?;
         let jar_key = format!("{module}:{version}");
         let jar = resolved_files.get(&jar_key).map(PathBuf::as_path);
-        let scheme = cached_pom_version_scheme(cache, repos, group, artifact, version, jar);
+        let mut scheme = cached_pom_version_scheme(cache, repos, group, artifact, version, jar);
+        // When checking an evicted version whose jar was not selected, also check sibling/cousin
+        // directories of the resolved jar (e.g. local Maven cache `<artifact>/<evicted>/` or flat test dirs).
+        if scheme.is_none()
+            && let Some(res_ver) = fallback_jar_version
+            && let Some(res_jar) = resolved_files.get(&format!("{module}:{res_ver}"))
+            && let Some(dir) = res_jar.parent()
+        {
+            let pom_filename = format!("{artifact}-{version}.pom");
+            let candidates =
+                [Some(dir.join(&pom_filename)), dir.parent().map(|parent| parent.join(version).join(&pom_filename))];
+            for candidate in candidates.into_iter().flatten() {
+                if let Ok(text) = fs::read_to_string(&candidate)
+                    && let Some(found) = extract_pom_version_scheme(&text)
+                {
+                    scheme = Some(found);
+                    break;
+                }
+            }
+        }
         scheme_cache.insert(key, scheme);
         scheme
     };
@@ -397,7 +618,11 @@ pub fn find_conflicts(
         if resolved == requested {
             continue;
         }
-        let scheme = lookup_scheme(module, resolved).or_else(|| lookup_scheme(module, requested));
+        // Design §5.5: check the evicted (requested) version's `info.versionScheme` first,
+        // falling back to the selected version only if the evicted version declares none.
+        let evicted_ver = unwrap_exact_maven_pin(requested);
+        let scheme =
+            lookup_scheme(module, evicted_ver, Some(resolved)).or_else(|| lookup_scheme(module, resolved, None));
         let Some(scheme) = scheme else {
             continue;
         };
@@ -577,5 +802,74 @@ mod tests {
         let overrides = HashSet::from(["org.example:lib".to_string()]);
         let after = find_conflicts("app@jvm-3", &req, &graph, &files, &overrides, dir.path(), &[]);
         assert!(after.is_empty());
+    }
+
+    #[test]
+    fn extracts_version_scheme_with_cdata_nested_profiles_and_no_xxe() {
+        // CDATA and ignored nested <profiles><profile><properties>.
+        let pom = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE project [ <!ENTITY xxe SYSTEM "file:///etc/passwd"> ]>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <profiles>
+    <profile>
+      <properties>
+        <info.versionScheme>always</info.versionScheme>
+      </properties>
+    </profile>
+  </profiles>
+  <properties>
+    <info.versionScheme><![CDATA[ pvp ]]></info.versionScheme>
+  </properties>
+</project>"#;
+        assert_eq!(extract_pom_version_scheme(pom), Some(VersionScheme::Pvp));
+
+        // Only a profile-nested <properties> must NOT be treated as project/properties.
+        let profile_only = r#"<project><profiles><profile><properties><info.versionScheme>strict</info.versionScheme></properties></profile></profiles></project>"#;
+        assert_eq!(extract_pom_version_scheme(profile_only), None);
+
+        // External entity reference is never expanded.
+        let xxe = r#"<!DOCTYPE project [ <!ENTITY s "early-semver"> ]><project><properties><info.versionScheme>&s;</info.versionScheme></properties></project>"#;
+        assert_eq!(extract_pom_version_scheme(xxe), None);
+    }
+
+    #[test]
+    fn find_conflicts_prefers_evicted_version_scheme_over_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let jar_path = dir.path().join("lib-1.3.0.jar");
+        let evicted_pom = dir.path().join("lib-1.2.0.pom");
+        let selected_pom = dir.path().join("lib-1.3.0.pom");
+        fs::write(&jar_path, b"jar").unwrap();
+        // Evicted 1.2.0 declares `pvp` (1.2 -> 1.3 is breaking); selected 1.3.0 relaxed to `always`.
+        fs::write(
+            &evicted_pom,
+            "<project><properties><info.versionScheme>pvp</info.versionScheme></properties></project>",
+        )
+        .unwrap();
+        fs::write(
+            &selected_pom,
+            "<project><properties><info.versionScheme>always</info.versionScheme></properties></project>",
+        )
+        .unwrap();
+
+        let req = ResolveRequest {
+            dependencies: vec!["org.example:dep-a:1.0.0".into(), "org.example:lib:1.3.0".into()],
+            ..Default::default()
+        };
+        let graph = DependencyGraph {
+            roots: vec!["org.example:dep-a".into(), "org.example:lib".into()],
+            nodes: vec![
+                GraphNode { module: "org.example:dep-a".into(), version: "1.0.0".into() },
+                GraphNode { module: "org.example:lib".into(), version: "1.3.0".into() },
+            ],
+            edges: vec![GraphEdge {
+                from: "org.example:dep-a".into(),
+                to: "org.example:lib".into(),
+                requested: "1.2.0".into(),
+            }],
+        };
+        let files = HashMap::from([("org.example:lib:1.3.0".into(), jar_path)]);
+        let conflicts = find_conflicts("app@jvm-3", &req, &graph, &files, &HashSet::new(), dir.path(), &[]);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].scheme, VersionScheme::Pvp);
     }
 }

@@ -27,7 +27,7 @@ use crate::workspace::{Module, Variant, Workspace};
 
 pub use add::{AddOptions, AddReport, AddedDep, add, render_add};
 pub use dedupe::{DedupeAction, DedupeOptions, DedupeReport, LockDuplicate, dedupe, render_dedupe};
-pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated, render_outdated};
+pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, UncheckedEntry, outdated, render_outdated};
 pub use remove::{RemoveOptions, RemoveReport, RemovedDep, remove, render_remove};
 pub use update::{DepUpdate, UpdateOptions, UpdateReport, render_update, update};
 
@@ -242,4 +242,102 @@ pub(crate) fn normalize_catalog_arg(raw: Option<String>) -> Result<Option<Option
 #[allow(dead_code)]
 pub(crate) fn workspace_or_module_file(ws: &Workspace) -> &'static str {
     if ws.workspace_file.is_some() { WORKSPACE_FILE } else { MODULE_FILE }
+}
+
+/// Extracts a dependency version spec string from a raw YAML value (either a scalar `Ver` or a
+/// detailed mapping's `version` field deserialized as `Ver`, matching workspace loading).
+pub(crate) fn extract_dep_spec_str(val: &serde_yaml_ng::Value) -> Option<String> {
+    match val {
+        serde_yaml_ng::Value::Mapping(m) => {
+            let v = m.get("version")?;
+            serde_yaml_ng::from_value::<crate::version::Ver>(v.clone()).ok().map(|ver| ver.0)
+        }
+        other => serde_yaml_ng::from_value::<crate::version::Ver>(other.clone()).ok().map(|ver| ver.0),
+    }
+}
+
+/// Serializes manifest-mutating dependency commands (`add`, `remove`, `dedupe`, `update`) across
+/// processes and threads in one workspace using `.scpm/manifest.lock` (distinct from
+/// `.scpm/install.lock` so lock ordering is always `manifest.lock -> install.lock`).
+pub(crate) fn acquire_manifest_lock(root: &Path) -> Result<std::fs::File, DepsError> {
+    let dir = root.join(".scpm");
+    std::fs::create_dir_all(&dir).map_err(|e| DepsError::Command(format!("cannot create {}: {e}", dir.display())))?;
+    let path = dir.join("manifest.lock");
+    let err = |e: std::io::Error| DepsError::Command(format!("cannot lock {}: {e}", path.display()));
+    let file =
+        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => return Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("waiting for another scpm manifest edit in this workspace to finish…");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(err(e)),
+    }
+    loop {
+        match file.lock() {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+}
+
+/// A staged manifest replacement paired with the exact bytes originally read from disk.
+pub(crate) struct StagedFile {
+    pub path: PathBuf,
+    pub original: Vec<u8>,
+    pub updated: String,
+}
+
+/// Writes `staged` manifest edits with compare-before-write protection, validates the resulting
+/// workspace, optionally runs `install::install` with `scpm-lock.yaml` snapshotted into the same
+/// journal, and rolls back BOTH manifests and `scpm-lock.yaml` cleanly on any failure (including
+/// post-lockfile restore failures).
+///
+/// Callers must hold [`acquire_manifest_lock`] for `root` across read, edit, and this call.
+pub(crate) fn commit_manifests_and_install(
+    root: &Path,
+    staged: &[StagedFile],
+    install_opts: Option<crate::install::InstallOptions>,
+) -> Result<(Option<crate::install::InstallSummary>, Option<Workspace>), DepsError> {
+    let mut journal = crate::journal::Writer::default();
+
+    for file in staged {
+        if let Err(e) = journal.replace_checked(&file.path, &file.original, &file.updated) {
+            journal.undo();
+            return Err(e.into());
+        }
+    }
+
+    let reloaded = if !staged.is_empty() || install_opts.is_some() {
+        match crate::workspace::load(root).and_then(|w| crate::graph::Graph::build(&w).map(|g| (w, g))) {
+            Ok(pair) => Some(pair),
+            Err(diags) => {
+                journal.undo();
+                return Err(DepsError::Config(diags));
+            }
+        }
+    } else {
+        None
+    };
+
+    let Some(opts) = install_opts else {
+        return Ok((None, reloaded.map(|(w, _)| w)));
+    };
+
+    let (new_ws, new_graph) = reloaded.expect("workspace loaded for install");
+    let lock_path = root.join(crate::lockfile::LOCK_FILE);
+    if let Err(e) = journal.snapshot_file(&lock_path) {
+        journal.undo();
+        return Err(e.into());
+    }
+
+    match crate::install::install(&new_ws, &new_graph, opts) {
+        Ok(summary) => Ok((Some(summary), Some(new_ws))),
+        Err(e) => {
+            journal.undo();
+            Err(DepsError::Install(e))
+        }
+    }
 }

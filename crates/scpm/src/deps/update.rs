@@ -10,18 +10,17 @@ use serde::Serialize;
 use crate::filter;
 use crate::graph::Graph;
 use crate::install::{self, InstallOptions, Reselect};
-use crate::journal::Writer;
 use crate::lockfile::Lockfile;
 use crate::semver::{MavenVersion, Range};
 use crate::version::VersionSpec;
-use crate::workspace::{self, Workspace};
+use crate::workspace::{self, Dependency, Scope, Workspace};
 
 use super::metadata::fetch_versions_batch;
-use super::outdated::{current_version_of, pick_latest_for};
+use super::outdated::{current_version_of, pick_latest_for, update_baseline_of};
 use super::yaml_edit;
 use super::{
-    DepScope, DepsError, artifact_name_for, module_manifest_path, rel_display, selector_matches_coord,
-    settings_file_path,
+    DepsError, StagedFile, acquire_manifest_lock, artifact_name_for, commit_manifests_and_install,
+    module_manifest_path, rel_display, selector_matches_coord, settings_file_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -80,20 +79,42 @@ fn bumped_spec(old_spec: &str, new_version: &str) -> String {
     }
 }
 
-/// Finds which YAML dependency section(s) in `module_text` declare `coord`.
-fn declared_sections(module_text: &str, coord: &str) -> Vec<DepScope> {
-    let Ok(raw) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(module_text) else {
-        return Vec::new();
-    };
-    let Some(root) = raw.as_mapping() else {
-        return Vec::new();
-    };
-    DepScope::ALL
-        .into_iter()
-        .filter(|s| {
-            root.get(s.yaml_key()).and_then(serde_yaml_ng::Value::as_mapping).is_some_and(|m| m.contains_key(coord))
-        })
-        .collect()
+/// The specific YAML declaration edited by `--latest` (shared across all variants that read it).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum EditTarget {
+    DefaultCatalog { file: PathBuf, coord: String },
+    NamedCatalog { file: PathBuf, catalog: String, coord: String },
+    ModuleSection { file: PathBuf, section: &'static str, coord: String },
+    WorkspaceBom { file: PathBuf, coord: String },
+    Uneditable { module: String, section: &'static str, coord: String },
+}
+
+fn section_for_dep(dep: &Dependency, is_plugin: bool, is_bom: bool) -> &'static str {
+    if is_bom {
+        "boms"
+    } else if is_plugin {
+        "compilerPlugins"
+    } else {
+        match dep.scope {
+            Scope::Compile => "dependencies",
+            Scope::Test => "testDependencies",
+            Scope::Provided => "providedDependencies",
+            Scope::Runtime => "runtimeDependencies",
+        }
+    }
+}
+
+fn file_declares_key(text: &str, section: &str, key: &str) -> bool {
+    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
+        .ok()
+        .and_then(|raw| raw.as_mapping()?.get(section)?.as_mapping()?.contains_key(key).then_some(()))
+        .is_some()
+}
+
+fn push_unique_warning(warnings: &mut Vec<String>, msg: String) {
+    if !warnings.contains(&msg) {
+        warnings.push(msg);
+    }
 }
 
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
@@ -114,171 +135,403 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
     };
 
-    // Collect matching dependencies across selected variants.
-    struct Candidate {
+    let settings_path = settings_file_path(&ws);
+    let mut original_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut file_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
+
+    let load_file = |orig: &mut BTreeMap<PathBuf, String>,
+                     cur: &mut BTreeMap<PathBuf, String>,
+                     path: &Path|
+     -> Result<String, DepsError> {
+        if let Some(t) = cur.get(path) {
+            return Ok(t.clone());
+        }
+        let text =
+            fs::read_to_string(path).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))?;
+        orig.insert(path.to_path_buf(), text.clone());
+        cur.insert(path.to_path_buf(), text.clone());
+        Ok(text)
+    };
+
+    // Collect every dependency occurrence across the ENTIRE workspace, marking which ones belong
+    // to selected variants and match the user's selectors. This lets `--latest` discover all
+    // affected consumers of a shared declaration (such as a catalog entry or multi-variant module
+    // manifest) even when `-F` restricts the invocation to a subset of variants.
+    struct Occurrence {
         coord_str: String,
         org: String,
         artifact: String,
         raw_spec: String,
         effective: VersionSpec,
-        current: String,
+        /// Manifest exact pin (if exact), else locked version: used as the update lower bound.
+        baseline: Option<String>,
+        /// Locked version (if locked), else manifest exact pin: used for reporting `from`.
+        current_display: Option<String>,
         module_name: String,
         variant_id: String,
+        target: EditTarget,
+        is_selected_match: bool,
     }
 
-    let mut candidates: Vec<Candidate> = Vec::new();
-    let mut query_pairs: Vec<(String, String)> = Vec::new();
-    let mut matched_coords: BTreeSet<String> = BTreeSet::new();
+    let mut all_occurrences: Vec<Occurrence> = Vec::new();
+    let settings_text_cache = load_file(&mut original_texts, &mut file_texts, &settings_path)?;
 
     for m in &ws.modules {
-        for v in m.variants.iter().filter(|v| selected.contains(&v.id)) {
-            for dep in v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms) {
+        let mod_path = module_manifest_path(&ws, m);
+        let mod_text = load_file(&mut original_texts, &mut file_texts, &mod_path)?;
+        for v in &m.variants {
+            let in_selected = selected.contains(&v.id);
+            let deps_iter = v
+                .dependencies
+                .iter()
+                .map(|d| (d, false, false, false))
+                .chain(v.compiler_plugins.iter().map(|d| (d, true, false, false)))
+                .chain(v.boms.iter().map(|d| (d, false, true, false)))
+                .chain(
+                    v.generators.values().filter_map(|g| g.tool.as_ref()).map(|t| (&t.dependency, false, false, true)),
+                );
+
+            for (dep, is_plugin, is_bom, is_gen_tool) in deps_iter {
+                let coord_str = dep.coord.to_string();
                 let artifact = artifact_name_for(v, &dep.coord);
-                let matches_sel = opts.selectors.is_empty()
-                    || opts.selectors.iter().any(|s| selector_matches_coord(s, &dep.coord, &artifact));
-                if !matches_sel {
-                    continue;
-                }
-                let Some(current) = current_version_of(lock.as_ref(), v, dep) else {
-                    continue;
+                let section = section_for_dep(dep, is_plugin, is_bom);
+                let target = match VersionSpec::parse(&dep.spec) {
+                    VersionSpec::Catalog { catalog: None } => {
+                        EditTarget::DefaultCatalog { file: settings_path.clone(), coord: coord_str.clone() }
+                    }
+                    VersionSpec::Catalog { catalog: Some(name) } => EditTarget::NamedCatalog {
+                        file: settings_path.clone(),
+                        catalog: name,
+                        coord: coord_str.clone(),
+                    },
+                    _ if is_gen_tool => EditTarget::Uneditable {
+                        module: m.name.clone(),
+                        section: "generators",
+                        coord: coord_str.clone(),
+                    },
+                    _ => {
+                        if file_declares_key(&mod_text, section, &coord_str) {
+                            EditTarget::ModuleSection { file: mod_path.clone(), section, coord: coord_str.clone() }
+                        } else if is_bom
+                            && ws.workspace_file.is_some()
+                            && file_declares_key(&settings_text_cache, "boms", &coord_str)
+                        {
+                            EditTarget::WorkspaceBom { file: settings_path.clone(), coord: coord_str.clone() }
+                        } else {
+                            EditTarget::Uneditable { module: m.name.clone(), section, coord: coord_str.clone() }
+                        }
+                    }
                 };
-                if !opts.latest && !matches!(dep.version, VersionSpec::Range { .. }) {
-                    continue;
-                }
-                let pair = (dep.coord.org.clone(), artifact.clone());
-                if !query_pairs.contains(&pair) {
-                    query_pairs.push(pair);
-                }
-                matched_coords.insert(dep.coord.to_string());
-                candidates.push(Candidate {
-                    coord_str: dep.coord.to_string(),
+                let matches_sel = !is_gen_tool
+                    && in_selected
+                    && (opts.selectors.is_empty()
+                        || opts.selectors.iter().any(|s| selector_matches_coord(s, &dep.coord, &artifact)));
+                let baseline = update_baseline_of(lock.as_ref(), v, dep);
+                let current_display = current_version_of(lock.as_ref(), v, dep).or_else(|| baseline.clone());
+                let eligible_mode = opts.latest || matches!(dep.version, VersionSpec::Range { .. });
+                let is_selected_match = matches_sel && baseline.is_some() && eligible_mode;
+
+                all_occurrences.push(Occurrence {
+                    coord_str,
                     org: dep.coord.org.clone(),
                     artifact,
                     raw_spec: dep.spec.clone(),
                     effective: dep.version.clone(),
-                    current,
+                    baseline,
+                    current_display,
                     module_name: m.name.clone(),
                     variant_id: v.id.clone(),
+                    target,
+                    is_selected_match,
                 });
             }
         }
     }
 
-    if !opts.selectors.is_empty() && candidates.is_empty() && opts.latest {
+    let any_selected_match = all_occurrences.iter().any(|o| o.is_selected_match);
+    if !opts.selectors.is_empty() && !any_selected_match && opts.latest {
         return Err(DepsError::Usage(format!("no declared dependencies matched: {}", opts.selectors.join(", "))));
+    }
+
+    // Determine which (org, artifact) pairs must be queried.
+    let mut query_pairs: Vec<(String, String)> = Vec::new();
+    let mut active_targets: BTreeSet<EditTarget> = BTreeSet::new();
+    if opts.latest {
+        for occ in &all_occurrences {
+            if occ.is_selected_match {
+                active_targets.insert(occ.target.clone());
+            }
+        }
+        // Query metadata for EVERY consumer of every active shared EditTarget (including consumers
+        // outside `-F`), so we choose one version available to ALL affected variants.
+        for occ in &all_occurrences {
+            if active_targets.contains(&occ.target) {
+                let pair = (occ.org.clone(), occ.artifact.clone());
+                if !query_pairs.contains(&pair) {
+                    query_pairs.push(pair);
+                }
+            }
+        }
+    } else {
+        for occ in &all_occurrences {
+            if occ.is_selected_match {
+                let pair = (occ.org.clone(), occ.artifact.clone());
+                if !query_pairs.contains(&pair) {
+                    query_pairs.push(pair);
+                }
+            }
+        }
     }
 
     let fetched = fetch_versions_batch(&query_pairs, &repos, machine).map_err(DepsError::Command)?;
 
-    // Plan updates and optional manifest edits (for `--latest`).
-    let mut file_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut modified_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut updates_map: BTreeMap<(String, String, String, String), DepUpdate> = BTreeMap::new();
-    let mut reselect_coords: BTreeSet<String> = BTreeSet::new();
+    let mut updates: Vec<DepUpdate> = Vec::new();
+    let mut reselect_pairs: BTreeSet<(String, String)> = BTreeSet::new();
 
-    let load_file = |map: &mut BTreeMap<PathBuf, String>, path: &Path| -> Result<String, DepsError> {
-        if let Some(t) = map.get(path) {
-            return Ok(t.clone());
+    if opts.latest {
+        // Group ALL affected occurrences by their shared `EditTarget`.
+        let mut by_target: BTreeMap<EditTarget, Vec<&Occurrence>> = BTreeMap::new();
+        for occ in &all_occurrences {
+            if active_targets.contains(&occ.target) {
+                by_target.entry(occ.target.clone()).or_default().push(occ);
+            }
         }
-        let text =
-            fs::read_to_string(path).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))?;
-        map.insert(path.to_path_buf(), text.clone());
-        Ok(text)
-    };
 
-    for cand in &candidates {
-        let available = match fetched.get(&(cand.org.clone(), cand.artifact.clone())) {
-            Some(Ok(v)) => v.as_slice(),
-            Some(Err(e)) => {
-                warnings.push(format!("{}:{}: {e}", cand.org, cand.artifact));
+        for (target, occs) in by_target {
+            if let EditTarget::Uneditable { module, section, coord } = target {
+                push_unique_warning(
+                    &mut warnings,
+                    format!(
+                        "cannot automatically update `{coord}` in `{module}` (`{section}`): not directly declared \
+                         there (likely inherited from a preset or variant override); edit it by hand"
+                    ),
+                );
                 continue;
             }
-            None => continue,
-        };
-        if available.is_empty() {
-            continue;
-        }
-        let target_ver = if opts.latest {
-            pick_latest_for(available, &cand.current, false)
-        } else if let VersionSpec::Range { ref range } = cand.effective {
-            Range::parse(range).ok().and_then(|r| r.select(available.iter().map(String::as_str))).map(str::to_string)
-        } else {
-            None
-        };
-        let Some(new_ver) = target_ver else { continue };
-        if MavenVersion::parse(&new_ver) <= MavenVersion::parse(&cand.current) {
-            continue;
-        }
 
-        let eff_from = cand.effective.to_string();
-        let (eff_to, location) = if opts.latest {
-            let next_spec = bumped_spec(&eff_from, &new_ver);
-            match VersionSpec::parse(&cand.raw_spec) {
-                VersionSpec::Catalog { catalog } => {
-                    let settings_path = settings_file_path(&ws);
-                    let cur_text = load_file(&mut file_texts, &settings_path)?;
-                    let edited = match &catalog {
-                        None => yaml_edit::upsert_map_entry(&cur_text, "catalog", &cand.coord_str, &next_spec)?,
-                        Some(name) => yaml_edit::upsert_nested_map_entry(
-                            &cur_text,
-                            "catalogs",
-                            name,
-                            &cand.coord_str,
-                            &next_spec,
-                        )?,
-                    };
-                    if edited != cur_text {
-                        file_texts.insert(settings_path.clone(), edited);
-                        modified_paths.insert(settings_path.clone());
-                    }
-                    let loc = match catalog {
-                        None => format!("{} (catalog)", rel_display(&ws.root, &settings_path)),
-                        Some(name) => format!("{} (catalogs.{name})", rel_display(&ws.root, &settings_path)),
-                    };
-                    (next_spec, loc)
+            // Collect available version lists for EVERY affected variant's artifact.
+            let mut per_artifact: Vec<(String, Vec<String>)> = Vec::new();
+            let mut seen_pairs: BTreeSet<(String, String)> = BTreeSet::new();
+            let mut any_fetch_failed = false;
+            for occ in &occs {
+                let pair = (occ.org.clone(), occ.artifact.clone());
+                if !seen_pairs.insert(pair.clone()) {
+                    continue;
                 }
-                _ => {
-                    let module = ws.module(&cand.module_name).expect("module exists");
-                    let mod_path = module_manifest_path(&ws, module);
-                    let mut cur_text = load_file(&mut file_texts, &mod_path)?;
-                    let sections = declared_sections(&cur_text, &cand.coord_str);
-                    for s in sections {
-                        let edited = yaml_edit::upsert_map_entry(&cur_text, s.yaml_key(), &cand.coord_str, &next_spec)?;
-                        if edited != cur_text {
-                            cur_text = edited;
-                            modified_paths.insert(mod_path.clone());
+                match fetched.get(&pair) {
+                    Some(res) => {
+                        if !res.errors.is_empty() {
+                            push_unique_warning(
+                                &mut warnings,
+                                format!("{}:{}: {}", occ.org, occ.artifact, res.errors.join("; ")),
+                            );
+                        }
+                        if res.failed_completely() {
+                            any_fetch_failed = true;
+                        } else {
+                            per_artifact.push((format!("{}:{}", occ.org, occ.artifact), res.versions.clone()));
                         }
                     }
-                    file_texts.insert(mod_path.clone(), cur_text);
-                    (next_spec, rel_display(&ws.root, &mod_path))
+                    None => {
+                        any_fetch_failed = true;
+                    }
                 }
             }
-        } else {
-            reselect_coords.insert(cand.coord_str.clone());
-            let loc = match VersionSpec::parse(&cand.raw_spec) {
+            if any_fetch_failed || per_artifact.is_empty() {
+                continue;
+            }
+
+            // Compute strict intersection of versions available to ALL affected variants.
+            let common: Vec<String> = if per_artifact.len() == 1 {
+                per_artifact[0].1.clone()
+            } else {
+                per_artifact[0]
+                    .1
+                    .iter()
+                    .filter(|ver| per_artifact[1..].iter().all(|(_, list)| list.contains(ver)))
+                    .cloned()
+                    .collect()
+            };
+
+            // Lower bound: highest effective baseline across affected occurrences (uses manifest
+            // exact pin when exact, never a stale lock version).
+            let Some(baseline) = occs
+                .iter()
+                .filter_map(|o| o.baseline.as_deref())
+                .max_by(|a, b| MavenVersion::parse(a).cmp(&MavenVersion::parse(b)))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let from_display = occs
+                .iter()
+                .filter(|o| o.is_selected_match)
+                .filter_map(|o| o.current_display.as_deref())
+                .min_by(|a, b| MavenVersion::parse(a).cmp(&MavenVersion::parse(b)))
+                .unwrap_or(&baseline)
+                .to_string();
+
+            let target_ver = pick_latest_for(&common, &baseline, false);
+            let Some(new_ver) = target_ver else {
+                if per_artifact.len() > 1 {
+                    let any_newer = per_artifact.iter().any(|(_, list)| {
+                        pick_latest_for(list, &baseline, false)
+                            .is_some_and(|v| MavenVersion::parse(&v) > MavenVersion::parse(&baseline))
+                    });
+                    if any_newer {
+                        let arts: Vec<&str> = per_artifact.iter().map(|(a, _)| a.as_str()).collect();
+                        push_unique_warning(
+                            &mut warnings,
+                            format!(
+                                "skipped `{}`: no newer release is published for all affected variants ({})",
+                                occs[0].coord_str,
+                                arts.join(", ")
+                            ),
+                        );
+                    }
+                }
+                continue;
+            };
+            if MavenVersion::parse(&new_ver) <= MavenVersion::parse(&baseline) {
+                if per_artifact.len() > 1 {
+                    let any_newer = per_artifact.iter().any(|(_, list)| {
+                        pick_latest_for(list, &baseline, false)
+                            .is_some_and(|v| MavenVersion::parse(&v) > MavenVersion::parse(&baseline))
+                    });
+                    if any_newer {
+                        let arts: Vec<&str> = per_artifact.iter().map(|(a, _)| a.as_str()).collect();
+                        push_unique_warning(
+                            &mut warnings,
+                            format!(
+                                "held `{}` at `{baseline}`: no newer release is published for all affected variants ({})",
+                                occs[0].coord_str,
+                                arts.join(", ")
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let eff_from = occs[0].effective.to_string();
+            let next_spec = bumped_spec(&eff_from, &new_ver);
+
+            // Stage ONE edit for this shared target.
+            let (edit_path, edited, location) = match &target {
+                EditTarget::DefaultCatalog { file, coord } => {
+                    let cur = load_file(&mut original_texts, &mut file_texts, file)?;
+                    let edited = yaml_edit::upsert_map_entry(&cur, "catalog", coord, &next_spec)?;
+                    let loc = format!("{} (catalog)", rel_display(&ws.root, file));
+                    (file.clone(), edited, loc)
+                }
+                EditTarget::NamedCatalog { file, catalog, coord } => {
+                    let cur = load_file(&mut original_texts, &mut file_texts, file)?;
+                    let edited = yaml_edit::upsert_nested_map_entry(&cur, "catalogs", catalog, coord, &next_spec)?;
+                    let loc = format!("{} (catalogs.{catalog})", rel_display(&ws.root, file));
+                    (file.clone(), edited, loc)
+                }
+                EditTarget::ModuleSection { file, section, coord } => {
+                    let cur = load_file(&mut original_texts, &mut file_texts, file)?;
+                    let edited = yaml_edit::upsert_map_entry(&cur, section, coord, &next_spec)?;
+                    let loc = if *section == "boms" {
+                        format!("{} (boms)", rel_display(&ws.root, file))
+                    } else {
+                        rel_display(&ws.root, file)
+                    };
+                    (file.clone(), edited, loc)
+                }
+                EditTarget::WorkspaceBom { file, coord } => {
+                    let cur = load_file(&mut original_texts, &mut file_texts, file)?;
+                    let edited = yaml_edit::upsert_map_entry(&cur, "boms", coord, &next_spec)?;
+                    let loc = format!("{} (boms)", rel_display(&ws.root, file));
+                    (file.clone(), edited, loc)
+                }
+                EditTarget::Uneditable { .. } => unreachable!(),
+            };
+
+            let prev = file_texts.get(&edit_path).map(String::as_str).unwrap_or("");
+            if edited == prev {
+                push_unique_warning(
+                    &mut warnings,
+                    format!(
+                        "no manifest change was produced for `{}` in {location} (spec already `{next_spec}`)",
+                        occs[0].coord_str
+                    ),
+                );
+                continue;
+            }
+            file_texts.insert(edit_path.clone(), edited);
+            modified_paths.insert(edit_path);
+
+            let mut affected_variants: Vec<String> = Vec::new();
+            for o in &occs {
+                if !affected_variants.contains(&o.variant_id) {
+                    affected_variants.push(o.variant_id.clone());
+                }
+            }
+            updates.push(DepUpdate {
+                coord: occs[0].coord_str.clone(),
+                from: from_display,
+                to: new_ver,
+                spec_from: eff_from,
+                spec_to: next_spec,
+                location,
+                variants: affected_variants,
+            });
+        }
+    } else {
+        // Default mode: re-resolve version ranges within their declared bounds in `scpm-lock.yaml`.
+        let mut updates_map: BTreeMap<(String, String, String, String), DepUpdate> = BTreeMap::new();
+        for occ in all_occurrences.iter().filter(|o| o.is_selected_match) {
+            let Some(ref baseline) = occ.baseline else { continue };
+            let pair = (occ.org.clone(), occ.artifact.clone());
+            let Some(res) = fetched.get(&pair) else { continue };
+            if !res.errors.is_empty() {
+                push_unique_warning(&mut warnings, format!("{}:{}: {}", occ.org, occ.artifact, res.errors.join("; ")));
+            }
+            if res.failed_completely() || res.versions.is_empty() {
+                continue;
+            }
+            let VersionSpec::Range { ref range } = occ.effective else { continue };
+            let Some(new_ver) = Range::parse(range)
+                .ok()
+                .and_then(|r| r.select(res.versions.iter().map(String::as_str)))
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if MavenVersion::parse(&new_ver) <= MavenVersion::parse(baseline) {
+                continue;
+            }
+
+            // Record ONLY the exact `(variant_id, coord)` pair that passed the upgrade check so
+            // unplanned variants preserve their locked version and seed.
+            reselect_pairs.insert((occ.variant_id.clone(), occ.coord_str.clone()));
+            let eff_from = occ.effective.to_string();
+            let loc = match VersionSpec::parse(&occ.raw_spec) {
                 VersionSpec::Catalog { catalog: None } => "catalog (lock)".to_string(),
                 VersionSpec::Catalog { catalog: Some(c) } => format!("catalog:{c} (lock)"),
-                _ => format!("{} (lock)", cand.module_name),
+                _ => format!("{} (lock)", occ.module_name),
             };
-            (eff_from.clone(), loc)
-        };
-
-        let key = (cand.coord_str.clone(), cand.current.clone(), new_ver.clone(), location.clone());
-        let entry = updates_map.entry(key).or_insert_with(|| DepUpdate {
-            coord: cand.coord_str.clone(),
-            from: cand.current.clone(),
-            to: new_ver.clone(),
-            spec_from: eff_from,
-            spec_to: eff_to,
-            location,
-            variants: Vec::new(),
-        });
-        if !entry.variants.contains(&cand.variant_id) {
-            entry.variants.push(cand.variant_id.clone());
+            let from_display = occ.current_display.clone().unwrap_or_else(|| baseline.clone());
+            let key = (occ.coord_str.clone(), from_display.clone(), new_ver.clone(), loc.clone());
+            let entry = updates_map.entry(key).or_insert_with(|| DepUpdate {
+                coord: occ.coord_str.clone(),
+                from: from_display,
+                to: new_ver,
+                spec_from: eff_from.clone(),
+                spec_to: eff_from,
+                location: loc,
+                variants: Vec::new(),
+            });
+            if !entry.variants.contains(&occ.variant_id) {
+                entry.variants.push(occ.variant_id.clone());
+            }
         }
+        updates = updates_map.into_values().collect();
     }
 
-    let updates: Vec<DepUpdate> = updates_map.into_values().collect();
     let files_modified: Vec<String> = modified_paths.iter().map(|p| rel_display(&ws.root, p)).collect();
 
     if opts.dry_run || updates.is_empty() {
@@ -292,46 +545,23 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         });
     }
 
-    let mut journal = Writer::default();
-    for path in &modified_paths {
-        if let Some(new_text) = file_texts.get(path)
-            && let Err(e) = journal.replace(path, new_text)
-        {
-            journal.undo();
-            return Err(e.into());
-        }
-    }
+    let _manifest_lock = acquire_manifest_lock(&ws.root)?;
+    let staged: Vec<StagedFile> = modified_paths
+        .iter()
+        .filter_map(|path| {
+            let updated = file_texts.get(path)?.clone();
+            let original = original_texts.get(path)?.as_bytes().to_vec();
+            Some(StagedFile { path: path.clone(), original, updated })
+        })
+        .collect();
 
-    let (active_ws, active_graph) = if modified_paths.is_empty() {
-        (ws, graph)
-    } else {
-        match workspace::load(&ws.root).and_then(|w| Graph::build(&w).map(|g| (w, g))) {
-            Ok(pair) => pair,
-            Err(diags) => {
-                journal.undo();
-                return Err(DepsError::Config(diags));
-            }
-        }
-    };
-
-    let reselect = if reselect_coords.is_empty() {
-        Reselect::None
-    } else {
-        let variants_opt = if opts.filters.is_empty() { None } else { Some(selected) };
-        Reselect::Matching { variants: variants_opt, coords: Some(reselect_coords) }
-    };
-
-    let install_summary = match install::install(
-        &active_ws,
-        &active_graph,
-        InstallOptions { frozen: false, reselect, ..Default::default() },
-    ) {
-        Ok(s) => s,
-        Err(e) => {
-            journal.undo();
-            return Err(DepsError::Install(e));
-        }
-    };
+    let reselect = if reselect_pairs.is_empty() { Reselect::None } else { Reselect::Pairs(reselect_pairs) };
+    let (install_summary, _) = commit_manifests_and_install(
+        &ws.root,
+        &staged,
+        Some(InstallOptions { frozen: false, reselect, ..Default::default() }),
+    )?;
+    let install_summary = install_summary.expect("install ran");
     warnings.extend(install_summary.warnings);
 
     Ok(UpdateReport {
