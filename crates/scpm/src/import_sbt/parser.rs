@@ -302,7 +302,7 @@ fn tokenize(src: &str) -> Vec<Token> {
         // String literal ("..." or """...""")
         if c == '"' {
             let start_line = line;
-            let s = lex_string(&chars, &mut i, &mut line, false);
+            let s = lex_string(&chars, &mut i, &mut line, StringMode::Plain);
             out.push(Token { kind: TokKind::Str(s), line: start_line });
             continue;
         }
@@ -332,10 +332,10 @@ fn tokenize(src: &str) -> Vec<Token> {
                 ident.push(chars[i]);
                 i += 1;
             }
-            // Interpolated string: `s"..."`, `raw"..."`, `f"..."`
+            // Interpolated string: `s"..."`, `raw"..."`, `f"..."` (single or triple-quoted)
             if i < len && chars[i] == '"' && matches!(ident.as_str(), "s" | "raw" | "f") {
-                let is_raw = ident == "raw";
-                let raw = lex_string(&chars, &mut i, &mut line, is_raw);
+                let mode = if ident == "raw" { StringMode::Raw } else { StringMode::Interpolated };
+                let raw = lex_string(&chars, &mut i, &mut line, mode);
                 let parts = parse_interp_parts(&raw);
                 if parts.len() == 1
                     && let StrPart::Literal(lit) = &parts[0]
@@ -381,9 +381,54 @@ fn tokenize(src: &str) -> Vec<Token> {
     out
 }
 
-fn lex_string(chars: &[char], i: &mut usize, line: &mut usize, is_raw: bool) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringMode {
+    /// Plain `"..."` (decodes escapes) or `"""..."""` (preserves backslashes verbatim).
+    Plain,
+    /// `s` / `f` interpolators (decode standard Scala escapes in both single- and triple-quoted literals).
+    Interpolated,
+    /// `raw` interpolator (preserves backslashes verbatim in both single- and triple-quoted literals).
+    Raw,
+}
+
+fn decode_scala_escape(ch: char) -> Option<char> {
+    match ch {
+        'b' => Some('\u{0008}'),
+        't' => Some('\t'),
+        'n' => Some('\n'),
+        'f' => Some('\u{000C}'),
+        'r' => Some('\r'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '\\' => Some('\\'),
+        _ => None,
+    }
+}
+
+fn decode_scala_escapes(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\'
+            && let Some(next) = chars.next()
+        {
+            if let Some(decoded) = decode_scala_escape(next) {
+                out.push(decoded);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn lex_string(chars: &[char], i: &mut usize, line: &mut usize, mode: StringMode) -> String {
     let len = chars.len();
-    // Triple-quoted string """...""" (never decodes backslash escapes in Scala)
+    // Triple-quoted string """...""" (plain & raw preserve backslashes verbatim; `s"""..."""` and
+    // `f"""..."""` decode standard Scala escapes per `StringContext.processEscapes`).
     if *i + 2 < len && chars[*i] == '"' && chars[*i + 1] == '"' && chars[*i + 2] == '"' {
         *i += 3;
         let mut s = String::new();
@@ -404,7 +449,7 @@ fn lex_string(chars: &[char], i: &mut usize, line: &mut usize, is_raw: bool) -> 
             s.push(chars[*i]);
             *i += 1;
         }
-        return s;
+        return if mode == StringMode::Interpolated { decode_scala_escapes(&s) } else { s };
     }
     // Single-line string "..."
     *i += 1; // skip opening `"`
@@ -421,21 +466,14 @@ fn lex_string(chars: &[char], i: &mut usize, line: &mut usize, is_raw: bool) -> 
         }
         if c == '\\' && *i + 1 < len && chars[*i + 1] != '\n' {
             *i += 1;
-            if is_raw {
+            if mode == StringMode::Raw {
                 s.push('\\');
                 s.push(chars[*i]);
+            } else if let Some(decoded) = decode_scala_escape(chars[*i]) {
+                s.push(decoded);
             } else {
-                match chars[*i] {
-                    'n' => s.push('\n'),
-                    'r' => s.push('\r'),
-                    't' => s.push('\t'),
-                    '"' => s.push('"'),
-                    '\\' => s.push('\\'),
-                    other => {
-                        s.push('\\');
-                        s.push(other);
-                    }
-                }
+                s.push('\\');
+                s.push(chars[*i]);
             }
             *i += 1;
             continue;
@@ -1407,9 +1445,13 @@ val rawInterp = raw"dir\name\$v"
 val rawInterpVar = raw"dir\name/$v"
 val plain = "a\nb\tc\\d\"e"
 val sInterp = s"a\nb/$v"
+val plainTriple = """a\nb\tc\\d\"e"""
+val sTriple = s"""a\nb\tc\\d\"e\'f"""
+val fTriple = f"""a\nb/$v"""
+val sTripleTrailingSlash = s"""foo\"""
 "#;
         let stmts = parse_file(src);
-        assert_eq!(stmts.len(), 6, "{stmts:#?}");
+        assert_eq!(stmts.len(), 10, "{stmts:#?}");
 
         let val_expr = |idx: usize| match &stmts[idx].node {
             Stmt::ValDef { value, .. } => &value.node,
@@ -1431,5 +1473,15 @@ val sInterp = s"a\nb/$v"
             val_expr(5),
             &Expr::InterpStr(vec![StrPart::Literal("a\nb/".to_string()), StrPart::Var("v".to_string())])
         );
+        // Plain triple-quoted preserves backslashes verbatim.
+        assert_eq!(val_expr(6), &Expr::Str(r#"a\nb\tc\\d\"e"#.to_string()));
+        // Triple-quoted `s"""..."""` and `f"""..."""` decode standard Scala escapes.
+        assert_eq!(val_expr(7), &Expr::Str("a\nb\tc\\d\"e'f".to_string()));
+        assert_eq!(
+            val_expr(8),
+            &Expr::InterpStr(vec![StrPart::Literal("a\nb/".to_string()), StrPart::Var("v".to_string())])
+        );
+        // Trailing backslash before closing `"""` does not consume the delimiter.
+        assert_eq!(val_expr(9), &Expr::Str(r"foo\".to_string()));
     }
 }

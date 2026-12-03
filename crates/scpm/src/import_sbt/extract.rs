@@ -574,7 +574,8 @@ fn extract_root_stmt(stmt: &Spanned<Stmt>, file: &str, env: &SymbolEnv, build: &
                 return;
             }
             if is_project_expr(&value.node) {
-                let project = extract_project(name, value, file, env, &mut build.warnings);
+                let build_scalas = collect_configured_scalas(&build.build_settings);
+                let project = extract_project(name, value, file, env, &build_scalas, &mut build.warnings);
                 build.projects.insert(name.clone(), project);
                 return;
             }
@@ -700,6 +701,7 @@ fn extract_project(
     expr: &Spanned<Expr>,
     file: &str,
     env: &SymbolEnv,
+    build_scalas: &[String],
     warnings: &mut Vec<ImportWarning>,
 ) -> SbtProject {
     let mut project = SbtProject {
@@ -762,7 +764,16 @@ fn extract_project(
                 "settings" => {
                     let mut visited = HashSet::new();
                     for arg in args {
-                        apply_setting_item(arg, file, env, &mut project.settings, warnings, &mut visited);
+                        apply_setting_item(
+                            arg,
+                            file,
+                            env,
+                            &mut project.settings,
+                            warnings,
+                            &mut visited,
+                            None,
+                            build_scalas,
+                        );
                     }
                 }
                 "jvmSettings" | "jsSettings" | "nativeSettings" => {
@@ -771,12 +782,19 @@ fn extract_project(
                         "jsSettings" => "js",
                         _ => "native",
                     };
-                    let mut sub = ExtractedSettings::default();
                     let mut visited = HashSet::new();
                     for arg in args {
-                        apply_setting_item(arg, file, env, &mut sub, warnings, &mut visited);
+                        apply_setting_item(
+                            arg,
+                            file,
+                            env,
+                            &mut project.settings,
+                            warnings,
+                            &mut visited,
+                            Some(selector),
+                            build_scalas,
+                        );
                     }
-                    merge_settings_into_variant(&mut project.settings, selector, &sub);
                 }
                 "dependsOn" => {
                     for arg in args {
@@ -1082,12 +1100,22 @@ fn apply_top_level_expr(expr: &Spanned<Expr>, file: &str, env: &SymbolEnv, build
     // Check if this is a `ThisBuild / ...` or `... in ThisBuild` assignment
     if is_this_build_setting(&expr.node) {
         let mut visited = HashSet::new();
-        apply_setting_item(expr, file, env, &mut build.build_settings, &mut build.warnings, &mut visited);
+        apply_setting_item(expr, file, env, &mut build.build_settings, &mut build.warnings, &mut visited, None, &[]);
         return;
     }
 
+    let build_scalas = collect_configured_scalas(&build.build_settings);
     let mut visited = HashSet::new();
-    apply_setting_item(expr, file, env, &mut build.root_settings, &mut build.warnings, &mut visited);
+    apply_setting_item(
+        expr,
+        file,
+        env,
+        &mut build.root_settings,
+        &mut build.warnings,
+        &mut visited,
+        None,
+        &build_scalas,
+    );
 }
 
 fn is_this_build_setting(expr: &Expr) -> bool {
@@ -1100,6 +1128,7 @@ fn is_this_build_setting(expr: &Expr) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_setting_item(
     expr: &Spanned<Expr>,
     file: &str,
@@ -1107,14 +1136,17 @@ fn apply_setting_item(
     out: &mut ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
     visited_refs: &mut HashSet<String>,
+    platform_scope: Option<&str>,
+    build_scalas: &[String],
 ) {
     // Reference to a `val commonSettings = Seq(...)`
     if let Some(path) = dotted_path(&expr.node) {
         if let Some(items) = env.lookup_settings(&path) {
-            if visited_refs.insert(path) {
+            if visited_refs.insert(path.clone()) {
                 for item in items {
-                    apply_setting_item(item, file, env, out, warnings, visited_refs);
+                    apply_setting_item(item, file, env, out, warnings, visited_refs, platform_scope, build_scalas);
                 }
+                visited_refs.remove(&path);
             }
             return;
         }
@@ -1126,7 +1158,7 @@ fn apply_setting_item(
         && items.iter().any(|i| is_setting_like_expr(&i.node))
     {
         for item in &items {
-            apply_setting_item(item, file, env, out, warnings, visited_refs);
+            apply_setting_item(item, file, env, out, warnings, visited_refs, platform_scope, build_scalas);
         }
         return;
     }
@@ -1147,7 +1179,11 @@ fn apply_setting_item(
             for arg in args {
                 if let Some(mut dep) = eval_dep(&arg.node, arg.line, env, Scope::Provided, true) {
                     dep.is_compiler_plugin = true;
-                    out.compiler_plugins.push(dep);
+                    if let Some(plat) = platform_scope {
+                        out.variant_overrides.entry(plat.to_string()).or_default().compiler_plugins.push(dep);
+                    } else {
+                        out.compiler_plugins.push(dep);
+                    }
                 } else {
                     warnings.push(ImportWarning {
                         file: Some(file.to_string()),
@@ -1196,52 +1232,66 @@ fn apply_setting_item(
 
     match key.as_str() {
         "name" => {
-            if let Some(s) = eval_string(&rhs.node, env) {
+            if platform_scope.is_none()
+                && let Some(s) = eval_string(&rhs.node, env)
+            {
                 out.name = Some(s);
             }
         }
         "organization" => {
-            if let Some(s) = eval_string(&rhs.node, env) {
+            if platform_scope.is_none()
+                && let Some(s) = eval_string(&rhs.node, env)
+            {
                 out.organization = Some(s);
             }
         }
         "version" => {
-            if let Some(s) = eval_string(&rhs.node, env) {
+            if platform_scope.is_none()
+                && let Some(s) = eval_string(&rhs.node, env)
+            {
                 out.version = Some(s);
             }
         }
         "scalaVersion" => {
-            if let Some(s) = eval_string(&rhs.node, env) {
-                out.scala_version = Some(s);
-            } else {
-                warnings.push(ImportWarning {
-                    file: Some(file.to_string()),
-                    line: Some(expr.line),
-                    kind: "unsupported-setting",
-                    message: "could not statically resolve `scalaVersion`; set `scala:` manually".to_string(),
-                });
+            if platform_scope.is_none() {
+                if let Some(s) = eval_string(&rhs.node, env) {
+                    out.scala_version = Some(s);
+                } else {
+                    warnings.push(ImportWarning {
+                        file: Some(file.to_string()),
+                        line: Some(expr.line),
+                        kind: "unsupported-setting",
+                        message: "could not statically resolve `scalaVersion`; set `scala:` manually".to_string(),
+                    });
+                }
             }
         }
         "crossScalaVersions" => {
-            if let Some(list) = eval_string_list(&rhs.node, env) {
-                out.cross_scala_versions = list;
-            } else {
-                warnings.push(ImportWarning {
-                    file: Some(file.to_string()),
-                    line: Some(expr.line),
-                    kind: "unsupported-setting",
-                    message: "could not statically resolve `crossScalaVersions`; set `scala:` list manually"
-                        .to_string(),
-                });
+            if platform_scope.is_none() {
+                if let Some(list) = eval_string_list(&rhs.node, env) {
+                    out.cross_scala_versions = list;
+                } else {
+                    warnings.push(ImportWarning {
+                        file: Some(file.to_string()),
+                        line: Some(expr.line),
+                        kind: "unsupported-setting",
+                        message: "could not statically resolve `crossScalaVersions`; set `scala:` list manually"
+                            .to_string(),
+                    });
+                }
             }
         }
         "autoScalaLibrary" => {
-            if let Expr::Bool(b) = rhs.node {
+            if platform_scope.is_none()
+                && let Expr::Bool(b) = rhs.node
+            {
                 out.auto_scala_library = Some(b);
             }
         }
         "crossPaths" => {
-            if let Expr::Bool(b) = rhs.node {
+            if platform_scope.is_none()
+                && let Expr::Bool(b) = rhs.node
+            {
                 out.cross_paths = Some(b);
             }
         }
@@ -1258,16 +1308,27 @@ fn apply_setting_item(
                 None
             };
             let default_scope = explicit_scope.unwrap_or(Scope::Compile);
+            let configured_scalas = effective_configured_scalas(out, build_scalas);
             match op.as_str() {
                 ":=" => {
-                    clear_deps_for_scope(out, explicit_scope);
-                    extract_deps_rhs(rhs, file, env, default_scope, out, warnings);
+                    clear_deps_for_scope(out, explicit_scope, platform_scope, file, expr.line, warnings);
+                    extract_deps_rhs(rhs, file, env, default_scope, platform_scope, &configured_scalas, out, warnings);
                 }
                 "+=" | "++=" => {
-                    extract_deps_rhs(rhs, file, env, default_scope, out, warnings);
+                    extract_deps_rhs(rhs, file, env, default_scope, platform_scope, &configured_scalas, out, warnings);
                 }
                 "-=" | "--=" => {
-                    remove_deps_rhs(rhs, op, file, env, default_scope, out, warnings);
+                    remove_deps_rhs(
+                        rhs,
+                        op,
+                        file,
+                        env,
+                        default_scope,
+                        platform_scope,
+                        &configured_scalas,
+                        out,
+                        warnings,
+                    );
                 }
                 "~=" => {
                     warnings.push(ImportWarning {
@@ -1283,16 +1344,18 @@ fn apply_setting_item(
             }
         }
         "dependencyOverrides" => {
-            if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, Scope::Compile) {
-                out.overrides.extend(deps);
-            } else {
-                warnings.push(ImportWarning {
-                    file: Some(file.to_string()),
-                    line: Some(expr.line),
-                    kind: "unsupported-setting",
-                    message: "could not statically resolve `dependencyOverrides`; review `overrides:` manually"
-                        .to_string(),
-                });
+            if platform_scope.is_none() {
+                if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, Scope::Compile) {
+                    out.overrides.extend(deps);
+                } else {
+                    warnings.push(ImportWarning {
+                        file: Some(file.to_string()),
+                        line: Some(expr.line),
+                        kind: "unsupported-setting",
+                        message: "could not statically resolve `dependencyOverrides`; review `overrides:` manually"
+                            .to_string(),
+                    });
+                }
             }
         }
         "scalacOptions" => {
@@ -1309,11 +1372,20 @@ fn apply_setting_item(
                 return;
             }
             if op == ":=" {
-                out.scalac_options.clear();
+                if let Some(plat) = platform_scope {
+                    for (sel, ov) in &mut out.variant_overrides {
+                        if selector_belongs_to_platform(sel, plat) {
+                            ov.scalac_options.clear();
+                        }
+                    }
+                } else {
+                    out.scalac_options.clear();
+                }
             }
-            if !extract_conditional_string_list(rhs, env, |sel, opts| {
-                if let Some(sel) = sel {
-                    out.variant_overrides.entry(sel).or_default().scalac_options.extend(opts);
+            let configured_scalas = effective_configured_scalas(out, build_scalas);
+            if !extract_conditional_string_list(rhs, env, &configured_scalas, |sel, opts| {
+                if let Some(full_sel) = combine_selector(platform_scope, sel.as_deref()) {
+                    out.variant_overrides.entry(full_sel).or_default().scalac_options.extend(opts);
                 } else {
                     out.scalac_options.extend(opts);
                 }
@@ -1330,11 +1402,20 @@ fn apply_setting_item(
         }
         "javacOptions" => {
             if op == ":=" {
-                out.javac_options.clear();
+                if let Some(plat) = platform_scope {
+                    for (sel, ov) in &mut out.variant_overrides {
+                        if selector_belongs_to_platform(sel, plat) {
+                            ov.javac_options.clear();
+                        }
+                    }
+                } else {
+                    out.javac_options.clear();
+                }
             }
-            if !extract_conditional_string_list(rhs, env, |sel, opts| {
-                if let Some(sel) = sel {
-                    out.variant_overrides.entry(sel).or_default().javac_options.extend(opts);
+            let configured_scalas = effective_configured_scalas(out, build_scalas);
+            if !extract_conditional_string_list(rhs, env, &configured_scalas, |sel, opts| {
+                if let Some(full_sel) = combine_selector(platform_scope, sel.as_deref()) {
+                    out.variant_overrides.entry(full_sel).or_default().javac_options.extend(opts);
                 } else {
                     out.javac_options.extend(opts);
                 }
@@ -1349,12 +1430,16 @@ fn apply_setting_item(
             }
         }
         "mainClass" => {
-            if let Some(mc) = eval_opt_string(&rhs.node, env) {
+            if platform_scope.is_none()
+                && let Some(mc) = eval_opt_string(&rhs.node, env)
+            {
                 out.main_class = mc;
             }
         }
         "fork" => {
-            if let Expr::Bool(b) = rhs.node {
+            if platform_scope.is_none()
+                && let Expr::Bool(b) = rhs.node
+            {
                 out.fork = Some(b);
                 if !b {
                     warnings.push(ImportWarning {
@@ -1370,10 +1455,18 @@ fn apply_setting_item(
         }
         "javaOptions" => {
             if op == ":=" {
-                out.jvm_options.clear();
+                if let Some(plat) = platform_scope {
+                    out.variant_overrides.entry(plat.to_string()).or_default().jvm_options.clear();
+                } else {
+                    out.jvm_options.clear();
+                }
             }
             if let Some(opts) = eval_string_or_list(&rhs.node, env) {
-                out.jvm_options.extend(opts);
+                if let Some(plat) = platform_scope {
+                    out.variant_overrides.entry(plat.to_string()).or_default().jvm_options.extend(opts);
+                } else {
+                    out.jvm_options.extend(opts);
+                }
             } else {
                 warnings.push(ImportWarning {
                     file: Some(file.to_string()),
@@ -1385,11 +1478,22 @@ fn apply_setting_item(
         }
         "envVars" => {
             if op == ":=" {
-                out.env.clear();
+                if let Some(plat) = platform_scope {
+                    out.variant_overrides.entry(plat.to_string()).or_default().env.clear();
+                } else {
+                    out.env.clear();
+                }
             }
             if let Some(entries) = eval_string_map(&rhs.node, env) {
-                for (k, v) in entries {
-                    out.env.insert(k, v);
+                if let Some(plat) = platform_scope {
+                    let target = &mut out.variant_overrides.entry(plat.to_string()).or_default().env;
+                    for (k, v) in entries {
+                        target.insert(k, v);
+                    }
+                } else {
+                    for (k, v) in entries {
+                        out.env.insert(k, v);
+                    }
                 }
             } else {
                 warnings.push(ImportWarning {
@@ -1401,10 +1505,14 @@ fn apply_setting_item(
             }
         }
         "resolvers" => {
-            extract_resolvers_rhs(rhs, file, env, &mut out.resolvers, warnings);
+            if platform_scope.is_none() {
+                extract_resolvers_rhs(rhs, file, env, &mut out.resolvers, warnings);
+            }
         }
         "versionScheme" => {
-            if let Some(Some(s)) = eval_opt_string(&rhs.node, env) {
+            if platform_scope.is_none()
+                && let Some(Some(s)) = eval_opt_string(&rhs.node, env)
+            {
                 match parse_version_scheme(&s) {
                     Some(vs) => out.version_scheme = Some(vs),
                     None => warnings.push(ImportWarning {
@@ -1417,12 +1525,16 @@ fn apply_setting_item(
             }
         }
         "skip" if scope_has("publish") || scope_has("publishLocal") => {
-            if let Expr::Bool(true) = rhs.node {
+            if platform_scope.is_none()
+                && let Expr::Bool(true) = rhs.node
+            {
                 out.publish = Some(false);
             }
         }
         "publishArtifact" if !scope_has("Test") => {
-            if let Expr::Bool(b) = rhs.node {
+            if platform_scope.is_none()
+                && let Expr::Bool(b) = rhs.node
+            {
                 out.publish = Some(b);
             }
         }
@@ -1496,16 +1608,47 @@ fn apply_setting_item(
     env.flush_ambiguities(file, expr.line, warnings);
 }
 
-fn merge_settings_into_variant(target: &mut ExtractedSettings, selector: &str, sub: &ExtractedSettings) {
-    let ov = target.variant_overrides.entry(selector.to_string()).or_default();
-    ov.scalac_options.extend(sub.scalac_options.iter().cloned());
-    ov.javac_options.extend(sub.javac_options.iter().cloned());
-    ov.dependencies.extend(sub.dependencies.iter().cloned());
-    ov.compiler_plugins.extend(sub.compiler_plugins.iter().cloned());
-    ov.jvm_options.extend(sub.jvm_options.iter().cloned());
-    for (k, v) in &sub.env {
-        ov.env.insert(k.clone(), v.clone());
+fn collect_configured_scalas(settings: &ExtractedSettings) -> Vec<String> {
+    let mut versions = Vec::new();
+    for v in &settings.cross_scala_versions {
+        if !versions.contains(v) {
+            versions.push(v.clone());
+        }
     }
+    if let Some(v) = &settings.scala_version
+        && !versions.contains(v)
+    {
+        versions.push(v.clone());
+    }
+    versions
+}
+
+fn effective_configured_scalas(out: &ExtractedSettings, build_defaults: &[String]) -> Vec<String> {
+    let local = collect_configured_scalas(out);
+    if local.is_empty() { build_defaults.to_vec() } else { local }
+}
+
+fn combine_selector(platform_scope: Option<&str>, cond_selector: Option<&str>) -> Option<String> {
+    match (platform_scope, cond_selector) {
+        (Some(plat), Some(sel)) => {
+            if sel == plat || sel.starts_with(&format!("{plat}-")) {
+                Some(sel.to_string())
+            } else {
+                Some(format!("{plat}-{sel}"))
+            }
+        }
+        (Some(plat), None) => Some(plat.to_string()),
+        (None, Some(sel)) => Some(sel.to_string()),
+        (None, None) => None,
+    }
+}
+
+fn selector_belongs_to_platform(sel: &str, plat: &str) -> bool {
+    sel == plat || sel.starts_with(&format!("{plat}-"))
+}
+
+fn selector_is_shared_with_platform(sel: &str) -> bool {
+    !matches!(sel.split('-').next(), Some("jvm" | "js" | "native"))
 }
 
 fn unpack_scoped_key(expr: &Expr) -> (Vec<String>, String) {
@@ -1545,7 +1688,85 @@ fn unpack_scoped_key(expr: &Expr) -> (Vec<String>, String) {
     }
 }
 
-fn clear_deps_for_scope(out: &mut ExtractedSettings, explicit_scope: Option<Scope>) {
+fn clear_deps_for_scope(
+    out: &mut ExtractedSettings,
+    explicit_scope: Option<Scope>,
+    platform_scope: Option<&str>,
+    file: &str,
+    line: usize,
+    warnings: &mut Vec<ImportWarning>,
+) {
+    if let Some(plat) = platform_scope {
+        // Clear existing platform-specific deps matching the scope.
+        for (sel, ov) in &mut out.variant_overrides {
+            if selector_belongs_to_platform(sel, plat) {
+                match explicit_scope {
+                    Some(sc) => ov.dependencies.retain(|d| d.scope != sc),
+                    None => {
+                        ov.dependencies.clear();
+                        ov.compiler_plugins.clear();
+                    }
+                }
+            }
+        }
+        // Check whether shared (base or non-platform-scoped) deps exist in this scope that
+        // scpm's additive `variants:` model cannot drop on only this platform.
+        let mut unremovable: Vec<String> = Vec::new();
+        let push_dep = |unremovable: &mut Vec<String>, dep: &ParsedDep| {
+            if explicit_scope.is_none_or(|sc| dep.scope == sc) {
+                let coord = dep.coord_string();
+                if !unremovable.contains(&coord) {
+                    unremovable.push(coord);
+                }
+            }
+        };
+        let push_plugin = |unremovable: &mut Vec<String>, plugin: &ParsedDep| {
+            let coord = plugin.coord_string();
+            if !unremovable.contains(&coord) {
+                unremovable.push(coord);
+            }
+        };
+        for dep in &out.dependencies {
+            push_dep(&mut unremovable, dep);
+        }
+        if explicit_scope.is_none() {
+            for plugin in &out.compiler_plugins {
+                push_plugin(&mut unremovable, plugin);
+            }
+        }
+        for (sel, ov) in &out.variant_overrides {
+            if selector_is_shared_with_platform(sel) {
+                for dep in &ov.dependencies {
+                    push_dep(&mut unremovable, dep);
+                }
+                if explicit_scope.is_none() {
+                    for plugin in &ov.compiler_plugins {
+                        push_plugin(&mut unremovable, plugin);
+                    }
+                }
+            }
+        }
+        if !unremovable.is_empty() {
+            let scope_prefix = match explicit_scope {
+                Some(Scope::Compile) => "Compile / ",
+                Some(Scope::Test) => "Test / ",
+                Some(Scope::Provided) => "Provided / ",
+                Some(Scope::Runtime) => "Runtime / ",
+                None => "",
+            };
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(line),
+                kind: "unsupported-setting",
+                message: format!(
+                    "platform-scoped `{scope_prefix}libraryDependencies := ...` in `{plat}` settings cannot drop shared dependencies [{}] from only `{plat}` in `scpm.yaml`; move per-platform dependencies under `variants:` manually",
+                    unremovable.join(", ")
+                ),
+            });
+        }
+        return;
+    }
+
     match explicit_scope {
         Some(sc) => {
             out.dependencies.retain(|d| d.scope != sc);
@@ -1567,15 +1788,28 @@ fn clear_deps_for_scope(out: &mut ExtractedSettings, explicit_scope: Option<Scop
 fn dep_matches_removal(existing: &ParsedDep, rem: &ParsedDep) -> bool {
     existing.org == rem.org
         && existing.name == rem.name
+        && existing.version == rem.version
         && existing.cross == rem.cross
+        && existing.platform_cross == rem.platform_cross
         && existing.scope == rem.scope
+        && existing.classifier == rem.classifier
+        && existing.exclude == rem.exclude
+        && existing.transitive.unwrap_or(true) == rem.transitive.unwrap_or(true)
         && existing.is_compiler_plugin == rem.is_compiler_plugin
+        && existing.optional_mapped == rem.optional_mapped
 }
 
-fn remove_dep_from_list(list: &mut Vec<ParsedDep>, rem: &ParsedDep) -> bool {
-    let before = list.len();
-    list.retain(|d| !dep_matches_removal(d, rem));
-    list.len() < before
+fn remove_dep_from_list(list: &mut Vec<ParsedDep>, rem: &ParsedDep, remove_all: bool) -> bool {
+    if remove_all {
+        let before = list.len();
+        list.retain(|d| !dep_matches_removal(d, rem));
+        list.len() < before
+    } else if let Some(pos) = list.iter().position(|d| dep_matches_removal(d, rem)) {
+        list.remove(pos);
+        true
+    } else {
+        false
+    }
 }
 
 fn remove_dep(
@@ -1586,12 +1820,13 @@ fn remove_dep(
     out: &mut ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
 ) {
+    let remove_all = op != "--=";
     if let Some(sel) = selector {
         let removed_from_variant = out.variant_overrides.get_mut(sel).is_some_and(|ov| {
             if rem.is_compiler_plugin {
-                remove_dep_from_list(&mut ov.compiler_plugins, rem)
+                remove_dep_from_list(&mut ov.compiler_plugins, rem, remove_all)
             } else {
-                remove_dep_from_list(&mut ov.dependencies, rem)
+                remove_dep_from_list(&mut ov.dependencies, rem, remove_all)
             }
         });
         let present_in_base = if rem.is_compiler_plugin {
@@ -1599,7 +1834,16 @@ fn remove_dep(
         } else {
             out.dependencies.iter().any(|d| dep_matches_removal(d, rem))
         };
-        if present_in_base || !removed_from_variant {
+        let present_in_shared_variant = matches!(sel.split('-').next(), Some("jvm" | "js" | "native"))
+            && out.variant_overrides.iter().any(|(k, ov)| {
+                selector_is_shared_with_platform(k)
+                    && if rem.is_compiler_plugin {
+                        ov.compiler_plugins.iter().any(|d| dep_matches_removal(d, rem))
+                    } else {
+                        ov.dependencies.iter().any(|d| dep_matches_removal(d, rem))
+                    }
+            });
+        if present_in_base || present_in_shared_variant || !removed_from_variant {
             warnings.push(ImportWarning {
                 file: Some(file.to_string()),
                 line: Some(rem.line),
@@ -1614,17 +1858,19 @@ fn remove_dep(
     }
 
     let mut removed = if rem.is_compiler_plugin {
-        remove_dep_from_list(&mut out.compiler_plugins, rem)
+        remove_dep_from_list(&mut out.compiler_plugins, rem, remove_all)
     } else {
-        remove_dep_from_list(&mut out.dependencies, rem)
+        remove_dep_from_list(&mut out.dependencies, rem, remove_all)
     };
-    for ov in out.variant_overrides.values_mut() {
-        let hit = if rem.is_compiler_plugin {
-            remove_dep_from_list(&mut ov.compiler_plugins, rem)
-        } else {
-            remove_dep_from_list(&mut ov.dependencies, rem)
-        };
-        removed |= hit;
+    if remove_all || !removed {
+        for ov in out.variant_overrides.values_mut() {
+            let hit = if rem.is_compiler_plugin {
+                remove_dep_from_list(&mut ov.compiler_plugins, rem, remove_all)
+            } else {
+                remove_dep_from_list(&mut ov.dependencies, rem, remove_all)
+            };
+            removed |= hit;
+        }
     }
     if !removed {
         warnings.push(ImportWarning {
@@ -1639,28 +1885,32 @@ fn remove_dep(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remove_deps_rhs(
     rhs: &Spanned<Expr>,
     op: &str,
     file: &str,
     env: &SymbolEnv,
     default_scope: Scope,
+    platform_scope: Option<&str>,
+    configured_scalas: &[String],
     out: &mut ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
 ) {
     if let Expr::Infix { lhs, op: join_op, rhs: right } = &rhs.node
         && join_op == "++"
     {
-        remove_deps_rhs(lhs, op, file, env, default_scope, out, warnings);
-        remove_deps_rhs(right, op, file, env, default_scope, out, warnings);
+        remove_deps_rhs(lhs, op, file, env, default_scope, platform_scope, configured_scalas, out, warnings);
+        remove_deps_rhs(right, op, file, env, default_scope, platform_scope, configured_scalas, out, warnings);
         return;
     }
 
-    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+    if let Some(cond) = eval_conditional_branches(&rhs.node, configured_scalas) {
         for (selector, branch_expr) in cond.branches {
+            let eff_selector = combine_selector(platform_scope, selector.as_deref());
             if let Some(deps) = eval_dep_or_list(&branch_expr.node, branch_expr.line, env, default_scope) {
                 for dep in deps {
-                    remove_dep(&dep, selector.as_deref(), op, file, out, warnings);
+                    remove_dep(&dep, eff_selector.as_deref(), op, file, out, warnings);
                 }
             } else if !is_empty_collection(&branch_expr.node) {
                 warnings.push(ImportWarning {
@@ -1688,7 +1938,7 @@ fn remove_deps_rhs(
 
     if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, default_scope) {
         for dep in deps {
-            remove_dep(&dep, None, op, file, out, warnings);
+            remove_dep(&dep, platform_scope, op, file, out, warnings);
         }
     } else if !is_empty_collection(&rhs.node) {
         warnings.push(ImportWarning {
@@ -1700,11 +1950,14 @@ fn remove_deps_rhs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_deps_rhs(
     rhs: &Spanned<Expr>,
     file: &str,
     env: &SymbolEnv,
     default_scope: Scope,
+    platform_scope: Option<&str>,
+    configured_scalas: &[String],
     out: &mut ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
 ) {
@@ -1712,17 +1965,18 @@ fn extract_deps_rhs(
     if let Expr::Infix { lhs, op, rhs: right } = &rhs.node
         && op == "++"
     {
-        extract_deps_rhs(lhs, file, env, default_scope, out, warnings);
-        extract_deps_rhs(right, file, env, default_scope, out, warnings);
+        extract_deps_rhs(lhs, file, env, default_scope, platform_scope, configured_scalas, out, warnings);
+        extract_deps_rhs(right, file, env, default_scope, platform_scope, configured_scalas, out, warnings);
         return;
     }
 
     // Handle `CrossVersion.partialVersion(...) match { ... }` or `if (scalaBinaryVersion.value == ...) ...`
-    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+    if let Some(cond) = eval_conditional_branches(&rhs.node, configured_scalas) {
         for (selector, branch_expr) in cond.branches {
+            let eff_selector = combine_selector(platform_scope, selector.as_deref());
             if let Some(deps) = eval_dep_or_list(&branch_expr.node, branch_expr.line, env, default_scope) {
                 for dep in deps {
-                    record_dep(dep, selector.as_deref(), file, out, warnings);
+                    record_dep(dep, eff_selector.as_deref(), file, out, warnings);
                 }
             } else if !is_empty_collection(&branch_expr.node) {
                 warnings.push(ImportWarning {
@@ -1748,7 +2002,7 @@ fn extract_deps_rhs(
 
     if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, default_scope) {
         for dep in deps {
-            record_dep(dep, None, file, out, warnings);
+            record_dep(dep, platform_scope, file, out, warnings);
         }
     } else if !is_empty_collection(&rhs.node) {
         warnings.push(ImportWarning {
@@ -1783,31 +2037,41 @@ fn record_dep(
     }
 }
 
-fn extract_conditional_string_list<F>(rhs: &Spanned<Expr>, env: &SymbolEnv, mut emit: F) -> bool
+fn extract_conditional_string_list<F>(
+    rhs: &Spanned<Expr>,
+    env: &SymbolEnv,
+    configured_scalas: &[String],
+    mut emit: F,
+) -> bool
 where
     F: FnMut(Option<String>, Vec<String>),
 {
-    extract_conditional_string_list_rec(rhs, env, &mut emit)
+    extract_conditional_string_list_rec(rhs, env, configured_scalas, &mut emit)
 }
 
-fn extract_conditional_string_list_rec<F>(rhs: &Spanned<Expr>, env: &SymbolEnv, emit: &mut F) -> bool
+fn extract_conditional_string_list_rec<F>(
+    rhs: &Spanned<Expr>,
+    env: &SymbolEnv,
+    configured_scalas: &[String],
+    emit: &mut F,
+) -> bool
 where
     F: FnMut(Option<String>, Vec<String>),
 {
     if let Expr::Infix { lhs, op, rhs: right } = &rhs.node
         && matches!(op.as_str(), "++" | "+:" | ":+")
     {
-        let a = extract_conditional_string_list_rec(lhs, env, emit);
-        let b = extract_conditional_string_list_rec(right, env, emit);
+        let a = extract_conditional_string_list_rec(lhs, env, configured_scalas, emit);
+        let b = extract_conditional_string_list_rec(right, env, configured_scalas, emit);
         return a && b;
     }
     if let Expr::Block(stmts) = &rhs.node
         && stmts.len() == 1
         && let Stmt::Expr(inner) = &stmts[0].node
     {
-        return extract_conditional_string_list_rec(inner, env, emit);
+        return extract_conditional_string_list_rec(inner, env, configured_scalas, emit);
     }
-    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+    if let Some(cond) = eval_conditional_branches(&rhs.node, configured_scalas) {
         let mut all_ok = !cond.untranslatable;
         for (selector, branch_expr) in cond.branches {
             if is_empty_collection(&branch_expr.node) {
@@ -1845,6 +2109,10 @@ impl ScalaSeriesMask {
     const SCALA2: Self = Self(Self::S212.0 | Self::S213.0);
     const ALL: Self = Self(Self::S212.0 | Self::S213.0 | Self::S3.0);
 
+    const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
     const fn intersect(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
@@ -1876,6 +2144,38 @@ impl ScalaSeriesMask {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScalaVersionKey {
+    /// Exact `scalaVersion` or `scalaVersion.value`.
+    Full,
+    /// Exact `scalaBinaryVersion` or `scalaBinaryVersion.value`.
+    Binary,
+}
+
+fn match_scala_version_key(expr: &Expr) -> Option<ScalaVersionKey> {
+    match expr {
+        Expr::Ident(s) if s == "scalaVersion" => Some(ScalaVersionKey::Full),
+        Expr::Ident(s) if s == "scalaBinaryVersion" => Some(ScalaVersionKey::Binary),
+        Expr::Select { target, name } if name == "value" => match &target.node {
+            Expr::Ident(s) if s == "scalaVersion" => Some(ScalaVersionKey::Full),
+            Expr::Ident(s) if s == "scalaBinaryVersion" => Some(ScalaVersionKey::Binary),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_partial_version_scrutinee(expr: &Expr) -> bool {
+    if let Expr::Apply { func, args } = expr
+        && args.len() == 1
+        && matches!(expr_head_name(&func.node).as_deref(), Some("partialVersion"))
+        && match_scala_version_key(&args[0].node) == Some(ScalaVersionKey::Full)
+    {
+        return true;
+    }
+    false
+}
+
 struct ConditionalBranches<'a> {
     branches: Vec<(Option<String>, &'a Spanned<Expr>)>,
     untranslatable: bool,
@@ -1901,23 +2201,26 @@ fn unwrap_single_block(expr: &Spanned<Expr>) -> &Spanned<Expr> {
 /// Evaluates `CrossVersion.partialVersion(scalaVersion.value) match { ... }` or
 /// `if (scalaBinaryVersion.value == "3") ... else if (...) ... else ...` into
 /// first-match-wins `(Option<selector>, branch_expr)` pairs.
-fn eval_conditional_branches(expr: &Expr) -> Option<ConditionalBranches<'_>> {
-    eval_conditional_branches_in(expr, ScalaSeriesMask::ALL)
+fn eval_conditional_branches<'a>(expr: &'a Expr, configured_scalas: &[String]) -> Option<ConditionalBranches<'a>> {
+    eval_conditional_branches_in(expr, ScalaSeriesMask::ALL, configured_scalas)
 }
 
-fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option<ConditionalBranches<'_>> {
+fn eval_conditional_branches_in<'a>(
+    expr: &'a Expr,
+    allowed: ScalaSeriesMask,
+    configured_scalas: &[String],
+) -> Option<ConditionalBranches<'a>> {
     match expr {
         Expr::Block(stmts) if stmts.len() == 1 => {
             if let Stmt::Expr(inner) = &stmts[0].node {
-                return eval_conditional_branches_in(&inner.node, allowed);
+                return eval_conditional_branches_in(&inner.node, allowed, configured_scalas);
             }
             None
         }
         Expr::Match { scrutinee, cases } => {
-            let scrut = expr_summary(&scrutinee.node);
-            let is_partial_ver = scrut.contains("partialVersion");
-            let is_bin_ver = scrut.contains("scalaBinaryVersion") || scrut.contains("scalaVersion");
-            if !is_partial_ver && !is_bin_ver {
+            let is_partial_ver = is_partial_version_scrutinee(&scrutinee.node);
+            let scrut_key = match_scala_version_key(&scrutinee.node);
+            if !is_partial_ver && scrut_key.is_none() {
                 return None;
             }
             let mut out = Vec::new();
@@ -1926,7 +2229,7 @@ fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option
             let mut untranslatable = false;
 
             for case in cases {
-                match match_case_series(case, is_partial_ver) {
+                match match_case_series(case, is_partial_ver, scrut_key, configured_scalas) {
                     CaseMatch::Exact(mask) => {
                         if prior_unknown {
                             if !is_empty_collection(&case.body.node) {
@@ -1964,7 +2267,7 @@ fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option
                     }
                     CaseMatch::Unknown => {
                         prior_unknown = true;
-                        if !is_empty_collection(&case.body.node) {
+                        if case.guard.is_some() || !is_empty_collection(&case.body.node) {
                             untranslatable = true;
                         }
                     }
@@ -1973,7 +2276,7 @@ fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option
             Some(ConditionalBranches { branches: out, untranslatable })
         }
         Expr::If { cond, then_branch, else_branch } => {
-            let cond_mask = eval_scala_version_condition_mask(&cond.node)?;
+            let cond_mask = eval_scala_version_condition_mask(&cond.node, configured_scalas)?;
             let then_mask = allowed.intersect(cond_mask);
             let else_mask = allowed.difference(cond_mask);
 
@@ -1989,7 +2292,7 @@ fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option
             if let Some(eb) = else_branch {
                 let inner_eb = unwrap_single_block(eb);
                 if matches!(inner_eb.node, Expr::If { .. } | Expr::Match { .. }) {
-                    if let Some(sub) = eval_conditional_branches_in(&inner_eb.node, else_mask) {
+                    if let Some(sub) = eval_conditional_branches_in(&inner_eb.node, else_mask, configured_scalas) {
                         out.extend(sub.branches);
                         untranslatable |= sub.untranslatable;
                     } else if !else_mask.is_empty() {
@@ -2008,7 +2311,35 @@ fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option
     }
 }
 
-fn match_case_series(case: &MatchCase, is_partial_ver: bool) -> CaseMatch {
+fn parse_scala3_minor(version: &str) -> Option<i64> {
+    let rest = version.strip_prefix("3.")?;
+    let minor_str = rest.split(['.', '-']).next()?;
+    minor_str.parse::<i64>().ok()
+}
+
+fn eval_scala3_minor_predicate(configured_scalas: &[String], pred: impl Fn(i64) -> Option<bool>) -> Option<bool> {
+    let s3_minors: Vec<i64> = configured_scalas.iter().filter_map(|v| parse_scala3_minor(v)).collect();
+    if s3_minors.is_empty() {
+        return None;
+    }
+    let mut agreed: Option<bool> = None;
+    for minor in s3_minors {
+        let res = pred(minor)?;
+        match agreed {
+            None => agreed = Some(res),
+            Some(prev) if prev != res => return None,
+            Some(_) => {}
+        }
+    }
+    agreed
+}
+
+fn match_case_series(
+    case: &MatchCase,
+    is_partial_ver: bool,
+    scrut_key: Option<ScalaVersionKey>,
+    configured_scalas: &[String],
+) -> CaseMatch {
     if is_partial_ver {
         if let Expr::Ident(s) = &case.pattern.node {
             if case.guard.is_some() {
@@ -2037,18 +2368,37 @@ fn match_case_series(case: &MatchCase, is_partial_ver: bool) -> CaseMatch {
                 Expr::Int(n) => Some(*n),
                 _ => None,
             };
+            let minor_var = match &pair[1].node {
+                Expr::Ident(s) if s != "_" && s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) => {
+                    Some(s.as_str())
+                }
+                _ => None,
+            };
             if let Some(guard) = &case.guard {
                 if major == Some(2)
-                    && minor.is_none()
-                    && let Some(mask) = guard_to_scala2_mask(&guard.node)
+                    && let Some(var) = minor_var
+                    && let Some(mask) = guard_to_scala2_mask(&guard.node, var)
                 {
                     return CaseMatch::Exact(mask);
+                }
+                if major == Some(3)
+                    && let Some(var) = minor_var
+                    && let Some(matched) =
+                        eval_scala3_minor_predicate(configured_scalas, |m| eval_minor_guard(&guard.node, var, m))
+                {
+                    return CaseMatch::Exact(if matched { ScalaSeriesMask::S3 } else { ScalaSeriesMask::EMPTY });
                 }
                 return CaseMatch::Unknown;
             }
             return match (major, minor) {
                 (Some(3), None) => CaseMatch::Exact(ScalaSeriesMask::S3),
-                (Some(3), Some(_)) => CaseMatch::Unknown,
+                (Some(3), Some(m)) => {
+                    match eval_scala3_minor_predicate(configured_scalas, |configured_m| Some(configured_m == m)) {
+                        Some(true) => CaseMatch::Exact(ScalaSeriesMask::S3),
+                        Some(false) => CaseMatch::Exact(ScalaSeriesMask::EMPTY),
+                        None => CaseMatch::Unknown,
+                    }
+                }
                 (Some(2), Some(13)) => CaseMatch::Exact(ScalaSeriesMask::S213),
                 (Some(2), Some(12)) => CaseMatch::Exact(ScalaSeriesMask::S212),
                 (Some(2), Some(_)) => CaseMatch::Exact(ScalaSeriesMask::EMPTY),
@@ -2065,71 +2415,221 @@ fn match_case_series(case: &MatchCase, is_partial_ver: bool) -> CaseMatch {
             Expr::Ident(s) if s == "_" || s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) => {
                 CaseMatch::Wildcard
             }
-            Expr::Str(s) => match s.as_str() {
+            Expr::Str(s) if scrut_key == Some(ScalaVersionKey::Binary) => match s.as_str() {
                 "3" => CaseMatch::Exact(ScalaSeriesMask::S3),
                 "2.13" => CaseMatch::Exact(ScalaSeriesMask::S213),
                 "2.12" => CaseMatch::Exact(ScalaSeriesMask::S212),
                 "2.11" | "2.10" => CaseMatch::Exact(ScalaSeriesMask::EMPTY),
                 _ => CaseMatch::Unknown,
             },
+            Expr::Str(s) if scrut_key == Some(ScalaVersionKey::Full) => {
+                match eval_full_version_equals_mask(s, configured_scalas) {
+                    Some(mask) => CaseMatch::Exact(mask),
+                    None => CaseMatch::Unknown,
+                }
+            }
             _ => CaseMatch::Unknown,
         }
     }
 }
 
-fn guard_to_scala2_mask(guard: &Expr) -> Option<ScalaSeriesMask> {
-    if let Expr::Infix { op, rhs, .. } = guard
-        && let Expr::Int(n) = rhs.node
-    {
-        return match (op.as_str(), n) {
-            (">=", 13) | (">", 12) => Some(ScalaSeriesMask::S213),
-            ("<=", 12) | ("<", 13) => Some(ScalaSeriesMask::S212),
-            (">=", 12) | (">", 11) => Some(ScalaSeriesMask::SCALA2),
-            _ => None,
-        };
+fn eval_minor_operand(expr: &Expr, minor_var: &str, minor_val: i64) -> Option<i64> {
+    match expr {
+        Expr::Block(stmts) if stmts.len() == 1 => {
+            if let Stmt::Expr(inner) = &stmts[0].node {
+                eval_minor_operand(&inner.node, minor_var, minor_val)
+            } else {
+                None
+            }
+        }
+        Expr::Ident(name) if name == minor_var => Some(minor_val),
+        Expr::Int(n) => Some(*n),
+        _ => None,
     }
-    None
 }
 
-fn eval_scala_version_condition_mask(cond: &Expr) -> Option<ScalaSeriesMask> {
-    match cond {
-        Expr::Infix { lhs, op, rhs } if op == "==" || op == "!=" => {
-            let l = expr_summary(&lhs.node);
-            if !(l.contains("scalaBinaryVersion") || l.contains("scalaVersion")) {
-                return None;
+fn eval_minor_guard(guard: &Expr, minor_var: &str, minor_val: i64) -> Option<bool> {
+    match guard {
+        Expr::Block(stmts) if stmts.len() == 1 => {
+            if let Stmt::Expr(inner) = &stmts[0].node {
+                eval_minor_guard(&inner.node, minor_var, minor_val)
+            } else {
+                None
             }
-            if let Expr::Str(s) = &rhs.node {
-                let matched = match s.as_str() {
+        }
+        Expr::Infix { lhs, op, rhs } if op == "!" && matches!(&lhs.node, Expr::Ident(s) if s.is_empty()) => {
+            Some(!eval_minor_guard(&rhs.node, minor_var, minor_val)?)
+        }
+        Expr::Infix { lhs, op, rhs } if op == "&&" => {
+            let a = eval_minor_guard(&lhs.node, minor_var, minor_val)?;
+            let b = eval_minor_guard(&rhs.node, minor_var, minor_val)?;
+            Some(a && b)
+        }
+        Expr::Infix { lhs, op, rhs } if op == "||" => {
+            let a = eval_minor_guard(&lhs.node, minor_var, minor_val)?;
+            let b = eval_minor_guard(&rhs.node, minor_var, minor_val)?;
+            Some(a || b)
+        }
+        Expr::Infix { lhs, op, rhs } if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") => {
+            let l = eval_minor_operand(&lhs.node, minor_var, minor_val)?;
+            let r = eval_minor_operand(&rhs.node, minor_var, minor_val)?;
+            Some(match op.as_str() {
+                "==" => l == r,
+                "!=" => l != r,
+                "<" => l < r,
+                "<=" => l <= r,
+                ">" => l > r,
+                ">=" => l >= r,
+                _ => unreachable!(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn guard_to_scala2_mask(guard: &Expr, minor_var: &str) -> Option<ScalaSeriesMask> {
+    let m12 = eval_minor_guard(guard, minor_var, 12)?;
+    let m13 = eval_minor_guard(guard, minor_var, 13)?;
+    let mut mask = ScalaSeriesMask::EMPTY;
+    if m12 {
+        mask = mask.union(ScalaSeriesMask::S212);
+    }
+    if m13 {
+        mask = mask.union(ScalaSeriesMask::S213);
+    }
+    Some(mask)
+}
+
+/// Evaluates a predicate over configured full Scala versions for each supported binary series.
+/// `series_const` returns `Some(bool)` when the predicate is guaranteed constant for every version
+/// in a series (prefix `"2.12."`, `"2.13."`, or `"3."`), or `None` when it varies within that
+/// series and must be checked against `configured_scalas`.
+fn eval_series_full_predicate(
+    configured_scalas: &[String],
+    series_const: impl Fn(&str) -> Option<bool>,
+    full_pred: impl Fn(&str) -> bool,
+) -> Option<ScalaSeriesMask> {
+    let mut mask = ScalaSeriesMask::EMPTY;
+    for (bit, series_prefix) in
+        [(ScalaSeriesMask::S212, "2.12."), (ScalaSeriesMask::S213, "2.13."), (ScalaSeriesMask::S3, "3.")]
+    {
+        if let Some(constant) = series_const(series_prefix) {
+            if constant {
+                mask = mask.union(bit);
+            }
+            continue;
+        }
+        let matching: Vec<&str> =
+            configured_scalas.iter().map(String::as_str).filter(|v| v.starts_with(series_prefix)).collect();
+        if matching.is_empty() {
+            return None;
+        }
+        let mut agreed: Option<bool> = None;
+        for v in matching {
+            let val = full_pred(v);
+            match agreed {
+                None => agreed = Some(val),
+                Some(prev) if prev != val => return None,
+                Some(_) => {}
+            }
+        }
+        if agreed == Some(true) {
+            mask = mask.union(bit);
+        }
+    }
+    Some(mask)
+}
+
+fn eval_full_version_equals_mask(literal: &str, configured_scalas: &[String]) -> Option<ScalaSeriesMask> {
+    // Full Scala versions always contain a dot (e.g., `"3.5.2"`, `"2.13.16"`).
+    if !literal.contains('.') {
+        return None;
+    }
+    eval_series_full_predicate(
+        configured_scalas,
+        |series_prefix| if literal.starts_with(series_prefix) { None } else { Some(false) },
+        |v| v == literal,
+    )
+}
+
+fn eval_full_version_startswith_mask(prefix: &str, configured_scalas: &[String]) -> Option<ScalaSeriesMask> {
+    match prefix {
+        "3" | "3." => return Some(ScalaSeriesMask::S3),
+        "2.13" | "2.13." => return Some(ScalaSeriesMask::S213),
+        "2.12" | "2.12." => return Some(ScalaSeriesMask::S212),
+        "2" | "2." => return Some(ScalaSeriesMask::SCALA2),
+        "2.11" | "2.11." | "2.10" | "2.10." => return Some(ScalaSeriesMask::EMPTY),
+        _ => {}
+    }
+    if !(prefix.starts_with("3.") || prefix.starts_with("2.13.") || prefix.starts_with("2.12.")) {
+        return None;
+    }
+    eval_series_full_predicate(
+        configured_scalas,
+        |series_prefix| if prefix.starts_with(series_prefix) { None } else { Some(false) },
+        |v| v.starts_with(prefix),
+    )
+}
+
+fn eval_scala_version_condition_mask(cond: &Expr, configured_scalas: &[String]) -> Option<ScalaSeriesMask> {
+    match cond {
+        Expr::Block(stmts) if stmts.len() == 1 => {
+            if let Stmt::Expr(inner) = &stmts[0].node {
+                eval_scala_version_condition_mask(&inner.node, configured_scalas)
+            } else {
+                None
+            }
+        }
+        Expr::Infix { lhs, op, rhs } if op == "!" && matches!(&lhs.node, Expr::Ident(s) if s.is_empty()) => {
+            Some(ScalaSeriesMask::ALL.difference(eval_scala_version_condition_mask(&rhs.node, configured_scalas)?))
+        }
+        Expr::Infix { lhs, op, rhs } if op == "&&" => {
+            let a = eval_scala_version_condition_mask(&lhs.node, configured_scalas)?;
+            let b = eval_scala_version_condition_mask(&rhs.node, configured_scalas)?;
+            Some(a.intersect(b))
+        }
+        Expr::Infix { lhs, op, rhs } if op == "||" => {
+            let a = eval_scala_version_condition_mask(&lhs.node, configured_scalas)?;
+            let b = eval_scala_version_condition_mask(&rhs.node, configured_scalas)?;
+            Some(a.union(b))
+        }
+        Expr::Infix { lhs, op, rhs } if op == "==" || op == "!=" => {
+            let (key, lit) = match (match_scala_version_key(&lhs.node), &rhs.node) {
+                (Some(k), Expr::Str(s)) => (k, s.as_str()),
+                _ => match (match_scala_version_key(&rhs.node), &lhs.node) {
+                    (Some(k), Expr::Str(s)) => (k, s.as_str()),
+                    _ => return None,
+                },
+            };
+            let matched = match key {
+                ScalaVersionKey::Binary => match lit {
                     "3" => ScalaSeriesMask::S3,
                     "2.13" => ScalaSeriesMask::S213,
                     "2.12" => ScalaSeriesMask::S212,
+                    "2.11" | "2.10" => ScalaSeriesMask::EMPTY,
                     _ => return None,
-                };
-                if op == "==" {
-                    return Some(matched);
-                }
-                return Some(ScalaSeriesMask::ALL.difference(matched));
-            }
-            None
+                },
+                ScalaVersionKey::Full => eval_full_version_equals_mask(lit, configured_scalas)?,
+            };
+            if op == "==" { Some(matched) } else { Some(ScalaSeriesMask::ALL.difference(matched)) }
         }
-        Expr::Apply { func, args } => {
+        Expr::Apply { func, args } if args.len() == 1 => {
             if let Expr::Select { target, name } = &func.node
                 && name == "startsWith"
-                && expr_summary(&target.node).contains("scala")
-                && let Some(Spanned { node: Expr::Str(prefix), .. }) = args.first()
+                && let Some(key) = match_scala_version_key(&target.node)
+                && let Expr::Str(prefix) = &args[0].node
             {
-                if prefix.starts_with('3') {
-                    return Some(ScalaSeriesMask::S3);
-                }
-                if prefix.starts_with("2.13") {
-                    return Some(ScalaSeriesMask::S213);
-                }
-                if prefix.starts_with("2.12") {
-                    return Some(ScalaSeriesMask::S212);
-                }
-                if prefix.starts_with('2') {
-                    return Some(ScalaSeriesMask::SCALA2);
-                }
+                return match key {
+                    ScalaVersionKey::Binary => match prefix.as_str() {
+                        "3" => Some(ScalaSeriesMask::S3),
+                        "2.13" => Some(ScalaSeriesMask::S213),
+                        "2.12" => Some(ScalaSeriesMask::S212),
+                        "2" | "2." => Some(ScalaSeriesMask::SCALA2),
+                        "2.11" | "2.10" => Some(ScalaSeriesMask::EMPTY),
+                        _ => None,
+                    },
+                    ScalaVersionKey::Full => eval_full_version_startswith_mask(prefix, configured_scalas),
+                };
             }
             None
         }
@@ -2709,17 +3209,5 @@ fn dotted_path(expr: &Expr) -> Option<String> {
         Expr::Ident(s) => Some(s.clone()),
         Expr::Select { target, name } => Some(format!("{}.{name}", dotted_path(&target.node)?)),
         _ => None,
-    }
-}
-
-fn expr_summary(expr: &Expr) -> String {
-    match expr {
-        Expr::Ident(s) => s.clone(),
-        Expr::Select { target, name } => format!("{}.{name}", expr_summary(&target.node)),
-        Expr::Apply { func, args } => {
-            let a: Vec<String> = args.iter().map(|x| expr_summary(&x.node)).collect();
-            format!("{}({})", expr_summary(&func.node), a.join(", "))
-        }
-        _ => String::new(),
     }
 }
