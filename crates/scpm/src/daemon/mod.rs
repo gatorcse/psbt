@@ -24,6 +24,7 @@ use crate::fetch;
 mod client;
 mod lifecycle;
 mod server;
+pub mod top;
 
 pub use client::{connect_or_start, list, list_read_only, stop_all};
 pub use server::{ServeArgs, serve};

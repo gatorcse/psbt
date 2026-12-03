@@ -14,6 +14,7 @@ This writes:
 - `.idea/modules/<module>.iml` (one IntelliJ module per scpm module)
 - `.idea/libraries/scpm__*.xml` (dependencies and Scala SDKs)
 - `.idea/scala_compiler.xml` (compiler profiles, stripping scpm's SemanticDB flags)
+- `.idea/compiler.xml` (per-module `javacOptions` and bytecode target level when configured, removing obsolete `.idea/compiler.xml` if none remain)
 - `.idea/misc.xml` (project JDK, only when missing, marked as scpm-owned, or `--force` is passed)
 
 IntelliJ compiles into `.scpm/idea-out/<variant>/`, isolated from CLI builds in `.scpm/out/`.
@@ -38,7 +39,6 @@ ide:
 - Setting `ide.idea: true` in `scpm-workspace.yaml` refreshes `.idea/` on every non-frozen `scpm install` using cached sources JARs.
 
 ::: info Current Limitations
-- Per-module `javacOptions` are not written to `.idea/` yet.
 - Non-primary upstream variants fall back to module libraries pointing at `.scpm/out/<id>/classes`.
-- Full end-to-end testing inside a live IntelliJ IDEA session is still pending in `internal-docs/roadmap.md`.
+- Interactive verification inside a live IntelliJ IDEA GUI session remains manual (`#49`).
 :::

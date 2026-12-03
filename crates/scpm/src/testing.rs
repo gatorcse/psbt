@@ -2,12 +2,15 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::compile::{CompileError, Toolchain, classes_dir};
@@ -77,6 +80,16 @@ pub struct TestOptions {
     /// The JUnit report's file name in `test-reports/` (`None`: `junit.xml`). Several runs of
     /// one variant in one request (per-suite selections) each need their own.
     pub report_name: Option<String>,
+    /// Extra JVM options passed to the forked test JVM (e.g. `--jvm-opt` / `--debug`).
+    pub extra_jvm_options: Vec<String>,
+    /// Debug mode: run variants sequentially and stream logs immediately so JDWP port banners
+    /// appear before the suspended JVM waits for a debugger.
+    pub debug: bool,
+}
+
+/// JVM agentlib flag that suspends the JVM and opens a JDWP debug listener on `127.0.0.1:<port>`.
+pub fn jdwp_option(port: u16) -> String {
+    format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{port}")
 }
 
 /// `.scpm/out/<id>/test-classes`.
@@ -184,10 +197,11 @@ pub fn run_tests(
     reporter: &Arc<Reporter>,
     cancel: &CancelToken,
 ) -> bool {
-    reporter.set_stream_logs(variants.len() == 1);
+    reporter.set_stream_logs(variants.len() == 1 || opts.debug);
     let all_ok = Mutex::new(true);
     let queue = Mutex::new(variants.to_vec());
-    let parallelism = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4);
+    let parallelism =
+        if opts.debug { 1 } else { std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4) };
     std::thread::scope(|s| {
         for _ in 0..parallelism {
             s.spawn(|| {
@@ -266,11 +280,13 @@ fn fork_runner(
     let mut classpath = runner_cp.to_vec();
     classpath.extend(runtime_classpath(tc, v, true)?);
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let mut jvm_options = v.jvm_options.clone();
+    jvm_options.extend(opts.extra_jvm_options.iter().cloned());
     let spec = worker::Spawn {
         name: "the test JVM",
         classpath: &classpath,
         main: "scpm.testrunner.Main",
-        jvm_options: &v.jvm_options,
+        jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
         cwd: Some(&module_dir),
         log_file: None,
@@ -453,11 +469,22 @@ fn esc(s: &str) -> String {
 /// is replaced by the JVM, so signals and exit codes behave exactly as for `java` itself;
 /// elsewhere the exit code is passed back.
 pub fn exec_main(tc: &Toolchain, v: &Variant, main_class: Option<&str>, args: &[String]) -> Result<i32, CompileError> {
+    exec_main_with(tc, v, main_class, &[], args)
+}
+
+/// Like [`exec_main`], with extra JVM options prepended after `v.jvm_options`.
+pub fn exec_main_with(
+    tc: &Toolchain,
+    v: &Variant,
+    main_class: Option<&str>,
+    extra_jvm_options: &[String],
+    args: &[String],
+) -> Result<i32, CompileError> {
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
         CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
     })?;
     let java = worker::java()?;
-    let mut cmd = main_command(tc, v, main, &[], args)?;
+    let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -528,6 +555,73 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         )));
     }
     Ok(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedTestClasses {
+    fingerprint: String,
+    suites: Vec<(String, Vec<String>)>,
+}
+
+/// Result of [`discover_tests_cached`].
+#[derive(Debug)]
+pub enum DiscoveryOutcome {
+    Suites(String, Vec<(String, Vec<String>)>),
+    Uncompiled,
+    Cancelled,
+}
+
+/// Discovers test classes for `v` under the workspace build lock, reusing `.scpm/out/<id>/test-classes.json`
+/// whenever `.scpm/out/<id>/test-fingerprint` matches. Holding the workspace lock prevents caching
+/// partial suites from an overlapping compile.
+pub fn discover_tests_cached(
+    tc: &Toolchain,
+    v: &Variant,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiscoveryOutcome, CompileError> {
+    let _ws_lock = match cancel {
+        Some(flag) => match crate::compile::workspace_lock_unless(&tc.ws.root, flag)? {
+            Some(guard) => guard,
+            None => return Ok(DiscoveryOutcome::Cancelled),
+        },
+        None => crate::compile::workspace_lock(&tc.ws.root)?,
+    };
+    let out_dir = tc.ws.root.join(".scpm/out").join(&v.id);
+    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+        return Ok(DiscoveryOutcome::Uncompiled);
+    };
+    let cache_path = out_dir.join("test-classes.json");
+    if let Ok(bytes) = fs::read(&cache_path)
+        && let Ok(cached) = serde_json::from_slice::<CachedTestClasses>(&bytes)
+        && cached.fingerprint == fingerprint
+    {
+        return Ok(DiscoveryOutcome::Suites(fingerprint, cached.suites));
+    }
+    let suites = discover_tests(tc, v)?;
+    let cached = CachedTestClasses { fingerprint: fingerprint.clone(), suites: suites.clone() };
+    if let Ok(bytes) = serde_json::to_vec(&cached)
+        && let Ok(mut tmp) = tempfile::Builder::new().prefix(".test-classes.").suffix(".tmp").tempfile_in(&out_dir)
+        && tmp.write_all(&bytes).is_ok()
+    {
+        let _ = tmp.persist(&cache_path);
+    }
+    Ok(DiscoveryOutcome::Suites(fingerprint, suites))
+}
+
+/// Reads previously discovered test suites for `v` if `.scpm/out/<id>/test-classes.json` matches
+/// the current `.scpm/out/<id>/test-fingerprint`. Never spawns a JVM.
+pub fn read_cached_discovered_tests(root: &Path, v: &Variant) -> Vec<(String, Vec<String>)> {
+    let out_dir = root.join(".scpm/out").join(&v.id);
+    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(out_dir.join("test-classes.json")) else {
+        return Vec::new();
+    };
+    match serde_json::from_slice::<CachedTestClasses>(&bytes) {
+        Ok(cached) if cached.fingerprint == fingerprint => cached.suites,
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]

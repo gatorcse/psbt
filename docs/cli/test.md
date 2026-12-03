@@ -8,6 +8,7 @@ Compile main and test sources and execute each selected variant's tests in a for
 scpm test
 scpm test core --suite "*LockfileSuite"
 scpm test -t "handles empty input"
+scpm test core --debug=5005 --jvm-opt -Xmx512m
 scpm test --timeout 120 --frozen
 ```
 
@@ -33,8 +34,10 @@ Options:
       --json               Machine-readable JSON output (including errors)
   -t, --test <NAME>        Only test cases with this name (repeatable)
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
-      --timeout <TIMEOUT>  Kill a variant's test JVM after this many seconds [default: 1800]
+      --timeout <SECS>     Kill a variant's test JVM after this many seconds (0: never; default 1800, or disabled under --debug)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --jvm-opt <OPT>      Extra JVM option passed to the test JVM (repeatable)
+      --debug[=<PORT>]     Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port)
       --frozen             
   -h, --help               Print help
 ```

@@ -122,9 +122,15 @@ pub enum Command {
         /// Only test cases with this name (repeatable).
         #[arg(short = 't', long = "test", value_name = "NAME")]
         tests: Vec<String>,
-        /// Kill a variant's test JVM after this many seconds.
-        #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
-        timeout: u64,
+        /// Kill a variant's test JVM after this many seconds (0: never; default 1800, or disabled under --debug).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Extra JVM option passed to the test JVM (repeatable).
+        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+        jvm_opts: Vec<String>,
+        /// Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+        debug: Option<u16>,
         #[arg(long)]
         frozen: bool,
     },
@@ -146,6 +152,12 @@ pub enum Command {
         /// Main class (default: the module's `mainClass`).
         #[arg(long)]
         main: Option<String>,
+        /// Extra JVM option passed to the JVM (repeatable).
+        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+        jvm_opts: Vec<String>,
+        /// Start the JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+        debug: Option<u16>,
         #[arg(long)]
         frozen: bool,
         /// Arguments for the program (after `--`).
@@ -227,10 +239,47 @@ pub enum IdeTarget {
         /// importer script).
         #[arg(long, value_name = "FILE")]
         output: Option<PathBuf>,
+        /// Also generate an executable `scpm.mbt.sh` Metals v2 importer script at the workspace root.
+        #[arg(long, conflicts_with = "output")]
+        write_importer: bool,
+        /// With --write-importer: replace an existing `scpm.mbt.sh` that scpm didn't generate.
+        #[arg(long, requires = "write_importer")]
+        force: bool,
         #[command(flatten)]
         sources: SourcesArgs,
         #[arg(long)]
         frozen: bool,
+    },
+    /// Run or test a Metals v2 namespace (e.g. `app@jvm-3` or `app@jvm-3:test`).
+    Launch {
+        /// Namespace id (`<variant>` or `<variant>:test`).
+        namespace: String,
+        /// Main class (main namespaces only; default: the module's `mainClass`).
+        #[arg(long)]
+        main: Option<String>,
+        /// Only suites whose fully qualified name matches this glob (test namespaces only).
+        #[arg(long = "suite", value_name = "GLOB")]
+        suites: Vec<String>,
+        /// Only test cases with this name (test namespaces only).
+        #[arg(short = 't', long = "test", value_name = "NAME")]
+        tests: Vec<String>,
+        /// Kill a test JVM after this many seconds (0: never).
+        #[arg(long, value_name = "SECS")]
+        timeout: Option<u64>,
+        /// Extra JVM option passed to the launched JVM (repeatable).
+        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+        jvm_opts: Vec<String>,
+        /// Start the JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+        debug: Option<u16>,
+        /// Print the launch command after compiling instead of running it.
+        #[arg(long)]
+        print_command: bool,
+        #[arg(long)]
+        frozen: bool,
+        /// Arguments for a main class (after `--`).
+        #[arg(last = true)]
+        args: Vec<String>,
     },
     /// Write native IntelliJ project files in `.idea/`: one module per scpm module (its
     /// `ide.primary` variant), libraries, Scala SDKs and the project JDK.
@@ -286,6 +335,15 @@ pub enum DaemonAction {
         /// Only the last N lines.
         #[arg(long, value_name = "N")]
         tail: Option<usize>,
+    },
+    /// Monitor running daemons (snapshot when piped or `--once`).
+    Top {
+        /// Refresh interval in seconds for the interactive view.
+        #[arg(long, default_value_t = 1.0, value_name = "SECS")]
+        interval: f64,
+        /// Print one snapshot and exit.
+        #[arg(long)]
+        once: bool,
     },
     /// Run a daemon in the foreground (started automatically by other commands).
     #[command(hide = true)]
@@ -572,11 +630,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             Ok(())
         }
-        Command::Ide { target: IdeTarget::Metals { output, sources, frozen } } => {
+        Command::Ide { target: IdeTarget::Metals { output, write_importer, force, sources, frozen } } => {
             let (ws, graph) = load_quiet(&start)?;
             let lock = install_quietly(&ws, &graph, frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
-            let opts = ide::metals::Options { output: output.map(|o| start.join(o)), sources: sources.options() };
+            let opts = ide::metals::Options {
+                output: output.map(|o| start.join(o)),
+                sources: sources.options(),
+                write_importer,
+                force,
+            };
             let mut s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::Command(e.to_string()))?;
             s.warnings.splice(0..0, ws.warnings);
             if cli.json {
@@ -595,9 +658,21 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     s.sources.fetched,
                     s.sources.missing
                 );
+                if let Some(imp) = &s.importer {
+                    println!("Importer script: {imp}");
+                }
             }
             Ok(())
         }
+        Command::Ide {
+            target:
+                IdeTarget::Launch { namespace, main, suites, tests, timeout, jvm_opts, debug, print_command, frozen, args },
+        } => run_ide_launch(
+            &start,
+            &cli.filter,
+            cli.json,
+            IdeLaunchArgs { namespace, main, suites, tests, timeout, jvm_opts, debug, print_command, frozen, args },
+        ),
         Command::Ide { target: IdeTarget::Idea(args) } | Command::Idea(args) => {
             let (ws, graph) = load_quiet(&start)?;
             let lock = install_quietly(&ws, &graph, args.frozen)?;
@@ -665,7 +740,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
             }
         }
-        Command::Test { targets, suites, tests, timeout, frozen } => {
+        Command::Test { targets, suites, tests, timeout, jvm_opts, debug, frozen } => {
             let (ws, graph) = load(&start)?;
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
                 eprintln!("warning: {warning}");
@@ -674,17 +749,23 @@ fn run(cli: Cli) -> Result<(), Failure> {
             selectors.extend(targets);
             let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
-            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+            let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
             let started = std::time::Instant::now();
             let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
             reporter.emit(Event::RunStart { run: run_id(), command: "test".into() });
+            let mut extra_jvm_options = jvm_opts;
+            if let Some(port) = debug {
+                extra_jvm_options.push(testing::jdwp_option(port));
+            }
             let opts = testing::TestOptions {
                 filters: suites,
                 test_names: tests,
-                timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
+                timeout: test_timeout(timeout, debug.is_some()),
                 report_name: None,
+                extra_jvm_options,
+                debug: debug.is_some(),
             };
-            let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter);
+            let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, Some(ws_lock));
             reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_ref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
@@ -726,13 +807,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
             reporter.emit(Event::RunStart { run: run_id(), command: "ci".into() });
             let opts = testing::TestOptions {
-                filters: Vec::new(),
-                test_names: Vec::new(),
                 timeout: (timeout > 0).then(|| std::time::Duration::from_secs(timeout)),
-                report_name: None,
+                ..Default::default()
             };
             let (ok, error) = match installed {
-                Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter),
+                Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, None),
                 Err(err) => {
                     // As a run that gets as far as testing does: no report is left from before.
                     testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
@@ -742,7 +821,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_ref());
             if ok { Ok(()) } else { Err(Failure::Silent) }
         }
-        Command::Run { target, main, frozen, args } => {
+        Command::Run { target, main, jvm_opts, debug, frozen, args } => {
             let (ws, graph) = load(&start)?;
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
                 eprintln!("warning: {warning}");
@@ -794,7 +873,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     return Err(Failure::Silent);
                 }
             }
-            match testing::exec_main(&tc, v, main.as_deref(), &args) {
+            let mut extra_jvm_options = jvm_opts;
+            if let Some(port) = debug {
+                extra_jvm_options.push(testing::jdwp_option(port));
+            }
+            match testing::exec_main_with(&tc, v, main.as_deref(), &extra_jvm_options, &args) {
                 Ok(0) => Ok(()),
                 Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
                 Err(e) => Err(Failure::Command(e.to_string())),
@@ -859,6 +942,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
                 out.flush()?;
                 Ok(())
+            }
+            DaemonAction::Top { interval, once } => {
+                if !interval.is_finite() || interval <= 0.0 {
+                    return Err(Failure::Usage("--interval must be a positive finite number".into()));
+                }
+                if cli.json {
+                    print_json(&crate::daemon::top::collect_snapshot())?;
+                    Ok(())
+                } else {
+                    crate::daemon::top::run(interval, once).map_err(Failure::Output)
+                }
             }
             DaemonAction::Serve { key, classpath, jvm_options } => {
                 crate::daemon::serve(crate::daemon::ServeArgs { key, classpath, jvm_options })
@@ -1042,6 +1136,206 @@ fn run(cli: Cli) -> Result<(), Failure> {
 /// How long a variant's test JVM may run by default (`scpm test --timeout`, `scpm ci`).
 const TEST_TIMEOUT_SECS: u64 = 1800;
 
+fn test_timeout(explicit: Option<u64>, debug: bool) -> Option<std::time::Duration> {
+    match explicit {
+        Some(0) => None,
+        Some(secs) => Some(std::time::Duration::from_secs(secs)),
+        None if debug => None,
+        None => Some(std::time::Duration::from_secs(TEST_TIMEOUT_SECS)),
+    }
+}
+
+struct IdeLaunchArgs {
+    namespace: String,
+    main: Option<String>,
+    suites: Vec<String>,
+    tests: Vec<String>,
+    timeout: Option<u64>,
+    jvm_opts: Vec<String>,
+    debug: Option<u16>,
+    print_command: bool,
+    frozen: bool,
+    args: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LaunchCommandJson {
+    ok: bool,
+    namespace: String,
+    kind: &'static str,
+    cwd: PathBuf,
+    program: PathBuf,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: IdeLaunchArgs) -> Result<(), Failure> {
+    let (variant_id, is_test) = match args.namespace.strip_suffix(":test") {
+        Some(v) => (v, true),
+        None => (args.namespace.as_str(), false),
+    };
+    if !is_test && (!args.suites.is_empty() || !args.tests.is_empty() || args.timeout.is_some()) {
+        return Err(Failure::Usage("--suite, --test, and --timeout apply only to `:test` namespaces".into()));
+    }
+    if is_test && (args.main.is_some() || !args.args.is_empty()) {
+        return Err(Failure::Usage("--main and program arguments apply only to main namespaces".into()));
+    }
+    if !is_test && json && !args.print_command {
+        return Err(Failure::Usage(
+            "`scpm ide launch` with `--json` on a main namespace requires `--print-command`".into(),
+        ));
+    }
+    let (ws, graph) = load(start)?;
+    if let Some(warning) = check_toolchain_jdk(&ws, args.frozen || in_ci())? {
+        eprintln!("warning: {warning}");
+    }
+    let cwd = invocation_dir(start)?;
+    let mut selected = filter::select(&ws, &graph, &[variant_id.to_string()], &cwd)?;
+    if !filter.is_empty() {
+        let allowed = filter::select(&ws, &graph, filter, &cwd)?;
+        selected.retain(|id| allowed.contains(id));
+        if selected.is_empty() {
+            return Err(Failure::Usage(format!("`{}` is excluded by --filter", args.namespace)));
+        }
+    }
+    let [id] = selected.iter().collect::<Vec<_>>()[..] else {
+        return Err(Failure::Usage(format!(
+            "`{}` matches {} variants; name a single variant id",
+            args.namespace,
+            selected.len()
+        )));
+    };
+    let (lock, _) = ensure_installed(&ws, &graph, args.frozen)?;
+    let mut extra_jvm_options = args.jvm_opts;
+    if let Some(port) = args.debug {
+        extra_jvm_options.push(testing::jdwp_option(port));
+    }
+
+    if !is_test {
+        let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+        let v = ws.variant(id).expect("selected ids exist");
+        {
+            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+            let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
+            let handle = compile::WorkerHandle::new(&tc, reporter);
+            let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
+            let compiled =
+                compile::compile(&tc, &graph, &target, compile::Scope { tests: false, runtime: true }, &handle);
+            handle.shutdown();
+            if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                return Err(Failure::Silent);
+            }
+        }
+        if args.print_command {
+            let main = args.main.as_deref().or(v.main_class.as_deref()).ok_or_else(|| {
+                Failure::Command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
+            })?;
+            let cmd = testing::main_command(&tc, v, main, &extra_jvm_options, &args.args)
+                .map_err(|e| Failure::Command(e.to_string()))?;
+            let launch_cwd = std::env::current_dir().map_err(|e| Failure::Command(e.to_string()))?;
+            let program = PathBuf::from(cmd.get_program());
+            let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            return print_launch_command(json, &args.namespace, "main", &launch_cwd, &program, &cmd_args, &v.env);
+        }
+        return match testing::exec_main_with(&tc, v, args.main.as_deref(), &extra_jvm_options, &args.args) {
+            Ok(0) => Ok(()),
+            Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
+            Err(e) => Err(Failure::Command(e.to_string())),
+        };
+    }
+
+    if args.print_command {
+        let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+        let v = ws.variant(id).expect("selected ids exist");
+        let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
+        let variants = testing::with_tests(&tc, &target).map_err(|e| Failure::Command(e.to_string()))?;
+        let runner_cp = if variants.is_empty() {
+            Vec::new()
+        } else {
+            testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?
+        };
+        {
+            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+            let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
+            let handle = compile::WorkerHandle::new(&tc, reporter);
+            let compiled =
+                compile::compile(&tc, &graph, &target, compile::Scope { tests: true, runtime: true }, &handle);
+            handle.shutdown();
+            if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                return Err(Failure::Silent);
+            }
+        }
+        if variants.is_empty() {
+            return Err(Failure::Command(format!("{} has no test sources", args.namespace)));
+        }
+        let mut classpath = runner_cp;
+        classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
+        let java = crate::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
+        let joined = std::env::join_paths(&classpath).map_err(|e| Failure::Command(e.to_string()))?;
+        let mut cmd_args = v.jvm_options.clone();
+        cmd_args.extend(extra_jvm_options);
+        cmd_args.push("-cp".into());
+        cmd_args.push(joined.to_string_lossy().into_owned());
+        cmd_args.push("scpm.testrunner.Main".into());
+        let module_dir = ws.module(&v.module).map(|m| ws.root.join(&m.dir)).unwrap_or_else(|| ws.root.clone());
+        return print_launch_command(json, &args.namespace, "test", &module_dir, &java.path, &cmd_args, &v.env);
+    }
+
+    let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+    let started = std::time::Instant::now();
+    let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id()));
+    reporter.emit(Event::RunStart { run: run_id(), command: "ide launch".into() });
+    let opts = testing::TestOptions {
+        filters: args.suites,
+        test_names: args.tests,
+        timeout: test_timeout(args.timeout, args.debug.is_some()),
+        report_name: None,
+        extra_jvm_options,
+        debug: args.debug.is_some(),
+    };
+    let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, Some(ws_lock));
+    reporter.finish("ide launch", ok, started.elapsed().as_millis() as u64, error.as_ref());
+    if ok { Ok(()) } else { Err(Failure::Silent) }
+}
+
+fn print_launch_command(
+    json: bool,
+    namespace: &str,
+    kind: &'static str,
+    cwd: &std::path::Path,
+    program: &std::path::Path,
+    cmd_args: &[String],
+    env: &indexmap::IndexMap<String, String>,
+) -> Result<(), Failure> {
+    let env: std::collections::BTreeMap<String, String> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    if json {
+        print_json(&LaunchCommandJson {
+            ok: true,
+            namespace: namespace.to_string(),
+            kind,
+            cwd: cwd.to_path_buf(),
+            program: program.to_path_buf(),
+            args: cmd_args.to_vec(),
+            env,
+        })?;
+        return Ok(());
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if !env.is_empty() {
+        parts.push("env".into());
+        for (k, v) in &env {
+            parts.push(shell_word(&format!("{k}={v}")));
+        }
+    }
+    parts.push(shell_word(&program.display().to_string()));
+    parts.extend(cmd_args.iter().map(|a| shell_word(a)));
+    let mut out = io::stdout().lock();
+    writeln!(out, "{}", parts.join(" "))?;
+    out.flush()?;
+    Ok(())
+}
+
 /// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the
 /// runtime classpath), then runs the tests of those that have any (JUnit reports included).
 /// Returns whether everything passed, and an error for the summary that isn't a task result.
@@ -1052,6 +1346,7 @@ fn compile_and_test(
     selected: &std::collections::BTreeSet<String>,
     opts: &testing::TestOptions,
     reporter: &std::sync::Arc<Reporter>,
+    ws_lock: Option<std::fs::File>,
 ) -> (bool, Option<RunError>) {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
     // Clear every selected variant's report first, including ones that no longer have tests,
@@ -1067,6 +1362,11 @@ fn compile_and_test(
         handle.shutdown();
         if !compiled? {
             return Ok(Ok(false));
+        }
+        // Release the workspace build lock before spawning suspended debug test JVMs so other
+        // commands in this workspace are not blocked while waiting for a debugger.
+        if opts.debug {
+            drop(ws_lock);
         }
         if variants.is_empty() {
             if filtered {

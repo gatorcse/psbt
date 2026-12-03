@@ -161,6 +161,74 @@ fn profile_params(opts: &crate::compile::CompilerOptions) -> Vec<String> {
     own.iter().filter(|o| !plugin_opts.contains(o)).cloned().collect()
 }
 
+/// Strips the trailing `--release <r>` pair that `compiler_options` appends from `opts.release`.
+fn additional_javac_options(opts: &crate::compile::CompilerOptions) -> &[String] {
+    match (&opts.release, opts.javac.as_slice()) {
+        (Some(r), [rest @ .., flag, val]) if flag == "--release" && val == r => rest,
+        _ => &opts.javac,
+    }
+}
+
+/// Joins javac options in IntelliJ `ParametersListUtil` quoting style (for `.idea/compiler.xml`).
+pub fn join_javac_options(opts: &[String]) -> String {
+    opts.iter()
+        .map(|opt| {
+            let needs_quotes = opt.is_empty() || opt.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\');
+            if !needs_quotes {
+                return opt.clone();
+            }
+            let mut out = String::with_capacity(opt.len() + 2);
+            out.push('"');
+            let mut backslashes = 0usize;
+            for ch in opt.chars() {
+                match ch {
+                    '\\' => backslashes += 1,
+                    '"' => {
+                        for _ in 0..(backslashes * 2 + 1) {
+                            out.push('\\');
+                        }
+                        out.push('"');
+                        backslashes = 0;
+                    }
+                    _ => {
+                        for _ in 0..backslashes {
+                            out.push('\\');
+                        }
+                        backslashes = 0;
+                        out.push(ch);
+                    }
+                }
+            }
+            for _ in 0..(backslashes * 2) {
+                out.push('\\');
+            }
+            out.push('"');
+            out
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn compiler_xml(javac_options: &[(String, String)], bytecode_targets: &[(String, String)]) -> String {
+    let mut body = String::from("<project version=\"4\">\n");
+    if !javac_options.is_empty() {
+        body.push_str("  <component name=\"JavacSettings\">\n    <option name=\"ADDITIONAL_OPTIONS_OVERRIDE\">\n");
+        for (module, options) in javac_options {
+            body.push_str(&format!("      <module name=\"{}\" options=\"{}\" />\n", esc(module), esc(options)));
+        }
+        body.push_str("    </option>\n  </component>\n");
+    }
+    if !bytecode_targets.is_empty() {
+        body.push_str("  <component name=\"CompilerConfiguration\">\n    <bytecodeTargetLevel>\n");
+        for (module, target) in bytecode_targets {
+            body.push_str(&format!("      <module name=\"{}\" target=\"{}\" />\n", esc(module), esc(target)));
+        }
+        body.push_str("    </bytecodeTargetLevel>\n  </component>\n");
+    }
+    body.push_str("</project>\n");
+    xml_file(&body)
+}
+
 fn scope(compile: bool, runtime: bool) -> Option<&'static str> {
     match (compile, runtime) {
         (true, true) => None,
@@ -459,8 +527,10 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         );
     }
 
-    // Modules, and scalac settings grouped into profiles.
+    // Modules, scalac settings grouped into profiles, and per-module javac/bytecode settings.
     let mut profiles: BTreeMap<(Vec<String>, Vec<String>), Vec<String>> = BTreeMap::new();
+    let mut javac_options: Vec<(String, String)> = Vec::new();
+    let mut bytecode_targets: Vec<(String, String)> = Vec::new();
     let project_jdk = project_jdk(tc);
     // Out-of-tree directories (`../shared`) already used as a content root, by module.
     let mut claimed: BTreeMap<PathBuf, String> = BTreeMap::new();
@@ -528,6 +598,10 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
             let plugins: Vec<String> = opts.plugins.iter().map(|p| slash_path(p)).collect();
             profiles.entry((params, plugins)).or_default().push(m.name.clone());
         }
+        let extra_javac = additional_javac_options(&opts);
+        if !extra_javac.is_empty() {
+            javac_options.push((m.name.clone(), join_javac_options(extra_javac)));
+        }
         let excludes = if m.dir == "." {
             [".scpm", ".metals", ".bsp", ".idea"].iter().map(|d| root.join(d)).collect()
         } else {
@@ -535,8 +609,11 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         };
         // The Java target scpm compiles for (`release`, else the toolchain JDK) when it differs
         // from the project JDK, so IntelliJ rejects what `scpm compile` would.
-        let language_level =
-            opts.release.as_ref().filter(|r| Some(*r) != project_jdk.as_ref()).map(|r| java_language_level(r));
+        let custom_release = opts.release.as_ref().filter(|r| Some(*r) != project_jdk.as_ref());
+        if let Some(r) = custom_release {
+            bytecode_targets.push((m.name.clone(), r.clone()));
+        }
+        let language_level = custom_release.map(|r| java_language_level(r));
         let xml = module_xml(
             &paths,
             &ModuleXml {
@@ -576,6 +653,11 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     }
     compiler.push_str("  </component>\n</project>\n");
     files.insert(".idea/scala_compiler.xml".into(), xml_file(&compiler));
+    if !javac_options.is_empty() || !bytecode_targets.is_empty() {
+        javac_options.sort_by(|a, b| a.0.cmp(&b.0));
+        bytecode_targets.sort_by(|a, b| a.0.cmp(&b.0));
+        files.insert(".idea/compiler.xml".into(), compiler_xml(&javac_options, &bytecode_targets));
+    }
 
     // modules.xml: ours, plus entries for modules scpm didn't generate.
     let previous: BTreeSet<String> =
@@ -644,15 +726,23 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         }
     }
     files.retain(|rel, _| !summary.skipped.contains(rel));
-    // Remove what we generated before and no longer generate (modules and libraries only).
+    // Remove what we generated before and no longer generate (modules, libraries, compiler.xml).
+    let mut keep_in_manifest = BTreeSet::new();
     for rel in previous.iter().filter(|p| !files.contains_key(*p)) {
-        if (rel.starts_with(".idea/modules/") || rel.starts_with(".idea/libraries/scpm__"))
-            && fs::remove_file(root.join(rel)).is_ok()
+        if rel.starts_with(".idea/modules/") || rel.starts_with(".idea/libraries/scpm__") || rel == ".idea/compiler.xml"
         {
-            summary.removed.push(rel.clone());
+            match fs::remove_file(root.join(rel)) {
+                Ok(()) => summary.removed.push(rel.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    summary.warnings.push(format!("could not remove {rel}: {e}"));
+                    keep_in_manifest.insert(rel.clone());
+                }
+            }
         }
     }
-    let manifest: String = files.keys().map(|p| format!("{p}\n")).collect();
+    let manifest: String =
+        files.keys().chain(&keep_in_manifest).collect::<BTreeSet<_>>().into_iter().map(|p| format!("{p}\n")).collect();
     write_if_changed(&root.join(MANIFEST), &manifest)?;
     Ok(summary)
 }
@@ -745,5 +835,72 @@ mod tests {
         assert_eq!(misc_jdk_name(Some("corretto-21"), Some("25")).as_deref(), Some("corretto-21"));
         assert_eq!(misc_jdk_name(None, Some("25")).as_deref(), Some("25"));
         assert_eq!(misc_jdk_name(None, None), None);
+    }
+
+    fn parse_javac_options_roundtrip(s: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut chars = s.chars().peekable();
+        while let Some(&c) = chars.peek() {
+            if c.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            let mut token = String::new();
+            let mut in_quotes = false;
+            while let Some(ch) = chars.next() {
+                if !in_quotes && ch.is_whitespace() {
+                    break;
+                }
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                    continue;
+                }
+                if ch == '\\' {
+                    let mut count = 1usize;
+                    while chars.peek() == Some(&'\\') {
+                        chars.next();
+                        count += 1;
+                    }
+                    if chars.peek() == Some(&'"') {
+                        for _ in 0..(count / 2) {
+                            token.push('\\');
+                        }
+                        if count % 2 == 1 {
+                            chars.next();
+                            token.push('"');
+                        }
+                    } else {
+                        for _ in 0..count {
+                            token.push('\\');
+                        }
+                    }
+                    continue;
+                }
+                token.push(ch);
+            }
+            out.push(token);
+        }
+        out
+    }
+
+    #[test]
+    fn javac_options_quoting_and_compiler_xml() {
+        let cases = [
+            vec!["-parameters".to_string(), "-Xlint:all".to_string()],
+            vec!["".to_string(), "has space".to_string(), r#"say "hi""#.to_string()],
+            vec![r"C:\path\with space\".to_string(), r#"C:\tail\"quote"#.to_string(), r"plain\slash".to_string()],
+        ];
+        for opts in cases {
+            let joined = join_javac_options(&opts);
+            assert_eq!(parse_javac_options_roundtrip(&joined), opts, "joined: {joined}");
+        }
+        let xml = compiler_xml(&[("app".into(), "-parameters -Xlint:all".into())], &[("app".into(), "17".into())]);
+        assert!(xml.contains("<component name=\"JavacSettings\">"));
+        assert!(xml.contains("<module name=\"app\" options=\"-parameters -Xlint:all\" />"));
+        assert!(xml.contains("<component name=\"CompilerConfiguration\">"));
+        assert!(xml.contains("<module name=\"app\" target=\"17\" />"));
+        let only_target = compiler_xml(&[], &[("lib".into(), "11".into())]);
+        assert!(!only_target.contains("JavacSettings"));
+        assert!(only_target.contains("<module name=\"lib\" target=\"11\" />"));
     }
 }

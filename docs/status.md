@@ -34,15 +34,15 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Incremental compilation via Zinc `2.1.0` (`compile-worker`)
 - Forked plain-Java test runner auto-detecting MUnit, ScalaTest, Weaver, ZIO Test, uTest, Specs2, ScalaCheck, and JUnit 4 (`junit-interface`)
 - `scpm test` filters (`--suite`, `-t/--test`), per-variant timeouts, and JUnit XML output
-- `scpm run` (inherits caller's actual CWD) and `scpm ci` (frozen install + compile + test, foreground worker only, with GitHub annotations for run-level errors)
+- `scpm run` (inherits caller's actual CWD), `--jvm-opt` / `--debug[=PORT]` on `run` and `test`, and `scpm ci` (frozen install + compile + test, foreground worker only, with GitHub annotations for run-level errors)
 
 ### Performance, Reporting & Tooling
-- Shared Unix compile daemon (`scpm daemon ls|stop|logs`) with 1-hour idle shutdown and ZGC heap cap
+- Shared Unix compile daemon (`scpm daemon ls|top|stop|logs`) with 1-hour idle shutdown and ZGC heap cap
 - JDK 25+ Project Leyden AOT caching for `compile-worker` and `resolver`
 - Persisted `(path, size, mtime)` SHA-256 verdict caching for pinned helper JARs (`--verify` and metadata mismatches still re-hash in full)
 - `scpm doctor` read-only environment & workspace health diagnostics (`--json` supported)
 - Structured `.scpm/runs/*.ndjson` run logs, `--json` output mode, and automatic GitHub Actions annotations + step summaries
-- IDE integration: `scpm ide metals` (`.metals/mbt.json`), `scpm idea` (native `.idea/`), `scpm bsp` / `scpm bsp --setup` (BSP `2.1.0` with cached workspace stamp + `ide.semanticdb`)
+- IDE integration: `scpm ide metals` (`.metals/mbt.json` with discovered `mainClasses`/`testClasses` and opt-in `--write-importer`), `scpm ide launch` (Metals v2 run/test/debug launcher), `scpm idea` (native `.idea/` with per-module `javacOptions` & bytecode target), `scpm bsp` / `scpm bsp --setup` (BSP `2.1.0` with cached workspace stamp, `ide.semanticdb`, and `debugSession/start` via `scala-debug-adapter`)
 - MCP server (`scpm mcp`) with 9 read/build tools and 2 workspace/run resources
 
 ---
@@ -64,7 +64,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **Worktrees (`scpm worktree add|prune`)**: Copy-on-write seeding of `.scpm/out/` and portable Zinc analysis (`#45`).
 - **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`).
 - **Interactive REPL & sbt import**: `scpm console` (`#47`) and `scpm import sbt` (`#48`).
-- **IDE & daemon polish**: Real-session validation in IntelliJ and Metals v1/v2, BSP `debugSession/start`, per-module `javacOptions` in `scpm idea`, Metals v2 run/debug launcher, and `scpm daemon top` (`#49`).
+- **IDE session verification (`#49`)**: Real interactive GUI verification in IntelliJ IDEA (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (plus Metals `--watch` in `#93`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain
 - **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter, SARIF, and Dependency Submission (`#52`).

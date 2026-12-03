@@ -84,12 +84,15 @@ pub struct Toolchain<'a> {
 
 impl<'a> Toolchain<'a> {
     pub fn new(ws: &'a Workspace, lock: &'a Lockfile) -> Result<Toolchain<'a>, CompileError> {
+        Self::with_cache(ws, lock, &cache::cache_dir())
+    }
+
+    pub fn with_cache(ws: &'a Workspace, lock: &'a Lockfile, cache: &Path) -> Result<Toolchain<'a>, CompileError> {
         // The same repositories, mirrors and credentials as the install that just ran (design
         // §5.9); its warnings were printed there, so they aren't repeated here.
         let (repos, _) = install::repositories(ws)?;
-        let cache = cache::cache_dir();
         let creds = crate::credentials::CoursierCredentials::load();
-        let files = install::fetch_items(lock, &repos, &creds, &cache, &mut Vec::new())?
+        let files = install::fetch_items(lock, &repos, &creds, cache, &mut Vec::new())?
             .into_iter()
             .map(|i| (i.key, i.dest))
             .collect();
@@ -926,16 +929,23 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         return Ok(Some(plan.fingerprint.clone()));
     }
     let diagnostics_file = plan.fingerprint_file.with_extension("diagnostics.json");
+    let test_classes_cache = plan.node.test.then(|| plan.fingerprint_file.with_file_name("test-classes.json"));
     if plan.sources_empty {
         // Nothing to compile: make sure no output from deleted sources lingers.
         remove_stale(&plan.fingerprint_file, false)?;
         remove_stale(&plan.analysis, false)?;
         remove_stale(&plan.classes, true)?;
         remove_stale(&diagnostics_file, false)?;
+        if let Some(tc_cache) = &test_classes_cache {
+            remove_stale(tc_cache, false)?;
+        }
         fs::create_dir_all(&plan.classes).map_err(|e| CompileError::Setup(e.to_string()))?;
         let _ = fs::write(&plan.fingerprint_file, &plan.fingerprint);
         end(TaskStatus::Ok, 0, Some("no sources".into()));
         return Ok(Some(plan.fingerprint.clone()));
+    }
+    if let Some(tc_cache) = &test_classes_cache {
+        let _ = fs::remove_file(tc_cache);
     }
     worker.reporter.emit(Event::TaskStart { task: task.clone() });
     let started = Instant::now();

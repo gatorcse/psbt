@@ -480,7 +480,7 @@ impl Server {
             test_names: strings("tests"),
             timeout: Some(std::time::Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(1800)))
                 .filter(|d| !d.is_zero()),
-            report_name: None,
+            ..Default::default()
         };
         self.build(args, "test", progress, |tc, graph, selected, handle, reporter| {
             // As in the CLI: clear every selected variant's report first, so a run that fails

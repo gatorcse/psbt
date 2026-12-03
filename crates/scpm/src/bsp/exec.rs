@@ -330,14 +330,14 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
 }
 
 /// What a build body works with.
-struct Build<'a> {
-    server: &'a Arc<Server>,
-    model: &'a Arc<Model>,
-    tc: &'a Toolchain<'a>,
-    handle: &'a WorkerHandle<'a>,
-    reporter: &'a Arc<Reporter>,
-    flag: &'a Arc<AtomicBool>,
-    cancel: &'a CancelToken,
+pub(super) struct Build<'a> {
+    pub(super) server: &'a Arc<Server>,
+    pub(super) model: &'a Arc<Model>,
+    pub(super) tc: &'a Toolchain<'a>,
+    pub(super) handle: &'a WorkerHandle<'a>,
+    pub(super) reporter: &'a Arc<Reporter>,
+    pub(super) flag: &'a Arc<AtomicBool>,
+    pub(super) cancel: &'a CancelToken,
 }
 
 pub(super) fn kill_group(pid: u32) {
@@ -359,7 +359,7 @@ impl Server {
     /// Runs a build: one at a time, on the shared worker, holding the workspace's build lock,
     /// with a `build/taskStart`/`taskFinish` pair around it and run events turned into BSP
     /// notifications. Returns a `StatusCode`.
-    fn build(
+    pub(super) fn build(
         self: &Arc<Self>,
         key: &str,
         flag: &Arc<AtomicBool>,
@@ -567,6 +567,7 @@ impl Server {
                         timeout: Some(std::time::Duration::from_secs(TEST_TIMEOUT_SECS)),
                         // Each run keeps its own report: an earlier failure must not be overwritten.
                         report_name: (i > 0).then(|| format!("junit-{}.xml", i + 1)),
+                        ..Default::default()
                     };
                     ok &= testing::run_tests(b.tc, &[v], &runner_cp, &opts, b.reporter, b.cancel);
                 }
@@ -697,6 +698,7 @@ impl Server {
             let names: &[&str] = if r.test {
                 &[
                     "test-classes",
+                    "test-classes.json",
                     "test-analysis.zip",
                     "test-fingerprint",
                     "test-fingerprint.diagnostics.json",
