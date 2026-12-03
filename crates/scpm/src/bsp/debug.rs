@@ -646,6 +646,10 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
                             }
                             bind_registered_breakpoints(c, &state, &writer, &source_roots, &ws_root);
                             if configuration_done_early {
+                                let mut st = lock(&state);
+                                st.configuration_done = true;
+                                st.startup_suspended = false;
+                                drop(st);
                                 let _ = c.vm_resume();
                             }
                         }
@@ -696,9 +700,12 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
                         }
                         session_state = SessionState::Attached;
                         bind_registered_breakpoints(&client, &state, &writer, &source_roots, &ws_root);
-                        let resume_now = {
+                        let resume_now = if configuration_done_early {
                             let mut st = lock(&state);
-                            st.configuration_done && std::mem::take(&mut st.startup_suspended)
+                            st.configuration_done = true;
+                            std::mem::take(&mut st.startup_suspended)
+                        } else {
+                            false
                         };
                         if resume_now {
                             let _ = client.vm_resume();
@@ -805,18 +812,20 @@ fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<
             }
             "configurationDone" => {
                 writer.response(req_seq, command, None);
-                let consume_startup = {
-                    let mut st = lock(&state);
-                    st.configuration_done = true;
-                    std::mem::take(&mut st.startup_suspended)
-                };
                 if session_state == SessionState::Idle {
                     configuration_done_early = true;
-                } else if let Some(client) = &jdwp
-                    && (session_state == SessionState::Launched
-                        || (session_state == SessionState::Attached && consume_startup))
-                {
-                    let _ = client.vm_resume();
+                } else {
+                    let consume_startup = {
+                        let mut st = lock(&state);
+                        st.configuration_done = true;
+                        std::mem::take(&mut st.startup_suspended)
+                    };
+                    if let Some(client) = &jdwp
+                        && (session_state == SessionState::Launched
+                            || (session_state == SessionState::Attached && consume_startup))
+                    {
+                        let _ = client.vm_resume();
+                    }
                 }
             }
             "threads" => {

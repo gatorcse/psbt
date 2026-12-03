@@ -1408,7 +1408,7 @@ fn debug_session_start_for_main_tests_and_attach() {
     let threads = dap.request("threads", json!({}));
     assert!(!threads["body"]["threads"].as_array().unwrap().is_empty(), "{threads}");
     assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
-    assert_eq!(dap.request("disconnect", json!({"terminateDebuggee": false}))["success"], true);
+    // Verify `configurationDone` itself resumed the suspended remote JVM before disconnecting.
     let wait_deadline = Instant::now() + Duration::from_secs(20);
     let status = loop {
         if let Some(s) = target_proc.0.as_mut().unwrap().try_wait().unwrap() {
@@ -1419,6 +1419,7 @@ fn debug_session_start_for_main_tests_and_attach() {
     };
     assert!(status.success(), "attached JVM exited cleanly: {status:?}");
     target_proc.0.take();
+    assert_eq!(dap.request("disconnect", json!({"terminateDebuggee": false}))["success"], true);
 
     c.shutdown();
 }
