@@ -163,3 +163,52 @@ class DebugMainSuite extends FunSuite:
     val err = Await.result(handle.future.failed, 10.seconds)
     assert(err.getMessage.contains("exited before listening"), s"unexpected error: ${err.getMessage}")
   }
+
+  test("ScpmDebuggee test mode reports JDWP port and cancels promptly with large stdin request") {
+    val isWin = System.getProperty("os.name").toLowerCase(java.util.Locale.ROOT).contains("win")
+    val javaBin = Paths.get(System.getProperty("java.home"), "bin", if isWin then "java.exe" else "java")
+    assume(Files.isExecutable(javaBin), "java executable required")
+    val bigFilters = (1 to 5000).map(i => s"com.example.very.long.package.name.SuiteNumber$i").toList
+    val spec = DebugSpec(
+      mode = "test",
+      name = "big-test",
+      scalaVersion = Some("3.9.0"),
+      javaHome = Some(System.getProperty("java.home")),
+      javaBin = javaBin.toString,
+      workingDirectory = System.getProperty("user.dir"),
+      env = Map.empty,
+      jvmOptions = Nil,
+      mainClass = None,
+      arguments = Nil,
+      runtimeClasspath = List(System.getProperty("user.dir")),
+      testRunnerClasspath = Nil,
+      testRun = Some(TestRunSpec("big-test", List(System.getProperty("user.dir")), filters = bigFilters, testNames = Nil)),
+      scalaCompilerClasspath = Nil,
+      modules = Nil,
+      libraries = Nil,
+      unmanagedEntries = Nil
+    )
+    val logger = new Logger:
+      def debug(msg: => String): Unit = ()
+      def info(msg: => String): Unit = ()
+      def warn(msg: => String): Unit = ()
+      def error(msg: => String): Unit = ()
+      def trace(t: => Throwable): Unit = ()
+    val listeningPromise = Promise[InetSocketAddress]()
+    val listener = new DebuggeeListener:
+      def onListening(address: InetSocketAddress): Unit =
+        listeningPromise.trySuccess(address)
+        ()
+      def out(line: String): Unit = ()
+      def err(line: String): Unit = ()
+      def testResult(data: ch.epfl.scala.debugadapter.testing.TestSuiteSummary): Unit = ()
+    val handle = new ScpmDebuggee(spec, logger, _ => ()).run(listener)
+    try
+      val addr = Await.result(listeningPromise.future, 10.seconds)
+      assert(addr.getPort > 0)
+      given ExecutionContext = ExecutionContext.global
+      val cancelDone = Future(handle.cancel())
+      Await.result(cancelDone, 5.seconds)
+      Await.result(handle.future, 5.seconds)
+    finally handle.cancel()
+  }

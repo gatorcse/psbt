@@ -565,12 +565,14 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProces
       override def future: Future[Unit] = promise.future
       override def cancel(): Unit =
         if cancelled.compareAndSet(false, true) then
-          try stdinWriter.close()
-          catch case _: Throwable => ()
+          // Destroy the child process first so any blocked `stdinWriter.write` unblocks with
+          // broken pipe and releases `BufferedWriter`'s lock before `stdinWriter.close()`.
           try
             process.descendants().forEach(_.destroyForcibly())
             process.destroyForcibly()
             process.waitFor(2, TimeUnit.SECONDS)
+          catch case _: Throwable => ()
+          try stdinWriter.close()
           catch case _: Throwable => ()
           promise.trySuccess(())
           ()
