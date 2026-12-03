@@ -259,8 +259,7 @@ fn run_variant_tests(
         Err(e) => (TaskStatus::Crashed, Some(e.to_string())),
     };
     let cases = crate::lock(&cases).clone();
-    let default_report = if opts.debug { "junit-debug.xml" } else { "junit.xml" };
-    let report = opts.report_name.as_deref().unwrap_or(default_report);
+    let report = opts.report_name.as_deref().unwrap_or("junit.xml");
     if let Err(e) = write_junit(&tc.ws.root, v, report, &cases, status, message.as_deref()) {
         reporter.emit(Event::Log { task: task.clone(), level: "warn".into(), message: format!("JUnit report: {e}") });
     }
