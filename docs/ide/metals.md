@@ -12,15 +12,28 @@ scpm ide metals
 
 What this writes:
 - `dependencyModules` (`id`, `jar`, and cached/fetched `-sources.jar`)
-- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, and `mainClasses`
+- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, `mainClasses` (configured + compiled `@main`/entrypoint scan), and `testClasses` (populated from cached `.scpm/out/<variant>/test-classes.json` discovery when compiled)
 
-### Sources JARs
+### Sources JARs & Importer
 
 Sources JARs are never stored in `scpm-lock.yaml`. Running `scpm ide metals` fetches missing `-sources.jar` files on demand through the resolver sidecar, caching modules that publish no sources in `.scpm/ide/no-sources`.
 
 - `--no-sources`: use only sources JARs already in your Coursier cache
 - `--refresh-sources`: re-check modules previously recorded as publishing no sources
 - `--output <FILE>`: write to a custom path (for example `"$MBT_OUTPUT_FILE"` inside a Metals `*.mbt.sh` importer script)
+- `--write-importer`: opt-in helper that writes an executable `scpm.mbt.sh` Metals importer script invoking `scpm ide metals --output "$MBT_OUTPUT_FILE"` (guarded against overwriting non-scpm scripts unless `--force` is passed)
+
+### Metals v2 Run / Test Launcher (`scpm ide launch`)
+
+Launch or debug any Metals v2 namespace directly:
+
+```bash
+scpm ide launch app@jvm-3 --main com.example.Main -- arg1
+scpm ide launch app@jvm-3:test --suite "*MainSuite" --test "greets" --debug=5005
+scpm ide launch app@jvm-3 --print-command --json
+```
+
+Use `--debug[=PORT]` (default port `5005`; also supported on `scpm run` and `scpm test`) to pass JDWP agent options and `--jvm-opt` to forward extra JVM flags.
 
 ### Automatic refresh & ownership
 
@@ -48,5 +61,5 @@ With `ide.semanticdb: true`:
 - Both `scpm compile` and `scpm bsp` apply the same setting so they share outputs cleanly.
 
 ::: info Status Note
-`.metals/mbt.json` matches Metals `main-v2` (`v2.0.0-RC1`+), and `scpm bsp` passes `bsp4j 2.1.1` strict protocol tests. Full end-to-end validation in live Metals v1/v2 editor sessions (plus a Metals v2 build-tool launcher for run/debug) is still listed as pending in `internal-docs/roadmap.md`.
+`.metals/mbt.json` matches Metals `main-v2` (`v2.0.0-RC1`+), `scpm ide launch` provides the Metals v2 run/debug launcher, and `scpm bsp` passes `bsp4j 2.1.1` strict protocol tests plus automated DAP debugging tests. Live interactive Metals v1/v2 editor GUI testing remains manual (`#49`), and Metals `--watch` is tracked in `#93`.
 :::

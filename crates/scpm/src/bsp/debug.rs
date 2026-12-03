@@ -1,0 +1,724 @@
+use std::collections::{BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Write};
+use std::path::PathBuf;
+use std::process::{ChildStdin, Command as StdCommand, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::compile::{self, Toolchain, classes_dir};
+use crate::helpers::Helper;
+use crate::ide::{self, SourcesOptions};
+use crate::install::{self, ClasspathKind};
+use crate::lock;
+use crate::lockfile::ClasspathEntry;
+use crate::repo::{self, Repo};
+use crate::resolver::ResolveRequest;
+use crate::testing::{self, test_classes_dir};
+use crate::worker::{self, java_path};
+
+use super::exec::{TestRun, add_suites, kill_group};
+use super::model::{Model, TargetRef};
+use super::protocol::{internal, uri_or_path};
+use super::{
+    INTERNAL_ERROR, INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, REQUEST_CANCELLED, Rpc,
+    STATUS_CANCELLED, STATUS_OK, Server,
+};
+
+const DEBUG_ADAPTER_COORD: &str = "ch.epfl.scala:scala-debug-adapter_3:4.2.13";
+const COMPILE_WORKER_DEPS: &str = include_str!("../../../../worker/deps/compile-worker.txt");
+const LISTENING_TIMEOUT: Duration = Duration::from_secs(30);
+const STOP_GRACE: Duration = Duration::from_millis(200);
+
+fn worker_dep_coord(artifact_prefix: &str) -> String {
+    COMPILE_WORKER_DEPS
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && l.split(':').nth(1) == Some(artifact_prefix))
+        .unwrap_or_else(|| panic!("worker/deps/compile-worker.txt missing {artifact_prefix}"))
+        .to_string()
+}
+
+fn debug_adapter_deps() -> Vec<String> {
+    vec![
+        DEBUG_ADAPTER_COORD.to_string(),
+        worker_dep_coord("scala3-library_3"),
+        worker_dep_coord("jsoniter-scala-core_3"),
+    ]
+}
+
+pub(super) struct DebugSessionHandle {
+    pub(super) id: u64,
+    pub(super) request_flag: Arc<AtomicBool>,
+    pid: u32,
+    stdin: Mutex<Option<ChildStdin>>,
+    stopped: AtomicBool,
+    exited: Arc<AtomicBool>,
+    lifecycle: Mutex<()>,
+}
+
+impl DebugSessionHandle {
+    pub(super) fn stop(&self) {
+        if self.stopped.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Closing stdin signals `DebugMain` to close the adapter cleanly before escalating.
+        drop(lock(&self.stdin).take());
+        let deadline = Instant::now() + STOP_GRACE;
+        while !self.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _lifecycle = lock(&self.lifecycle);
+        if !self.exited.load(Ordering::SeqCst) {
+            kill_group(self.pid);
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DebugSpec {
+    mode: String,
+    name: String,
+    scala_version: Option<String>,
+    java_home: Option<String>,
+    java_bin: String,
+    working_directory: String,
+    env: HashMap<String, String>,
+    jvm_options: Vec<String>,
+    main_class: Option<String>,
+    arguments: Vec<String>,
+    runtime_classpath: Vec<String>,
+    test_runner_classpath: Vec<String>,
+    test_run: Option<TestRunSpec>,
+    scala_compiler_classpath: Vec<String>,
+    modules: Vec<ModuleSpec>,
+    libraries: Vec<LibrarySpec>,
+    unmanaged_entries: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TestRunSpec {
+    target: String,
+    test_classes_dirs: Vec<String>,
+    filters: Vec<String>,
+    test_names: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModuleSpec {
+    name: String,
+    scala_version: Option<String>,
+    scalac_options: Vec<String>,
+    classes_dir: String,
+    source_dirs: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LibrarySpec {
+    artifact_id: String,
+    version: String,
+    path: String,
+    source_jar: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "event")]
+enum AdapterEvent {
+    #[serde(rename = "listening")]
+    Listening { uri: String },
+    #[serde(rename = "log")]
+    Log { level: String, message: String },
+}
+
+#[derive(Deserialize)]
+struct AdapterResolveRequest {
+    id: u64,
+    #[allow(dead_code)]
+    method: String,
+    deps: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct AdapterResolveResponse {
+    id: u64,
+    jars: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+struct LaunchConfig {
+    mode: &'static str,
+    target: TargetRef,
+    main_class: Option<String>,
+    arguments: Vec<String>,
+    jvm_options: Vec<String>,
+    env: HashMap<String, String>,
+    working_directory: PathBuf,
+    test_filters: Vec<String>,
+    test_names: Vec<String>,
+}
+
+fn string_list(v: &Value) -> Vec<String> {
+    v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+fn merge_env(target: &mut HashMap<String, String>, v: &Value) {
+    if let Some(obj) = v.as_object() {
+        for (k, val) in obj {
+            if let Some(s) = val.as_str() {
+                target.insert(k.clone(), s.to_string());
+            }
+        }
+    } else if let Some(arr) = v.as_array() {
+        for entry in arr {
+            if let Some((k, val)) = entry.as_str().and_then(|s| s.split_once('=')) {
+                target.insert(k.to_string(), val.to_string());
+            }
+        }
+    }
+}
+
+fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
+    let refs = Server::refs(model, &params["targets"], true)?;
+    let Some(target) = refs.into_iter().next() else {
+        return Err((INVALID_PARAMS, "`targets` must contain at least one build target".into()));
+    };
+    let v = model.variant(&target);
+    let mut env: HashMap<String, String> = v.env.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
+    merge_env(&mut env, &params["environmentVariables"]);
+    let module_dir =
+        model.ws.module(&v.module).map(|m| model.ws.root.join(&m.dir)).unwrap_or_else(|| model.ws.root.clone());
+
+    match params["dataKind"].as_str() {
+        Some("scala-attach-remote") => Ok(LaunchConfig {
+            mode: "attach",
+            target,
+            main_class: None,
+            arguments: Vec::new(),
+            jvm_options: Vec::new(),
+            env,
+            working_directory: model.ws.root.clone(),
+            test_filters: Vec::new(),
+            test_names: Vec::new(),
+        }),
+        Some("scala-main-class") | None => {
+            if target.test {
+                return Err((INVALID_PARAMS, format!("{} is a test target; use a test debug dataKind", target.uri)));
+            }
+            let data = &params["data"];
+            let main_class = data["class"]
+                .as_str()
+                .map(str::to_string)
+                .or_else(|| v.main_class.clone())
+                .ok_or_else(|| (INVALID_PARAMS, format!("{} has no `mainClass`; pass a scala-main-class", v.id)))?;
+            let arguments = if data["arguments"].is_array() {
+                string_list(&data["arguments"])
+            } else {
+                string_list(&params["arguments"])
+            };
+            let mut extra_jvm = string_list(&data["jvmOptions"]);
+            if extra_jvm.starts_with(&v.jvm_options) {
+                extra_jvm.drain(..v.jvm_options.len());
+            }
+            let mut jvm_options = v.jvm_options.clone();
+            jvm_options.extend(extra_jvm);
+            merge_env(&mut env, &data["environmentVariables"]);
+            let working_directory = data["workingDirectory"]
+                .as_str()
+                .or_else(|| params["workingDirectory"].as_str())
+                .map(uri_or_path)
+                .unwrap_or_else(|| model.ws.root.clone());
+            Ok(LaunchConfig {
+                mode: "main",
+                target,
+                main_class: Some(main_class),
+                arguments,
+                jvm_options,
+                env,
+                working_directory,
+                test_filters: Vec::new(),
+                test_names: Vec::new(),
+            })
+        }
+        Some("scala-test-suites") => {
+            let filters = string_list(&params["data"]);
+            Ok(LaunchConfig {
+                mode: "test",
+                target,
+                main_class: None,
+                arguments: Vec::new(),
+                jvm_options: v.jvm_options.clone(),
+                env,
+                working_directory: module_dir,
+                test_filters: filters,
+                test_names: Vec::new(),
+            })
+        }
+        Some("scala-test-suites-selection") => {
+            let data = &params["data"];
+            let mut runs: Vec<TestRun> = Vec::new();
+            for suite in data["suites"].as_array().into_iter().flatten() {
+                let tests = string_list(&suite["tests"]);
+                add_suites(&mut runs, suite["className"].as_str().map(str::to_string), &tests);
+            }
+            let (test_filters, test_names) = match runs.len() {
+                0 => (Vec::new(), Vec::new()),
+                1 => {
+                    let run = runs.remove(0);
+                    (run.suites, run.tests)
+                }
+                _ => {
+                    return Err((
+                        INVALID_PARAMS,
+                        "a single debug session runs one JVM; heterogeneous per-test selections across multiple suites must be started in separate sessions"
+                            .into(),
+                    ));
+                }
+            };
+            let mut extra_jvm = string_list(&data["jvmOptions"]);
+            if extra_jvm.starts_with(&v.jvm_options) {
+                extra_jvm.drain(..v.jvm_options.len());
+            }
+            let mut jvm_options = v.jvm_options.clone();
+            jvm_options.extend(extra_jvm);
+            merge_env(&mut env, &data["environmentVariables"]);
+            let working_directory = data["workingDirectory"]
+                .as_str()
+                .or_else(|| params["workingDirectory"].as_str())
+                .map(uri_or_path)
+                .unwrap_or(module_dir);
+            Ok(LaunchConfig {
+                mode: "test",
+                target,
+                main_class: None,
+                arguments: Vec::new(),
+                jvm_options,
+                env,
+                working_directory,
+                test_filters,
+                test_names,
+            })
+        }
+        Some(other) => Err((INVALID_PARAMS, format!("unsupported debugSession/start `dataKind`: {other}"))),
+    }
+}
+
+fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<DebugSpec> {
+    let v = model.variant(&cfg.target);
+    let is_test = cfg.mode == "test" || cfg.target.test;
+    let kind = if is_test { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
+    let vlock =
+        model.lock.variants.get(&v.id).ok_or_else(|| internal(install::InstallError::Stale(vec![v.id.clone()])))?;
+
+    let mut modules = Vec::new();
+    let mut unmanaged_entries = Vec::new();
+    let push_resources = |dirs: &[PathBuf], out: &mut Vec<String>| {
+        for d in dirs {
+            let abs = model.ws.root.join(d);
+            if abs.is_dir() {
+                let s = java_path(&abs);
+                if !out.contains(&s) {
+                    out.push(s);
+                }
+            }
+        }
+    };
+
+    if is_test {
+        let test_opts = compile::compiler_options(tc, v, true).map_err(internal)?;
+        push_resources(&v.test_resources, &mut unmanaged_entries);
+        modules.push(ModuleSpec {
+            name: format!("{}:test", v.id),
+            scala_version: v.scala.as_ref().map(|s| s.full.clone()),
+            scalac_options: test_opts.scalac,
+            classes_dir: java_path(&test_classes_dir(&model.ws.root, &v.id)),
+            source_dirs: v.test_sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+        });
+    }
+
+    let main_opts = compile::compiler_options(tc, v, false).map_err(internal)?;
+    push_resources(&v.resources, &mut unmanaged_entries);
+    modules.push(ModuleSpec {
+        name: v.id.clone(),
+        scala_version: v.scala.as_ref().map(|s| s.full.clone()),
+        scalac_options: main_opts.scalac,
+        classes_dir: java_path(&classes_dir(&model.ws.root, &v.id)),
+        source_dirs: v.sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+    });
+
+    for up_id in install::upstream_variants(&model.graph, &v.id, kind) {
+        if let Some(up) = model.ws.variant(&up_id) {
+            let up_opts = compile::compiler_options(tc, up, false).map_err(internal)?;
+            push_resources(&up.resources, &mut unmanaged_entries);
+            modules.push(ModuleSpec {
+                name: up.id.clone(),
+                scala_version: up.scala.as_ref().map(|s| s.full.clone()),
+                scalac_options: up_opts.scalac,
+                classes_dir: java_path(&classes_dir(&model.ws.root, &up.id)),
+                source_dirs: up.sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+            });
+        }
+    }
+
+    let jar_keys: BTreeSet<String> = kind
+        .entries(vlock)
+        .into_iter()
+        .filter_map(|e| match e {
+            ClasspathEntry::Artifact(k) if ide::is_jar(k) => Some(k.clone()),
+            _ => None,
+        })
+        .collect();
+    let (sources_map, _) =
+        ide::sources_jars(tc, &jar_keys, SourcesOptions { fetch: false, refresh: false }, &mut Vec::new());
+
+    let mut libraries = Vec::new();
+    let mut seen_libs = BTreeSet::new();
+    for entry in kind.entries(vlock) {
+        let ClasspathEntry::Artifact(key) = entry else { continue };
+        if !ide::is_jar(key) || !seen_libs.insert(key.clone()) {
+            continue;
+        }
+        let mut parts = key.split(':');
+        let Some(_org) = parts.next() else { continue };
+        let Some(artifact_id) = parts.next() else { continue };
+        let Some(version) = parts.next() else { continue };
+        let path = tc.file(key);
+        let source_jar = ide::sources_module(key).and_then(|m| sources_map.get(&m)).map(|p| java_path(p));
+        libraries.push(LibrarySpec {
+            artifact_id: artifact_id.to_string(),
+            version: version.to_string(),
+            path: java_path(&path),
+            source_jar,
+        });
+    }
+
+    let runtime_classpath = testing::runtime_classpath_unchecked(tc, v, is_test)
+        .map_err(internal)?
+        .into_iter()
+        .map(|p| java_path(&p))
+        .collect();
+
+    let test_runner_classpath = if cfg.mode == "test" {
+        testing::runner_classpath(tc).map_err(internal)?.iter().map(|p| java_path(p)).collect()
+    } else {
+        Vec::new()
+    };
+
+    let test_run = (cfg.mode == "test").then(|| TestRunSpec {
+        target: v.id.clone(),
+        test_classes_dirs: vec![java_path(&test_classes_dir(&model.ws.root, &v.id))],
+        filters: cfg.test_filters.clone(),
+        test_names: cfg.test_names.clone(),
+    });
+
+    let scala_compiler_classpath = v
+        .scala
+        .as_ref()
+        .and_then(|s| tc.boot(&format!("scala-compiler@{}", s.full)).ok())
+        .map(|jars| jars.iter().map(|p| java_path(p)).collect())
+        .unwrap_or_default();
+
+    let java = worker::java().map_err(internal)?;
+    Ok(DebugSpec {
+        mode: cfg.mode.to_string(),
+        name: if is_test { format!("{}:test", v.id) } else { v.id.clone() },
+        scala_version: v.scala.as_ref().map(|s| s.full.clone()),
+        java_home: worker::java_home().map(|p| java_path(&p)),
+        java_bin: java_path(&java.path),
+        working_directory: java_path(&cfg.working_directory),
+        env: cfg.env.clone(),
+        jvm_options: cfg.jvm_options.clone(),
+        main_class: cfg.main_class.clone(),
+        arguments: cfg.arguments.clone(),
+        runtime_classpath,
+        test_runner_classpath,
+        test_run,
+        scala_compiler_classpath,
+        modules,
+        libraries,
+        unmanaged_entries,
+    })
+}
+
+impl Server {
+    pub(super) fn stop_debug_sessions(&self) {
+        let sessions: Vec<Arc<DebugSessionHandle>> = lock(&self.debug_sessions).drain().map(|(_, s)| s).collect();
+        for s in sessions {
+            s.stop();
+        }
+    }
+
+    pub(super) fn stop_debug_sessions_for_request(&self, flag: &Arc<AtomicBool>) {
+        let matched: Vec<Arc<DebugSessionHandle>> = {
+            let mut sessions = lock(&self.debug_sessions);
+            let ids: Vec<u64> =
+                sessions.iter().filter(|(_, s)| Arc::ptr_eq(&s.request_flag, flag)).map(|(id, _)| *id).collect();
+            ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
+        };
+        for s in matched {
+            s.stop();
+        }
+    }
+
+    fn resolve_tool_jars(&self, model: &Model, deps: &[String]) -> Result<Vec<PathBuf>, String> {
+        {
+            let cache = lock(&self.debug_tool_cache);
+            if let Some(paths) = cache.get(deps)
+                && paths.iter().all(|p| p.is_file())
+            {
+                return Ok(paths.clone());
+            }
+        }
+        let (mut repos, machine) = install::repositories(&model.ws).map_err(|e| e.to_string())?;
+        if !repos.iter().any(|r| r.url == repo::CENTRAL_URL && !r.is_scoped()) {
+            repos.extend(machine.apply(vec![Repo {
+                id: "central".into(),
+                url: repo::CENTRAL_URL.into(),
+                ..Default::default()
+            }]));
+        }
+        let req = ResolveRequest { dependencies: deps.to_vec(), ..Default::default() };
+        let host = crate::system::host().system.clone();
+        let cache_dir = crate::cache::cache_dir();
+        let results = self
+            .resolver
+            .run(machine, |s| s.resolve(&[&req], std::slice::from_ref(&host), &model.lock.jdk, &repos, &cache_dir))
+            .map_err(|e| e.to_string())?;
+        let resolution = results.into_iter().next().ok_or("resolver returned no result")??;
+        let mut paths = Vec::new();
+        for art in resolution.artifacts() {
+            if !paths.contains(&art.file) {
+                paths.push(art.file.clone());
+            }
+        }
+        lock(&self.debug_tool_cache).insert(deps.to_vec(), paths.clone());
+        Ok(paths)
+    }
+
+    fn debug_adapter_classpath(&self, model: &Model) -> Result<Vec<PathBuf>, String> {
+        let worker_jar = worker::helper_jar(Helper::CompileWorker).map_err(|e| e.to_string())?;
+        let mut cp = vec![worker_jar];
+        cp.extend(self.resolve_tool_jars(model, &debug_adapter_deps())?);
+        Ok(cp)
+    }
+
+    pub(super) fn debug_session_start(
+        self: &Arc<Self>,
+        params: &Value,
+        key: &str,
+        flag: &Arc<AtomicBool>,
+    ) -> Rpc<Value> {
+        let origin = params.get("originId").cloned().unwrap_or(Value::Null);
+        let initial_model = self.model_fresh()?;
+        let initial_cfg = parse_launch_config(&initial_model, params)?;
+
+        let model = if initial_cfg.mode != "attach" {
+            let is_test = initial_cfg.mode == "test" || initial_cfg.target.test;
+            let mut compiled_model: Option<Arc<Model>> = None;
+            let status = self.build(key, flag, &origin, "compile", |b| {
+                compiled_model = Some(b.model.clone());
+                let mut target_set = BTreeSet::new();
+                target_set.insert(initial_cfg.target.variant.clone());
+                let scope = compile::Scope { tests: is_test, runtime: true };
+                compile::compile(b.tc, &b.model.graph, &target_set, scope, b.handle).map_err(|e| e.to_string())
+            })?;
+            if flag.load(Ordering::SeqCst) || status == STATUS_CANCELLED {
+                return Err((REQUEST_CANCELLED, "request cancelled".into()));
+            }
+            if status != STATUS_OK {
+                return Err((INTERNAL_ERROR, "compilation failed before starting debug session".into()));
+            }
+            compiled_model.ok_or_else(|| internal("build did not produce a model"))?
+        } else {
+            initial_model
+        };
+
+        let cfg = parse_launch_config(&model, params)?;
+        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let spec = build_debug_spec(&model, &tc, &cfg)?;
+        let spec_json = serde_json::to_string(&spec).map_err(internal)?;
+
+        let adapter_cp = self.debug_adapter_classpath(&model).map_err(internal)?;
+        if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+            return Err((REQUEST_CANCELLED, "request cancelled".into()));
+        }
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(sep);
+        let java = worker::java().map_err(internal)?;
+        let mut cmd = StdCommand::new(&java.path);
+        cmd.arg("-Djava.net.preferIPv4Stack=true")
+            .arg("-cp")
+            .arg(cp_str)
+            .arg("scpm.debug.DebugMain")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut child = cmd.spawn().map_err(|e| internal(format!("cannot start debug adapter: {e}")))?;
+        let pid = child.id();
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
+        let stderr = child.stderr.take().expect("piped");
+
+        let session_id = self.next_debug_session.fetch_add(1, Ordering::Relaxed) + 1;
+        let exited = Arc::new(AtomicBool::new(false));
+        let handle = Arc::new(DebugSessionHandle {
+            id: session_id,
+            request_flag: flag.clone(),
+            pid,
+            stdin: Mutex::new(Some(stdin)),
+            stopped: AtomicBool::new(false),
+            exited: exited.clone(),
+            lifecycle: Mutex::new(()),
+        });
+        {
+            let mut sessions = lock(&self.debug_sessions);
+            if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                drop(sessions);
+                handle.stop();
+                let _ = child.wait();
+                exited.store(true, Ordering::SeqCst);
+                return Err((REQUEST_CANCELLED, "request cancelled".into()));
+            }
+            sessions.insert(session_id, handle.clone());
+        }
+
+        {
+            let mut guard = lock(&handle.stdin);
+            if let Some(w) = guard.as_mut()
+                && let Err(e) = writeln!(w, "{spec_json}").and_then(|()| w.flush())
+            {
+                drop(guard);
+                lock(&self.debug_sessions).remove(&session_id);
+                handle.stop();
+                let _ = child.wait();
+                exited.store(true, Ordering::SeqCst);
+                return Err(internal(format!("failed to send debug spec: {e}")));
+            }
+        }
+
+        let (listen_tx, listen_rx) = mpsc::channel::<Result<String, String>>();
+        {
+            let server = self.clone();
+            let model = model.clone();
+            let handle = handle.clone();
+            let exited = exited.clone();
+            let listen_tx = listen_tx.clone();
+            let origin = origin.clone();
+            std::thread::spawn(move || {
+                let mut sent_listening = false;
+                for line in BufReader::new(stdout).lines() {
+                    let Ok(line) = line else { break };
+                    if let Ok(ev) = serde_json::from_str::<AdapterEvent>(&line) {
+                        match ev {
+                            AdapterEvent::Listening { uri } => {
+                                if !sent_listening {
+                                    sent_listening = true;
+                                    let _ = listen_tx.send(Ok(uri));
+                                }
+                            }
+                            AdapterEvent::Log { level, message } => {
+                                let kind = match level.as_str() {
+                                    "error" => MSG_ERROR,
+                                    "warn" => MSG_WARNING,
+                                    "info" => MSG_INFO,
+                                    _ => MSG_LOG,
+                                };
+                                server.log_message(kind, message, Some(&origin));
+                            }
+                        }
+                    } else if let Ok(req) = serde_json::from_str::<AdapterResolveRequest>(&line) {
+                        let resp = match server.resolve_tool_jars(&model, &req.deps) {
+                            Ok(paths) => AdapterResolveResponse {
+                                id: req.id,
+                                jars: paths.iter().map(|p| java_path(p)).collect(),
+                                error: None,
+                            },
+                            Err(e) => AdapterResolveResponse { id: req.id, jars: Vec::new(), error: Some(e) },
+                        };
+                        if let Ok(resp_json) = serde_json::to_string(&resp)
+                            && let Some(w) = lock(&handle.stdin).as_mut()
+                        {
+                            let _ = writeln!(w, "{resp_json}");
+                            let _ = w.flush();
+                        }
+                    } else {
+                        server.log_message(MSG_LOG, line, Some(&origin));
+                    }
+                }
+                if !sent_listening {
+                    let _ = listen_tx.send(Err("debug adapter exited before listening".into()));
+                }
+                {
+                    // Serialize process-group signals against `child.wait()` so `stop()` cannot
+                    // signal a recycled PID after reaping.
+                    let _lifecycle = lock(&handle.lifecycle);
+                    kill_group(handle.pid);
+                    let _ = child.wait();
+                    exited.store(true, Ordering::SeqCst);
+                }
+                lock(&server.debug_sessions).remove(&handle.id);
+            });
+        }
+        {
+            let server = self.clone();
+            let origin = origin.clone();
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else { break };
+                    if !line.trim().is_empty() {
+                        server.log_message(MSG_LOG, line, Some(&origin));
+                    }
+                }
+            });
+        }
+
+        let deadline = Instant::now() + LISTENING_TIMEOUT;
+        let uri = loop {
+            if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+                lock(&self.debug_sessions).remove(&session_id);
+                handle.stop();
+                return Err((REQUEST_CANCELLED, "request cancelled".into()));
+            }
+            match listen_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(uri)) => break uri,
+                Ok(Err(e)) => {
+                    lock(&self.debug_sessions).remove(&session_id);
+                    handle.stop();
+                    return Err((INTERNAL_ERROR, e));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    lock(&self.debug_sessions).remove(&session_id);
+                    handle.stop();
+                    return Err((INTERNAL_ERROR, "debug adapter stopped unexpectedly".into()));
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        lock(&self.debug_sessions).remove(&session_id);
+                        handle.stop();
+                        return Err((INTERNAL_ERROR, "timed out waiting for debug adapter to listen".into()));
+                    }
+                }
+            }
+        };
+
+        if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+            lock(&self.debug_sessions).remove(&session_id);
+            handle.stop();
+            return Err((REQUEST_CANCELLED, "request cancelled".into()));
+        }
+        Ok(json!({"uri": uri}))
+    }
+}

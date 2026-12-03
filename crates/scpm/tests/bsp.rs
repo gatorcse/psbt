@@ -75,6 +75,27 @@ fn copy_dir(from: &Path, to: &Path) {
 /// How long one response may take (a cold resolve or compile included).
 const RESPONSE_LIMIT: Duration = Duration::from_secs(300);
 
+fn read_frame(r: &mut impl BufRead) -> Option<Vec<u8>> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if r.read_line(&mut line).unwrap_or(0) == 0 {
+            return None;
+        }
+        let line = line.trim_end();
+        if line.is_empty() {
+            break;
+        }
+        let (name, value) = line.split_once(':').unwrap_or_else(|| panic!("not a header: {line:?}"));
+        if name.eq_ignore_ascii_case("Content-Length") {
+            length = Some(value.trim().parse::<usize>().unwrap());
+        }
+    }
+    let mut body = vec![0; length.expect("Content-Length")];
+    r.read_exact(&mut body).ok()?;
+    Some(body)
+}
+
 /// A BSP client driving `scpm bsp` in a workspace.
 struct Client {
     child: Child,
@@ -127,23 +148,7 @@ impl Client {
         let (tx, rx) = channel();
         // Every byte on stdout must be a framed JSON-RPC message.
         std::thread::spawn(move || {
-            loop {
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    if stdout.read_line(&mut line).unwrap_or(0) == 0 {
-                        return;
-                    }
-                    let line = line.trim_end();
-                    if line.is_empty() {
-                        break;
-                    }
-                    let (name, value) = line.split_once(':').unwrap_or_else(|| panic!("not a header: {line:?}"));
-                    assert_eq!(name, "Content-Length", "unexpected header {line:?}");
-                    length = Some(value.trim().parse::<usize>().unwrap());
-                }
-                let mut body = vec![0; length.expect("Content-Length")];
-                stdout.read_exact(&mut body).unwrap();
+            while let Some(body) = read_frame(&mut stdout) {
                 let msg: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(msg["jsonrpc"], "2.0", "{msg}");
                 if tx.send(msg).is_err() {
@@ -315,7 +320,7 @@ fn lifecycle_framing_and_setup_without_resolution() {
     ] {
         assert_eq!(caps[key], true, "{key}: {caps}");
     }
-    assert_eq!(caps["debugProvider"]["languageIds"], json!([]));
+    assert_eq!(caps["debugProvider"]["languageIds"], json!(["scala", "java"]));
     let unknown = c.request("buildTarget/nope", json!({}));
     assert_eq!(unknown["error"]["code"], -32601);
     c.shutdown();
@@ -353,7 +358,7 @@ fn targets_options_and_environments() {
     assert_eq!(app["id"], c.target("app@jvm-3"));
     assert_eq!(app["baseDirectory"], format!("{}/", c.uri("modules/app")));
     assert_eq!(app["tags"], json!(["application"]));
-    assert_eq!(app["capabilities"], json!({"canCompile": true, "canTest": false, "canRun": true, "canDebug": false}));
+    assert_eq!(app["capabilities"], json!({"canCompile": true, "canTest": false, "canRun": true, "canDebug": true}));
     assert_eq!(app["dataKind"], "scala");
     assert_eq!(app["data"]["scalaVersion"], "3.9.0");
     assert_eq!(app["data"]["scalaBinaryVersion"], "3");
@@ -1107,4 +1112,352 @@ fn read_only_queries_reuse_discovery_cache_while_edits_and_builds_invalidate() {
             .contains(&json!({"target": c.target("extra3@jvm"), "kind": 1}))
     );
     c.shutdown();
+}
+
+struct DapClient {
+    writer: std::net::TcpStream,
+    rx: Receiver<Value>,
+    events: Vec<Value>,
+    next_seq: u64,
+}
+
+impl DapClient {
+    fn connect(uri: &str) -> Self {
+        let addr = uri.strip_prefix("tcp://").unwrap_or_else(|| panic!("expected tcp:// URI, got {uri}"));
+        let stream = std::net::TcpStream::connect(addr).unwrap_or_else(|e| panic!("connect {addr}: {e}"));
+        let reader_stream = stream.try_clone().unwrap();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(reader_stream);
+            while let Some(body) = read_frame(&mut reader) {
+                if let Ok(msg) = serde_json::from_slice::<Value>(&body)
+                    && tx.send(msg).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        DapClient { writer: stream, rx, events: Vec::new(), next_seq: 1 }
+    }
+
+    fn request(&mut self, command: &str, arguments: Value) -> Value {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        let msg = json!({"seq": seq, "type": "request", "command": command, "arguments": arguments});
+        let body = msg.to_string();
+        let frame = format!("Content-Length: {}\r\n\r\n{body}", body.len());
+        self.writer.write_all(frame.as_bytes()).unwrap();
+        self.writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let msg = self.rx.recv_timeout(left).unwrap_or_else(|_| {
+                panic!("timed out waiting for DAP `{command}` response; buffered events: {:#?}", self.events)
+            });
+            if msg["type"] == "response" && msg["request_seq"] == seq {
+                assert_eq!(msg["success"], true, "DAP `{command}` failed: {msg:#}");
+                return msg;
+            }
+            if msg["type"] == "event" {
+                self.events.push(msg);
+            }
+        }
+    }
+
+    fn wait_event(&mut self, event_name: &str, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(idx) = self.events.iter().position(|e| e["event"] == event_name && pred(e)) {
+            return self.events.remove(idx);
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let msg = self.rx.recv_timeout(left).unwrap_or_else(|_| {
+                panic!("timed out waiting for DAP event `{event_name}`; buffered events: {:#?}", self.events)
+            });
+            if msg["type"] == "event" && msg["event"] == event_name && pred(&msg) {
+                return msg;
+            }
+            if msg["type"] == "event" {
+                if event_name != "terminated" && msg["event"] == "terminated" {
+                    panic!(
+                        "received `terminated` before expected DAP event `{event_name}`; buffered events: {:#?}",
+                        self.events
+                    );
+                }
+                self.events.push(msg);
+            }
+        }
+    }
+}
+
+#[test]
+fn debug_session_main_class_breakpoints_variables_and_output() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let main_file = ws.path().join("modules/app/src/main/scala/app/Main.scala");
+    fs::write(
+        &main_file,
+        "package app\n\n@main def Main(args: String*): Unit =\n  val greeting = javalib.Shout.shout(util.Greeting.hello(args.toList))\n  println(greeting)\n",
+    )
+    .unwrap();
+    let main_canon = main_file.canonicalize().unwrap();
+
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.Main", "arguments": ["world"]}
+        }),
+    );
+    let uri = res["uri"].as_str().expect("debugSession/start returns uri").to_string();
+    assert!(uri.starts_with("tcp://127.0.0.1:"), "{res:#}");
+
+    let mut dap = DapClient::connect(&uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("launch", json!({"noDebug": false}));
+    dap.wait_event("initialized", |_| true);
+    dap.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": main_canon.display().to_string()},
+            "breakpoints": [{"line": 5}]
+        }),
+    );
+    dap.request("configurationDone", json!({}));
+
+    let stopped = dap.wait_event("stopped", |e| e["body"]["reason"] == "breakpoint");
+    let thread_id = stopped["body"]["threadId"].as_u64().expect("threadId");
+    let stack = dap.request("stackTrace", json!({"threadId": thread_id}));
+    let frames = stack["body"]["stackFrames"].as_array().unwrap();
+    assert!(!frames.is_empty(), "{stack:#}");
+    assert_eq!(frames[0]["line"], 5, "{stack:#}");
+
+    let frame_id = frames[0]["id"].as_u64().expect("frameId");
+    let scopes = dap.request("scopes", json!({"frameId": frame_id}));
+    let vars_ref = scopes["body"]["scopes"][0]["variablesReference"].as_u64().expect("variablesReference");
+    let vars = dap.request("variables", json!({"variablesReference": vars_ref}));
+    let greeting = vars["body"]["variables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "greeting")
+        .unwrap_or_else(|| panic!("missing local variable `greeting`: {vars:#}"));
+    assert!(greeting["value"].as_str().unwrap_or_default().contains("HELLO, WORLD!"), "{greeting:#}");
+
+    dap.request("continue", json!({"threadId": thread_id}));
+    dap.wait_event("output", |e| e["body"]["output"].as_str().unwrap_or_default().contains("HELLO, WORLD!"));
+    dap.wait_event("terminated", |_| true);
+    drop(dap);
+    c.shutdown();
+}
+
+#[test]
+fn debug_session_test_suite_selection_and_test_result() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let suite_file = ws.path().join("modules/app/src/test/scala/app/MainSuite.scala").canonicalize().unwrap();
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_test = c.target("app@jvm-3:test");
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_test],
+            "dataKind": "scala-test-suites-selection",
+            "data": {"suites": [{"className": "app.MainSuite", "tests": ["greets"]}]}
+        }),
+    );
+    let uri = res["uri"].as_str().expect("uri");
+    let mut dap = DapClient::connect(uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("launch", json!({"noDebug": false}));
+    dap.wait_event("initialized", |_| true);
+    dap.request(
+        "setBreakpoints",
+        json!({"source": {"path": suite_file.display().to_string()}, "breakpoints": [{"line": 5}]}),
+    );
+    dap.request("configurationDone", json!({}));
+
+    let stopped = dap.wait_event("stopped", |e| e["body"]["reason"] == "breakpoint");
+    let thread_id = stopped["body"]["threadId"].as_u64().expect("threadId");
+    dap.request("continue", json!({"threadId": thread_id}));
+
+    let test_result = dap.wait_event("testResult", |_| true);
+    assert_eq!(test_result["body"]["data"]["suiteName"], "app.MainSuite", "{test_result:#}");
+    let tests = test_result["body"]["data"]["tests"].as_array().unwrap();
+    let greets = tests.iter().find(|t| t["testName"] == "greets").expect("greets testResult");
+    assert_eq!(greets["kind"], "passed", "{test_result:#}");
+    let other = tests.iter().find(|t| t["testName"] == "knows its platform").expect("knows its platform entry");
+    assert_eq!(other["kind"], "skipped", "unselected test should be skipped: {test_result:#}");
+
+    dap.wait_event("terminated", |_| true);
+    drop(dap);
+    c.shutdown();
+}
+
+fn decode_file_uri(uri: &str) -> String {
+    let raw = uri.strip_prefix("file://").unwrap_or_else(|| panic!("not a file:// URI: {uri}"));
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).unwrap_or_else(|e| panic!("non-UTF8 file URI {uri}: {e}"));
+    if cfg!(windows) {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return decoded[1..].to_string();
+        }
+    }
+    decoded
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn take_stdout(&mut self) -> std::process::ChildStdout {
+        self.0.as_mut().expect("child still present").stdout.take().expect("piped stdout")
+    }
+
+    fn wait(&mut self) -> std::process::ExitStatus {
+        self.0.take().expect("child still present").wait().unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn debug_session_attach_remote() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let main_file = ws.path().join("modules/app/src/main/scala/app/Main.scala");
+    fs::write(
+        &main_file,
+        "package app\n\n@main def Main(args: String*): Unit =\n  val greeting = javalib.Shout.shout(util.Greeting.hello(args.toList))\n  println(greeting)\n",
+    )
+    .unwrap();
+    let main_file = main_file.canonicalize().unwrap();
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_app.clone()]}))["statusCode"], 1);
+    let env_res = c.ok("buildTarget/jvmRunEnvironment", json!({"targets": [t_app.clone()]}));
+    let item = &items(&env_res)[0];
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let cp = item["classpath"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| decode_file_uri(u.as_str().unwrap()))
+        .collect::<Vec<_>>()
+        .join(sep);
+
+    let java = scpm::worker::java().unwrap();
+    let mut jvm = ChildGuard(Some(
+        StdCommand::new(&java.path)
+            .args([
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0",
+                "-cp",
+                &cp,
+                "app.Main",
+                "attachTest",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let mut jdwp_port: Option<u16> = None;
+    let mut jvm_out = BufReader::new(jvm.take_stdout());
+    let mut first_line = String::new();
+    while jvm_out.read_line(&mut first_line).is_ok_and(|n| n > 0) {
+        if let Some(rest) = first_line.split("Listening for transport dt_socket at address:").nth(1) {
+            let port_str = rest.trim().rsplit(':').next().unwrap_or("");
+            jdwp_port = port_str.parse::<u16>().ok();
+            break;
+        }
+        first_line.clear();
+    }
+    let port = jdwp_port.expect("JDWP listening port from attached JVM");
+
+    let res = c.ok("debugSession/start", json!({"targets": [t_app], "dataKind": "scala-attach-remote", "data": {}}));
+    let uri = res["uri"].as_str().expect("uri");
+    let mut dap = DapClient::connect(uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("attach", json!({"hostName": "127.0.0.1", "port": port}));
+    dap.wait_event("initialized", |_| true);
+    let bp = dap.request(
+        "setBreakpoints",
+        json!({"source": {"path": main_file.display().to_string()}, "breakpoints": [{"line": 5}]}),
+    );
+    assert_eq!(bp["body"]["breakpoints"][0]["verified"], true, "breakpoint unverified: {bp:#}");
+    dap.request("configurationDone", json!({}));
+
+    let stopped = dap.wait_event("stopped", |e| e["body"]["reason"] == "breakpoint");
+    let thread_id = stopped["body"]["threadId"].as_u64().expect("threadId");
+    dap.request("continue", json!({"threadId": thread_id}));
+    dap.wait_event("terminated", |_| true);
+
+    let mut remaining = String::new();
+    let _ = jvm_out.read_to_string(&mut remaining);
+    assert!(jvm.wait().success());
+    assert!(remaining.contains("HELLO, ATTACHTEST!"), "{remaining}");
+
+    drop(dap);
+    c.shutdown();
+}
+
+#[test]
+fn debug_session_cleaned_up_on_shutdown() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.Main", "arguments": ["cleanup"]}
+        }),
+    );
+    let uri = res["uri"].as_str().expect("uri").to_string();
+    let addr = uri.strip_prefix("tcp://").expect("tcp:// URI").to_string();
+    c.shutdown();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(&addr).is_err() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "debug adapter still listening on {addr} after BSP shutdown");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

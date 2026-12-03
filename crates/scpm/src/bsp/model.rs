@@ -354,7 +354,7 @@ fn load_model(
             "tags": tags,
             "languageIds": languages,
             "dependencies": deps,
-            "capabilities": {"canCompile": true, "canTest": *test, "canRun": !*test, "canDebug": false},
+            "capabilities": {"canCompile": true, "canTest": *test, "canRun": !*test, "canDebug": true},
             "dataKind": data_kind,
             "data": data,
         });
@@ -537,7 +537,6 @@ impl Server {
         }
         let previous = lock(&self.model).clone();
         self.load(previous, true)?;
-        lock(&self.test_classes).clear();
         Ok(Value::Null)
     }
 }

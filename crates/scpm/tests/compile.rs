@@ -1860,6 +1860,71 @@ fn toolchain_jdk_warns_locally_on_compile_and_errors_when_frozen() {
     assert!(msg.contains("toolchain.jdk in scpm-workspace.yaml requires JDK 99") && msg.contains("mise"), "{doc:#}");
 }
 
+#[test]
+fn daemon_top_reports_empty_and_running_daemon_snapshots() {
+    if !daemon_prerequisites() {
+        return;
+    }
+    let daemons = Daemons::new();
+    let empty_text = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["daemon", "top", "--once"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert!(empty_text.status.success());
+    assert!(String::from_utf8_lossy(&empty_text.stdout).contains("no running scpm daemons"));
+
+    let empty_json = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["--json", "daemon", "top"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert!(empty_json.status.success());
+    let snap: Value = serde_json::from_slice(&empty_json.stdout).unwrap();
+    assert_eq!(snap["daemons"], serde_json::json!([]));
+
+    // Start a daemon via compile, then inspect with `daemon top --once` and `--json`.
+    let ws = locked_workspace();
+    assert!(daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap().status.success());
+
+    let running_text = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["daemon", "top", "--once"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert!(running_text.status.success());
+    let table = String::from_utf8_lossy(&running_text.stdout);
+    assert!(table.contains("running") && table.contains("KEY"), "{table}");
+
+    let running_json = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["--json", "daemon", "top"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert!(running_json.status.success());
+    let snap: Value = serde_json::from_slice(&running_json.stdout).unwrap();
+    assert_eq!(snap["daemons"].as_array().unwrap().len(), 1, "{snap:#}");
+    assert_eq!(snap["daemons"][0]["state"], "running", "{snap:#}");
+
+    // Invalid --interval returns usage exit 2.
+    let bad = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["daemon", "top", "--interval", "0"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

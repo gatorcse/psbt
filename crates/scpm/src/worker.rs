@@ -93,13 +93,19 @@ pub fn worker_out(dir: &Path) -> PathBuf {
 
 /// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, error
 /// messages and string joins expect. UNC and other verbatim forms are kept as they are.
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     if cfg!(windows)
         && let Some(plain) = path.to_str().and_then(strip_verbatim_drive)
     {
         return PathBuf::from(plain);
     }
     path
+}
+
+/// Converts a path into an absolute plain string suitable for passing to a child JVM.
+pub(crate) fn java_path(path: &Path) -> String {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    without_verbatim_prefix(abs).display().to_string()
 }
 
 fn strip_verbatim_drive(path: &str) -> Option<&str> {
@@ -689,9 +695,17 @@ impl Worker {
                                     break;
                                 }
                             }
-                            // Not JSON (shouldn't happen with the launch flags): keep it as context.
+                            // Not JSON (shouldn't happen with the launch flags): keep it as context,
+                            // and forward JDWP listening banners immediately as log events.
                             Err(_) => {
-                                push_tail(&tail, format!("(stdout) {}", String::from_utf8_lossy(&buf).trim_end()))
+                                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                                if line.starts_with("Listening for transport dt_socket") {
+                                    let _ = tx.send(serde_json::json!({
+                                        "method": "event",
+                                        "params": {"t": "log", "level": "info", "message": line}
+                                    }));
+                                }
+                                push_tail(&tail, format!("(stdout) {line}"));
                             }
                         }
                         buf.clear();
