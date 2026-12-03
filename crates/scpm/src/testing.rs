@@ -332,21 +332,6 @@ fn fork_runner(
             }
         }
     };
-    let runner = Arc::new(Worker::spawn(spec, on_event)?);
-    cancel.register(&runner);
-    let started = Instant::now();
-
-    // The watchdog stops waiting as soon as the run finishes (no thread sleeps out the full
-    // timeout), and on timeout kills the runner's whole process group.
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let watchdog = opts.timeout.map(|limit| {
-        let runner = runner.clone();
-        std::thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
-                runner.kill(&format!("timed out after {}s", limit.as_secs()));
-            }
-        })
-    });
     let (platform, adapter_classpath, js_file, js_module_kind, node_executable, native_binary) = match v.platform {
         Platform::Jvm => (None, Vec::new(), None, None, None, None),
         Platform::Js => {
@@ -368,6 +353,21 @@ fn fork_runner(
             (Some("native".to_string()), adapter_cp, None, None, None, Some(bin_path))
         }
     };
+    let runner = Arc::new(Worker::spawn(spec, on_event)?);
+    cancel.register(&runner);
+    let started = Instant::now();
+
+    // The watchdog stops waiting as soon as the run finishes (no thread sleeps out the full
+    // timeout), and on timeout kills the runner's whole process group.
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watchdog = opts.timeout.map(|limit| {
+        let runner = runner.clone();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                runner.kill(&format!("timed out after {}s", limit.as_secs()));
+            }
+        })
+    });
     let params = RunParams {
         target: v.id.clone(),
         test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],

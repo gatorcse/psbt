@@ -650,12 +650,12 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
 }
 
 /// Whether `sjs` (e.g. `1.22.0`) publishes Scala 3 (`_3`) linker/test-adapter artifacts.
-/// Scala.js 1.21+ publishes `_3` for sbt 2; older 1.x versions publish `_2.13`.
+/// Scala.js 1.22+ publishes `_3` for sbt 2; older 1.x versions (including 1.21.0) publish `_2.13`.
 fn sjs_uses_scala3_tools(sjs: &str) -> bool {
     let mut parts = sjs.split(['.', '-']);
     let major = parts.next().and_then(|p| p.parse::<u32>().ok());
     let minor = parts.next().and_then(|p| p.parse::<u32>().ok());
-    matches!((major, minor), (Some(1), Some(m)) if m >= 21)
+    matches!((major, minor), (Some(maj), Some(min)) if maj > 1 || (maj == 1 && min >= 22))
 }
 
 /// Platform toolchain boot closures (Scala.js linker + Scala 2 compiler plugin; Scala Native
@@ -764,4 +764,21 @@ pub(crate) fn specifier_key(owner: &Variant, dep: &Dependency) -> String {
         return generator_tool_specifier_key(gen_name, dep);
     }
     dep.coord.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sjs_uses_scala3_tools;
+
+    #[test]
+    fn scalajs_scala3_tools_threshold_is_1_22() {
+        assert!(!sjs_uses_scala3_tools("1.18.2"));
+        assert!(!sjs_uses_scala3_tools("1.20.2"));
+        assert!(!sjs_uses_scala3_tools("1.21.0"));
+        assert!(!sjs_uses_scala3_tools("1.21.1"));
+        assert!(sjs_uses_scala3_tools("1.22.0"));
+        assert!(sjs_uses_scala3_tools("1.22.1"));
+        assert!(sjs_uses_scala3_tools("1.23.0-RC1"));
+        assert!(sjs_uses_scala3_tools("2.0.0"));
+    }
 }

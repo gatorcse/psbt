@@ -38,12 +38,74 @@ pub fn js_module_kind(v: &Variant) -> JsModuleKind {
     v.js.as_ref().and_then(|j| j.module_kind).unwrap_or_default()
 }
 
+/// Clean absolute path for passing to external tools and JVMs (no Windows `\\?\` verbatim prefix).
+fn clean_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    if cfg!(windows)
+        && let Some(plain) = abs.to_str().and_then(|s| {
+            let rest = s.strip_prefix(r"\\?\")?;
+            let b = rest.as_bytes();
+            (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+        })
+    {
+        return PathBuf::from(plain);
+    }
+    abs
+}
+
+fn launch_key(payload: &serde_json::Value) -> String {
+    let digest = Sha256::digest(payload.to_string().as_bytes());
+    fetch::hex(&digest)[..16].to_string()
+}
+
+/// Isolated output subdirectory under `.scpm/out/<id>/(link|test-link)/<key>` for a Scala.js
+/// launch configuration so concurrent runs with different main classes, args, or modes do not
+/// overwrite each other's linked artifacts.
+fn js_launch_dir(
+    root: &Path,
+    id: &str,
+    test: bool,
+    main_class: Option<&str>,
+    args: &[String],
+    module_kind: JsModuleKind,
+    optimize: bool,
+) -> PathBuf {
+    let key = launch_key(&serde_json::json!([test, main_class, args, module_kind.as_str(), optimize]));
+    link_dir(root, id, test).join(key)
+}
+
+/// Isolated output subdirectory under `.scpm/out/<id>/(link|test-link)/<key>` for a Scala Native
+/// launch configuration.
+#[allow(clippy::too_many_arguments)]
+fn native_launch_dir(
+    root: &Path,
+    id: &str,
+    test: bool,
+    main_class: Option<&str>,
+    mode: NativeMode,
+    gc: NativeGc,
+    lto: NativeLto,
+    compile_options: &[String],
+    linking_options: &[String],
+) -> PathBuf {
+    let key = launch_key(&serde_json::json!([
+        test,
+        main_class,
+        mode.as_str(),
+        gc.as_str(),
+        lto.as_str(),
+        compile_options,
+        linking_options,
+    ]));
+    link_dir(root, id, test).join(key)
+}
+
 /// Finds Node.js (`SCPM_NODE`, else `node` on `PATH`).
 pub fn find_node() -> Result<PathBuf, CompileError> {
     if let Some(explicit) = env::var_os("SCPM_NODE").filter(|s| !s.is_empty()) {
         let p = PathBuf::from(explicit);
         if p.is_file() {
-            return Ok(p);
+            return Ok(clean_path(&p));
         }
         return Err(CompileError::Setup(format!(
             "SCPM_NODE points to {}, which does not exist\n  help: point SCPM_NODE at a Node.js executable or unset it",
@@ -51,7 +113,7 @@ pub fn find_node() -> Result<PathBuf, CompileError> {
         )));
     }
     let exe = if cfg!(windows) { "node.exe" } else { "node" };
-    worker::find_on_path(Path::new(exe)).ok_or_else(|| {
+    worker::find_on_path(Path::new(exe)).map(|p| clean_path(&p)).ok_or_else(|| {
         CompileError::Setup(
             "running Scala.js requires Node.js (`node`) on PATH\n  help: install Node.js (e.g. via mise) or set SCPM_NODE"
                 .into(),
@@ -65,12 +127,12 @@ pub fn find_clang() -> Result<(PathBuf, PathBuf), CompileError> {
         if let Some(explicit) = env::var_os(var).filter(|s| !s.is_empty()) {
             let p = PathBuf::from(explicit);
             if p.is_file() {
-                return Ok(p);
+                return Ok(clean_path(&p));
             }
             return Err(CompileError::Setup(format!("{var} points to {}, which does not exist", p.display())));
         }
         let exe = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
-        worker::find_on_path(Path::new(&exe)).ok_or_else(|| {
+        worker::find_on_path(Path::new(&exe)).map(|p| clean_path(&p)).ok_or_else(|| {
             CompileError::Setup(format!(
                 "linking Scala Native requires `{name}` on PATH\n  help: install LLVM/Clang (on macOS: `xcode-select --install`; on Linux: install `clang`)"
             ))
@@ -173,15 +235,16 @@ fn check_cached_link(
     test: bool,
     full_override: bool,
 ) -> Result<Option<PathBuf>, CompileError> {
-    let out_dir = link_dir(&tc.ws.root, &v.id, test);
-    let fp = match v.platform {
+    let (out_dir, fp) = match v.platform {
         Platform::Jvm => return Ok(None),
         Platform::Js => {
             let cp = runtime_classpath(tc, v, test)?;
             let sjs = install::scala_js_version(tc.ws);
             let linker_cp = tc.boot(&install::scalajs_linker_boot(sjs))?;
             let (module_kind, optimize) = effective_js_opts(v.js.as_ref(), test, full_override);
-            js_fingerprint(v, &cp, &linker_cp, main_class, args, test, module_kind, optimize)?
+            let out_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
+            let fp = js_fingerprint(v, &cp, &linker_cp, main_class, args, test, module_kind, optimize)?;
+            (out_dir, fp)
         }
         Platform::Native => {
             let cp = runtime_classpath(tc, v, test)?;
@@ -189,7 +252,11 @@ fn check_cached_link(
             let tools_cp = tc.boot(&install::scalanative_tools_boot(sn))?;
             let (clang, clang_pp) = find_clang()?;
             let (mode, gc, lto, c_opts, l_opts) = effective_native_opts(v.native.as_ref(), test, full_override);
-            native_fingerprint(v, &cp, &tools_cp, main_class, test, mode, gc, lto, &clang, &clang_pp, &c_opts, &l_opts)?
+            let out_dir = native_launch_dir(&tc.ws.root, &v.id, test, main_class, mode, gc, lto, &c_opts, &l_opts);
+            let fp = native_fingerprint(
+                v, &cp, &tools_cp, main_class, test, mode, gc, lto, &clang, &clang_pp, &c_opts, &l_opts,
+            )?;
+            (out_dir, fp)
         }
     };
     Ok(read_cached(&out_dir, &fp))
@@ -233,11 +300,12 @@ fn link_js(
     let sjs = install::scala_js_version(tc.ws);
     let linker_classpath = tc.boot(&install::scalajs_linker_boot(sjs))?;
     let (module_kind, optimize) = effective_js_opts(v.js.as_ref(), test, full_override);
-    let out_dir = link_dir(&tc.ws.root, &v.id, test);
+    let out_dir = js_launch_dir(&tc.ws.root, &v.id, test, main_class, args, module_kind, optimize);
     let fp = js_fingerprint(v, &classpath, &linker_classpath, main_class, args, test, module_kind, optimize)?;
     if let Some(cached) = read_cached(&out_dir, &fp) {
         return Ok(LinkedOutput { path: cached, noop: true });
     }
+    invalidate_cached(&out_dir)?;
     let target = format!("{}#{}", v.id, if test { "link-test" } else { "link" });
     let params = LinkJsParams {
         target,
@@ -253,7 +321,9 @@ fn link_js(
     let res = worker.link_js(&params)?;
     match res.status {
         CompileStatus::Ok => {
-            let js_file = res.js_file.unwrap_or_else(|| out_dir.join("main.js"));
+            let js_file = res
+                .js_file
+                .ok_or_else(|| CompileError::Setup(format!("Scala.js linker returned no JS file path for {}", v.id)))?;
             write_cached(&out_dir, &fp, &js_file)?;
             Ok(LinkedOutput { path: js_file, noop: false })
         }
@@ -279,7 +349,8 @@ fn link_native(
     let tools_classpath = tc.boot(&install::scalanative_tools_boot(sn))?;
     let (mode, gc, lto, compile_options, linking_options) =
         effective_native_opts(v.native.as_ref(), test, full_override);
-    let out_dir = link_dir(&tc.ws.root, &v.id, test);
+    let out_dir =
+        native_launch_dir(&tc.ws.root, &v.id, test, main_class, mode, gc, lto, &compile_options, &linking_options);
     let fp = native_fingerprint(
         v,
         &classpath,
@@ -297,6 +368,7 @@ fn link_native(
     if let Some(cached) = read_cached(&out_dir, &fp) {
         return Ok(LinkedOutput { path: cached, noop: true });
     }
+    invalidate_cached(&out_dir)?;
     let target = format!("{}#{}", v.id, if test { "link-test" } else { "link" });
     let base_name = if test { format!("{}-test", v.module) } else { v.module.clone() };
     let params = LinkNativeParams {
@@ -417,6 +489,15 @@ fn hash_paths(h: &mut Sha256, paths: &[PathBuf]) -> Result<(), CompileError> {
     Ok(())
 }
 
+fn invalidate_cached(out_dir: &Path) -> Result<(), CompileError> {
+    let path = out_dir.join(".fingerprint");
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(CompileError::Setup(format!("cannot remove stale link fingerprint {}: {e}", path.display()))),
+    }
+}
+
 fn read_cached(out_dir: &Path, expected_fp: &str) -> Option<PathBuf> {
     let text = fs::read_to_string(out_dir.join(".fingerprint")).ok()?;
     let (fp, path_str) = text.split_once('\n')?;
@@ -432,4 +513,93 @@ fn write_cached(out_dir: &Path, fp: &str, output: &Path) -> Result<(), CompileEr
     let path = out_dir.join(".fingerprint");
     fs::write(&path, format!("{fp}\n{}\n", output.display()))
         .map_err(|e| CompileError::Setup(format!("{}: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_launch_dirs_are_isolated_by_launch_inputs() {
+        let root = Path::new("/ws");
+        let base = js_launch_dir(root, "app@js-3", false, Some("app.Main"), &[], JsModuleKind::None, false);
+        let diff_args =
+            js_launch_dir(root, "app@js-3", false, Some("app.Main"), &["a".into()], JsModuleKind::None, false);
+        let diff_main = js_launch_dir(root, "app@js-3", false, Some("app.Other"), &[], JsModuleKind::None, false);
+        let diff_mode = js_launch_dir(root, "app@js-3", false, Some("app.Main"), &[], JsModuleKind::None, true);
+        let diff_kind = js_launch_dir(root, "app@js-3", false, Some("app.Main"), &[], JsModuleKind::Esmodule, false);
+
+        assert_eq!(base.parent(), Some(link_dir(root, "app@js-3", false).as_path()));
+        assert_ne!(base, diff_args);
+        assert_ne!(base, diff_main);
+        assert_ne!(base, diff_mode);
+        assert_ne!(base, diff_kind);
+    }
+
+    #[test]
+    fn native_launch_dirs_are_isolated_by_launch_inputs() {
+        let root = Path::new("/ws");
+        let base = native_launch_dir(
+            root,
+            "app@native-3",
+            false,
+            Some("app.Main"),
+            NativeMode::Debug,
+            NativeGc::Immix,
+            NativeLto::None,
+            &[],
+            &[],
+        );
+        let diff_main = native_launch_dir(
+            root,
+            "app@native-3",
+            false,
+            Some("app.Other"),
+            NativeMode::Debug,
+            NativeGc::Immix,
+            NativeLto::None,
+            &[],
+            &[],
+        );
+        let diff_mode = native_launch_dir(
+            root,
+            "app@native-3",
+            false,
+            Some("app.Main"),
+            NativeMode::ReleaseFull,
+            NativeGc::Immix,
+            NativeLto::None,
+            &[],
+            &[],
+        );
+        assert_eq!(base.parent(), Some(link_dir(root, "app@native-3", false).as_path()));
+        assert_ne!(base, diff_main);
+        assert_ne!(base, diff_mode);
+    }
+
+    #[test]
+    fn invalidate_cached_removes_existing_ignores_missing_and_propagates_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        // Missing file is ok.
+        invalidate_cached(dir.path()).unwrap();
+
+        // Existing fingerprint is removed.
+        let out = dir.path().join("main.js");
+        fs::write(&out, "// js").unwrap();
+        write_cached(dir.path(), "abc123", &out).unwrap();
+        assert!(read_cached(dir.path(), "abc123").is_some());
+        invalidate_cached(dir.path()).unwrap();
+        assert!(read_cached(dir.path(), "abc123").is_none());
+
+        // Directory at `.fingerprint` cannot be removed with `remove_file` -> error propagates.
+        fs::create_dir(dir.path().join(".fingerprint")).unwrap();
+        assert!(invalidate_cached(dir.path()).is_err());
+    }
+
+    #[test]
+    fn clean_path_resolves_relative_paths_to_absolute() {
+        let rel = Path::new("Cargo.toml");
+        let cleaned = clean_path(rel);
+        assert!(cleaned.is_absolute(), "expected absolute path, got {}", cleaned.display());
+    }
 }
