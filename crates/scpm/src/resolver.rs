@@ -544,11 +544,11 @@ struct LiveSidecar {
     sidecar: Arc<Sidecar>,
     key: SidecarKey,
     last_used: Instant,
+    active: usize,
 }
 
 struct SlotState {
     live: Option<LiveSidecar>,
-    active: usize,
     generation: u64,
     closed: bool,
     reaper_running: bool,
@@ -600,13 +600,7 @@ impl ResolverSlot {
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         ResolverSlot {
             inner: Arc::new(SlotInner {
-                state: Mutex::new(SlotState {
-                    live: None,
-                    active: 0,
-                    generation: 0,
-                    closed: false,
-                    reaper_running: false,
-                }),
+                state: Mutex::new(SlotState { live: None, generation: 0, closed: false, reaper_running: false }),
                 start_lock: Mutex::new(()),
                 wake: Condvar::new(),
                 idle_timeout,
@@ -628,13 +622,13 @@ impl ResolverSlot {
         mut f: impl FnMut(&Sidecar) -> Result<T, ResolverError>,
     ) -> Result<T, ResolverError> {
         let lease = self.lease(machine)?;
-        let res = f(&lease.sidecar);
+        let res = f(lease.sidecar());
         if matches!(res, Err(ResolverError::Worker(WorkerError::Exited(_)))) && lease.reused {
             let dead_gen = lease.generation;
             drop(lease);
             self.discard(dead_gen);
             let fresh = self.lease(machine)?;
-            return f(&fresh.sidecar);
+            return f(fresh.sidecar());
         }
         res
     }
@@ -654,12 +648,12 @@ impl ResolverSlot {
                 && live.sidecar.is_alive()
             {
                 live.last_used = Instant::now();
+                live.active += 1;
                 let sidecar = live.sidecar.clone();
-                st.active += 1;
                 log_sidecar_event("reuse", sidecar.pid());
                 return Ok(SidecarLease {
                     inner: self.inner.clone(),
-                    sidecar,
+                    sidecar: Some(sidecar),
                     generation: st.generation,
                     reused: true,
                 });
@@ -678,21 +672,25 @@ impl ResolverSlot {
                 && live.sidecar.is_alive()
             {
                 live.last_used = Instant::now();
+                live.active += 1;
                 let sidecar = live.sidecar.clone();
-                st.active += 1;
                 log_sidecar_event("reuse", sidecar.pid());
                 return Ok(SidecarLease {
                     inner: self.inner.clone(),
-                    sidecar,
+                    sidecar: Some(sidecar),
                     generation: st.generation,
                     reused: true,
                 });
             }
             st.live.take()
         };
-        if let Some(old) = old {
-            log_sidecar_event("stop", old.sidecar.pid());
-            old.sidecar.shutdown_ref();
+        // Only shut down the retired sidecar immediately if no concurrent lease still holds it;
+        // otherwise the final `SidecarLease::drop` shuts it down once its in-flight RPC ends.
+        if let Some(old) = old
+            && let Ok(sidecar) = Arc::try_unwrap(old.sidecar)
+        {
+            log_sidecar_event("stop", sidecar.pid());
+            sidecar.shutdown();
         }
 
         let started = Arc::new(Sidecar::start_with(machine, true, Some((cp, notice)))?);
@@ -701,24 +699,27 @@ impl ResolverSlot {
             let mut st = crate::lock(&self.inner.state);
             if st.closed {
                 drop(st);
+                log_sidecar_event("stop", started.pid());
                 started.shutdown_ref();
                 return Err(ResolverError::Setup("the resolver sidecar is shutting down".into()));
             }
             st.generation += 1;
             let current_gen = st.generation;
-            st.live = Some(LiveSidecar { sidecar: started.clone(), key, last_used: Instant::now() });
-            st.active += 1;
+            st.live = Some(LiveSidecar { sidecar: started.clone(), key, last_used: Instant::now(), active: 1 });
             if !st.reaper_running {
-                st.reaper_running = true;
                 let weak = Arc::downgrade(&self.inner);
-                let _ = std::thread::Builder::new().name("scpm-resolver-idle".into()).spawn(move || {
-                    idle_reaper(weak);
-                });
+                if std::thread::Builder::new()
+                    .name("scpm-resolver-idle".into())
+                    .spawn(move || idle_reaper(weak))
+                    .is_ok()
+                {
+                    st.reaper_running = true;
+                }
             }
             self.inner.wake.notify_all();
             current_gen
         };
-        Ok(SidecarLease { inner: self.inner.clone(), sidecar: started, generation, reused: false })
+        Ok(SidecarLease { inner: self.inner.clone(), sidecar: Some(started), generation, reused: false })
     }
 
     fn discard(&self, generation: u64) {
@@ -726,8 +727,10 @@ impl ResolverSlot {
             let mut st = crate::lock(&self.inner.state);
             if st.generation == generation { st.live.take() } else { None }
         };
-        if let Some(old) = old {
-            old.sidecar.shutdown_ref();
+        if let Some(old) = old
+            && let Ok(sidecar) = Arc::try_unwrap(old.sidecar)
+        {
+            sidecar.shutdown();
         }
     }
 
@@ -754,24 +757,41 @@ impl Drop for ResolverSlot {
 
 struct SidecarLease {
     inner: Arc<SlotInner>,
-    sidecar: Arc<Sidecar>,
+    sidecar: Option<Arc<Sidecar>>,
     generation: u64,
     reused: bool,
 }
 
+impl SidecarLease {
+    fn sidecar(&self) -> &Sidecar {
+        self.sidecar.as_deref().expect("sidecar present until Drop")
+    }
+}
+
 impl Drop for SidecarLease {
     fn drop(&mut self) {
-        let mut st = crate::lock(&self.inner.state);
-        st.active = st.active.saturating_sub(1);
-        if st.generation == self.generation
-            && let Some(live) = st.live.as_mut()
-        {
-            live.last_used = Instant::now();
-            if !live.sidecar.is_alive() {
-                st.live.take();
-            }
+        let dead = {
+            let mut st = crate::lock(&self.inner.state);
+            let dead = if st.generation == self.generation
+                && let Some(live) = st.live.as_mut()
+            {
+                live.active = live.active.saturating_sub(1);
+                live.last_used = Instant::now();
+                if !live.sidecar.is_alive() { st.live.take() } else { None }
+            } else {
+                None
+            };
+            self.inner.wake.notify_all();
+            dead
+        };
+        // Drop any dead slot entry outside `self.inner.state`.
+        drop(dead);
+        // If this lease was the last holder of a retired (or dead) sidecar, shut it down cleanly
+        // outside the mutex.
+        if let Some(sidecar) = self.sidecar.take().and_then(|s| Arc::try_unwrap(s).ok()) {
+            log_sidecar_event("stop", sidecar.pid());
+            sidecar.shutdown();
         }
-        self.inner.wake.notify_all();
     }
 }
 
@@ -792,11 +812,13 @@ fn idle_reaper(weak: std::sync::Weak<SlotInner>) {
                     return;
                 };
                 if !live.sidecar.is_alive() {
-                    st.live.take();
+                    let dead = st.live.take();
                     st.reaper_running = false;
+                    drop(st);
+                    drop(dead);
                     return;
                 }
-                if st.active > 0 {
+                if live.active > 0 {
                     st = inner.wake.wait(st).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
