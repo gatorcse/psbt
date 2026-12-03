@@ -2,9 +2,13 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
-use crate::config::{DepSpec, MODULE_FILE, ModuleFile, OneOrMany, WORKSPACE_FILE};
+use crate::config::{
+    DepSpec, GeneratorDef, GeneratorOutputKind, GeneratorScope, GeneratorTool, MODULE_FILE, ModuleFile, OneOrMany,
+    WORKSPACE_FILE,
+};
 use crate::coord::{Coord, CrossKind};
 use crate::diag::{Diagnostic, Diagnostics, slash_path};
 use crate::merge::{merge_module, untag_replace};
@@ -14,11 +18,11 @@ use crate::version::{Ver, VersionSpec};
 
 use super::validate::{
     INSIDE_WORKSPACE, Kind, depth_of, is_absolute, leaves_root, module_checks, normalize, normalize_variant_keys,
-    unknown_preset,
+    split_compact_tool, unknown_preset,
 };
 use super::{
-    Ctx, Dependency, Module, ScalaVersion, Scope, Variant, WorkspaceDependency, from_value, parse_file,
-    source_suffixes, valid_module_name, variant_id, workspace_key_help,
+    Ctx, Dependency, GeneratorRun, Module, ResolvedGenerator, ResolvedGeneratorTool, ScalaVersion, Scope, Variant,
+    WorkspaceDependency, from_value, parse_file, source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
 
 /// Where a module's effective `scala` came from, so errors point at the right file.
@@ -518,6 +522,16 @@ fn build_variant(
     let out_dir = PathBuf::from(".scpm/out").join(&id);
     let mut tasks = ctx.config.tasks.clone();
     tasks.extend(cfg.tasks.clone());
+    let variant_suffix = id.split_once('@').map_or(id.as_str(), |(_, s)| s);
+    let mut generators = IndexMap::new();
+    for (gen_name, def) in &cfg.generators {
+        match resolve_generator(ctx, name, variant_suffix, gen_name, def, scala.is_some()) {
+            Ok(resolved) => {
+                generators.insert(gen_name.clone(), resolved);
+            }
+            Err(d) => diags.push(d.in_file(file)),
+        }
+    }
     let variant = Variant {
         id,
         module: name.to_string(),
@@ -544,6 +558,7 @@ fn build_variant(
         publish: cfg.publish.unwrap_or(false),
         version_scheme: cfg.version_scheme,
         tasks,
+        generators,
     };
     diags.into_result(variant)
 }
@@ -628,4 +643,123 @@ pub(super) fn bom_dependency(ctx: &Ctx, key: &str, spec: &Ver) -> Result<Depende
         transitive: false,
         natives: None,
     })
+}
+
+const VARIANT_VARS: [&str; 4] = ["${scalaBinaryVersion}", "${scalaVersion}", "${platform}", "${variant}"];
+
+fn has_variant_var(s: &str) -> bool {
+    VARIANT_VARS.iter().any(|v| s.contains(v))
+}
+
+fn references_variant_var(
+    run: Option<&GeneratorRun>,
+    args: &[String],
+    tool: Option<&ResolvedGeneratorTool>,
+    depfile: Option<&str>,
+    env: &IndexMap<String, String>,
+) -> bool {
+    let in_run = match run {
+        Some(GeneratorRun::Shell { command }) => has_variant_var(command),
+        Some(GeneratorRun::Argv { argv }) => argv.iter().any(|s| has_variant_var(s)),
+        None => false,
+    };
+    let in_tool = tool
+        .is_some_and(|t| t.args.iter().any(|s| has_variant_var(s)) || t.jvm_options.iter().any(|s| has_variant_var(s)));
+    in_run
+        || in_tool
+        || args.iter().any(|s| has_variant_var(s))
+        || depfile.is_some_and(has_variant_var)
+        || env.values().any(|s| has_variant_var(s))
+}
+
+fn resolve_generator(
+    ctx: &Ctx,
+    module_name: &str,
+    variant_suffix: &str,
+    gen_name: &str,
+    def: &GeneratorDef,
+    is_scala: bool,
+) -> Result<ResolvedGenerator, Diagnostic> {
+    let at = format!("generators.{gen_name}");
+    let run = def.run.as_ref().map(|r| match r {
+        OneOrMany::One(command) => GeneratorRun::Shell { command: command.clone() },
+        OneOrMany::Many(argv) => GeneratorRun::Argv { argv: argv.clone() },
+    });
+    let tool = match &def.tool {
+        Some(tool) => Some(resolve_generator_tool(ctx, tool, is_scala).map_err(|d| d.at_key(format!("{at}.tool")))?),
+        None => None,
+    };
+    if run.is_none() && tool.is_none() {
+        return Err(Diagnostic::new(format!("generator `{gen_name}` must set `run` or `tool`")).at_key(&at));
+    }
+    if run.is_none()
+        && let Some(t) = &tool
+        && t.main_class.is_none()
+    {
+        return Err(Diagnostic::new(format!(
+            "generator `{gen_name}` uses `tool` without `run` and has no `mainClass`"
+        ))
+        .at_key(format!("{at}.tool"))
+        .with_help("set `tool.mainClass` to invoke the tool directly, or set `run:` using `${toolClasspath}`"));
+    }
+    let per_variant = def.per_variant.unwrap_or(false)
+        || references_variant_var(run.as_ref(), &def.args, tool.as_ref(), def.depfile.as_deref(), &def.env);
+    let mut out_dir = PathBuf::from(".scpm").join("gen").join(module_name).join(gen_name);
+    if per_variant {
+        out_dir = out_dir.join(variant_suffix);
+    }
+    Ok(ResolvedGenerator {
+        name: gen_name.to_string(),
+        run,
+        tool,
+        args: def.args.clone(),
+        inputs: def.inputs.clone(),
+        upstream_inputs: def.upstream_inputs.clone(),
+        env: def.env.clone(),
+        cache: def.cache.unwrap_or(true),
+        depfile: def.depfile.clone(),
+        per_variant,
+        scope: def.scope.unwrap_or(GeneratorScope::Main),
+        kind: def.kind.unwrap_or(GeneratorOutputKind::Sources),
+        out_dir,
+    })
+}
+
+fn resolve_generator_tool(
+    ctx: &Ctx,
+    tool: &GeneratorTool,
+    is_scala: bool,
+) -> Result<ResolvedGeneratorTool, Diagnostic> {
+    let (coord_str, ver, main_class, jvm_options, args) = match tool {
+        GeneratorTool::Compact(s) => {
+            let (c, v) = split_compact_tool(s)?;
+            (c.to_string(), Ver(v.to_string()), None, Vec::new(), Vec::new())
+        }
+        GeneratorTool::Detailed(d) => {
+            (d.coord.clone(), d.version.clone(), d.main_class.clone(), d.jvm_options.clone(), d.args.clone())
+        }
+    };
+    let coord = Coord::parse(&coord_str).map_err(|e| Diagnostic::new(e.to_string()))?;
+    if !is_scala && coord.cross != CrossKind::Java {
+        return Err(Diagnostic::new(format!(
+            "`{coord}` needs a Scala version, but this module is Java-only (`scala: none`)"
+        ))
+        .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"));
+    }
+    let version = resolve_catalog(ctx, &coord_str, &ver)?;
+    if let VersionSpec::Workspace { .. } = version {
+        return Err(Diagnostic::new("a generator tool's version cannot be `workspace:`"));
+    }
+    let dependency = Dependency {
+        scope: Scope::Provided,
+        coord,
+        spec: ver.0,
+        version,
+        exclude: Vec::new(),
+        classifier: None,
+        kind: None,
+        transitive: true,
+        natives: None,
+    };
+    Ok(ResolvedGeneratorTool { dependency, main_class, jvm_options, args })
 }

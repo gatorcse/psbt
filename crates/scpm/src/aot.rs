@@ -444,6 +444,126 @@ fn train_cache(
     archive_stamp(aot_path, lock_path)
 }
 
+/// Prepared Leyden AOT state for a one-shot generator tool JVM.
+#[derive(Debug, Clone)]
+pub struct ToolAotPlan {
+    pub aot_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub existing: Option<AotArchive>,
+}
+
+/// Active training handle for a one-shot generator tool JVM (`-XX:AOTCacheOutput=...`).
+/// Publishes the archive atomically on success and cleans up temporary files on drop.
+pub struct ToolAotTraining {
+    aot_path: PathBuf,
+    tmp_path: PathBuf,
+    config_tmp: PathBuf,
+    _lock_file: fs::File,
+    _in_process: InProcessGuard,
+    finished: bool,
+}
+
+impl ToolAotTraining {
+    /// JVM flag enabling single-run JEP 514 training during the real tool invocation.
+    pub fn jvm_arg(&self) -> String {
+        format!("-XX:AOTCacheOutput={}", self.tmp_path.display())
+    }
+
+    /// Commits the trained archive when the tool exited successfully, else discards it.
+    pub fn finish(mut self, success: bool) {
+        self.finished = true;
+        if success && is_valid_cache_file(&self.tmp_path) {
+            if fs::rename(&self.tmp_path, &self.aot_path).is_err() {
+                let _ = fs::remove_file(&self.tmp_path);
+            }
+        } else {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+        let _ = fs::remove_file(&self.config_tmp);
+    }
+}
+
+impl Drop for ToolAotTraining {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = fs::remove_file(&self.tmp_path);
+            let _ = fs::remove_file(&self.config_tmp);
+        }
+    }
+}
+
+/// Checks Leyden AOT eligibility for a locked generator `tool:` JVM and returns its cache plan.
+pub fn plan_tool_cache(
+    tool_id: &str,
+    java: &Java,
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    main: &str,
+) -> Option<ToolAotPlan> {
+    if !enabled() || java.major < MIN_JAVA || classpath.is_empty() || !classpath.iter().all(|p| p.is_file()) {
+        return None;
+    }
+    let ambient_owned = ambient_java_options(false);
+    let ambient: Vec<(&str, &str)> = ambient_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if jvm_options.iter().any(|o| has_incompatible_option(o))
+        || ambient.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
+    {
+        return None;
+    }
+    let dir = cache_dir()?;
+    fs::create_dir_all(&dir).ok()?;
+    let mut h = Sha256::new();
+    h.update(format!(
+        "{CACHE_VERSION}\nos={}\narch={}\nhelper=generator-tool\ntool={tool_id}\nmain={main}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    ));
+    h.update(format!("java={}\n", java_fingerprint(java)));
+    for opt in jvm_options {
+        h.update(format!("opt={}\n", normalize_jvm_option(opt)));
+    }
+    for (k, v) in &ambient {
+        h.update(format!("env={k}={v}\n"));
+    }
+    for p in classpath {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        let (len, mtime) = fs::metadata(&abs).map_or((0, 0), |m| (m.len(), mtime_secs(&m)));
+        h.update(format!("cp={} {len} {mtime}\n", abs.display()));
+    }
+    let key = fetch::hex(&h.finalize())[..KEY_LEN].to_string();
+    let aot_path = dir.join(format!("gen-tool-{key}.aot"));
+    let lock_path = dir.join(format!("gen-tool-{key}.lock"));
+    let existing = archive_stamp(&aot_path, &lock_path);
+    Some(ToolAotPlan { aot_path, lock_path, existing })
+}
+
+/// Acquires locks to train a generator tool's Leyden AOT cache during its real execution.
+/// Returns `None` if another process/thread is already training or the archive just appeared.
+pub fn begin_tool_training(plan: &ToolAotPlan) -> Option<ToolAotTraining> {
+    let in_process = InProcessGuard::try_acquire(&plan.aot_path)?;
+    let lock_file =
+        OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&plan.lock_path).ok()?;
+    if !fetch::try_lock(&lock_file).ok()? {
+        return None;
+    }
+    if is_valid_cache_file(&plan.aot_path) {
+        return None;
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = PathBuf::from(format!("{}.tmp-{}-{seq}", plan.aot_path.display(), std::process::id()));
+    let config_tmp = PathBuf::from(format!("{}.config", tmp_path.display()));
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(&config_tmp);
+    Some(ToolAotTraining {
+        aot_path: plan.aot_path.clone(),
+        tmp_path,
+        config_tmp,
+        _lock_file: lock_file,
+        _in_process: in_process,
+        finished: false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

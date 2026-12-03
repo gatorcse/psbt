@@ -536,17 +536,17 @@ impl Server {
                 .map(|r| r.variant)
                 .filter(|v| !only_listed || selection.contains_key(v))
                 .collect();
-            let with_tests = testing::with_tests(b.tc, &variants).map_err(|e| e.to_string())?;
-            let runner_cp = if with_tests.is_empty() {
-                Vec::new()
-            } else {
+            let runner_cp = if testing::may_have_tests(b.tc, &variants).map_err(|e| e.to_string())? {
                 testing::runner_classpath(b.tc).map_err(|e| e.to_string())?
+            } else {
+                Vec::new()
             };
-            testing::clear_reports(b.tc, &with_tests);
+            testing::clear_reports_of(&b.model.ws.root, variants.iter().map(String::as_str));
             let scope = compile::Scope { tests: true, runtime: true };
             if !compile::compile(b.tc, &b.model.graph, &variants, scope, b.handle).map_err(|e| e.to_string())? {
                 return Ok(false);
             }
+            let with_tests = testing::with_tests(b.tc, &variants).map_err(|e| e.to_string())?;
             if with_tests.is_empty() {
                 b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
                 return Ok(true);
@@ -716,6 +716,9 @@ impl Server {
                 {
                     failed.push(format!("{}: {e}", p.display()));
                 }
+            }
+            if let Err(e) = crate::generators::clean_state(&model.ws.root, model.variant(r), r.test) {
+                failed.push(format!("generator state for {}: {e}", r.variant));
             }
         }
         if failed.is_empty() {

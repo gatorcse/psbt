@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
-use crate::config::ModuleFile;
+use crate::config::{GeneratorTool, ModuleFile, OneOrMany};
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest};
 use crate::platform::Platform;
@@ -69,6 +69,60 @@ pub(super) fn not_supported(key: impl Into<String>, what: &str, phase: u8) -> Di
     Diagnostic::new(format!("{what} is not supported yet (planned for Phase {phase})"))
         .at_key(key)
         .with_help("remove it for now; see internal-docs/roadmap.md")
+}
+
+pub(super) fn legacy_tasks_error(key: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("`tasks` is not supported in scpm")
+        .at_key(key)
+        .with_help("use `generators:` in scpm.yaml for per-module code generation, and `mise` (mise.toml) for repo-wide tasks and pipelines")
+}
+
+pub(super) fn legacy_pipelines_error(key: impl Into<String>, name: &str) -> Diagnostic {
+    Diagnostic::new(format!("`{name}` is not supported in scpm")).at_key(key).with_help(
+        "use `mise` (mise.toml) for repo-wide tasks and pipelines, and `scpm ci` for the Scala CI entry point",
+    )
+}
+
+pub(super) fn legacy_generated_sources_error(key: impl Into<String>) -> Diagnostic {
+    Diagnostic::new("`generatedSources` is replaced by `generators:`").at_key(key).with_help(
+        "declare a generator under `generators:` in scpm.yaml; scpm manages `.scpm/gen/...` output roots automatically",
+    )
+}
+
+/// Parses a compact generator tool string (`org:name:version`, `org::name:version`,
+/// `org:::name:version`, including `catalog` / `catalog:<name>`).
+pub(super) fn split_compact_tool(spec: &str) -> Result<(&str, &str), Diagnostic> {
+    let err = || {
+        Diagnostic::new(format!("invalid generator tool `{spec}`")).with_help(
+            "expected `org:name:version` (or `org::name:version`, `org:name:catalog`, `org:name:catalog:<name>`)",
+        )
+    };
+    let Some(first_colon) = spec.find(':') else { return Err(err()) };
+    if first_colon == 0 {
+        return Err(err());
+    }
+    let sep_len = spec[first_colon..].bytes().take_while(|&b| b == b':').count();
+    if !(1..=3).contains(&sep_len) {
+        return Err(err());
+    }
+    let rest = &spec[first_colon + sep_len..];
+    let Some(ver_colon) = rest.find(':') else { return Err(err()) };
+    if ver_colon == 0 {
+        return Err(err());
+    }
+    let coord = &spec[..first_colon + sep_len + ver_colon];
+    let version = &rest[ver_colon + 1..];
+    if version.is_empty() {
+        return Err(err());
+    }
+    Ok((coord, version))
+}
+
+pub(super) fn valid_generator_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && !name.contains("..")
 }
 
 pub(super) fn unknown_preset(name: &str, known: &[&str]) -> Diagnostic {
@@ -172,12 +226,18 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
             ),
         );
     }
+    if !config.tasks.is_empty() {
+        diags.push(ctx.in_ws(legacy_tasks_error("tasks")));
+    }
+    if !config.pipelines.is_empty() {
+        diags.push(ctx.in_ws(legacy_pipelines_error("pipelines", "pipelines")));
+    }
+    if config.pipeline_base.is_some() {
+        diags.push(ctx.in_ws(legacy_pipelines_error("pipelineBase", "pipelineBase")));
+    }
     let policy = &config.policy;
     let unsupported = [
         (config.scpm.is_some(), "scpm", 3),
-        (!config.tasks.is_empty(), "tasks", 3),
-        (!config.pipelines.is_empty(), "pipelines", 3),
-        (config.pipeline_base.is_some(), "pipelineBase", 3),
         (config.versioning.is_some(), "versioning", 4),
         (policy.minimum_release_age.is_some(), "policy.minimumReleaseAge", 3),
         (!policy.minimum_release_age_exclude.is_empty(), "policy.minimumReleaseAgeExclude", 3),
@@ -306,10 +366,68 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
         out.push(not_supported(at("platforms"), &format!("the `{p}` platform"), 2));
     }
     if !m.tasks.is_empty() {
-        out.push(not_supported(at("tasks"), "`tasks`", 3));
+        out.push(legacy_tasks_error(at("tasks")));
     }
     if !m.generated_sources.is_empty() {
-        out.push(not_supported(at("generatedSources"), "`generatedSources`", 3));
+        out.push(legacy_generated_sources_error(at("generatedSources")));
+    }
+    for (gen_name, generator) in &m.generators {
+        let gkey = at(&format!("generators.{gen_name}"));
+        if !valid_generator_name(gen_name) {
+            out.push(
+                Diagnostic::new(format!("invalid generator name `{gen_name}`"))
+                    .at_key(&gkey)
+                    .with_help("generator names use ASCII letters, digits, `-`, `_`, and `.` (no `..`), starting with a letter or digit"),
+            );
+        }
+        if let Some(OneOrMany::Many(argv)) = &generator.run
+            && argv.is_empty()
+        {
+            out.push(Diagnostic::new("generator `run` argv list cannot be empty").at_key(format!("{gkey}.run")));
+        }
+        if let Some(OneOrMany::One(cmd)) = &generator.run
+            && cmd.trim().is_empty()
+        {
+            out.push(Diagnostic::new("generator `run` command cannot be empty").at_key(format!("{gkey}.run")));
+        }
+        if let Some(tool) = &generator.tool {
+            let coord_str = match tool {
+                GeneratorTool::Compact(s) => match split_compact_tool(s) {
+                    Ok((c, _)) => Some(c),
+                    Err(d) => {
+                        out.push(d.at_key(format!("{gkey}.tool")));
+                        None
+                    }
+                },
+                GeneratorTool::Detailed(d) => Some(d.coord.as_str()),
+            };
+            if let Some(coord_str) = coord_str
+                && let Err(e) = Coord::parse(coord_str)
+            {
+                out.push(Diagnostic::new(e.to_string()).at_key(format!("{gkey}.tool")));
+            }
+        }
+        for (field, globs) in [("inputs", &generator.inputs), ("upstreamInputs", &generator.upstream_inputs)] {
+            for (i, pattern) in globs.iter().enumerate() {
+                let raw = pattern.strip_prefix('!').unwrap_or(pattern);
+                if raw.is_empty() {
+                    out.push(
+                        Diagnostic::new(format!("generator `{field}` glob cannot be empty"))
+                            .at_key(format!("{gkey}.{field}[{i}]")),
+                    );
+                } else if is_absolute(raw) {
+                    out.push(
+                        Diagnostic::new(format!("generator `{field}` glob `{pattern}` must be relative"))
+                            .at_key(format!("{gkey}.{field}[{i}]")),
+                    );
+                } else if let Err(e) = globset::Glob::new(raw) {
+                    out.push(
+                        Diagnostic::new(format!("invalid glob `{pattern}`: {e}"))
+                            .at_key(format!("{gkey}.{field}[{i}]")),
+                    );
+                }
+            }
+        }
     }
     for key in m.boms.keys() {
         if let Err(e) = Coord::parse(key) {

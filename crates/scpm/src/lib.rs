@@ -22,6 +22,7 @@ pub mod explain;
 pub mod fetch;
 pub mod filter;
 pub mod foreign;
+pub mod generators;
 pub mod graph;
 pub mod helpers;
 pub mod ide;

@@ -115,11 +115,11 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
     if test {
         required.push(cp.len());
         cp.push(test_classes_dir(&ws.root, &v.id));
-        cp.extend(resources(&v.test_resources));
+        cp.extend(resources(&v.all_test_resources()));
     }
     required.push(cp.len());
     cp.push(classes_dir(&ws.root, &v.id));
-    cp.extend(resources(&v.resources));
+    cp.extend(resources(&v.all_resources()));
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| install::InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {
         required.push(cp.len());
@@ -127,7 +127,7 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
             ClasspathEntry::Module { module } => {
                 cp.push(classes_dir(&ws.root, module));
                 if let Some(up) = ws.variant(module) {
-                    cp.extend(resources(&up.resources));
+                    cp.extend(resources(&up.all_resources()));
                 }
             }
             ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
@@ -143,15 +143,26 @@ pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
     Ok(cp)
 }
 
-/// Variants among `targets` that have test sources.
+/// Variants among `targets` that have test sources (including generated test sources).
 pub fn with_tests<'a>(tc: &'a Toolchain, targets: &BTreeSet<String>) -> Result<Vec<&'a Variant>, CompileError> {
     let mut found = Vec::new();
     for v in targets.iter().filter_map(|id| tc.ws.variant(id)) {
-        if !crate::compile::source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
+        if !crate::compile::source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() {
             found.push(v);
         }
     }
     Ok(found)
+}
+
+/// Whether any variant in `targets` already has test sources or declares a test-scoped source
+/// generator that may produce them during `compile`.
+pub fn may_have_tests(tc: &Toolchain, targets: &BTreeSet<String>) -> Result<bool, CompileError> {
+    for v in targets.iter().filter_map(|id| tc.ws.variant(id)) {
+        if v.has_test_generators() || !crate::compile::source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Removes old JUnit reports of `variants`, so a run that fails before tests start (e.g. a
@@ -285,7 +296,7 @@ fn fork_runner(
         let reporter = reporter.clone();
         let cases = cases.clone();
         let task = task.to_string();
-        let roots: Vec<PathBuf> = v.test_sources.iter().chain(&v.sources).cloned().collect();
+        let roots: Vec<PathBuf> = v.all_test_sources().into_iter().chain(v.all_sources()).collect();
         let ws_root = tc.ws.root.clone();
         move |e: Value| {
             let Ok(event) = serde_json::from_value::<TestEvent>(e) else { return };

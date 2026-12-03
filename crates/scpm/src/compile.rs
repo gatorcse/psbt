@@ -314,13 +314,13 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     let v = ws.variant(&node.variant).expect("scheduled nodes are variants");
     let scala = install::compiler_scala(ws, v);
     let (src_dirs, kind, classes_name, analysis_name, fp_name) = if node.test {
-        (&v.test_sources, ClasspathKind::TestCompile, "test-classes", "test-analysis.zip", "test-fingerprint")
+        (v.all_test_sources(), ClasspathKind::TestCompile, "test-classes", "test-analysis.zip", "test-fingerprint")
     } else {
-        (&v.sources, ClasspathKind::Compile, "classes", "analysis.zip", "fingerprint")
+        (v.all_sources(), ClasspathKind::Compile, "classes", "analysis.zip", "fingerprint")
     };
     let out_dir = ws.root.join(".scpm/out").join(&v.id);
     let classes = out_dir.join(classes_name);
-    let sources = source_files(&ws.root, src_dirs)?;
+    let sources = source_files(&ws.root, &src_dirs)?;
     let mut classpath: Vec<(Option<String>, PathBuf)> = tc.classpath(&v.id, kind)?;
     if node.test {
         classpath.insert(0, (None, classes_dir(&ws.root, &v.id)));
@@ -814,10 +814,28 @@ pub fn compile(
             frontier.extend(install::upstream_variants(graph, t, kind).iter().map(|u| Node::main(u)));
         }
     }
+    // Run stale declarative generators for all variants in the compile closure (in dependency
+    // order) before scanning source files so generated sources and test sources exist on disk.
+    let mut gen_set: BTreeSet<String> = targets.clone();
+    for t in targets {
+        gen_set.extend(install::upstream_variants(graph, t, ClasspathKind::Compile));
+        if with_tests {
+            gen_set.extend(install::upstream_variants(graph, t, ClasspathKind::TestCompile));
+        }
+        if scope.runtime {
+            let kind = if with_tests { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
+            gen_set.extend(install::upstream_variants(graph, t, kind));
+        }
+    }
+    let gen_order: Vec<String> = graph.order.iter().filter(|id| gen_set.contains(*id)).cloned().collect();
+    if !crate::generators::run_for_compile(tc, graph, &gen_order, targets, with_tests, &worker.reporter)? {
+        return Ok(false);
+    }
+
     if with_tests {
         for t in targets {
             let Some(v) = tc.ws.variant(t) else { continue };
-            if source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
+            if source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() {
                 // No test sources (any more): drop output left by deleted tests rather than
                 // scheduling a test node, which would also build test-only upstream modules.
                 // The fingerprint goes first so a partial cleanup is never mistaken for a

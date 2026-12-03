@@ -51,6 +51,13 @@
         "type": "string"
       }
     },
+    "generators": {
+      "description": "Declarative per-module code generators.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/GeneratorDef"
+      }
+    },
     "ide": {
       "description": "IDE settings (not allowed in `variants` overrides).",
       "anyOf": [
@@ -287,6 +294,174 @@
         }
       ]
     },
+    "GeneratorDef": {
+      "description": "A declarative per-module code generator (`generators.<name>`).",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Extra arguments passed to `tool` (or appended to an argv `run` list).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cache": {
+          "description": "Whether to skip execution when inputs and config are unchanged (default `true`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "depfile": {
+          "description": "Optional Make `.d` depfile or JSON manifest written by the generator listing extra input files.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Optional environment variables passed to the generator and included in the cache hash.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "description": "Input file globs relative to the module directory (e.g. `src/main/protobuf/**/*.proto`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "kind": {
+          "description": "Whether generated files are compiled sources (`sources`, default) or runtime resources (`resources`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratorOutputKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "perVariant": {
+          "description": "Scope outputs per variant (`.scpm/gen/<module>/<gen>/<variant>/`) instead of per module.\nAutomatically enabled when command, args, env, or depfile reference `${scalaBinaryVersion}`,\n`${scalaVersion}`, `${platform}`, or `${variant}`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "run": {
+          "description": "External command to execute: a shell string (`sh -c` / `cmd /C`) or an explicit argv list.\nMutually usable with `tool` (which exposes `${toolClasspath}`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OneOrMany2"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scope": {
+          "description": "Which compilation scope consumes the generated files (`main` by default, or `test`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratorScope"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool": {
+          "description": "Locked Maven/Coursier tool dependency (`\"org:name:version\"` or `{coord, version, mainClass, jvmOptions, args}`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratorTool"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "upstreamInputs": {
+          "description": "Optional input globs matched in upstream workspace dependency module directories.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "GeneratorOutputKind": {
+      "description": "Whether a generator produces compiled source files or resources.",
+      "type": "string",
+      "enum": [
+        "sources",
+        "resources"
+      ]
+    },
+    "GeneratorScope": {
+      "description": "Which compilation scope consumes a generator's outputs.",
+      "type": "string",
+      "enum": [
+        "main",
+        "test"
+      ]
+    },
+    "GeneratorTool": {
+      "description": "A locked Maven/Coursier tool for a generator: compact `\"org:name:version\"` or detailed object.",
+      "anyOf": [
+        {
+          "description": "Shorthand `org:name:version` (or `org::name:version`, `org:name:catalog`, `org:name:catalog:<name>`).",
+          "type": "string"
+        },
+        {
+          "description": "Detailed tool specification.",
+          "$ref": "#/$defs/GeneratorToolDef"
+        }
+      ]
+    },
+    "GeneratorToolDef": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments passed to `tool` directly (before `GeneratorDef.args`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coord": {
+          "description": "Maven/Scala coordinate (`org:name`, `org::name`, or `org:::name`).",
+          "type": "string"
+        },
+        "jvmOptions": {
+          "description": "JVM options for launching `tool` directly.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "mainClass": {
+          "description": "Main class to invoke with the project JDK (optional when `run:` is provided).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Exact version, semver range, `catalog`, or `catalog:<name>`.",
+          "$ref": "#/$defs/Ver"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "coord",
+        "version"
+      ]
+    },
     "ModuleIde": {
       "description": "`ide` in a module file or a preset.",
       "type": "object",
@@ -310,6 +485,19 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/Ver"
+          }
+        }
+      ]
+    },
+    "OneOrMany2": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
           }
         }
       ]

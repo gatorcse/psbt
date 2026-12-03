@@ -230,7 +230,7 @@ pub(super) fn mark_unseen(
 }
 
 fn has_test_target(ws: &Workspace, v: &Variant, observed: &mut HashMap<PathBuf, bool>) -> bool {
-    let mut any = false;
+    let mut any = v.has_test_generators();
     for d in &v.test_sources {
         let dir = ws.root.join(d);
         let exists = dir.is_dir();

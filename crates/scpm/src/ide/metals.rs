@@ -209,9 +209,9 @@ pub fn build(
             let mut depends_on = if test { vec![v.id.clone()] } else { Vec::new() };
             depends_on.extend(upstream);
             let (dirs, out) = if test {
-                (&v.test_sources, test_classes_dir(&ws.root, &v.id))
+                (v.all_test_sources(), test_classes_dir(&ws.root, &v.id))
             } else {
-                (&v.sources, classes_dir(&ws.root, &v.id))
+                (v.all_sources(), classes_dir(&ws.root, &v.id))
             };
             let ns = Namespace {
                 sources: dirs.iter().map(|d| slash_path(d)).collect(),
