@@ -914,7 +914,7 @@ fn why_shows_evictions_and_truncated_chains() {
     fs::write(
         ws.path().join("scpm.yaml"),
         format!(
-            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  org.fix:old: '1.0'\n  org.fix:new: '1.0'\n{wide_deps}",
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  org.fix:base: '0.1'\n  org.fix:old: '1.0'\n  org.fix:new: '1.0'\n{wide_deps}",
             server.url("/maven")
         ),
     )
@@ -922,7 +922,7 @@ fn why_shows_evictions_and_truncated_chains() {
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
 
-    // Evictions: text and JSON.
+    // Evictions (direct root + transitive): text and JSON.
     let text = String::from_utf8(
         scpm(ws.path(), cache.path())
             .args(["why", "org.fix:base", "--system", "linux-x86_64"])
@@ -934,8 +934,12 @@ fn why_shows_evictions_and_truncated_chains() {
     )
     .unwrap();
     assert!(
+        text.contains("app@jvm: org.fix:base:1.0 (requested 0.1, got 1.0)\n"),
+        "expected direct-root eviction in text output:\n{text}"
+    );
+    assert!(
         text.contains("org.fix:old:1.0 → org.fix:base:1.0 (requested 0.1, got 1.0)"),
-        "expected eviction in text output:\n{text}"
+        "expected transitive eviction in text output:\n{text}"
     );
     assert!(text.contains("org.fix:new:1.0 → org.fix:base:1.0\n"), "non-evicted edge must stay plain:\n{text}");
     let json_ev: Value = serde_json::from_slice(
@@ -948,6 +952,12 @@ fn why_shows_evictions_and_truncated_chains() {
     )
     .unwrap();
     let paths = json_ev["paths"].as_array().unwrap();
+    let direct_path = paths.iter().find(|p| p["chain"] == serde_json::json!(["org.fix:base:1.0"])).unwrap();
+    assert_eq!(
+        direct_path["evictions"],
+        serde_json::json!([{"from": "app@jvm", "to": "org.fix:base", "requested": "0.1", "resolved": "1.0"}]),
+        "{direct_path}"
+    );
     let old_path = paths.iter().find(|p| p["chain"][0] == "org.fix:old:1.0").unwrap();
     assert_eq!(
         old_path["evictions"],
@@ -1121,15 +1131,15 @@ fn groups_rename_error_and_also_serves_routing() {
     assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "restore leaked org.fix: {vendor_reqs:?}");
 }
 
-/// Issue #61: `scpm mcp` keeps one resolver sidecar alive across two installs (same PID),
-/// stops it after the idle timeout, restarts on subsequent install or crash, and stops it when
-/// stdin closes.
+/// Issue #61: `scpm mcp` starts its resolver sidecar lazily, reuses one PID across installs,
+/// recovers if the sidecar crashes, and stops it when stdin closes.
 #[cfg(debug_assertions)]
 #[test]
-fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
+fn mcp_reuses_persistent_resolver_sidecar_and_recovers_from_crash() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    #[cfg(unix)]
+    use std::time::Duration;
 
     if stage().is_none() {
         return;
@@ -1148,13 +1158,14 @@ fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
     let config = ws.path().join(".user-config.yaml");
     fs::write(&config, "").unwrap();
 
+    // Default idle timeout (10 minutes) so reuse/crash checks never race with idle expiry on slow CI.
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
         .args(["-C", ws.path().to_str().unwrap(), "mcp"])
         .env("COURSIER_CACHE", cache.path())
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
-        .env("SCPM_TEST_RESOLVER_IDLE_MS", "800")
         .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
+        .env_remove("SCPM_TEST_RESOLVER_IDLE_MS")
         .env_remove("CI")
         .env_remove("COURSIER_CREDENTIALS")
         .env_remove("SCPM_RESOLVER_CLASSPATH")
@@ -1189,7 +1200,7 @@ fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
     }));
     assert_eq!(r1["result"]["isError"], false, "{r1}");
 
-    // Edit manifest and run 2nd install right away -> must reuse the SAME sidecar PID.
+    // Edit manifest and run 2nd install -> must reuse the SAME sidecar PID.
     fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
     let r2 = send_and_recv(serde_json::json!({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
@@ -1208,45 +1219,27 @@ fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
         "expected reuse of {}: {ev_after_two:?}",
         starts[0]
     );
-    let pid1 = starts[0].to_string();
-
-    // Wait for idle timeout (800ms; give generous headroom for CI).
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !events().iter().any(|l| l == &format!("idle-stop {pid1}")) {
-        assert!(Instant::now() < deadline, "sidecar {pid1} did not stop on idle timeout: {:?}", events());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    // 3rd install after idle stop starts a fresh sidecar (different PID).
-    fs::write(ws.path().join("scpm.yaml"), manifest("com.example:hello: '1.0'")).unwrap();
-    let r3 = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-        "params": {"name": "install", "arguments": {}}
-    }));
-    assert_eq!(r3["result"]["isError"], false, "{r3}");
-    let ev_after_three = events();
-    let starts3: Vec<&str> = ev_after_three.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-    assert_eq!(starts3.len(), 2, "expected a new sidecar after idle stop: {ev_after_three:?}");
-    assert_ne!(starts3[0], starts3[1], "expected a fresh PID after idle stop: {ev_after_three:?}");
-    let mut live_pid = starts3[1].to_string();
+    #[cfg(unix)]
+    let mut live_pid = starts[0].to_string();
+    #[cfg(not(unix))]
+    let live_pid = starts[0].to_string();
 
     // Crash recovery: killing the sidecar externally causes the next install to restart it.
     #[cfg(unix)]
     {
         let _ = StdCommand::new("kill").args(["-9", &live_pid]).status();
-        // Give the OS a moment to reap the killed child so `is_alive` or retry catches it.
         std::thread::sleep(Duration::from_millis(100));
-        fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
-        let r4 = send_and_recv(serde_json::json!({
-            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        fs::write(ws.path().join("scpm.yaml"), manifest("com.example:hello: '1.0'")).unwrap();
+        let r3 = send_and_recv(serde_json::json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
             "params": {"name": "install", "arguments": {}}
         }));
-        assert_eq!(r4["result"]["isError"], false, "expected crash recovery: {r4}");
+        assert_eq!(r3["result"]["isError"], false, "expected crash recovery: {r3}");
         let ev_after_crash = events();
-        let starts4: Vec<&str> = ev_after_crash.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-        assert_eq!(starts4.len(), 3, "expected restart after crash: {ev_after_crash:?}");
-        assert_ne!(starts4[2], live_pid, "restarted sidecar should have a new PID: {ev_after_crash:?}");
-        live_pid = starts4[2].to_string();
+        let starts2: Vec<&str> = ev_after_crash.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+        assert_eq!(starts2.len(), 2, "expected restart after crash: {ev_after_crash:?}");
+        assert_ne!(starts2[1], live_pid, "restarted sidecar should have a new PID: {ev_after_crash:?}");
+        live_pid = starts2[1].to_string();
     }
 
     // Closing stdin stops the running sidecar cleanly before MCP exits.
@@ -1255,8 +1248,99 @@ fn mcp_reuses_persistent_resolver_sidecar_and_stops_on_idle_and_exit() {
     assert!(status.success(), "mcp server exited with {status}");
     let ev_final = events();
     assert!(
-        ev_final.iter().any(|l| l == &format!("stop {live_pid}") || l == &format!("idle-stop {live_pid}")),
+        ev_final.iter().any(|l| l == &format!("stop {live_pid}")),
         "sidecar {live_pid} should be stopped on server exit: {ev_final:?}"
+    );
+}
+
+/// Issue #61: `scpm mcp`'s persistent resolver sidecar stops after the configured idle timeout
+/// and starts a fresh process on the next install.
+#[cfg(debug_assertions)]
+#[test]
+fn mcp_persistent_resolver_sidecar_stops_on_idle_timeout() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    if stage().is_none() {
+        return;
+    }
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let manifest = |dep: &str| {
+        format!(
+            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
+            server.url("/maven")
+        )
+    };
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let pid_log = ws.path().join("idle-pids.log");
+    let config = ws.path().join(".user-config.yaml");
+    fs::write(&config, "").unwrap();
+
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
+        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
+        .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("SCPM_CONFIG", &config)
+        .env("SCPM_TEST_RESOLVER_IDLE_MS", "500")
+        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS")
+        .env_remove("SCPM_RESOLVER_CLASSPATH")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send_and_recv = |msg: Value| -> Value {
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let r1 = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "install", "arguments": {}}
+    }));
+    assert_eq!(r1["result"]["isError"], false, "{r1}");
+
+    let events =
+        || -> Vec<String> { fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect() };
+    let ev1 = events();
+    let pid1 = ev1.iter().filter_map(|l| l.strip_prefix("start ")).next().expect("sidecar start").to_string();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !events().iter().any(|l| l == &format!("idle-stop {pid1}")) {
+        assert!(Instant::now() < deadline, "sidecar {pid1} did not stop on idle timeout: {:?}", events());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // Install after idle stop starts a fresh sidecar (different PID).
+    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
+    let r2 = send_and_recv(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": {"name": "install", "arguments": {}}
+    }));
+    assert_eq!(r2["result"]["isError"], false, "{r2}");
+    let ev2 = events();
+    let starts: Vec<&str> = ev2.iter().filter_map(|l| l.strip_prefix("start ")).collect();
+    assert_eq!(starts.len(), 2, "expected a new sidecar after idle stop: {ev2:?}");
+    assert_ne!(starts[0], starts[1], "expected a fresh PID after idle stop: {ev2:?}");
+    let pid2 = starts[1].to_string();
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    let ev_final = events();
+    assert!(
+        ev_final.iter().any(|l| l == &format!("stop {pid2}") || l == &format!("idle-stop {pid2}")),
+        "sidecar {pid2} should be stopped on exit or idle: {ev_final:?}"
     );
 }
 

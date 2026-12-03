@@ -21,7 +21,8 @@ use crate::workspace::{Dependency, Variant, Workspace};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Eviction {
-    /// The module whose dependency edge asked for a different version (`org:name`).
+    /// The module (`org:name`) or workspace variant (`name@platform`) whose dependency edge asked
+    /// for a different version.
     pub from: String,
     /// The evicted module (`org:name`).
     pub to: String,
@@ -84,10 +85,12 @@ pub fn format_path(p: &WhyPath) -> String {
     let via = if p.declared_by == p.variant { String::new() } else { format!(" (via {})", p.declared_by) };
     let mut parts = Vec::with_capacity(p.chain.len());
     for (i, coord) in p.chain.iter().enumerate() {
-        if i > 0
-            && let Some(ev) =
-                p.evictions.iter().find(|e| e.from == module_of(&p.chain[i - 1]) && e.to == module_of(coord))
-        {
+        let eviction = if i == 0 {
+            p.evictions.iter().find(|e| e.from == p.declared_by && e.to == module_of(coord))
+        } else {
+            p.evictions.iter().find(|e| e.from == module_of(&p.chain[i - 1]) && e.to == module_of(coord))
+        };
+        if let Some(ev) = eviction {
             parts.push(format!("{coord} (requested {}, got {})", ev.requested, ev.resolved));
         } else {
             parts.push(coord.clone());
@@ -226,20 +229,31 @@ pub fn why_with_resolver(
                 unexplained.extend(found.iter().filter(|k| module_of(k) == *module).map(|k| k.to_string()));
             }
             for chain in result.chains {
-                let declared_by = declared_by(ws, id, &owners, &module_of(&chain[0]));
-                let evictions: Vec<Eviction> = chain
-                    .windows(2)
-                    .filter_map(|w| {
-                        let from = module_of(&w[0]);
-                        let to = module_of(&w[1]);
-                        dependency_graph.eviction(&from, &to).map(|(requested, resolved)| Eviction {
-                            from,
-                            to,
-                            requested: requested.to_string(),
-                            resolved: resolved.to_string(),
-                        })
+                let root_mod = module_of(&chain[0]);
+                let declared_by = declared_by(ws, id, &owners, &root_mod);
+                let mut evictions: Vec<Eviction> = Vec::new();
+                if let Some(resolved) = version_of(&chain[0])
+                    && let Some(requested) = root_requested_version(ws, lock, id, &declared_by, &root_mod)
+                    && !requested.is_empty()
+                    && requested != resolved
+                {
+                    evictions.push(Eviction {
+                        from: declared_by.clone(),
+                        to: root_mod,
+                        requested,
+                        resolved: resolved.to_string(),
+                    });
+                }
+                evictions.extend(chain.windows(2).filter_map(|w| {
+                    let from = module_of(&w[0]);
+                    let to = module_of(&w[1]);
+                    dependency_graph.eviction(&from, &to).map(|(requested, resolved)| Eviction {
+                        from,
+                        to,
+                        requested: requested.to_string(),
+                        resolved: resolved.to_string(),
                     })
-                    .collect();
+                }));
                 let path = WhyPath { variant: id.clone(), declared_by, chain, evictions };
                 if !report.paths.contains(&path) {
                     report.paths.push(path);
@@ -290,9 +304,37 @@ fn declared_by(ws: &Workspace, id: &str, owners: &[String], root: &str) -> Strin
         .to_string()
 }
 
+/// The requested version of a direct dependency `root` (`org:name`) declared by `owner` on `id`'s
+/// test runtime classpath, from `lock`'s specifiers or the exact manifest version.
+fn root_requested_version(ws: &Workspace, lock: &Lockfile, id: &str, owner: &str, root: &str) -> Option<String> {
+    let scopes = if owner == id {
+        ClasspathKind::TestRuntime.own_scopes()
+    } else {
+        ClasspathKind::TestRuntime.upstream_scopes()
+    };
+    let ov = ws.variant(owner)?;
+    let dep = ov
+        .dependencies
+        .iter()
+        .find(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)?;
+    lock.variants
+        .get(&ov.id)
+        .and_then(|l| l.specifiers.get(&specifier_key(ov, dep)))
+        .and_then(|s| s.version.clone())
+        .or_else(|| match &dep.version {
+            VersionSpec::Exact { version } => Some(version.clone()),
+            _ => None,
+        })
+}
+
 /// `org:name` of a key or coordinate (`org:name:version…`).
 fn module_of(key: &str) -> String {
     key.split(':').take(2).collect::<Vec<_>>().join(":")
+}
+
+/// `version` of a coordinate (`org:name:version…`).
+fn version_of(key: &str) -> Option<&str> {
+    key.split(':').nth(2)
 }
 
 #[cfg(test)]
@@ -352,6 +394,18 @@ mod tests {
             format_path(&p),
             "core@jvm-3 (via util@jvm-3): io.circe:circe-core_3:0.14.14 → org.typelevel:cats-core_3:2.13.0 (requested 2.9.0, got 2.13.0) → org.typelevel:cats-kernel_3:2.13.0"
         );
+        let direct = WhyPath {
+            variant: "app@jvm".into(),
+            declared_by: "app@jvm".into(),
+            chain: vec!["org.fix:base:1.0".into()],
+            evictions: vec![Eviction {
+                from: "app@jvm".into(),
+                to: "org.fix:base".into(),
+                requested: "0.1".into(),
+                resolved: "1.0".into(),
+            }],
+        };
+        assert_eq!(format_path(&direct), "app@jvm: org.fix:base:1.0 (requested 0.1, got 1.0)");
         let t1 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 12, step_limit_hit: false };
         assert!(format_truncated(&t1).contains("12 more chains to g:x omitted"), "{}", format_truncated(&t1));
         let t2 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 1, step_limit_hit: true };

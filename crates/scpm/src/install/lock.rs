@@ -172,8 +172,9 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
             out.push_str(&format!(
                 "\n  note: group `{group}` may only come from {} (their `exclusiveGroups`), so no other repository was \
                  asked; a copy of an internal name in another repository is never used, since it may be dependency \
-                 confusion\n  help: publish it there, or check the version; if another repository is meant to serve it, \
-                 add the group to that repository's `exclusiveGroups` (or use `alsoServes` for non-exclusive routing)",
+                 confusion\n  help: publish it there, or check the version; if another repository is meant to serve it \
+                 too, add the group to that repository's `exclusiveGroups` (or remove the existing `exclusiveGroups` \
+                 claim and use `alsoServes` for non-exclusive routing)",
                 ids(group)
             ));
         } else {

@@ -209,7 +209,7 @@ impl Server {
             }
         }
         server.slot.shutdown();
-        server.resolver.shutdown();
+        server.resolver.shutdown_for_exit(std::time::Duration::from_secs(1));
         Ok(if server.shutdown.load(Ordering::SeqCst) { 0 } else { 1 })
     }
 

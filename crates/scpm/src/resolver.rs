@@ -498,9 +498,12 @@ impl Sidecar {
     }
 
     fn shutdown_ref(&self) {
-        let _: Result<Value, _> =
-            self.worker.request_typed_timeout("shutdown", &Empty {}, Some(self.timeouts.shutdown));
-        self.worker.close(Some(self.timeouts.shutdown));
+        self.shutdown_ref_with(self.timeouts.shutdown);
+    }
+
+    fn shutdown_ref_with(&self, limit: Duration) {
+        let _: Result<Value, _> = self.worker.request_typed_timeout("shutdown", &Empty {}, Some(limit));
+        self.worker.close(Some(limit));
     }
 }
 
@@ -736,6 +739,16 @@ impl ResolverSlot {
 
     /// Stops the sidecar if one is running and prevents new ones from starting.
     pub fn shutdown(&self) {
+        self.shutdown_bounded(None);
+    }
+
+    /// Like [`Self::shutdown`], but bounds exit wait to `limit` (and kills immediately if a
+    /// request is still in-flight), so server exit cannot block past its grace period.
+    pub fn shutdown_for_exit(&self, limit: Duration) {
+        self.shutdown_bounded(Some(limit));
+    }
+
+    fn shutdown_bounded(&self, limit: Option<Duration>) {
         let old = {
             let mut st = crate::lock(&self.inner.state);
             st.closed = true;
@@ -744,7 +757,13 @@ impl ResolverSlot {
         };
         if let Some(old) = old {
             log_sidecar_event("stop", old.sidecar.pid());
-            old.sidecar.shutdown_ref();
+            if old.active > 0 && limit.is_some() {
+                old.sidecar.worker.kill("was stopped (server exiting)");
+            } else if let Some(limit) = limit {
+                old.sidecar.shutdown_ref_with(limit);
+            } else {
+                old.sidecar.shutdown_ref();
+            }
         }
     }
 }
