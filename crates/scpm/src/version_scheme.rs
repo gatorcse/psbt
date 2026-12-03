@@ -618,11 +618,14 @@ pub fn find_conflicts(
         if resolved == requested {
             continue;
         }
-        // Design §5.5: check the evicted (requested) version's `info.versionScheme` first,
-        // falling back to the selected version only if the evicted version declares none.
+        // Match sbt's `EvictionError`: check the winning (selected) revision's `info.versionScheme`
+        // first, falling back to the evicted revision when the selected POM declares none. Real
+        // Maven Central artifacts (e.g. `scalajs-scalalib_2.13:3.9.0` evicting `2.13.18+1.22.0`)
+        // publish `<info.versionScheme>always</info.versionScheme>` on the winning version because
+        // older already-published POMs are immutable.
         let evicted_ver = unwrap_exact_maven_pin(requested);
         let scheme =
-            lookup_scheme(module, evicted_ver, Some(resolved)).or_else(|| lookup_scheme(module, resolved, None));
+            lookup_scheme(module, resolved, None).or_else(|| lookup_scheme(module, evicted_ver, Some(resolved)));
         let Some(scheme) = scheme else {
             continue;
         };
@@ -833,13 +836,13 @@ mod tests {
     }
 
     #[test]
-    fn find_conflicts_prefers_evicted_version_scheme_over_selected() {
+    fn find_conflicts_prefers_selected_version_scheme_and_falls_back_to_evicted() {
         let dir = tempfile::tempdir().unwrap();
         let jar_path = dir.path().join("lib-1.3.0.jar");
         let evicted_pom = dir.path().join("lib-1.2.0.pom");
         let selected_pom = dir.path().join("lib-1.3.0.pom");
         fs::write(&jar_path, b"jar").unwrap();
-        // Evicted 1.2.0 declares `pvp` (1.2 -> 1.3 is breaking); selected 1.3.0 relaxed to `always`.
+        // Evicted 1.2.0 declared `pvp`; winning 1.3.0 declares `always` (like scalajs-scalalib 3.9.0).
         fs::write(
             &evicted_pom,
             "<project><properties><info.versionScheme>pvp</info.versionScheme></properties></project>",
@@ -868,6 +871,11 @@ mod tests {
             }],
         };
         let files = HashMap::from([("org.example:lib:1.3.0".into(), jar_path)]);
+        let conflicts = find_conflicts("app@jvm-3", &req, &graph, &files, &HashSet::new(), dir.path(), &[]);
+        assert!(conflicts.is_empty(), "winning revision's `always` scheme allows eviction: {conflicts:?}");
+
+        // When the winning POM declares no versionScheme, fall back to the evicted revision's POM.
+        fs::write(&selected_pom, "<project></project>").unwrap();
         let conflicts = find_conflicts("app@jvm-3", &req, &graph, &files, &HashSet::new(), dir.path(), &[]);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].scheme, VersionScheme::Pvp);
