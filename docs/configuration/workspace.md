@@ -110,7 +110,7 @@ The shorthand string `'central'` expands to Maven Central (`https://repo1.maven.
 | `minimumReleaseAge` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> Refuse to lock versions younger than this, e.g. `1d`, `12h`. |
 | `minimumReleaseAgeExclude` | ReleaseAgeExclude[] | — | <Badge type="warning" text="Planned (Phase 3)" /> — |
 | `securityBypass` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `advisory-fixed` (default) or `off`. |
-| `versionConflicts` | string | — | `error` (default) or `warn`: evictions that violate the evicted library's versionScheme. |
+| `versionConflicts` | string | — | `error` (default), `warn`, or `off` (skips the check): evictions that violate `info.versionScheme` (checks the winning/selected revision's `info.versionScheme` first and falls back to the evicted revision's scheme when the selected revision declares none). |
 <!-- END:SCHEMA:workspace-policy -->
 
 ## `versioning` <Badge type="warning" text="Planned (Phase 4)" />

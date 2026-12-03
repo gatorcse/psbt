@@ -236,17 +236,22 @@ pub fn extract_pom_version_scheme(pom_xml: &str) -> Option<VersionScheme> {
 /// Validates tag nesting, comments, CDATA, processing instructions, and DOCTYPE syntax without
 /// expanding external or custom entities. Returns `Err` on malformed XML.
 pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Result<Vec<String>, String> {
+    struct XmlElem {
+        raw: String,
+        local: String,
+    }
+
     let s = xml.strip_prefix('\u{feff}').unwrap_or(xml);
     let bytes = s.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut stack: Vec<String> = Vec::new();
+    let mut stack: Vec<XmlElem> = Vec::new();
     let mut current_text: Option<String> = None;
     let mut results: Vec<String> = Vec::new();
     let mut saw_root = false;
 
-    let path_matches = |stack: &[String]| -> bool {
-        stack.len() == target_path.len() && stack.iter().zip(target_path).all(|(a, b)| a == b)
+    let path_matches = |stack: &[XmlElem]| -> bool {
+        stack.len() == target_path.len() && stack.iter().zip(target_path).all(|(e, b)| e.local == *b)
     };
 
     while i < len {
@@ -257,10 +262,15 @@ pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Resu
                 };
                 i += 4 + end + 3;
             } else if s[i..].starts_with("<![CDATA[") {
+                if stack.is_empty() {
+                    return Err("CDATA section outside root XML element".into());
+                }
                 let Some(end) = s[i + 9..].find("]]>") else {
                     return Err("unclosed XML CDATA section".into());
                 };
-                if let Some(buf) = current_text.as_mut() {
+                if let Some(buf) = current_text.as_mut()
+                    && path_matches(&stack)
+                {
                     buf.push_str(&s[i + 9..i + 9 + end]);
                 }
                 i += 9 + end + 3;
@@ -289,16 +299,15 @@ pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Resu
                     return Err(format!("unclosed XML closing tag `</{raw_name}>`"));
                 }
                 i += 1;
-                let local = xml_local_name(raw_name);
                 let is_target = path_matches(&stack);
                 match stack.pop() {
-                    Some(open) if open == local => {
+                    Some(open) if open.raw == raw_name => {
                         if is_target && let Some(text) = current_text.take() {
                             results.push(text);
                         }
                     }
                     Some(open) => {
-                        return Err(format!("mismatched XML closing tag `</{raw_name}>` (expected `</{open}>`)"));
+                        return Err(format!("mismatched XML closing tag `</{raw_name}>` (expected `</{}>`)", open.raw));
                     }
                     None => return Err(format!("unexpected XML closing tag `</{raw_name}>`")),
                 }
@@ -315,23 +324,28 @@ pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Resu
                     i += 1;
                 }
                 let raw_name = &s[name_start..i];
-                if raw_name.is_empty() || raw_name.starts_with(['-', '.', ':']) {
+                if raw_name.is_empty() || raw_name.starts_with(['-', '.', ':']) || raw_name.ends_with(':') {
                     return Err("invalid XML start tag name".into());
                 }
                 let (next_i, self_closing) = scan_xml_tag_end(s, i, raw_name)?;
                 i = next_i;
-                saw_root = true;
+                if stack.is_empty() {
+                    if saw_root {
+                        return Err(format!("multiple root XML elements (`<{raw_name}>`)"));
+                    }
+                    saw_root = true;
+                }
                 let local = xml_local_name(raw_name).to_string();
                 if self_closing {
                     // Self-closing element contributes empty text if it matches `target_path`.
                     if stack.len() + 1 == target_path.len()
-                        && stack.iter().zip(target_path).all(|(a, b)| a == b)
+                        && stack.iter().zip(target_path).all(|(e, b)| e.local == *b)
                         && target_path[stack.len()] == local
                     {
                         results.push(String::new());
                     }
                 } else {
-                    stack.push(local);
+                    stack.push(XmlElem { raw: raw_name.to_string(), local });
                     if path_matches(&stack) {
                         current_text = Some(String::new());
                     }
@@ -342,6 +356,9 @@ pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Resu
             while i < len && bytes[i] != b'<' {
                 i += 1;
             }
+            if stack.is_empty() && !s[text_start..i].trim().is_empty() {
+                return Err("unexpected character data outside root XML element".into());
+            }
             if let Some(buf) = current_text.as_mut()
                 && path_matches(&stack)
             {
@@ -351,7 +368,7 @@ pub(crate) fn extract_xml_texts_at_path(xml: &str, target_path: &[&str]) -> Resu
     }
 
     if let Some(unclosed) = stack.last() {
-        return Err(format!("unclosed XML element `<{unclosed}>`"));
+        return Err(format!("unclosed XML element `<{}>`", unclosed.raw));
     }
     if !saw_root {
         return Err("empty XML document".into());
@@ -879,5 +896,28 @@ mod tests {
         let conflicts = find_conflicts("app@jvm-3", &req, &graph, &files, &HashSet::new(), dir.path(), &[]);
         assert_eq!(conflicts.len(), 1);
         assert_eq!(conflicts[0].scheme, VersionScheme::Pvp);
+    }
+
+    #[test]
+    fn xml_parser_ignores_nested_cdata_and_enforces_strict_well_formedness() {
+        // CDATA inside a nested child element must not be concatenated into the parent target element.
+        let nested_cdata = "<project><properties><info.versionScheme><child><![CDATA[strict]]></child>early-semver</info.versionScheme></properties></project>";
+        assert_eq!(extract_pom_version_scheme(nested_cdata), Some(VersionScheme::EarlySemver));
+
+        // Multiple root elements must be rejected.
+        let multi_root =
+            "<project><properties><info.versionScheme>pvp</info.versionScheme></properties></project><extra/>";
+        assert!(extract_xml_texts_at_path(multi_root, &["project", "properties", "info.versionScheme"]).is_err());
+
+        // Mismatched namespace prefix on closing tag must be rejected.
+        let bad_prefix =
+            "<a:project><a:properties><a:info.versionScheme>pvp</a:info.versionScheme></a:properties></b:project>";
+        assert!(extract_xml_texts_at_path(bad_prefix, &["project", "properties", "info.versionScheme"]).is_err());
+        let dropped_prefix = "<a:project></project>";
+        assert!(extract_xml_texts_at_path(dropped_prefix, &["project"]).is_err());
+
+        // Matching namespace prefixes extract by local name.
+        let good_prefix = "<p:project xmlns:p=\"http://maven.apache.org/POM/4.0.0\"><p:properties><p:info.versionScheme><![CDATA[pvp]]></p:info.versionScheme></p:properties></p:project>";
+        assert_eq!(extract_pom_version_scheme(good_prefix), Some(VersionScheme::Pvp));
     }
 }

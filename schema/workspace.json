@@ -910,7 +910,7 @@
           ]
         },
         "versionConflicts": {
-          "description": "`error` (default) or `warn`: evictions that violate the evicted library's versionScheme.",
+          "description": "`error` (default), `warn`, or `off` (skips the check): evictions that violate `info.versionScheme` (checks the winning/selected revision's `info.versionScheme` first and falls back to the evicted revision's scheme when the selected revision declares none).",
           "type": [
             "string",
             "null"

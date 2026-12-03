@@ -1,6 +1,6 @@
 # `scpm update`
 
-Re-resolve version ranges within their declared bounds, or bump exact and catalog dependency specs in manifests to the latest available releases (including major versions) with `--latest`.
+Re-resolve version ranges within their declared bounds, or with `--latest` bump exact, range, and catalog dependency specs in manifests to the latest available releases — including rewriting version ranges across major-version boundaries. When `--latest` edits a shared declaration (such as a catalog entry or a multi-variant module manifest), it selects the newest release available to every affected variant across the workspace, including consumers outside `-F`.
 
 ## Examples
 

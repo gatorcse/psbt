@@ -295,7 +295,7 @@ pub struct Policy {
     /// `advisory-fixed` (default) or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_bypass: Option<String>,
-    /// `error` (default) or `warn`: evictions that violate the evicted library's versionScheme.
+    /// `error` (default), `warn`, or `off` (skips the check): evictions that violate `info.versionScheme` (checks the winning/selected revision's `info.versionScheme` first and falls back to the evicted revision's scheme when the selected revision declares none).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_conflicts: Option<String>,
 }
