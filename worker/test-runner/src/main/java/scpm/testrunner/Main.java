@@ -63,11 +63,23 @@ public final class Main {
     // Before loading frameworks: one that blocks while starting up must not outlive the CLI either.
     exitWhenParentGoes(stdin, answered, parentGone);
     ClassLoader loader = Main.class.getClassLoader();
+    PlatformTestAdapter platformAdapter = null;
     List<Framework> frameworks;
     try {
-      frameworks = TestRun.frameworks(params.frameworks(), loader);
+      if (params.isJvm()) {
+        frameworks = TestRun.frameworks(params.frameworks(), loader);
+      } else {
+        platformAdapter = PlatformTestAdapter.open(params, loader);
+        frameworks = platformAdapter.loadFrameworks(params.frameworks());
+      }
     } catch (IllegalArgumentException e) {
+      if (platformAdapter != null) platformAdapter.close();
       badRequest(protocol, id, e.getMessage());
+      return;
+    } catch (Throwable t) {
+      if (platformAdapter != null) platformAdapter.close();
+      Output.error(protocol, id, "internal", t.getMessage() == null ? t.toString() : t.getMessage());
+      System.exit(1);
       return;
     }
 
@@ -79,6 +91,8 @@ public final class Main {
       } catch (Throwable t) {
         t.printStackTrace();
         result = run.result("crashed");
+      } finally {
+        if (platformAdapter != null) platformAdapter.close();
       }
       stdout.close();
       stderr.close();
@@ -111,6 +125,7 @@ public final class Main {
       t.printStackTrace();
       result = run.result("crashed");
     } finally {
+      if (platformAdapter != null) platformAdapter.close();
       stdout.close();
       stderr.close();
     }

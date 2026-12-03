@@ -132,6 +132,73 @@ pub mod compile {
         pub request_id: u64,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkJsParams {
+        pub target: String,
+        pub linker_classpath: Vec<PathBuf>,
+        #[serde(default)]
+        pub classpath: Vec<PathBuf>,
+        pub output_dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub main_class: Option<String>,
+        #[serde(default)]
+        pub args: Vec<String>,
+        #[serde(default)]
+        pub test: bool,
+        pub module_kind: String,
+        #[serde(default)]
+        pub optimize: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkJsResult {
+        pub status: CompileStatus,
+        pub duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub js_file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkNativeParams {
+        pub target: String,
+        pub tools_classpath: Vec<PathBuf>,
+        #[serde(default)]
+        pub classpath: Vec<PathBuf>,
+        pub output_dir: PathBuf,
+        pub module_name: String,
+        pub base_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub main_class: Option<String>,
+        #[serde(default)]
+        pub test: bool,
+        pub mode: String,
+        pub gc: String,
+        pub lto: String,
+        pub clang: PathBuf,
+        #[serde(rename = "clangPP")]
+        pub clang_pp: PathBuf,
+        #[serde(default)]
+        pub compile_options: Vec<String>,
+        #[serde(default)]
+        pub linking_options: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkNativeResult {
+        pub status: CompileStatus,
+        pub duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub binary_file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Pos {
@@ -457,7 +524,7 @@ pub mod test_runner {
 
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct RunParams {
         pub target: String,
@@ -468,6 +535,18 @@ pub mod test_runner {
         pub filters: Vec<String>,
         #[serde(default)]
         pub test_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub platform: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub adapter_classpath: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub js_file: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub js_module_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub node_executable: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub native_binary: Option<PathBuf>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -838,6 +917,7 @@ mod tests {
             frameworks: vec![],
             filters: vec!["*Suite".into()],
             test_names: vec!["adds numbers".into()],
+            ..Default::default()
         };
         let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(

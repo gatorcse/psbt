@@ -988,7 +988,7 @@ fn cross_built_errors_are_reported_once() {
 #[test]
 fn every_preset_is_validated_even_if_unused() {
     let ws = format!(
-        "{WS}presets:\n  a: {{extends: [b]}}\n  b: {{extends: [a]}}\n  c: {{scala: banana, tasks: {{gen: {{run: x}}}}, platforms: [js]}}\n  d: {{name: d}}\n"
+        "{WS}presets:\n  a: {{extends: [b]}}\n  b: {{extends: [a]}}\n  c: {{scala: banana, tasks: {{gen: {{run: x}}}}, generatedSources: [gen]}}\n  d: {{name: d}}\n"
     );
     let dir = workspace(&[("scpm-workspace.yaml", &ws)]);
     let err = config_error(dir.path(), &["ls"]);
@@ -996,10 +996,7 @@ fn every_preset_is_validated_even_if_unused() {
     once(&err, "preset cycle");
     once(&err, "scpm-workspace.yaml: presets.c.scala: `banana` is not a full Scala version");
     once(&err, "scpm-workspace.yaml: presets.c.tasks: `tasks` is not supported in scpm");
-    once(
-        &err,
-        "scpm-workspace.yaml: presets.c.platforms: the `js` platform is not supported yet (planned for Phase 2)",
-    );
+    once(&err, "scpm-workspace.yaml: presets.c.generatedSources: `generatedSources` is replaced by `generators:`");
     once(&err, "scpm-workspace.yaml: presets.d.name: presets cannot set `name`");
 }
 
@@ -1010,7 +1007,7 @@ fn later_phase_module_keys_say_not_supported_yet() {
     );
     let dir = workspace(&[
         ("scpm-workspace.yaml", &ws),
-        ("modules/a/scpm.yaml", "platforms: [jvm, native]\n"),
+        ("modules/a/scpm.yaml", "generatedSources: [gen]\n"),
         ("modules/b/scpm.yaml", "tasks: {gen: {run: x}}\nvariants:\n  jvm: {generatedSources: [gen]}\n"),
     ]);
     let err = config_error(dir.path(), &["ls"]);
@@ -1018,7 +1015,7 @@ fn later_phase_module_keys_say_not_supported_yet() {
         "scpm-workspace.yaml: tasks: `tasks` is not supported in scpm",
         "scpm-workspace.yaml: policy.minimumReleaseAgeExclude: `policy.minimumReleaseAgeExclude` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.securityBypass: `policy.securityBypass` is not supported yet (planned for Phase 3)",
-        "modules/a/scpm.yaml: platforms: the `native` platform is not supported yet (planned for Phase 2)",
+        "modules/a/scpm.yaml: generatedSources: `generatedSources` is replaced by `generators:`",
         "modules/b/scpm.yaml: tasks: `tasks` is not supported in scpm",
         "modules/b/scpm.yaml: variants.jvm.generatedSources: `generatedSources` is replaced by `generators:`",
     ] {
@@ -1350,11 +1347,11 @@ fn graph_errors_point_at_modules() {
 fn modules_that_fail_to_load_are_not_unknown_to_their_dependents() {
     let dir = workspace(&[
         ("scpm-workspace.yaml", WS),
-        ("modules/b/scpm.yaml", "platforms: [js]\n"),
+        ("modules/b/scpm.yaml", "generatedSources: [gen]\n"),
         ("modules/a/scpm.yaml", "dependencies: {b: 'workspace:*'}\n"),
     ]);
     let err = config_error(dir.path(), &["ls"]);
-    once(&err, "modules/b/scpm.yaml: platforms: the `js` platform is not supported yet (planned for Phase 2)");
+    once(&err, "modules/b/scpm.yaml: generatedSources: `generatedSources` is not supported yet (planned for Phase 3)");
     assert!(!err.contains("unknown workspace module"), "{err}");
 
     // The name comes from `name:` when the file has one, even if the file doesn't validate.

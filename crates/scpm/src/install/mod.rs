@@ -16,7 +16,6 @@ use crate::lockfile::{
     Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, Specifier, VariantLock,
 };
 use crate::machine::Machine;
-use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{ResolveRequest, ResolvedArtifact};
 use crate::version::VersionSpec;
@@ -29,9 +28,10 @@ mod upgrade;
 
 pub use fetch::{classpath_files, fetch_items};
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, generator_tool_boot_name, generator_tool_specifier_key,
-    helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot,
-    worker_boot,
+    DEFAULT_SCALA_JS, DEFAULT_SCALA_NATIVE, JAVA_ONLY_SCALA, bridge_boot, compiler_scala, generator_tool_boot_name,
+    generator_tool_specifier_key, helper_boot_name, jdk_major, scala_js_version, scala_native_version,
+    scalajs_compiler_boot, scalajs_linker_boot, scalanative_plugin_boot, scalanative_tools_boot, semanticdb_boot,
+    semanticdb_enabled, semanticdb_version, test_runner_boot, worker_boot,
 };
 pub(crate) use plan::{classpath_request, specifier_key};
 pub(crate) use upgrade::LazySidecar;
@@ -40,7 +40,7 @@ use fetch::{fetch_items_of, restore_keys};
 use lock::{native_notes, record_artifacts, resolve_with_sidecar, unmarked_note};
 use plan::{
     BootRoot, add_dependency, boot_inputs_hash, boot_roots, generator_tool_root, helper_roots, host_native_warnings,
-    inputs_hash, semanticdb_roots, versioned,
+    inputs_hash, platform_boot_roots, semanticdb_roots, versioned,
 };
 use upgrade::{Selector, catalog_key, migrate_catalog_keys};
 
@@ -503,13 +503,6 @@ fn install_moving(
     } else {
         (ws, graph)
     };
-    let unsupported: Vec<&str> = ws.variants().filter(|v| v.platform != Platform::Jvm).map(|v| v.id.as_str()).collect();
-    if !unsupported.is_empty() {
-        return Err(InstallError::Unsupported(format!(
-            "locking Scala.js/Native variants is not supported yet (planned for Phase 2): {}",
-            unsupported.join(", ")
-        )));
-    }
     let (repos, machine) = repositories(ws)?;
     let cache = cache::cache_dir();
     let mut warnings = machine.warnings.clone();
@@ -603,7 +596,13 @@ fn install_moving(
     let mut boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
-        scala_versions.iter().flat_map(|v| boot_roots(v)).chain(helper_roots()).chain(semanticdb_roots(ws)?).collect()
+        scala_versions
+            .iter()
+            .flat_map(|v| boot_roots(v))
+            .chain(helper_roots())
+            .chain(platform_boot_roots(ws))
+            .chain(semanticdb_roots(ws)?)
+            .collect()
     };
     let push_boot = |boot: &mut Vec<BootRoot>, entry: BootRoot| {
         if !boot.iter().any(|b| b.name == entry.name) {

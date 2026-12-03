@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    GeneratorOutputKind, GeneratorScope, MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, VersionScheme,
-    WORKSPACE_FILE, WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
+    GeneratorOutputKind, GeneratorScope, JsConfig, MODULE_FILE, ModuleFile, ModuleIde, NativeConfig, Repository,
+    TaskDef, VersionScheme, WORKSPACE_FILE, WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
 };
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths};
@@ -121,6 +121,10 @@ pub struct Variant {
     /// Declarative code generators for this variant.
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub generators: IndexMap<String, ResolvedGenerator>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub js: Option<JsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub native: Option<NativeConfig>,
 }
 
 /// How a generator executes an external command.

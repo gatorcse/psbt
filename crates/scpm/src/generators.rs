@@ -254,7 +254,13 @@ fn run_one(
         && prev.input_hash == input_hash
         && depfile_inputs_match(&ws.root, &module_dir, &prev.depfile_inputs)?
     {
-        reporter.emit(Event::TaskEnd { task, status: TaskStatus::UpToDate, duration_ms: 0, message: None });
+        reporter.emit(Event::TaskEnd {
+            task,
+            status: TaskStatus::UpToDate,
+            duration_ms: 0,
+            compiled_sources: None,
+            message: None,
+        });
         return Ok(true);
     }
 
@@ -304,7 +310,13 @@ fn run_one(
             Some(code) => format!("generator `{}` exited with code {code}", generator.name),
             None => format!("generator `{}` terminated by signal", generator.name),
         };
-        reporter.emit(Event::TaskEnd { task, status: TaskStatus::Failed, duration_ms: elapsed, message: Some(msg) });
+        reporter.emit(Event::TaskEnd {
+            task,
+            status: TaskStatus::Failed,
+            duration_ms: elapsed,
+            compiled_sources: None,
+            message: Some(msg),
+        });
         return Ok(false);
     }
 
@@ -318,6 +330,7 @@ fn run_one(
                     task,
                     status: TaskStatus::Failed,
                     duration_ms: elapsed,
+                    compiled_sources: None,
                     message: Some(msg),
                 });
                 return Ok(false);
@@ -335,7 +348,13 @@ fn run_one(
     write_state(&state_file, &state)
         .map_err(|e| CompileError::Setup(format!("writing generator state {}: {e}", state_file.display())))?;
 
-    reporter.emit(Event::TaskEnd { task, status: TaskStatus::Ok, duration_ms: elapsed, message: None });
+    reporter.emit(Event::TaskEnd {
+        task,
+        status: TaskStatus::Ok,
+        duration_ms: elapsed,
+        compiled_sources: None,
+        message: None,
+    });
     Ok(true)
 }
 

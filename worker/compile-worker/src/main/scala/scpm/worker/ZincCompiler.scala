@@ -116,8 +116,12 @@ final class ZincCompiler extends CompileService:
     var kept = false
     try
       Files.createDirectories(classesDir)
-      // Scala 3 writes a .tasty file next to each class; they must go when their source does.
-      val auxiliaryFiles: Array[AuxiliaryClassFiles] = if toolchain.isScala3 then Array(TastyFiles.instance) else Array()
+      // Scala 3 writes .tasty files, Scala.js writes .sjsir files, and Scala Native writes .nir
+      // files next to each class; they must go when their source does.
+      val platformAux: Array[AuxiliaryClassFiles] =
+        Array(SuffixAuxiliaryFiles(".sjsir"), SuffixAuxiliaryFiles(".nir"))
+      val auxiliaryFiles: Array[AuxiliaryClassFiles] =
+        if toolchain.isScala3 then TastyFiles.instance +: platformAux else platformAux
       // Failed and cancelled runs restore the previous class files from this backup, on the same volume.
       val backup = Files.createTempDirectory(classesDir.toAbsolutePath.getParent, ".scpm-backup-")
       val classFiles = RollbackOnCancel(
@@ -282,3 +286,11 @@ private final class EventLogger(id: Long, target: String, emit: Event => Unit) e
   def info(msg: Supplier[String]): Unit = log("info", msg)
   def debug(msg: Supplier[String]): Unit = ()
   def trace(exception: Supplier[Throwable]): Unit = exception.get.printStackTrace()
+
+private final class SuffixAuxiliaryFiles(suffix: String) extends AuxiliaryClassFiles:
+  override def associatedFiles(classFile: Path): Array[Path] =
+    val name = classFile.getFileName.toString
+    if !name.endsWith(".class") then Array.empty
+    else
+      val aux = classFile.resolveSibling(name.stripSuffix(".class") + suffix)
+      if Files.exists(aux) then Array(aux) else Array.empty

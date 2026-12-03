@@ -20,7 +20,8 @@ use crate::install::{self, ClasspathKind, InstallError};
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity, TaskStatus};
 use crate::rpc::compile::{
-    Action, CompileEvent, CompileParams, CompileResult, CompileStatus, Pos, Range as RpcRange, UpstreamAnalysis,
+    Action, CompileEvent, CompileParams, CompileResult, CompileStatus, LinkJsParams, LinkJsResult, LinkNativeParams,
+    LinkNativeResult, Pos, Range as RpcRange, UpstreamAnalysis,
 };
 use crate::worker::{self, Worker, WorkerError};
 use crate::workspace::Workspace;
@@ -162,7 +163,7 @@ pub fn compiler_options(
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     // Relative `-Xplugin:` paths resolve against the workspace root (daemon and foreground alike).
     let mut scalac = absolute_plugins(&ws.root, &v.scalac_options);
-    let plugins: Vec<PathBuf> = vlock
+    let mut plugins: Vec<PathBuf> = vlock
         .compiler_plugins
         .common()
         .into_iter()
@@ -173,6 +174,38 @@ pub fn compiler_options(
         .collect();
     for jar in &plugins {
         scalac.push(format!("-Xplugin:{}", jar.display()));
+    }
+    // Automatic platform compiler flags and plugins (Scala.js / Scala Native).
+    if let Some(s) = &v.scala {
+        match v.platform {
+            crate::platform::Platform::Jvm => {}
+            crate::platform::Platform::Js => {
+                if s.binary == "3" {
+                    if !scalac.iter().any(|o| o == "-scalajs") {
+                        scalac.push("-scalajs".to_string());
+                    }
+                } else {
+                    let sjs = install::scala_js_version(ws);
+                    let boot = install::scalajs_compiler_boot(&s.full, sjs);
+                    let jars = tc.boot(&boot)?;
+                    let jar = jars.first().ok_or_else(|| {
+                        CompileError::Setup(format!("no Scala.js compiler plugin locked for Scala {}", s.full))
+                    })?;
+                    scalac.push(format!("-Xplugin:{}", jar.display()));
+                    plugins.push(jar.clone());
+                }
+            }
+            crate::platform::Platform::Native => {
+                let sn = install::scala_native_version(ws);
+                let boot = install::scalanative_plugin_boot(&s.full, sn);
+                let jars = tc.boot(&boot)?;
+                let jar = jars.first().ok_or_else(|| {
+                    CompileError::Setup(format!("no Scala Native compiler plugin locked for Scala {}", s.full))
+                })?;
+                scalac.push(format!("-Xplugin:{}", jar.display()));
+                plugins.push(jar.clone());
+            }
+        }
     }
     let mut javac = v.javac_options.clone();
     let release = v.release.clone().or_else(|| ws.config.toolchain.jdk.as_deref().and_then(install::jdk_major));
@@ -780,11 +813,29 @@ impl<'a> WorkerHandle<'a> {
     /// Sends a compile request. One that reaches a daemon while it stops (after its idle
     /// timeout, or `scpm daemon stop`) is retried once on a new connection.
     fn compile(&self, params: &CompileParams) -> Result<CompileResult, WorkerError> {
+        self.request_with_retry("compile", params)
+    }
+
+    /// Sends a Scala.js `linkJs` request to the compile worker (or shared daemon).
+    pub(crate) fn link_js(&self, params: &LinkJsParams) -> Result<LinkJsResult, WorkerError> {
+        self.request_with_retry("linkJs", params)
+    }
+
+    /// Sends a Scala Native `linkNative` request to the compile worker (or shared daemon).
+    pub(crate) fn link_native(&self, params: &LinkNativeParams) -> Result<LinkNativeResult, WorkerError> {
+        self.request_with_retry("linkNative", params)
+    }
+
+    fn request_with_retry<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, WorkerError> {
         let w = self.get().map_err(WorkerError::Setup)?;
-        match w.request_typed("compile", params) {
+        match w.request_typed(method, params) {
             Err(WorkerError::Remote { code, .. }) if code == "unavailable" => {
                 self.slot.discard(&w);
-                self.get().map_err(WorkerError::Setup)?.request_typed("compile", params)
+                self.get().map_err(WorkerError::Setup)?.request_typed(method, params)
             }
             reply => reply,
         }

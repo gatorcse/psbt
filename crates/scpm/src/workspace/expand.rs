@@ -559,6 +559,8 @@ fn build_variant(
         version_scheme: cfg.version_scheme,
         tasks,
         generators,
+        js: cfg.js,
+        native: cfg.native,
     };
     diags.into_result(variant)
 }

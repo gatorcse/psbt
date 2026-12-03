@@ -11,17 +11,35 @@ record RunParams(
     List<String> frameworks,
     List<String> filters,
     List<Pattern> filterPatterns,
-    List<String> testNames) {
+    List<String> testNames,
+    String platform,
+    List<String> adapterClasspath,
+    String jsFile,
+    String jsModuleKind,
+    String nodeExecutable,
+    String nativeBinary) {
 
   static RunParams fromJson(Map<String, Object> params) {
     List<String> filters = strings(params, "filters", false);
+    String platform = optionalString(params, "platform", "jvm");
+    String jsModuleKind = optionalString(params, "jsModuleKind", "none");
     return new RunParams(
         string(params, "target"),
         strings(params, "testClassesDirs", true),
         strings(params, "frameworks", false),
         filters,
         filters.stream().map(RunParams::glob).toList(),
-        strings(params, "testNames", false));
+        strings(params, "testNames", false),
+        platform,
+        strings(params, "adapterClasspath", false),
+        optionalString(params, "jsFile", null),
+        jsModuleKind,
+        optionalString(params, "nodeExecutable", null),
+        optionalString(params, "nativeBinary", null));
+  }
+
+  boolean isJvm() {
+    return "jvm".equals(platform);
   }
 
   boolean selects(String className) {
@@ -52,6 +70,13 @@ record RunParams(
 
   private static String string(Map<String, Object> params, String key) {
     if (params.get(key) instanceof String s) return s;
+    throw new IllegalArgumentException("'" + key + "' must be a string");
+  }
+
+  private static String optionalString(Map<String, Object> params, String key, String fallback) {
+    Object value = params.get(key);
+    if (value == null) return fallback;
+    if (value instanceof String s) return s;
     throw new IllegalArgumentException("'" + key + "' must be a string");
   }
 

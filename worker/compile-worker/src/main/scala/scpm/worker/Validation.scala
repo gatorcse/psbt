@@ -38,6 +38,31 @@ object Validation:
     val emptyCompiler = Option.when(p.scalaCompilerClasspath.isEmpty)("scalaCompilerClasspath: empty")
     checked.flatMap(_.left.toOption) ++ sourceInsideOutput ++ emptyCompiler
 
+  def linkJs(p: LinkJsParams): List[String] =
+    val checked =
+      List(absolute("outputDir", p.outputDir)) ++
+        p.linkerClasspath.map(existing("linkerClasspath", _)) ++
+        p.classpath.map(absolute("classpath", _))
+    val emptyLinker = Option.when(p.linkerClasspath.isEmpty)("linkerClasspath: empty")
+    checked.flatMap(_.left.toOption) ++ emptyLinker
+
+  def linkNative(p: LinkNativeParams): List[String] =
+    val checked =
+      List(absolute("outputDir", p.outputDir), existing("clang", p.clang), existing("clangPP", p.clangPP)) ++
+        p.toolsClasspath.map(existing("toolsClasspath", _)) ++
+        p.classpath.map(absolute("classpath", _))
+    val emptyTools = Option.when(p.toolsClasspath.isEmpty)("toolsClasspath: empty")
+    checked.flatMap(_.left.toOption) ++ emptyTools
+
+  private def absolute(field: String, value: String): Either[String, Path] =
+    try
+      val path = Path.of(value)
+      Either.cond(path.isAbsolute, path, s"$field: not an absolute path: $value")
+    catch case _: InvalidPathException => Left(s"$field: not a valid path: $value")
+
+  private def existing(field: String, value: String): Either[String, Path] =
+    absolute(field, value).filterOrElse(Files.exists(_), s"$field: no such file: $value")
+
   /**
    * `path` with symbolic links, `.` and `..` resolved, so that different spellings of one
    * location compare equal. A part that does not exist yet is only normalized.

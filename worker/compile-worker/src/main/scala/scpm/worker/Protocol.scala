@@ -123,6 +123,60 @@ final case class CancelParams(requestId: Long)
 object CancelParams:
   given JsonValueCodec[CancelParams] = JsonCodecMaker.make
 
+final case class LinkJsParams(
+    target: String,
+    linkerClasspath: List[String],
+    classpath: List[String] = Nil,
+    outputDir: String,
+    mainClass: Option[String] = None,
+    args: List[String] = Nil,
+    test: Boolean = false,
+    moduleKind: String = "none",
+    optimize: Boolean = false
+)
+object LinkJsParams:
+  given JsonValueCodec[LinkJsParams] =
+    JsonCodecMaker.make(CodecMakerConfig.withTransientEmpty(false).withRequireCollectionFields(false))
+
+final case class LinkJsResult(
+    status: CompileStatus,
+    durationMs: Long,
+    jsFile: Option[String] = None,
+    message: Option[String] = None
+)
+object LinkJsResult:
+  given JsonValueCodec[LinkJsResult] = JsonCodecMaker.make(CodecMakerConfig.withDiscriminatorFieldName(None))
+
+final case class LinkNativeParams(
+    target: String,
+    toolsClasspath: List[String],
+    classpath: List[String] = Nil,
+    outputDir: String,
+    moduleName: String,
+    baseName: String = "main",
+    mainClass: Option[String] = None,
+    test: Boolean = false,
+    mode: String = "debug",
+    gc: String = "immix",
+    lto: String = "none",
+    clang: String,
+    clangPP: String,
+    compileOptions: List[String] = Nil,
+    linkingOptions: List[String] = Nil
+)
+object LinkNativeParams:
+  given JsonValueCodec[LinkNativeParams] =
+    JsonCodecMaker.make(CodecMakerConfig.withTransientEmpty(false).withRequireCollectionFields(false))
+
+final case class LinkNativeResult(
+    status: CompileStatus,
+    durationMs: Long,
+    binaryFile: Option[String] = None,
+    message: Option[String] = None
+)
+object LinkNativeResult:
+  given JsonValueCodec[LinkNativeResult] = JsonCodecMaker.make(CodecMakerConfig.withDiscriminatorFieldName(None))
+
 final case class Empty()
 object Empty:
   given JsonValueCodec[Empty] = JsonCodecMaker.make

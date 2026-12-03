@@ -215,6 +215,17 @@ pub enum Command {
         #[arg(long)]
         frozen: bool,
     },
+    /// Compile and link Scala.js / Scala Native variants (produces `.js` bundles or native
+    /// binaries in `.scpm/out/<variant>/link/`).
+    Link {
+        /// Module names or variant ids; shorthand for `-F`.
+        targets: Vec<String>,
+        /// Optimize for release (Scala.js fullLink / Scala Native release-full).
+        #[arg(long)]
+        full: bool,
+        #[arg(long)]
+        frozen: bool,
+    },
     /// Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports).
     /// Tests run with the module directory as their working directory.
     Test {
@@ -984,6 +995,83 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 }
             }
         }
+        Command::Link { targets, full, frozen } => {
+            let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
+            let mut selectors = cli.filter.clone();
+            selectors.extend(targets);
+            let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
+            let linkable: Vec<String> = selected
+                .iter()
+                .filter(|id| ws.variant(id).is_some_and(|v| v.platform != crate::platform::Platform::Jvm))
+                .cloned()
+                .collect();
+            if linkable.is_empty() {
+                return Err(Failure::Usage("no Scala.js or Scala Native variants selected to link".into()));
+            }
+            let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
+            let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+            let started = std::time::Instant::now();
+            let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
+            reporter.emit(Event::RunStart { run: run_id(), command: "link".into() });
+            let link_set: std::collections::BTreeSet<String> = linkable.iter().cloned().collect();
+            let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
+                let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+                let compiled =
+                    compile::compile(&tc, &graph, &link_set, compile::Scope { tests: false, runtime: true }, &handle)?;
+                if !compiled {
+                    handle.shutdown();
+                    return Ok(None);
+                }
+                let mut outputs = Vec::new();
+                for id in &linkable {
+                    let v = ws.variant(id).expect("selected ids exist");
+                    match crate::link::link_variant_reported(
+                        &tc,
+                        v,
+                        v.main_class.as_deref(),
+                        &[],
+                        false,
+                        full,
+                        &handle,
+                        &reporter,
+                    ) {
+                        Ok(out) => outputs.push((v.id.clone(), out)),
+                        Err(e) => {
+                            handle.shutdown();
+                            return Err(e);
+                        }
+                    }
+                }
+                handle.shutdown();
+                Ok(Some(outputs))
+            });
+            let elapsed = started.elapsed().as_millis() as u64;
+            match result {
+                Ok(None) => {
+                    reporter.finish("link", false, elapsed, None);
+                    Err(Failure::Silent)
+                }
+                Ok(Some(outputs)) => {
+                    reporter.finish("link", true, elapsed, None);
+                    if !cli.json {
+                        let mut out = io::stdout().lock();
+                        for (id, linked) in outputs {
+                            writeln!(out, "{id}  {}", linked.path.display())?;
+                        }
+                        out.flush()?;
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    let err = run_error_from_compile(&e);
+                    reporter.finish("link", false, elapsed, Some(&err));
+                    Err(Failure::Silent)
+                }
+            }
+        }
         Command::Test { targets, suites, tests, timeout, frozen } => {
             let (ws, graph) = load(&start)?;
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
@@ -1099,7 +1187,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
             let v = ws.variant(id).expect("selected ids exist");
-            {
+            let linked_output = {
                 let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
                 // Build output goes to stderr only; stdout belongs to the program.
                 let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
@@ -1107,13 +1195,50 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
                 let compiled =
                     compile::compile(&tc, &graph, &target, compile::Scope { tests: false, runtime: true }, &handle);
-                // Stop the compile worker before the program starts.
-                handle.shutdown();
-                if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                let compiled = match compiled {
+                    Ok(ok) => ok,
+                    Err(e) => {
+                        handle.shutdown();
+                        return Err(Failure::Command(e.to_string()));
+                    }
+                };
+                if !compiled {
+                    handle.shutdown();
                     return Err(Failure::Silent);
                 }
-            }
-            match testing::exec_main(&tc, v, main.as_deref(), &args) {
+                let linked = if v.platform != crate::platform::Platform::Jvm {
+                    let effective_main = main.as_deref().or(v.main_class.as_deref()).ok_or_else(|| {
+                        Failure::Command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
+                    });
+                    let effective_main = match effective_main {
+                        Ok(m) => m,
+                        Err(e) => {
+                            handle.shutdown();
+                            return Err(e);
+                        }
+                    };
+                    if v.platform == crate::platform::Platform::Js
+                        && let Err(e) = crate::link::find_node()
+                    {
+                        handle.shutdown();
+                        return Err(Failure::Command(e.to_string()));
+                    }
+                    let link_args: &[String] = if v.platform == crate::platform::Platform::Js { &args } else { &[] };
+                    match crate::link::link_variant(&tc, v, Some(effective_main), link_args, false, false, &handle) {
+                        Ok(out) => Some(out.path),
+                        Err(e) => {
+                            handle.shutdown();
+                            return Err(Failure::Command(e.to_string()));
+                        }
+                    }
+                } else {
+                    None
+                };
+                // Stop the compile worker before the program starts.
+                handle.shutdown();
+                linked
+            };
+            match testing::exec_main_with_linked(&tc, v, main.as_deref(), &args, linked_output.as_deref()) {
                 Ok(0) => Ok(()),
                 Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
                 Err(e) => Err(Failure::Command(e.to_string())),
@@ -1506,18 +1631,37 @@ fn compile_and_test(
             if testing::may_have_tests(&tc, selected)? { testing::runner_classpath(&tc)? } else { Vec::new() };
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
-        // The compile worker isn't needed while tests run.
-        handle.shutdown();
         if !compiled? {
+            handle.shutdown();
             return Ok(Ok(false));
         }
         let variants = testing::with_tests(&tc, selected)?;
         if variants.is_empty() {
+            handle.shutdown();
             if filtered {
                 return Ok(Err("no tests matched --suite / --test".to_string()));
             }
             eprintln!("no test sources in the selected modules");
             return Ok(Ok(true));
+        }
+        // Pre-link Scala.js and Scala Native test targets on the same warm worker before
+        // shutting it down (JVM variants need no linking).
+        let mut link_ok = true;
+        for v in &variants {
+            if v.platform == crate::platform::Platform::Jvm {
+                continue;
+            }
+            if v.platform == crate::platform::Platform::Js {
+                crate::link::find_node()?;
+            }
+            if crate::link::link_variant_reported(&tc, v, None, &[], true, false, &handle, reporter).is_err() {
+                link_ok = false;
+            }
+        }
+        // The compile worker isn't needed while tests run.
+        handle.shutdown();
+        if !link_ok {
+            return Ok(Ok(false));
         }
         let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter, &testing::CancelToken::new());
         if filtered && reporter.tests_run() == 0 {

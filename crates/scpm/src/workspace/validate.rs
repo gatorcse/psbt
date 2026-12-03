@@ -7,8 +7,7 @@ use serde_yaml_ng::Value;
 use crate::config::{GeneratorTool, ModuleFile, OneOrMany};
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest};
-use crate::platform::Platform;
-use crate::selector::VariantSelector;
+use crate::selector::{VariantSelector, full_version_parts};
 use crate::version::VersionSpec;
 
 use super::expand::{check_natives, resolve_scala_versions};
@@ -175,6 +174,32 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         && let Err(d) = resolve_scala_versions(ctx, std::slice::from_ref(scala))
     {
         diags.push(ctx.in_ws(d.at_key("toolchain.scala")));
+    }
+    if let Some(sjs) = &config.toolchain.scala_js {
+        let valid = matches!(VersionSpec::parse(sjs.as_str()), VersionSpec::Exact { .. })
+            && full_version_parts(sjs.as_str()).is_some_and(|(major, _, _, _)| major == "1");
+        if !valid {
+            diags.push(
+                ctx.in_ws(
+                    Diagnostic::new(format!("`{sjs}` is not a supported Scala.js version"))
+                        .at_key("toolchain.scalaJs")
+                        .with_help("use an exact Scala.js 1.x version, e.g. `1.22.0`"),
+                ),
+            );
+        }
+    }
+    if let Some(sn) = &config.toolchain.scala_native {
+        let valid = matches!(VersionSpec::parse(sn.as_str()), VersionSpec::Exact { .. })
+            && full_version_parts(sn.as_str()).is_some_and(|(major, minor, _, _)| major == "0" && minor == "5");
+        if !valid {
+            diags.push(
+                ctx.in_ws(
+                    Diagnostic::new(format!("`{sn}` is not a supported Scala Native version"))
+                        .at_key("toolchain.scalaNative")
+                        .with_help("use an exact Scala Native 0.5.x version, e.g. `0.5.12`"),
+                ),
+            );
+        }
     }
     if let Some(jdk) = &config.toolchain.jdk
         && crate::install::jdk_major(jdk).and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m == 0)
@@ -361,9 +386,6 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
                 );
             }
         }
-    }
-    if let Some(p) = m.platforms.iter().find(|p| **p != Platform::Jvm) {
-        out.push(not_supported(at("platforms"), &format!("the `{p}` platform"), 2));
     }
     if !m.tasks.is_empty() {
         out.push(legacy_tasks_error(at("tasks")));
