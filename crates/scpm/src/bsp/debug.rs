@@ -15,7 +15,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
@@ -32,8 +32,8 @@ use crate::workspace::Variant;
 
 use super::exec::{TestRun, add_suites, kill_group};
 use super::model::{Model, TargetRef};
-use super::protocol::{internal, read_message};
-use super::{INTERNAL_ERROR, INVALID_PARAMS, Rpc, STATUS_OK, Server};
+use super::protocol::internal;
+use super::{INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, Rpc, STATUS_OK, Server};
 
 /// Maximum time a debug session waits for a DAP client to connect after `debugSession/start`.
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -41,16 +41,48 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum time waiting for a launched JVM to print its JDWP listening port.
 const JDWP_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Maximum time waiting for child stdout/stderr reader threads to drain after process exit.
+const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound on an incoming DAP frame body (prevents OOM from malformed Content-Length).
+const MAX_DAP_FRAME_BYTES: usize = 8 * 1024 * 1024;
+
+/// Upper bound on a single DAP header line and number of header lines per frame.
+const MAX_DAP_HEADER_BYTES: usize = 8 * 1024;
+const MAX_DAP_HEADER_LINES: usize = 64;
+
+/// Upper bound on a single JDWP packet length (prevents OOM from malformed packet headers).
+const MAX_JDWP_PACKET_BYTES: usize = 16 * 1024 * 1024;
+
+/// Registry of active debug sessions on `Server`, closed atomically during `build/shutdown`.
+#[derive(Default)]
+pub(super) struct DebugSessionRegistry {
+    pub(super) closed: bool,
+    pub(super) sessions: Vec<std::sync::Weak<DebugSessionHandle>>,
+}
+
 /// Handle stored on `Server` so `build/shutdown` and `build/exit` tear down active sessions.
 pub(super) struct DebugSessionHandle {
     stop: Arc<AtomicBool>,
     child_pid: Arc<Mutex<Option<u32>>>,
+    dap_stream: Arc<Mutex<Option<TcpStream>>>,
+    jdwp: Arc<Mutex<Option<Arc<JdwpClient>>>>,
+    attached: Arc<AtomicBool>,
 }
 
 impl DebugSessionHandle {
     pub(super) fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(pid) = *lock(&self.child_pid) {
+        if let Some(stream) = lock(&self.dap_stream).take() {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+        if let Some(client) = lock(&self.jdwp).take() {
+            let _ = client.vm_dispose();
+            client.close();
+        }
+        if !self.attached.load(Ordering::SeqCst)
+            && let Some(pid) = *lock(&self.child_pid)
+        {
             kill_group(pid);
         }
     }
@@ -68,7 +100,7 @@ enum DebugKind {
     },
     Test {
         variant: Variant,
-        runs: Vec<TestRun>,
+        run: TestRun,
         jvm_options: Vec<String>,
         env: Vec<(String, String)>,
         cwd: PathBuf,
@@ -147,7 +179,8 @@ fn parse_debug_request(model: &Model, params: &Value) -> Rpc<(Vec<TargetRef>, De
             } else {
                 add_suites(&mut runs, classes, &[]);
             }
-            Ok((refs, DebugKind::Test { variant, runs, jvm_options: Vec::new(), env: Vec::new(), cwd: module_dir }))
+            let run = runs.into_iter().next().unwrap_or_default();
+            Ok((refs, DebugKind::Test { variant, run, jvm_options: Vec::new(), env: Vec::new(), cwd: module_dir }))
         }
         Some("scala-test-suites-selection") => {
             let mut runs = Vec::new();
@@ -155,18 +188,22 @@ fn parse_debug_request(model: &Model, params: &Value) -> Rpc<(Vec<TargetRef>, De
                 let tests = strings(&suite["tests"]);
                 add_suites(&mut runs, suite["className"].as_str().map(str::to_string), &tests);
             }
-            if runs.is_empty() {
-                runs.push(TestRun::default());
+            if runs.len() > 1 {
+                return Err((
+                    INVALID_PARAMS,
+                    "cannot debug multiple test suites with distinct per-suite test filters in one session; start one debug session per suite selection".into(),
+                ));
             }
+            let run = runs.into_iter().next().unwrap_or_default();
             let jvm_options = strip_echoed_jvm_opts(strings(&data["jvmOptions"]), &variant.jvm_options);
             let env = parse_env_pairs(&data["environmentVariables"]);
-            Ok((refs, DebugKind::Test { variant, runs, jvm_options, env, cwd: module_dir }))
+            Ok((refs, DebugKind::Test { variant, run, jvm_options, env, cwd: module_dir }))
         }
         None if primary.test => Ok((
             refs,
             DebugKind::Test {
                 variant,
-                runs: vec![TestRun::default()],
+                run: TestRun::default(),
                 jvm_options: Vec::new(),
                 env: Vec::new(),
                 cwd: module_dir,
@@ -276,21 +313,36 @@ impl Server {
             }
         };
 
+        // Per BSP 2.1.0 (`DebugSessionAddress`), standard clients connect to loopback TCP
+        // `tcp://127.0.0.1:<port>` with unauthenticated DAP; bind loopback-only and accept a
+        // single connection before closing the listener.
         let listener = TcpListener::bind("127.0.0.1:0").map_err(internal)?;
         let addr = listener.local_addr().map_err(internal)?;
         listener.set_nonblocking(true).map_err(internal)?;
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let child_pid = Arc::new(Mutex::new(None));
-        let handle = Arc::new(DebugSessionHandle { stop: stop.clone(), child_pid: child_pid.clone() });
-        lock(&self.debug_sessions).push(Arc::downgrade(&handle));
+        let handle = Arc::new(DebugSessionHandle {
+            stop: Arc::new(AtomicBool::new(false)),
+            child_pid: Arc::new(Mutex::new(None)),
+            dap_stream: Arc::new(Mutex::new(None)),
+            jdwp: Arc::new(Mutex::new(None)),
+            attached: Arc::new(AtomicBool::new(false)),
+        });
+        {
+            let mut reg = lock(&self.debug_sessions);
+            if reg.closed || self.shutdown.load(Ordering::SeqCst) {
+                return Err((INVALID_REQUEST, "the server is shutting down".into()));
+            }
+            if flag.load(Ordering::SeqCst) {
+                return Err((super::REQUEST_CANCELLED, "request cancelled".into()));
+            }
+            reg.sessions.retain(|w| w.strong_count() > 0);
+            reg.sessions.push(Arc::downgrade(&handle));
+        }
 
         std::thread::spawn(move || {
-            // Keep `handle` alive until the session finishes so `Server.debug_sessions` can stop it.
-            let _keep_alive = handle;
             let deadline = Instant::now() + ACCEPT_TIMEOUT;
             let stream = loop {
-                if stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                if handle.stop.load(Ordering::SeqCst) || Instant::now() >= deadline {
                     return;
                 }
                 match listener.accept() {
@@ -301,8 +353,18 @@ impl Server {
                     Err(_) => return,
                 }
             };
+            drop(listener);
             let _ = stream.set_nonblocking(false);
-            serve_dap_session(stream, prepared, stop, child_pid);
+            if let Ok(cloned) = stream.try_clone() {
+                *lock(&handle.dap_stream) = Some(cloned);
+            }
+            if handle.stop.load(Ordering::SeqCst) {
+                if let Some(s) = lock(&handle.dap_stream).take() {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
+                return;
+            }
+            serve_dap_session(stream, prepared, &handle);
         });
 
         Ok(json!({ "uri": format!("tcp://127.0.0.1:{}", addr.port()) }))
@@ -435,12 +497,60 @@ impl DapState {
     }
 }
 
-fn serve_dap_session(
-    stream: TcpStream,
-    prepared: PreparedSession,
-    stop: Arc<AtomicBool>,
-    child_pid: Arc<Mutex<Option<u32>>>,
-) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionState {
+    Idle,
+    Launched,
+    Attached,
+}
+
+fn read_dap_message(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
+    let mut content_length: Option<usize> = None;
+    let mut header_lines = 0usize;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let mut limited = reader.by_ref().take((MAX_DAP_HEADER_BYTES + 1) as u64);
+        let n = limited.read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return if header_lines == 0 {
+                Ok(None)
+            } else {
+                Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated DAP headers"))
+            };
+        }
+        if line.len() > MAX_DAP_HEADER_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "DAP header line exceeds limit"));
+        }
+        let trimmed = String::from_utf8_lossy(&line);
+        let trimmed = trimmed.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        header_lines += 1;
+        if header_lines > MAX_DAP_HEADER_LINES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "too many DAP headers"));
+        }
+        if let Some((name, val)) = trimmed.split_once(':')
+            && name.trim().eq_ignore_ascii_case("content-length")
+        {
+            let parsed = val
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid DAP Content-Length"))?;
+            if parsed > MAX_DAP_FRAME_BYTES {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "DAP frame exceeds size limit"));
+            }
+            content_length = Some(parsed);
+        }
+    }
+    let len = content_length.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing Content-Length"))?;
+    let mut body = vec![0u8; len];
+    reader.read_exact(&mut body)?;
+    Ok(Some(body))
+}
+
+fn serve_dap_session(stream: TcpStream, prepared: PreparedSession, handle: &Arc<DebugSessionHandle>) {
     let Ok(write_stream) = stream.try_clone() else { return };
     let writer = Arc::new(DapWriter::new(write_stream));
     let state = Arc::new(Mutex::new(DapState::new()));
@@ -448,15 +558,16 @@ fn serve_dap_session(
     let ws_root = Arc::new(prepared.ws_root.clone());
 
     let mut jdwp: Option<Arc<JdwpClient>> = None;
-    let mut launched_child = false;
-    let mut attached = false;
+    let mut session_state = SessionState::Idle;
+    let mut configuration_done_early = false;
+    let mut leave_running = false;
     let mut reader = BufReader::new(stream);
 
     loop {
-        if stop.load(Ordering::SeqCst) {
+        if handle.stop.load(Ordering::SeqCst) {
             break;
         }
-        let body = match read_message(&mut reader) {
+        let body = match read_dap_message(&mut reader) {
             Ok(Some(b)) => b,
             Ok(None) | Err(_) => break,
         };
@@ -486,10 +597,21 @@ fn serve_dap_session(
                 writer.event("initialized", None);
             }
             "launch" => {
+                if session_state != SessionState::Idle {
+                    writer.error_response(req_seq, command, "debug session has already been launched or attached");
+                    continue;
+                }
                 let no_debug = args["noDebug"].as_bool().unwrap_or(false);
-                match launch_target(&prepared, no_debug, &writer, &child_pid, &state, &source_roots, &ws_root) {
+                match launch_target(&prepared, no_debug, &writer, handle, &state, &source_roots, &ws_root) {
                     Ok(client) => {
-                        launched_child = true;
+                        session_state = SessionState::Launched;
+                        if let Some(c) = &client {
+                            *lock(&handle.jdwp) = Some(c.clone());
+                            bind_registered_breakpoints(c, &state, &writer, &source_roots, &ws_root);
+                            if configuration_done_early {
+                                let _ = c.vm_resume();
+                            }
+                        }
                         jdwp = client;
                         writer.response(req_seq, command, None);
                     }
@@ -499,6 +621,18 @@ fn serve_dap_session(
                 }
             }
             "attach" => {
+                if session_state != SessionState::Idle {
+                    writer.error_response(req_seq, command, "debug session has already been launched or attached");
+                    continue;
+                }
+                if !matches!(prepared.kind, DebugKind::AttachRemote) {
+                    writer.error_response(
+                        req_seq,
+                        command,
+                        "this debug session was created for launching a target; send DAP `launch`",
+                    );
+                    continue;
+                }
                 let host = args["hostName"].as_str().unwrap_or("127.0.0.1");
                 let Some(port) = args["port"].as_u64().and_then(|p| u16::try_from(p).ok()) else {
                     writer.error_response(req_seq, command, "`attach` requires a valid `port`");
@@ -506,7 +640,10 @@ fn serve_dap_session(
                 };
                 match connect_jdwp(host, port, &writer, &state, &source_roots, &ws_root) {
                     Ok(client) => {
-                        attached = true;
+                        session_state = SessionState::Attached;
+                        handle.attached.store(true, Ordering::SeqCst);
+                        *lock(&handle.jdwp) = Some(client.clone());
+                        bind_registered_breakpoints(&client, &state, &writer, &source_roots, &ws_root);
                         jdwp = Some(client);
                         writer.response(req_seq, command, None);
                     }
@@ -566,7 +703,7 @@ fn serve_dap_session(
                     && !bps.is_empty()
                 {
                     ensure_class_prepare_request(client, &state);
-                    bind_breakpoints_in_loaded_classes(client, &mut bps);
+                    bind_breakpoints_in_loaded_classes(client, &mut bps, &source_roots, &ws_root);
                 }
 
                 let reply_bps: Vec<Value> = bps
@@ -587,8 +724,10 @@ fn serve_dap_session(
             }
             "configurationDone" => {
                 writer.response(req_seq, command, None);
-                if let Some(client) = &jdwp
-                    && launched_child
+                if session_state == SessionState::Idle {
+                    configuration_done_early = true;
+                } else if let Some(client) = &jdwp
+                    && session_state == SessionState::Launched
                 {
                     let _ = client.vm_resume();
                 }
@@ -617,12 +756,11 @@ fn serve_dap_session(
                 let thread_id = args["threadId"].as_i64().unwrap_or(1);
                 let start_frame = args["startFrame"].as_i64().unwrap_or(0) as i32;
                 let levels = args["levels"].as_i64().unwrap_or(20) as i32;
-                let frames = if let Some(client) = &jdwp {
+                let (frames, total) = if let Some(client) = &jdwp {
                     build_stack_frames(client, &state, thread_id, start_frame, levels, &source_roots, &ws_root)
                 } else {
-                    Vec::new()
+                    (Vec::new(), 0)
                 };
-                let total = frames.len();
                 writer.response(req_seq, command, Some(json!({ "stackFrames": frames, "totalFrames": total })));
             }
             "scopes" => {
@@ -645,6 +783,7 @@ fn serve_dap_session(
                 writer.response(req_seq, command, Some(json!({ "variables": variables })));
             }
             "continue" => {
+                lock(&state).frames.clear();
                 if let Some(client) = &jdwp {
                     clear_step_request(client, &state);
                     let _ = client.vm_resume();
@@ -660,12 +799,27 @@ fn serve_dap_session(
                 };
                 if let Some(client) = &jdwp {
                     clear_step_request(client, &state);
-                    let tid = lock(&state).dap_to_jdwp_thread.get(&thread_id).copied();
-                    if let Some(tid) = tid {
-                        if let Ok(req_id) = client.set_single_step(tid, 1, depth) {
-                            lock(&state).active_step_request = Some(req_id);
+                    let Some(tid) = lock(&state).dap_to_jdwp_thread.get(&thread_id).copied() else {
+                        writer.error_response(req_seq, command, &format!("unknown threadId `{thread_id}`"));
+                        continue;
+                    };
+                    match client.set_single_step(tid, 1, depth) {
+                        Ok(req_id) => {
+                            {
+                                let mut st = lock(&state);
+                                st.active_step_request = Some(req_id);
+                                st.frames.clear();
+                            }
+                            if let Err(e) = client.vm_resume() {
+                                clear_step_request(client, &state);
+                                writer.error_response(req_seq, command, &e);
+                                continue;
+                            }
                         }
-                        let _ = client.vm_resume();
+                        Err(e) => {
+                            writer.error_response(req_seq, command, &e);
+                            continue;
+                        }
                     }
                 }
                 writer.response(req_seq, command, None);
@@ -684,13 +838,19 @@ fn serve_dap_session(
                 }
             }
             "terminate" | "disconnect" => {
-                let terminate_debuggee = args["terminateDebuggee"].as_bool().unwrap_or(launched_child && !attached);
+                let default_terminate = session_state == SessionState::Launched;
+                let terminate_debuggee = args["terminateDebuggee"].as_bool().unwrap_or(default_terminate);
                 if terminate_debuggee {
-                    if let Some(pid) = *lock(&child_pid) {
+                    if let Some(pid) = *lock(&handle.child_pid) {
                         kill_group(pid);
                     }
-                } else if let Some(client) = &jdwp {
-                    let _ = client.vm_dispose();
+                } else {
+                    leave_running = true;
+                    if let Some(client) = jdwp.take() {
+                        *lock(&handle.jdwp) = None;
+                        let _ = client.vm_dispose();
+                        client.close();
+                    }
                 }
                 writer.response(req_seq, command, None);
                 writer.event("terminated", None);
@@ -702,19 +862,28 @@ fn serve_dap_session(
         }
     }
 
-    if let Some(pid) = *lock(&child_pid)
-        && launched_child
-        && !attached
+    // Release any remaining JDWP connection cleanly without killing an attached or detached JVM.
+    let remaining_jdwp = jdwp.take().or_else(|| lock(&handle.jdwp).take());
+    if let Some(client) = remaining_jdwp {
+        if session_state == SessionState::Attached || leave_running {
+            let _ = client.vm_dispose();
+        }
+        client.close();
+    }
+    if session_state == SessionState::Launched
+        && !leave_running
+        && let Some(pid) = *lock(&handle.child_pid)
     {
         kill_group(pid);
     }
+    let _ = lock(&handle.dap_stream).take();
 }
 
 fn launch_target(
     prepared: &PreparedSession,
     no_debug: bool,
     writer: &Arc<DapWriter>,
-    child_pid: &Arc<Mutex<Option<u32>>>,
+    handle: &Arc<DebugSessionHandle>,
     state: &Arc<Mutex<DapState>>,
     source_roots: &Arc<Vec<PathBuf>>,
     ws_root: &Arc<PathBuf>,
@@ -736,7 +905,7 @@ fn launch_target(
             cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
             (cmd, None, main.clone())
         }
-        DebugKind::Test { variant, runs, jvm_options, env, cwd } => {
+        DebugKind::Test { variant, run, jvm_options, env, cwd } => {
             let mut cmd = Command::new(java_path);
             cmd.args(&variant.jvm_options);
             cmd.args(jvm_options);
@@ -748,13 +917,12 @@ fn launch_target(
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
             let test_dir =
                 prepared.test_classes_dir.clone().ok_or_else(|| "missing test classes directory".to_string())?;
-            let run = runs.first().cloned().unwrap_or_default();
             let params = RunParams {
                 target: variant.id.clone(),
                 test_classes_dirs: vec![test_dir],
                 frameworks: Vec::new(),
-                filters: run.suites,
-                test_names: run.tests,
+                filters: run.suites.clone(),
+                test_names: run.tests.clone(),
             };
             let req = json!({ "id": 1, "method": "run", "params": params }).to_string();
             (cmd, Some(req), format!("{} (test)", variant.id))
@@ -770,25 +938,45 @@ fn launch_target(
         cmd.process_group(0);
     }
 
+    if handle.stop.load(Ordering::SeqCst) {
+        return Err("debug session was stopped".into());
+    }
     let mut child: Child = cmd.spawn().map_err(|e| format!("cannot start java: {e}"))?;
     let pid = child.id();
-    *lock(child_pid) = Some(pid);
+    *lock(&handle.child_pid) = Some(pid);
+    if handle.stop.load(Ordering::SeqCst) {
+        kill_group(pid);
+        let _ = child.wait();
+        let mut slot = lock(&handle.child_pid);
+        if *slot == Some(pid) {
+            *slot = None;
+        }
+        return Err("debug session was stopped".into());
+    }
 
-    // Keep stdin open for the test runner until the child exits: `scpm.testrunner.Main` watches
-    // stdin EOF to detect a dead parent (`exitWhenParentGoes`).
-    let mut kept_stdin = None;
+    // Write the test runner request asynchronously so a large request cannot block the DAP loop
+    // while the JVM is suspended in JDWP, and hold stdin open until the child exits so
+    // `scpm.testrunner.Main`'s `exitWhenParentGoes` watchdog stays alive.
+    let (stdin_done_tx, stdin_done_rx) = mpsc::channel::<()>();
     if let Some(req) = test_run_request
         && let Some(mut stdin) = child.stdin.take()
     {
-        let _ = writeln!(stdin, "{req}");
-        let _ = stdin.flush();
-        kept_stdin = Some(stdin);
+        let writer = writer.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = writeln!(stdin, "{req}").and_then(|()| stdin.flush()) {
+                writer.output("stderr", &format!("failed to send test request to test runner: {e}\n"));
+            }
+            let _ = stdin_done_rx.recv();
+            drop(stdin);
+        });
     }
 
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
 
     let (port_tx, port_rx) = mpsc::channel::<u16>();
+    let (out_done_tx, out_done_rx) = mpsc::channel::<()>();
+    let (err_done_tx, err_done_rx) = mpsc::channel::<()>();
     let is_test = matches!(prepared.kind, DebugKind::Test { .. });
     {
         let writer = writer.clone();
@@ -809,6 +997,7 @@ fn launch_target(
                     writer.output("stdout", &format!("{text}\n"));
                 }
             }
+            let _ = out_done_tx.send(());
         });
     }
     {
@@ -819,17 +1008,25 @@ fn launch_target(
                 let text = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
                 writer.output("stderr", &format!("{text}\n"));
             }
+            let _ = err_done_tx.send(());
         });
     }
 
-    // Monitor child exit and emit DAP `exited` + `terminated`.
+    // Monitor child exit, drain stdout/stderr readers (bounded), and emit DAP `exited` + `terminated`.
     {
         let writer = writer.clone();
-        let child_pid = child_pid.clone();
+        let child_pid = handle.child_pid.clone();
         std::thread::spawn(move || {
             let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-            drop(kept_stdin);
-            *lock(&child_pid) = None;
+            drop(stdin_done_tx);
+            let deadline = Instant::now() + OUTPUT_DRAIN_TIMEOUT;
+            let _ = out_done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let _ = err_done_rx.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            let mut slot = lock(&child_pid);
+            if *slot == Some(pid) {
+                *slot = None;
+            }
+            drop(slot);
             writer.event("exited", Some(json!({ "exitCode": code })));
             writer.event("terminated", None);
         });
@@ -849,11 +1046,28 @@ fn launch_target(
         return Ok(None);
     }
 
-    let jdwp_port = port_rx
-        .recv_timeout(JDWP_READY_TIMEOUT)
-        .map_err(|_| "timed out waiting for the JVM JDWP debug agent to start listening".to_string())?;
-    let client = connect_jdwp("127.0.0.1", jdwp_port, writer, state, source_roots, ws_root)?;
-    Ok(Some(client))
+    let jdwp_port = match port_rx.recv_timeout(JDWP_READY_TIMEOUT) {
+        Ok(p) => p,
+        Err(_) => {
+            kill_group(pid);
+            let mut slot = lock(&handle.child_pid);
+            if *slot == Some(pid) {
+                *slot = None;
+            }
+            return Err("timed out waiting for the JVM JDWP debug agent to start listening".to_string());
+        }
+    };
+    match connect_jdwp("127.0.0.1", jdwp_port, writer, state, source_roots, ws_root) {
+        Ok(client) => Ok(Some(client)),
+        Err(e) => {
+            kill_group(pid);
+            let mut slot = lock(&handle.child_pid);
+            if *slot == Some(pid) {
+                *slot = None;
+            }
+            Err(e)
+        }
+    }
 }
 
 fn parse_jdwp_listening_port(line: &str) -> Option<u16> {
@@ -887,6 +1101,22 @@ fn forward_test_runner_line(writer: &DapWriter, line: &str) {
             }
             _ => {}
         }
+    } else if let Some(res) = v.get("result") {
+        let status = res["status"].as_str().unwrap_or("ok");
+        let passed = res["passed"].as_u64().unwrap_or(0);
+        let failed = res["failed"].as_u64().unwrap_or(0);
+        let skipped = res["skipped"].as_u64().unwrap_or(0);
+        let cat = if status == "ok" { "console" } else { "stderr" };
+        writer
+            .output(cat, &format!("[test] finished ({status}): {passed} passed, {failed} failed, {skipped} skipped\n"));
+        if let Some(msg) = res["message"].as_str()
+            && !msg.is_empty()
+        {
+            writer.output("stderr", &format!("[test] {msg}\n"));
+        }
+    } else if let Some(err) = v.get("error") {
+        let msg = err["message"].as_str().unwrap_or("test runner error");
+        writer.output("stderr", &format!("[test] error: {msg}\n"));
     }
 }
 
@@ -904,11 +1134,11 @@ fn connect_jdwp(
     let ev_client = client.clone();
     let ev_writer = writer.clone();
     let ev_state = state.clone();
-    let _ev_roots = source_roots.clone();
-    let _ev_ws = ws_root.clone();
+    let ev_roots = source_roots.clone();
+    let ev_ws = ws_root.clone();
     std::thread::spawn(move || {
         while let Ok(composite) = event_rx.recv() {
-            handle_jdwp_composite(&ev_client, &ev_writer, &ev_state, composite);
+            handle_jdwp_composite(&ev_client, &ev_writer, &ev_state, &ev_roots, &ev_ws, composite);
         }
     });
     Ok(client)
@@ -928,26 +1158,121 @@ fn clear_step_request(client: &JdwpClient, state: &Mutex<DapState>) {
     }
 }
 
-fn bind_breakpoints_in_loaded_classes(client: &JdwpClient, bps: &mut [PendingBreakpoint]) {
-    let Ok(classes) = client.all_classes() else { return };
-    for (ref_tag, class_id, _sig) in classes {
-        bind_breakpoints_for_class(client, ref_tag, class_id, bps);
+fn bind_registered_breakpoints(
+    client: &JdwpClient,
+    state: &Mutex<DapState>,
+    writer: &DapWriter,
+    source_roots: &[PathBuf],
+    ws_root: &Path,
+) {
+    let has_any = lock(state).breakpoints.values().any(|bps| !bps.is_empty());
+    if !has_any {
+        return;
     }
+    ensure_class_prepare_request(client, state);
+    let mut changed = Vec::new();
+    {
+        let mut st = lock(state);
+        for bps in st.breakpoints.values_mut() {
+            if !bps.is_empty() {
+                changed.extend(bind_breakpoints_in_loaded_classes(client, bps, source_roots, ws_root));
+            }
+        }
+    }
+    for (dap_id, line) in changed {
+        writer.event(
+            "breakpoint",
+            Some(json!({
+                "reason": "changed",
+                "breakpoint": { "id": dap_id, "verified": true, "line": line },
+            })),
+        );
+    }
+}
+
+fn bind_breakpoints_in_loaded_classes(
+    client: &JdwpClient,
+    bps: &mut [PendingBreakpoint],
+    source_roots: &[PathBuf],
+    ws_root: &Path,
+) -> Vec<(i64, i32)> {
+    let Ok(classes) = client.all_classes() else { return Vec::new() };
+    let mut newly_verified = Vec::new();
+    for (ref_tag, class_id, sig) in classes {
+        newly_verified.extend(bind_breakpoints_for_class(
+            client,
+            ref_tag,
+            class_id,
+            Some(&sig),
+            bps,
+            source_roots,
+            ws_root,
+        ));
+    }
+    newly_verified
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn breakpoint_matches_class(
+    bp: &PendingBreakpoint,
+    source_file: &str,
+    class_name: Option<&str>,
+    resolved_source: Option<&Path>,
+) -> bool {
+    if bp.file_name != source_file {
+        return false;
+    }
+    let bp_path = Path::new(&bp.source_path);
+    if let Some(resolved) = resolved_source {
+        return paths_match(bp_path, resolved);
+    }
+    // If we couldn't resolve the class to a file in workspace source roots, compare package path
+    // suffix when the class has a package so `a/Main.scala` never matches `b/Main.scala`.
+    if let Some(pkg) = class_name.and_then(|c| c.rsplit_once('.').map(|(p, _)| p)) {
+        let mut suffix = PathBuf::new();
+        for seg in pkg.split('.') {
+            suffix.push(seg);
+        }
+        suffix.push(source_file);
+        if bp_path.components().count() > 1 {
+            return bp_path.ends_with(&suffix);
+        }
+    }
+    bp_path.components().count() <= 1
 }
 
 fn bind_breakpoints_for_class(
     client: &JdwpClient,
     ref_tag: u8,
     class_id: u64,
+    known_sig: Option<&str>,
     bps: &mut [PendingBreakpoint],
+    source_roots: &[PathBuf],
+    ws_root: &Path,
 ) -> Vec<(i64, i32)> {
     let Ok(source_file) = client.source_file(class_id) else {
         return Vec::new();
     };
+    if !bps.iter().any(|bp| bp.file_name == source_file) {
+        return Vec::new();
+    }
+    let owned_sig = if known_sig.is_none() { client.class_signature(class_id).ok() } else { None };
+    let class_name = known_sig.or(owned_sig.as_deref()).map(jvm_signature_to_class);
+    let resolved_source =
+        class_name.as_deref().and_then(|cn| resolve_source_path(source_roots, ws_root, cn, &source_file));
     let matching_indices: Vec<usize> = bps
         .iter()
         .enumerate()
-        .filter(|(_, bp)| bp.file_name == source_file || bp.source_path.ends_with(&source_file))
+        .filter(|(_, bp)| breakpoint_matches_class(bp, &source_file, class_name.as_deref(), resolved_source.as_deref()))
         .map(|(i, _)| i)
         .collect();
     if matching_indices.is_empty() {
@@ -980,6 +1305,8 @@ fn handle_jdwp_composite(
     client: &JdwpClient,
     writer: &DapWriter,
     state: &Mutex<DapState>,
+    source_roots: &[PathBuf],
+    ws_root: &Path,
     composite: JdwpCompositeEvent,
 ) {
     let mut should_resume = false;
@@ -992,7 +1319,15 @@ fn handle_jdwp_composite(
                 {
                     let mut st = lock(state);
                     for bps in st.breakpoints.values_mut() {
-                        changed.extend(bind_breakpoints_for_class(client, ref_tag, class_id, bps));
+                        changed.extend(bind_breakpoints_for_class(
+                            client,
+                            ref_tag,
+                            class_id,
+                            None,
+                            bps,
+                            source_roots,
+                            ws_root,
+                        ));
                     }
                 }
                 for (dap_id, line) in changed {
@@ -1017,6 +1352,10 @@ fn handle_jdwp_composite(
                 drop(st);
                 let _ = client.clear_event_request(JDWP_EVENT_SINGLE_STEP, request_id);
                 stopped_reason = Some(("step", thread_id));
+            }
+            JdwpEvent::VmStart => {
+                // Keep the VM suspended until DAP `configurationDone` calls `vm_resume()` so
+                // clients can finish sending `setBreakpoints` without racing startup.
             }
             JdwpEvent::VmDeath => {
                 writer.event("terminated", None);
@@ -1050,13 +1389,14 @@ fn build_stack_frames(
     levels: i32,
     source_roots: &[PathBuf],
     ws_root: &Path,
-) -> Vec<Value> {
+) -> (Vec<Value>, usize) {
     let Some(jdwp_tid) = lock(state).dap_to_jdwp_thread.get(&dap_thread_id).copied() else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
     let Ok(mut raw_frames) = client.thread_frames(jdwp_tid, start_frame, -1) else {
-        return Vec::new();
+        return (Vec::new(), 0);
     };
+    let total = raw_frames.len().saturating_add(usize::try_from(start_frame).unwrap_or(0));
     if levels > 0 {
         raw_frames.truncate(levels as usize);
     }
@@ -1109,7 +1449,7 @@ fn build_stack_frames(
         }
         out.push(frame);
     }
-    out
+    (out, total)
 }
 
 fn read_frame_variables(client: &JdwpClient, state: &Mutex<DapState>, frame_dap_id: i64) -> Vec<Value> {
@@ -1124,7 +1464,7 @@ fn read_frame_variables(client: &JdwpClient, state: &Mutex<DapState>, frame_dap_
         .filter(|s| {
             let start = s.code_index;
             let end = start.saturating_add(u64::from(s.length));
-            frame.code_index >= start && frame.code_index <= end
+            frame.code_index >= start && frame.code_index < end
         })
         .collect();
     if active.is_empty() {
@@ -1177,10 +1517,14 @@ fn resolve_source_path(
     class_name: &str,
     source_file: &str,
 ) -> Option<PathBuf> {
-    let pkg_dir = class_name.rsplit_once('.').map(|(pkg, _)| pkg.replace('.', "/"));
+    let pkg_parts: Option<Vec<&str>> = class_name.rsplit_once('.').map(|(pkg, _)| pkg.split('.').collect());
     for root in source_roots {
-        if let Some(pkg) = &pkg_dir {
-            let candidate = root.join(pkg).join(source_file);
+        if let Some(parts) = &pkg_parts {
+            let mut candidate = root.clone();
+            for seg in parts {
+                candidate.push(seg);
+            }
+            candidate.push(source_file);
             if candidate.is_file() {
                 return Some(candidate);
             }
@@ -1213,6 +1557,7 @@ const JDWP_FLAG_REPLY: u8 = 0x80;
 const JDWP_EVENT_SINGLE_STEP: u8 = 1;
 const JDWP_EVENT_BREAKPOINT: u8 = 2;
 const JDWP_EVENT_CLASS_PREPARE: u8 = 8;
+const JDWP_EVENT_VM_START: u8 = 90;
 const JDWP_EVENT_VM_DEATH: u8 = 99;
 const JDWP_SUSPEND_ALL: u8 = 2;
 
@@ -1233,6 +1578,7 @@ enum JdwpEvent {
     ClassPrepare { ref_tag: u8, class_id: u64 },
     Breakpoint { thread_id: u64 },
     SingleStep { thread_id: u64, request_id: i32 },
+    VmStart,
     VmDeath,
     Other,
 }
@@ -1306,19 +1652,34 @@ struct JdwpClient {
 
 impl JdwpClient {
     fn connect(host: &str, port: u16) -> Result<(Self, mpsc::Receiver<JdwpCompositeEvent>), String> {
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve JDWP address {host}:{port}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("could not resolve JDWP address {host}:{port}"));
+        }
         let mut stream = None;
         let deadline = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < deadline {
-            match TcpStream::connect((host, port)) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
+        'retry: while Instant::now() < deadline {
+            for addr in &addrs {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break 'retry;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(25)),
+                let attempt = remaining.min(Duration::from_secs(2));
+                if let Ok(s) = TcpStream::connect_timeout(addr, attempt) {
+                    stream = Some(s);
+                    break 'retry;
+                }
             }
+            std::thread::sleep(Duration::from_millis(25));
         }
         let mut stream = stream.ok_or_else(|| format!("could not connect to JDWP at {host}:{port}"))?;
         let _ = stream.set_nodelay(true);
+        let handshake_timeout = deadline.saturating_duration_since(Instant::now()).max(Duration::from_secs(2));
+        let _ = stream.set_read_timeout(Some(handshake_timeout));
+        let _ = stream.set_write_timeout(Some(handshake_timeout));
         stream.write_all(JDWP_HANDSHAKE).map_err(|e| format!("JDWP handshake write failed: {e}"))?;
         stream.flush().map_err(|e| format!("JDWP handshake flush failed: {e}"))?;
         let mut reply = [0u8; 14];
@@ -1329,6 +1690,8 @@ impl JdwpClient {
 
         // Query IDSizes synchronously before spawning the reader thread so the reader knows exact ID sizes.
         let sizes = query_id_sizes_sync(&mut stream)?;
+        let _ = stream.set_read_timeout(None);
+        let _ = stream.set_write_timeout(None);
 
         let read_stream = stream.try_clone().map_err(|e| e.to_string())?;
         let pending: Arc<Mutex<HashMap<u32, mpsc::Sender<JdwpReply>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1339,6 +1702,10 @@ impl JdwpClient {
         }
 
         Ok((Self { writer: Mutex::new(stream), next_id: AtomicU32::new(2), pending, sizes }, event_rx))
+    }
+
+    fn close(&self) {
+        let _ = lock(&self.writer).shutdown(Shutdown::Both);
     }
 
     fn command(&self, cmd_set: u8, cmd: u8, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -1388,7 +1755,7 @@ impl JdwpClient {
         let data = self.command(1, 4, &[])?;
         let mut c = JdwpCursor::new(&data, self.sizes);
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, self.sizes.object.max(1)));
         for _ in 0..count {
             out.push(c.id(self.sizes.object)?);
         }
@@ -1411,7 +1778,7 @@ impl JdwpClient {
         let data = self.command(11, 6, &req)?;
         let mut c = JdwpCursor::new(&data, self.sizes);
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 9));
         for _ in 0..count {
             let frame_id = c.id(self.sizes.frame)?;
             let _type_tag = c.u8()?;
@@ -1427,7 +1794,7 @@ impl JdwpClient {
         let data = self.command(1, 3, &[])?;
         let mut c = JdwpCursor::new(&data, self.sizes);
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 9));
         for _ in 0..count {
             let ref_tag = c.u8()?;
             let type_id = c.id(self.sizes.ref_type)?;
@@ -1460,7 +1827,7 @@ impl JdwpClient {
         let data = self.command(2, 5, &req)?;
         let mut c = JdwpCursor::new(&data, self.sizes);
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 12));
         for _ in 0..count {
             let id = c.id(self.sizes.method)?;
             let name = c.string()?;
@@ -1480,7 +1847,7 @@ impl JdwpClient {
         let _start = c.u64()?;
         let _end = c.u64()?;
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 12));
         for _ in 0..count {
             let code_index = c.u64()?;
             let line = c.i32()?;
@@ -1497,7 +1864,7 @@ impl JdwpClient {
         let mut c = JdwpCursor::new(&data, self.sizes);
         let _arg_cnt = c.i32()?;
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 24));
         for _ in 0..count {
             let code_index = c.u64()?;
             let name = c.string()?;
@@ -1521,7 +1888,7 @@ impl JdwpClient {
         let data = self.command(16, 1, &req)?;
         let mut c = JdwpCursor::new(&data, self.sizes);
         let count = c.u32()? as usize;
-        let mut out = Vec::with_capacity(count);
+        let mut out = Vec::with_capacity(c.cap(count, 1));
         for _ in 0..count {
             out.push(c.tagged_value()?);
         }
@@ -1606,7 +1973,7 @@ fn query_id_sizes_sync(stream: &mut TcpStream) -> Result<IdSizes, String> {
         let mut h = [0u8; 11];
         stream.read_exact(&mut h).map_err(|e| e.to_string())?;
         let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
-        if len < 11 {
+        if !(11..=MAX_JDWP_PACKET_BYTES).contains(&len) {
             return Err("invalid JDWP packet length".into());
         }
         let id = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
@@ -1632,7 +1999,7 @@ fn jdwp_reader_loop(
     let mut h = [0u8; 11];
     while stream.read_exact(&mut h).is_ok() {
         let len = u32::from_be_bytes([h[0], h[1], h[2], h[3]]) as usize;
-        if len < 11 {
+        if !(11..=MAX_JDWP_PACKET_BYTES).contains(&len) {
             break;
         }
         let id = u32::from_be_bytes([h[4], h[5], h[6], h[7]]);
@@ -1659,7 +2026,7 @@ fn parse_composite_event(body: &[u8], sizes: IdSizes) -> Result<JdwpCompositeEve
     let mut c = JdwpCursor::new(body, sizes);
     let suspend_policy = c.u8()?;
     let count = c.u32()? as usize;
-    let mut events = Vec::with_capacity(count);
+    let mut events = Vec::with_capacity(c.cap(count, 5));
     for _ in 0..count {
         let kind = c.u8()?;
         let request_id = c.i32()?;
@@ -1685,10 +2052,10 @@ fn parse_composite_event(body: &[u8], sizes: IdSizes) -> Result<JdwpCompositeEve
             JDWP_EVENT_VM_DEATH => {
                 events.push(JdwpEvent::VmDeath);
             }
-            90 => {
+            JDWP_EVENT_VM_START => {
                 // VM_START: threadID
                 let _thread_id = c.id(sizes.object)?;
-                events.push(JdwpEvent::Other);
+                events.push(JdwpEvent::VmStart);
             }
             _ => {
                 // Unknown event layout: stop parsing remaining events in this composite safely.
@@ -1714,6 +2081,12 @@ struct JdwpCursor<'a> {
 impl<'a> JdwpCursor<'a> {
     fn new(data: &'a [u8], sizes: IdSizes) -> Self {
         Self { data, pos: 0, sizes }
+    }
+
+    /// Safe `Vec::with_capacity` hint bounded by the remaining bytes in this JDWP packet.
+    fn cap(&self, count: usize, min_elem_bytes: usize) -> usize {
+        let max_by_bytes = self.data.len().saturating_sub(self.pos) / min_elem_bytes.max(1);
+        count.min(max_by_bytes)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
@@ -1816,5 +2189,19 @@ mod tests {
         assert_eq!(line_for_code_index(&table, 0), Some(10));
         assert_eq!(line_for_code_index(&table, 8), Some(11));
         assert_eq!(line_for_code_index(&table, 20), Some(14));
+    }
+
+    #[test]
+    fn vm_start_event_is_parsed_distinct_from_other() {
+        let sizes = IdSizes { method: 8, object: 8, ref_type: 8, frame: 8 };
+        let mut body = Vec::new();
+        body.push(JDWP_SUSPEND_ALL);
+        body.extend_from_slice(&1u32.to_be_bytes());
+        body.push(JDWP_EVENT_VM_START);
+        body.extend_from_slice(&0i32.to_be_bytes());
+        body.extend_from_slice(&42u64.to_be_bytes());
+        let composite = parse_composite_event(&body, sizes).unwrap();
+        assert_eq!(composite.suspend_policy, JDWP_SUSPEND_ALL);
+        assert!(matches!(composite.events.as_slice(), [JdwpEvent::VmStart]));
     }
 }

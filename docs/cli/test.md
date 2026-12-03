@@ -35,7 +35,7 @@ Options:
   -t, --test <NAME>        Only test cases with this name (repeatable)
       --jvm-opt <OPT>      Extra JVM option for the forked test JVM (repeatable), e.g. `--jvm-opt=-Xmx2g`
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
-      --debug [<PORT>]     Start the forked test JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use 0 for an ephemeral port)
+      --debug[=<PORT>]     Start the forked test JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use `--debug=0` for an ephemeral port)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --timeout <TIMEOUT>  Kill a variant's test JVM after this many seconds [default: 1800]
       --frozen             

@@ -165,23 +165,31 @@ fn profile_params(opts: &crate::compile::CompilerOptions) -> Vec<String> {
 
 /// Formats per-module `javacOptions` into the space-separated string IntelliJ's
 /// `JavacSettings` `ADDITIONAL_OPTIONS_OVERRIDE` parses (`ParametersListUtil.parse`).
-/// Tokens containing whitespace, quotes, or backslashes (or empty tokens) are double-quoted.
+/// In IntelliJ's parser, `\` only escapes a following `"`; ordinary backslashes are literal
+/// and adjacent quoted/unquoted runs concatenate into one token.
 pub fn format_javac_options(opts: &[String]) -> String {
     opts.iter()
         .map(|arg| {
-            if arg.is_empty() || arg.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\') {
-                let mut quoted = String::with_capacity(arg.len() + 2);
-                quoted.push('"');
-                for c in arg.chars() {
-                    if c == '"' || c == '\\' {
-                        quoted.push('\\');
-                    }
-                    quoted.push(c);
-                }
-                quoted.push('"');
-                quoted
-            } else {
+            if arg.is_empty() {
+                "\"\"".to_string()
+            } else if !arg.chars().any(|c| c.is_whitespace() || c == '"') {
                 arg.clone()
+            } else {
+                // Keep any trailing backslashes outside the closing quote so `\"` does not
+                // escape the closing quote itself.
+                let trimmed = arg.trim_end_matches('\\');
+                let trailing = &arg[trimmed.len()..];
+                let mut out = String::with_capacity(arg.len() + 2);
+                out.push('"');
+                for c in trimmed.chars() {
+                    if c == '"' {
+                        out.push('\\');
+                    }
+                    out.push(c);
+                }
+                out.push('"');
+                out.push_str(trailing);
+                out
             }
         })
         .collect::<Vec<_>>()
@@ -706,16 +714,21 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     }
     files.retain(|rel, _| !summary.skipped.contains(rel));
     // Remove what we generated before and no longer generate (modules, libraries, and compiler.xml).
+    // Retain any entry whose deletion failed so a later run can retry removing it.
+    let mut keep_in_manifest: Vec<String> = Vec::new();
     for rel in previous.iter().filter(|p| !files.contains_key(*p)) {
-        if (rel.starts_with(".idea/modules/")
-            || rel.starts_with(".idea/libraries/scpm__")
-            || rel == ".idea/compiler.xml")
-            && fs::remove_file(root.join(rel)).is_ok()
+        if rel.starts_with(".idea/modules/") || rel.starts_with(".idea/libraries/scpm__") || rel == ".idea/compiler.xml"
         {
-            summary.removed.push(rel.clone());
+            match fs::remove_file(root.join(rel)) {
+                Ok(()) => summary.removed.push(rel.clone()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => keep_in_manifest.push(rel.clone()),
+            }
         }
     }
-    let manifest: String = files.keys().map(|p| format!("{p}\n")).collect();
+    let mut manifest_keys: BTreeSet<String> = files.keys().cloned().collect();
+    manifest_keys.extend(keep_in_manifest);
+    let manifest: String = manifest_keys.into_iter().map(|p| format!("{p}\n")).collect();
     write_if_changed(&root.join(MANIFEST), &manifest)?;
     Ok(summary)
 }
@@ -812,7 +825,55 @@ mod tests {
 
     #[test]
     fn javac_options_formatting_and_compiler_xml() {
+        // Mirrors IntelliJ `ParametersListUtil.parse` (`\` escapes only `"`, adjacent segments join).
+        fn parse_intellij(s: &str) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut cur = String::new();
+            let mut in_token = false;
+            let mut in_quotes = false;
+            let chars: Vec<char> = s.chars().collect();
+            let mut i = 0;
+            while i < chars.len() {
+                let c = chars[i];
+                if c == '\\' && i + 1 < chars.len() && chars[i + 1] == '"' {
+                    cur.push('"');
+                    in_token = true;
+                    i += 2;
+                    continue;
+                }
+                if c == '"' {
+                    in_quotes = !in_quotes;
+                    in_token = true;
+                } else if c.is_whitespace() && !in_quotes {
+                    if in_token {
+                        out.push(std::mem::take(&mut cur));
+                        in_token = false;
+                    }
+                } else {
+                    cur.push(c);
+                    in_token = true;
+                }
+                i += 1;
+            }
+            if in_token {
+                out.push(cur);
+            }
+            out
+        }
+
         assert_eq!(format_javac_options(&["-parameters".into(), "-Xlint:all".into()]), "-parameters -Xlint:all");
+        let tricky = vec![
+            "-processorpath".to_string(),
+            r"C:\processors\".to_string(),
+            r"C:\my processors\".to_string(),
+            "-Amsg=hello world".to_string(),
+            "-Aquote=\"x\"".to_string(),
+            "a\\\"b c".to_string(),
+            String::new(),
+            "-parameters".to_string(),
+        ];
+        let formatted = format_javac_options(&tricky);
+        assert_eq!(parse_intellij(&formatted), tricky, "formatted={formatted}");
         assert_eq!(
             format_javac_options(&["-Amsg=hello world".into(), "-Aquote=\"x\"".into(), String::new()]),
             "\"-Amsg=hello world\" \"-Aquote=\\\"x\\\"\" \"\""

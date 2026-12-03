@@ -674,7 +674,7 @@ fn metals_v2_launcher_importer_and_debug_flags() {
     let ws_loaded = scpm::workspace::load(dir).unwrap();
     let lock = scpm::lockfile::Lockfile::read(dir).unwrap().unwrap();
     let (lock, _) = scpm::install::host_projection(&lock).unwrap();
-    let tc = scpm::compile::Toolchain::new(&ws_loaded, &lock).unwrap();
+    let tc = scpm::compile::Toolchain::with_cache(&ws_loaded, &lock, &shared_cache()).unwrap();
     let discovered = scpm::testing::discover_tests(&tc, ws_loaded.variant("app@jvm-3").unwrap()).unwrap();
     assert!(!discovered.is_empty());
 
@@ -769,39 +769,69 @@ fn metals_v2_launcher_importer_and_debug_flags() {
     let test_doc: Value = serde_json::from_slice(&test_out).unwrap();
     assert_eq!(test_doc["tests"]["passed"], 2, "{test_doc:#}");
 
-    // Live JDWP debug launch via `scpm run --debug=0`: verify real JDWP-Handshake succeeds.
+    // `-F` filter intersection and `--json` invariant on `ide launch`.
+    scpm(dir)
+        .args(["-F", "!app", "ide", "launch", "app@jvm-3", "--print-command"])
+        .assert()
+        .code(2)
+        .stderr(predicates::str::contains("excluded by --filter"));
+    let json_live = scpm(dir).args(["--json", "ide", "launch", "app@jvm-3", "--mode", "run"]).output().unwrap();
+    assert_eq!(json_live.status.code(), Some(2));
+    let json_err: Value = serde_json::from_slice(&json_live.stdout).unwrap();
+    assert_eq!(json_err["error"]["kind"], "usage", "{json_err:#}");
+
+    // Live JDWP debug launch via `scpm run --debug=0`: verify real JDWP-Handshake succeeds
+    // with bounded deadlines and guaranteed child cleanup on failure.
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpStream;
-    use std::process::{Command as StdCommand, Stdio};
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .args(["-C"])
-        .arg(dir)
-        .args(["run", "app", "--debug=0", "--", "Jdwp"])
-        .env("COURSIER_CACHE", shared_cache())
-        .envs(shared_daemon::env())
-        .env_remove("CI")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    let mut port = None;
-    while stdout.read_line(&mut line).unwrap() > 0 {
-        if let Some(rest) = line.trim().strip_prefix("Listening for transport dt_socket at address:") {
-            let p = rest.trim().rsplit(':').next().unwrap();
-            port = p.parse::<u16>().ok();
-            break;
+    use std::process::{Child, Command as StdCommand, Stdio};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
-        line.clear();
     }
-    let port = port.expect("JVM printed JDWP listening port");
+    let mut child = ChildGuard(Some(
+        StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+            .args(["-C"])
+            .arg(dir)
+            .args(["run", "app", "--debug=0", "--", "Jdwp"])
+            .env("COURSIER_CACHE", shared_cache())
+            .envs(shared_daemon::env())
+            .env_remove("CI")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let child_stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
+    let (port_tx, port_rx) = mpsc::channel::<u16>();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stdout);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("Listening for transport dt_socket at address:")
+                && let Some(p) = rest.trim().rsplit(':').next().and_then(|s| s.parse::<u16>().ok())
+            {
+                let _ = port_tx.send(p);
+                break;
+            }
+            line.clear();
+        }
+    });
+    let port = port_rx.recv_timeout(Duration::from_secs(30)).expect("JVM printed JDWP listening port in time");
     let mut tcp = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(10))).unwrap();
     tcp.write_all(b"JDWP-Handshake").unwrap();
     tcp.flush().unwrap();
     let mut reply = [0u8; 14];
     tcp.read_exact(&mut reply).unwrap();
     assert_eq!(&reply, b"JDWP-Handshake");
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child);
 }

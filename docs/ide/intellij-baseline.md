@@ -73,7 +73,7 @@ Comparing `sbt-BSP`, `bleep-BSP`, `scpm bsp`, and `intellij-scala`'s `bsp-builti
    - Users who want IntelliJ to compile through `scpm`'s shared warm Zinc daemon (avoiding double compilation with the CLI) get a much faster and cleaner BSP server than `sbt-BSP` or `bleep-BSP`, now including `debugSession/start` debugging.
 3. **Defer a native IntelliJ ExternalSystem plugin to Phase 5** (once the `scpm.yaml` schema settles), using `scpm config --resolved --json` as its instant sync source.
 
-## 6. Manual IntelliJ GUI Checklist
+## 6. Manual IntelliJ GUI Checklist {#manual-intellij-gui-checklist}
 
 Because IntelliJ IDEA was not installed on the test machine, complete this checklist on a workstation with IntelliJ IDEA + the Scala plugin installed before closing `#57` and the manual GUI portion of `#49`:
 

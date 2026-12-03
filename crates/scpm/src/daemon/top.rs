@@ -276,7 +276,7 @@ impl RawModeGuard {
                 return None;
             }
             let mut raw = orig;
-            raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+            raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             raw.c_cc[libc::VMIN] = 1;
             raw.c_cc[libc::VTIME] = 0;
             if libc::tcsetattr(fd, libc::TCSANOW, &raw) != 0 {

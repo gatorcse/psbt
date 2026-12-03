@@ -1258,7 +1258,8 @@ fn debug_session_start_for_main_tests_and_attach() {
         .collect();
     assert!(all_output.contains("HELLO, DAP!"), "{all_output:?}");
 
-    // 2. Real JDWP debugging on a Scala main class: set breakpoint, hit it, inspect stackTrace & locals, continue!
+    // 2. Real JDWP debugging on a Scala main class: send `setBreakpoints` BEFORE `launch`
+    // (standard DAP sequence after `initialized`), hit the breakpoint, inspect stackTrace & locals, continue!
     let addr = c.ok(
         "debugSession/start",
         json!({
@@ -1270,7 +1271,6 @@ fn debug_session_start_for_main_tests_and_attach() {
     let mut dap = DapClient::connect(addr["uri"].as_str().unwrap());
     assert_eq!(dap.request("initialize", json!({"adapterID": "scpm"}))["success"], true);
     dap.wait_event(Duration::from_secs(10), |e| e["event"] == "initialized");
-    assert_eq!(dap.request("launch", json!({"noDebug": false}))["success"], true);
     let bp_resp = dap.request(
         "setBreakpoints",
         json!({
@@ -1279,6 +1279,7 @@ fn debug_session_start_for_main_tests_and_attach() {
         }),
     );
     assert_eq!(bp_resp["success"], true, "{bp_resp}");
+    assert_eq!(dap.request("launch", json!({"noDebug": false}))["success"], true);
     assert_eq!(dap.request("configurationDone", json!({}))["success"], true);
 
     let stopped = dap.wait_event(Duration::from_secs(30), |e| e["event"] == "stopped");
@@ -1321,6 +1322,22 @@ fn debug_session_start_for_main_tests_and_attach() {
         .collect();
     assert!(dbg_out.contains("debug-ok:42"), "{dbg_out:?}");
 
+    // Multiple suites with distinct per-suite test filters must be rejected rather than silently dropped.
+    let multi_err = c.request(
+        "debugSession/start",
+        json!({
+            "targets": [t_test],
+            "dataKind": "scala-test-suites-selection",
+            "data": {
+                "suites": [
+                    {"className": "app.MainSuite", "tests": ["greets"]},
+                    {"className": "app.OtherSuite", "tests": ["other"]}
+                ]
+            }
+        }),
+    );
+    assert_eq!(multi_err["error"]["code"], -32602, "{multi_err}");
+
     // 3. Test suite debugging via `scala-test-suites-selection`.
     let addr = c.ok(
         "debugSession/start",
@@ -1345,28 +1362,44 @@ fn debug_session_start_for_main_tests_and_attach() {
     assert!(test_out.contains("app.MainSuite.greets: passed"), "{test_out:?}");
 
     // 4. Remote attach via `scala-attach-remote` against a suspended `scpm run --debug=0` JVM.
-    let mut target_proc = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .args(["-C"])
-        .arg(ws.path())
-        .args(["run", "app", "--debug=0", "--", "Attach"])
-        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
-        .envs(shared_daemon::env())
-        .env_remove("CI")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut proc_out = BufReader::new(target_proc.stdout.take().unwrap());
-    let mut line = String::new();
-    let mut jdwp_port = None;
-    while proc_out.read_line(&mut line).unwrap() > 0 {
-        if let Some(rest) = line.trim().strip_prefix("Listening for transport dt_socket at address:") {
-            jdwp_port = rest.trim().rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
-            break;
+    struct ChildGuard(Option<Child>);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.kill();
+                let _ = c.wait();
+            }
         }
-        line.clear();
     }
-    let jdwp_port = jdwp_port.expect("suspended JVM printed JDWP port");
+    let mut target_proc = ChildGuard(Some(
+        StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+            .args(["-C"])
+            .arg(ws.path())
+            .args(["run", "app", "--debug=0", "--", "Attach"])
+            .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+            .envs(shared_daemon::env())
+            .env_remove("CI")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
+    let proc_stdout = target_proc.0.as_mut().unwrap().stdout.take().unwrap();
+    let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+    std::thread::spawn(move || {
+        let mut proc_out = BufReader::new(proc_stdout);
+        let mut line = String::new();
+        while proc_out.read_line(&mut line).unwrap_or(0) > 0 {
+            if let Some(rest) = line.trim().strip_prefix("Listening for transport dt_socket at address:")
+                && let Some(p) = rest.trim().rsplit(':').next().and_then(|p| p.parse::<u16>().ok())
+            {
+                let _ = port_tx.send(p);
+                break;
+            }
+            line.clear();
+        }
+    });
+    let jdwp_port = port_rx.recv_timeout(Duration::from_secs(30)).expect("suspended JVM printed JDWP port in time");
 
     let addr = c.ok("debugSession/start", json!({"targets": [t_app], "dataKind": "scala-attach-remote", "data": {}}));
     let mut dap = DapClient::connect(addr["uri"].as_str().unwrap());
@@ -1376,8 +1409,16 @@ fn debug_session_start_for_main_tests_and_attach() {
     assert!(!threads["body"]["threads"].as_array().unwrap().is_empty(), "{threads}");
     assert_eq!(dap.request("continue", json!({}))["success"], true);
     assert_eq!(dap.request("disconnect", json!({"terminateDebuggee": false}))["success"], true);
-    let status = target_proc.wait().unwrap();
+    let wait_deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        if let Some(s) = target_proc.0.as_mut().unwrap().try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < wait_deadline, "attached JVM did not exit within deadline");
+        std::thread::sleep(Duration::from_millis(25));
+    };
     assert!(status.success(), "attached JVM exited cleanly: {status:?}");
+    target_proc.0.take();
 
     c.shutdown();
 }

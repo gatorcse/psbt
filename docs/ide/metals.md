@@ -12,7 +12,7 @@ scpm ide metals
 
 What this writes:
 - `dependencyModules` (`id`, `jar`, and cached/fetched `-sources.jar`)
-- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, `projectPath`, `configurations`, `mainClasses` (configured `mainClass` plus discovered compiled main classes), and `testClasses` (from cached test discovery when compiled)
+- `namespaces` for every variant (`<variant>` and `<variant>:test`) with `sources`, `scalacOptions`, `javacOptions`, `scalaVersion`, `javaHome`, `dependsOn`, `classDirectories`, `projectPath`, `configurations`, `mainClasses` (configured `mainClass` plus discovered compiled main classes), and `testClasses` (from the test discovery cache; populated once test discovery runs, e.g. via BSP `buildTarget/scalaTestClasses` after `scpm compile --tests`)
 
 ### Metals v2 importer script & run/debug launcher
 

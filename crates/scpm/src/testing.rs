@@ -197,7 +197,15 @@ pub fn run_tests(
     reporter.set_stream_logs(variants.len() == 1);
     let all_ok = Mutex::new(true);
     let queue = Mutex::new(variants.to_vec());
-    let parallelism = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4);
+    // Serialize variants when a JDWP debug agent is configured so two test JVMs never collide on
+    // the same fixed port (e.g. `--debug=5005`).
+    let has_debug_agent =
+        opts.jvm_options.iter().any(|o| o.starts_with("-agentlib:jdwp=") || o.starts_with("-Xrunjdwp:"));
+    let parallelism = if has_debug_agent {
+        1
+    } else {
+        std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4)
+    };
     std::thread::scope(|s| {
         for _ in 0..parallelism {
             s.spawn(|| {
@@ -473,6 +481,7 @@ pub fn exec_main(
     main_class: Option<&str>,
     extra_jvm_options: &[String],
     extra_env: &[(String, String)],
+    cwd: Option<&Path>,
     args: &[String],
 ) -> Result<i32, CompileError> {
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
@@ -481,6 +490,9 @@ pub fn exec_main(
     let java = worker::java()?;
     let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
     cmd.envs(extra_env.iter().map(|(k, val)| (k, val)));
+    if let Some(dir) = cwd {
+        cmd.current_dir(dir);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -516,6 +528,8 @@ pub fn main_command(
 /// `discover` method (it loads the compiled test classes without running anything). Needs
 /// the variant's tests compiled.
 pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<String>)>, CompileError> {
+    let fp_file = tc.ws.root.join(".scpm").join("out").join(&v.id).join("test-fingerprint");
+    let before_fp = fs::read_to_string(&fp_file).ok();
     let mut classpath = runner_classpath(tc)?;
     // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
     classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
@@ -551,7 +565,9 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         )));
     }
     let suites: Vec<(String, Vec<String>)> = result.suites.into_iter().map(|s| (s.framework, s.classes)).collect();
-    write_discovered_tests_cache(&tc.ws.root, &v.id, &suites);
+    if let Some(fp) = before_fp.filter(|b| fs::read_to_string(&fp_file).ok().as_deref() == Some(b.as_str())) {
+        write_discovered_tests_cache(&tc.ws.root, &v.id, fp, &suites);
+    }
     Ok(suites)
 }
 
@@ -561,9 +577,8 @@ struct DiscoveredTestsCache {
     suites: Vec<(String, Vec<String>)>,
 }
 
-fn write_discovered_tests_cache(root: &Path, variant: &str, suites: &[(String, Vec<String>)]) {
-    let out = root.join(".scpm/out").join(variant);
-    let Ok(fingerprint) = fs::read_to_string(out.join("test-fingerprint")) else { return };
+fn write_discovered_tests_cache(root: &Path, variant: &str, fingerprint: String, suites: &[(String, Vec<String>)]) {
+    let out = root.join(".scpm").join("out").join(variant);
     let payload = DiscoveredTestsCache { fingerprint, suites: suites.to_vec() };
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = fs::write(out.join("test-classes.json"), bytes);
@@ -573,7 +588,7 @@ fn write_discovered_tests_cache(root: &Path, variant: &str, suites: &[(String, V
 /// Cached test classes from the last [`discover_tests`] call for `variant`, if its
 /// `test-fingerprint` still matches (zero JVM cost, safe during `scpm install` IDE refreshes).
 pub fn cached_discovered_tests(root: &Path, variant: &str) -> Vec<(String, Vec<String>)> {
-    let out = root.join(".scpm/out").join(variant);
+    let out = root.join(".scpm").join("out").join(variant);
     let Ok(fingerprint) = fs::read_to_string(out.join("test-fingerprint")) else {
         return Vec::new();
     };

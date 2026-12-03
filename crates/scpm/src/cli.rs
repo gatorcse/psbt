@@ -125,8 +125,8 @@ pub enum Command {
         /// Extra JVM option for the forked test JVM (repeatable), e.g. `--jvm-opt=-Xmx2g`.
         #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
         jvm_options: Vec<String>,
-        /// Start the forked test JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use 0 for an ephemeral port).
-        #[arg(long, num_args = 0..=1, default_missing_value = "5005", value_name = "PORT")]
+        /// Start the forked test JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use `--debug=0` for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
         debug: Option<u16>,
         /// Kill a variant's test JVM after this many seconds.
         #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
@@ -155,8 +155,8 @@ pub enum Command {
         /// Extra JVM option for the launched JVM (repeatable), e.g. `--jvm-opt=-Xmx2g`.
         #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
         jvm_options: Vec<String>,
-        /// Start the JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use 0 for an ephemeral port).
-        #[arg(long, num_args = 0..=1, default_missing_value = "5005", value_name = "PORT")]
+        /// Start the JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use `--debug=0` for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
         debug: Option<u16>,
         #[arg(long)]
         frozen: bool,
@@ -736,14 +736,32 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 frozen,
             };
             let plan = ide::metals::plan_launch(&ws, &exe, &spec).map_err(|e| Failure::Usage(e.to_string()))?;
+            if !cli.filter.is_empty() {
+                let cwd = invocation_dir(&start)?;
+                let allowed = filter::select(&ws, &graph, &cli.filter, &cwd)?;
+                if !allowed.contains(&plan.variant) {
+                    return Err(Failure::Usage(format!("`{}` is excluded by --filter", plan.namespace)));
+                }
+            }
             if print_command {
                 if cli.json {
                     print_json(&plan)?;
                 } else {
-                    let rendered = plan.argv.iter().map(|a| shell_word(a)).collect::<Vec<_>>().join(" ");
-                    println!("{rendered}");
+                    let mut parts: Vec<String> =
+                        plan.env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect();
+                    parts.extend(plan.argv.iter().map(|a| shell_word(a)));
+                    println!("{}", parts.join(" "));
                 }
                 return Ok(());
+            }
+            if cli.json && matches!(plan.mode, ide::metals::LaunchMode::Run | ide::metals::LaunchMode::Debug) {
+                return Err(Failure::Usage(
+                    "`scpm ide launch` with `--json` requires `--print-command` for `run`/`debug` modes (live process output goes directly to stdout)"
+                        .into(),
+                ));
+            }
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
             }
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
             let v = ws.variant(&plan.variant).expect("planned variant exists");
@@ -804,7 +822,15 @@ fn run(cli: Cli) -> Result<(), Failure> {
                         extra_jvm.push(agent.clone());
                     }
                     extra_jvm.extend(spec.jvm_options);
-                    match testing::exec_main(&tc, v, spec.main_class.as_deref(), &extra_jvm, &extra_env, &spec.args) {
+                    match testing::exec_main(
+                        &tc,
+                        v,
+                        spec.main_class.as_deref(),
+                        &extra_jvm,
+                        &extra_env,
+                        Some(&plan.cwd),
+                        &spec.args,
+                    ) {
                         Ok(0) => Ok(()),
                         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
                         Err(e) => Err(Failure::Command(e.to_string())),
@@ -1049,7 +1075,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 extra_jvm.push(testing::jdwp_agent_option(port, true));
             }
             extra_jvm.extend(jvm_options);
-            match testing::exec_main(&tc, v, main.as_deref(), &extra_jvm, &[], &args) {
+            match testing::exec_main(&tc, v, main.as_deref(), &extra_jvm, &[], None, &args) {
                 Ok(0) => Ok(()),
                 Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
                 Err(e) => Err(Failure::Command(e.to_string())),

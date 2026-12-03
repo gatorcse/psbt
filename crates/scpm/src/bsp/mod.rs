@@ -128,7 +128,7 @@ pub struct Server {
     /// The process group of a program started by `buildTarget/run`.
     program: Mutex<Option<u32>>,
     /// Active DAP debug sessions started by `debugSession/start`.
-    debug_sessions: Mutex<Vec<std::sync::Weak<debug::DebugSessionHandle>>>,
+    debug_sessions: Mutex<debug::DebugSessionRegistry>,
     /// The last load failure: the config/lock stamp it happened at (empty without a model) and
     /// the error, so it is reported once and not retried until something changes.
     failed: Mutex<Option<LoadFailure>>,
@@ -160,7 +160,7 @@ impl Server {
             requests: Mutex::new(HashMap::new()),
             current: Mutex::new(None),
             program: Mutex::new(None),
-            debug_sessions: Mutex::new(Vec::new()),
+            debug_sessions: Mutex::new(debug::DebugSessionRegistry::default()),
             failed: Mutex::new(None),
             metals: AtomicBool::new(false),
             semanticdb_hinted: AtomicBool::new(false),
@@ -338,8 +338,12 @@ impl Server {
     }
 
     fn stop_debug_sessions(&self) {
-        let mut sessions = lock(&self.debug_sessions);
-        for s in sessions.drain(..).filter_map(|w| w.upgrade()) {
+        let active: Vec<Arc<debug::DebugSessionHandle>> = {
+            let mut reg = lock(&self.debug_sessions);
+            reg.closed = true;
+            reg.sessions.drain(..).filter_map(|w| w.upgrade()).collect()
+        };
+        for s in active {
             s.stop();
         }
     }

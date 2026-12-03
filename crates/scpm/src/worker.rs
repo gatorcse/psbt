@@ -690,8 +690,17 @@ impl Worker {
                                 }
                             }
                             // Not JSON (shouldn't happen with the launch flags): keep it as context.
+                            // Forward JDWP startup banners as log events so `scpm test --debug=0`
+                            // exposes the ephemeral port while the JVM is still suspended.
                             Err(_) => {
-                                push_tail(&tail, format!("(stdout) {}", String::from_utf8_lossy(&buf).trim_end()))
+                                let line = String::from_utf8_lossy(&buf).trim_end().to_string();
+                                if line.starts_with("Listening for transport dt_socket at address:") {
+                                    let _ = tx.send(serde_json::json!({
+                                        "method": "event",
+                                        "params": { "t": "log", "level": "info", "message": line }
+                                    }));
+                                }
+                                push_tail(&tail, format!("(stdout) {line}"))
                             }
                         }
                         buf.clear();

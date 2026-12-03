@@ -34,7 +34,7 @@ Options:
       --main <MAIN>        Main class (default: the module's `mainClass`)
       --json               Machine-readable JSON output (including errors)
       --jvm-opt <OPT>      Extra JVM option for the launched JVM (repeatable), e.g. `--jvm-opt=-Xmx2g`
-      --debug [<PORT>]     Start the JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use 0 for an ephemeral port)
+      --debug[=<PORT>]     Start the JVM suspended with JDWP listening on `127.0.0.1:<PORT>` (default 5005; use `--debug=0` for an ephemeral port)
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --frozen             
