@@ -302,7 +302,7 @@ fn tokenize(src: &str) -> Vec<Token> {
         // String literal ("..." or """...""")
         if c == '"' {
             let start_line = line;
-            let s = lex_string(&chars, &mut i, &mut line);
+            let s = lex_string(&chars, &mut i, &mut line, false);
             out.push(Token { kind: TokKind::Str(s), line: start_line });
             continue;
         }
@@ -334,7 +334,8 @@ fn tokenize(src: &str) -> Vec<Token> {
             }
             // Interpolated string: `s"..."`, `raw"..."`, `f"..."`
             if i < len && chars[i] == '"' && matches!(ident.as_str(), "s" | "raw" | "f") {
-                let raw = lex_string(&chars, &mut i, &mut line);
+                let is_raw = ident == "raw";
+                let raw = lex_string(&chars, &mut i, &mut line, is_raw);
                 let parts = parse_interp_parts(&raw);
                 if parts.len() == 1
                     && let StrPart::Literal(lit) = &parts[0]
@@ -380,9 +381,9 @@ fn tokenize(src: &str) -> Vec<Token> {
     out
 }
 
-fn lex_string(chars: &[char], i: &mut usize, line: &mut usize) -> String {
+fn lex_string(chars: &[char], i: &mut usize, line: &mut usize, is_raw: bool) -> String {
     let len = chars.len();
-    // Triple-quoted string """..."""
+    // Triple-quoted string """...""" (never decodes backslash escapes in Scala)
     if *i + 2 < len && chars[*i] == '"' && chars[*i + 1] == '"' && chars[*i + 2] == '"' {
         *i += 3;
         let mut s = String::new();
@@ -418,17 +419,22 @@ fn lex_string(chars: &[char], i: &mut usize, line: &mut usize) -> String {
             // Unterminated string: stop at newline without swallowing the rest of the file.
             break;
         }
-        if c == '\\' && *i + 1 < len {
+        if c == '\\' && *i + 1 < len && chars[*i + 1] != '\n' {
             *i += 1;
-            match chars[*i] {
-                'n' => s.push('\n'),
-                'r' => s.push('\r'),
-                't' => s.push('\t'),
-                '"' => s.push('"'),
-                '\\' => s.push('\\'),
-                other => {
-                    s.push('\\');
-                    s.push(other);
+            if is_raw {
+                s.push('\\');
+                s.push(chars[*i]);
+            } else {
+                match chars[*i] {
+                    'n' => s.push('\n'),
+                    'r' => s.push('\r'),
+                    't' => s.push('\t'),
+                    '"' => s.push('"'),
+                    '\\' => s.push('\\'),
+                    other => {
+                        s.push('\\');
+                        s.push(other);
+                    }
                 }
             }
             *i += 1;
@@ -1390,5 +1396,40 @@ addCompilerPlugin("org.typelevel" % "kind-projector" % "0.13.3" cross CrossVersi
 "#;
         let stmts = parse_file(src);
         assert_eq!(stmts.len(), 3, "{stmts:#?}");
+    }
+
+    #[test]
+    fn raw_strings_preserve_backslashes_while_ordinary_strings_decode_escapes() {
+        let src = r#"
+val rawSingle = raw"a\nb\tc\\d\"e"
+val rawTriple = raw"""x\ny\\z"""
+val rawInterp = raw"dir\name\$v"
+val rawInterpVar = raw"dir\name/$v"
+val plain = "a\nb\tc\\d\"e"
+val sInterp = s"a\nb/$v"
+"#;
+        let stmts = parse_file(src);
+        assert_eq!(stmts.len(), 6, "{stmts:#?}");
+
+        let val_expr = |idx: usize| match &stmts[idx].node {
+            Stmt::ValDef { value, .. } => &value.node,
+            other => panic!("expected ValDef at {idx}, got {other:#?}"),
+        };
+
+        assert_eq!(val_expr(0), &Expr::Str(r#"a\nb\tc\\d\"e"#.to_string()));
+        assert_eq!(val_expr(1), &Expr::Str(r#"x\ny\\z"#.to_string()));
+        assert_eq!(
+            val_expr(2),
+            &Expr::InterpStr(vec![StrPart::Literal(r#"dir\name\"#.to_string()), StrPart::Var("v".to_string())])
+        );
+        assert_eq!(
+            val_expr(3),
+            &Expr::InterpStr(vec![StrPart::Literal(r#"dir\name/"#.to_string()), StrPart::Var("v".to_string())])
+        );
+        assert_eq!(val_expr(4), &Expr::Str("a\nb\tc\\d\"e".to_string()));
+        assert_eq!(
+            val_expr(5),
+            &Expr::InterpStr(vec![StrPart::Literal("a\nb/".to_string()), StrPart::Var("v".to_string())])
+        );
     }
 }

@@ -44,7 +44,7 @@ Arguments:
 
 Options:
   -C, --dir <DIR>          Run as if started in this directory
-      --dry-run            Preview planned files and warnings without writing anything to disk
+      --dry-run            Preview planned files and warnings without modifying the output directory (validation uses temporary storage)
       --force              Overwrite existing `scpm.yaml` / `scpm-workspace.yaml` files
       --json               Machine-readable JSON output (including errors)
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)

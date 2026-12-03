@@ -1,6 +1,7 @@
 //! Extracts structured sbt build metadata (projects, settings, dependencies, resolvers,
 //! compiler plugins, cross-version overrides, and warnings) from parsed `.sbt` and `project/*.scala` ASTs.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
 use indexmap::IndexMap;
@@ -29,6 +30,8 @@ pub struct ParsedDep {
     pub name: String,
     pub version: String,
     pub cross: CrossKind,
+    /// `true` when declared with sbt's `%%%` (Scala + platform cross-version); `false` for `%` and `%%`.
+    pub platform_cross: bool,
     pub scope: Scope,
     pub exclude: Vec<String>,
     pub classifier: Option<String>,
@@ -88,6 +91,7 @@ pub struct ExtractedSettings {
     pub scala_version: Option<String>,
     pub cross_scala_versions: Vec<String>,
     pub auto_scala_library: Option<bool>,
+    pub cross_paths: Option<bool>,
     pub dependencies: Vec<ParsedDep>,
     pub overrides: Vec<ParsedDep>,
     pub compiler_plugins: Vec<ParsedDep>,
@@ -112,6 +116,7 @@ impl ExtractedSettings {
             && self.scala_version.is_none()
             && self.cross_scala_versions.is_empty()
             && self.auto_scala_library.is_none()
+            && self.cross_paths.is_none()
             && self.dependencies.is_empty()
             && self.overrides.is_empty()
             && self.compiler_plugins.is_empty()
@@ -146,6 +151,9 @@ impl ExtractedSettings {
         }
         if other.auto_scala_library.is_some() {
             self.auto_scala_library = other.auto_scala_library;
+        }
+        if other.cross_paths.is_some() {
+            self.cross_paths = other.cross_paths;
         }
         self.dependencies.extend(other.dependencies.iter().cloned());
         self.overrides.extend(other.overrides.iter().cloned());
@@ -218,85 +226,181 @@ pub struct SbtBuild {
     pub warnings: Vec<ImportWarning>,
 }
 
+#[derive(Debug)]
+enum LookupResult<'a, T> {
+    Found(&'a T),
+    Ambiguous(Vec<String>),
+    NotFound,
+}
+
+#[derive(Debug)]
+struct SymbolTable<T> {
+    /// Unqualified top-level `val`/`def` bindings (e.g., `val chosen = "3.3.4"` in `build.sbt`).
+    locals: HashMap<String, T>,
+    /// Qualified object members (e.g., `Versions.chosen`).
+    qualified: HashMap<String, T>,
+    /// Short member name -> sorted, deduplicated qualified keys (e.g., `"chosen"` -> `["A.chosen", "B.chosen"]`).
+    by_short_name: HashMap<String, Vec<String>>,
+}
+
+impl<T> Default for SymbolTable<T> {
+    fn default() -> Self {
+        Self { locals: HashMap::new(), qualified: HashMap::new(), by_short_name: HashMap::new() }
+    }
+}
+
+impl<T> SymbolTable<T> {
+    fn insert(&mut self, prefix: Option<&str>, name: &str, val: T) {
+        if let Some(p) = prefix {
+            let full = format!("{p}.{name}");
+            self.qualified.insert(full.clone(), val);
+            let entries = self.by_short_name.entry(name.to_string()).or_default();
+            if !entries.contains(&full) {
+                entries.push(full);
+                entries.sort();
+            }
+        } else {
+            self.locals.insert(name.to_string(), val);
+        }
+    }
+
+    fn lookup(&self, key: &str, current_prefix: Option<&str>) -> LookupResult<'_, T> {
+        if key.contains('.') {
+            if let Some(v) = self.qualified.get(key) {
+                return LookupResult::Found(v);
+            }
+            // Support package-prefixed references like `mybuild.Versions.cats` matching `Versions.cats`,
+            // while never collapsing a qualified name to an unrelated bare short name.
+            let mut rest = key;
+            while let Some((_, tail)) = rest.split_once('.') {
+                if !tail.contains('.') {
+                    break;
+                }
+                if let Some(v) = self.qualified.get(tail) {
+                    return LookupResult::Found(v);
+                }
+                rest = tail;
+            }
+            return LookupResult::NotFound;
+        }
+
+        // Inside an `object Foo { ... }`, resolve members of enclosing object(s) first.
+        if let Some(mut p) = current_prefix {
+            loop {
+                let candidate = format!("{p}.{key}");
+                if let Some(v) = self.qualified.get(&candidate) {
+                    return LookupResult::Found(v);
+                }
+                match p.rsplit_once('.') {
+                    Some((parent, _)) => p = parent,
+                    None => break,
+                }
+            }
+        }
+
+        // Build-local top-level `val` bindings always take precedence over qualified object members.
+        if let Some(v) = self.locals.get(key) {
+            return LookupResult::Found(v);
+        }
+
+        // Fall back to an unqualified object member only when unambiguous.
+        if let Some(candidates) = self.by_short_name.get(key) {
+            if candidates.len() == 1 {
+                if let Some(v) = self.qualified.get(&candidates[0]) {
+                    return LookupResult::Found(v);
+                }
+            } else if candidates.len() > 1 {
+                return LookupResult::Ambiguous(candidates.clone());
+            }
+        }
+
+        LookupResult::NotFound
+    }
+}
+
 /// Symbol environment populated from `project/*.scala` and `val`s in `.sbt` files.
 #[derive(Debug, Default)]
 pub struct SymbolEnv {
-    pub strings: HashMap<String, String>,
-    pub string_lists: HashMap<String, Vec<String>>,
-    pub deps: HashMap<String, Vec<ParsedDep>>,
-    pub resolvers: HashMap<String, Vec<ParsedResolver>>,
-    pub settings_exprs: HashMap<String, Vec<Spanned<Expr>>>,
+    strings: SymbolTable<String>,
+    string_lists: SymbolTable<Vec<String>>,
+    deps: SymbolTable<Vec<ParsedDep>>,
+    resolvers: SymbolTable<Vec<ParsedResolver>>,
+    settings_exprs: SymbolTable<Vec<Spanned<Expr>>>,
+    current_prefix: Option<String>,
+    track_ambiguities: bool,
+    ambiguities: RefCell<Vec<(String, Vec<String>)>>,
 }
 
 impl SymbolEnv {
     fn insert_string(&mut self, prefix: Option<&str>, name: &str, val: String) {
-        if let Some(p) = prefix {
-            self.strings.insert(format!("{p}.{name}"), val.clone());
-        }
-        self.strings.entry(name.to_string()).or_insert(val);
+        self.strings.insert(prefix, name, val);
     }
 
     fn insert_string_list(&mut self, prefix: Option<&str>, name: &str, val: Vec<String>) {
-        if let Some(p) = prefix {
-            self.string_lists.insert(format!("{p}.{name}"), val.clone());
-        }
-        self.string_lists.entry(name.to_string()).or_insert(val);
+        self.string_lists.insert(prefix, name, val);
     }
 
     fn insert_deps(&mut self, prefix: Option<&str>, name: &str, val: Vec<ParsedDep>) {
-        if let Some(p) = prefix {
-            self.deps.insert(format!("{p}.{name}"), val.clone());
-        }
-        self.deps.entry(name.to_string()).or_insert(val);
+        self.deps.insert(prefix, name, val);
     }
 
     fn insert_resolvers(&mut self, prefix: Option<&str>, name: &str, val: Vec<ParsedResolver>) {
-        if let Some(p) = prefix {
-            self.resolvers.insert(format!("{p}.{name}"), val.clone());
-        }
-        self.resolvers.entry(name.to_string()).or_insert(val);
+        self.resolvers.insert(prefix, name, val);
     }
 
     fn insert_settings(&mut self, prefix: Option<&str>, name: &str, val: Vec<Spanned<Expr>>) {
-        if let Some(p) = prefix {
-            self.settings_exprs.insert(format!("{p}.{name}"), val.clone());
+        self.settings_exprs.insert(prefix, name, val);
+    }
+
+    fn resolve_lookup<'a, T>(&'a self, key: &str, res: LookupResult<'a, T>) -> Option<&'a T> {
+        match res {
+            LookupResult::Found(v) => Some(v),
+            LookupResult::Ambiguous(candidates) => {
+                if self.track_ambiguities {
+                    let mut list = self.ambiguities.borrow_mut();
+                    if !list.iter().any(|(k, c)| k == key && c == &candidates) {
+                        list.push((key.to_string(), candidates));
+                    }
+                }
+                None
+            }
+            LookupResult::NotFound => None,
         }
-        self.settings_exprs.entry(name.to_string()).or_insert(val);
+    }
+
+    fn flush_ambiguities(&self, file: &str, line: usize, warnings: &mut Vec<ImportWarning>) {
+        let items = std::mem::take(&mut *self.ambiguities.borrow_mut());
+        for (key, candidates) in items {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(line),
+                kind: "ambiguous-symbol",
+                message: format!(
+                    "unqualified symbol `{key}` is ambiguous across multiple object members ({}); qualify it explicitly or set the value manually",
+                    candidates.join(", ")
+                ),
+            });
+        }
     }
 
     fn lookup_string(&self, key: &str) -> Option<&str> {
-        self.strings
-            .get(key)
-            .or_else(|| key.rsplit_once('.').and_then(|(_, short)| self.strings.get(short)))
-            .map(String::as_str)
+        self.resolve_lookup(key, self.strings.lookup(key, self.current_prefix.as_deref())).map(String::as_str)
     }
 
     fn lookup_string_list(&self, key: &str) -> Option<&[String]> {
-        self.string_lists
-            .get(key)
-            .or_else(|| key.rsplit_once('.').and_then(|(_, short)| self.string_lists.get(short)))
-            .map(Vec::as_slice)
+        self.resolve_lookup(key, self.string_lists.lookup(key, self.current_prefix.as_deref())).map(Vec::as_slice)
     }
 
     fn lookup_deps(&self, key: &str) -> Option<&[ParsedDep]> {
-        self.deps
-            .get(key)
-            .or_else(|| key.rsplit_once('.').and_then(|(_, short)| self.deps.get(short)))
-            .map(Vec::as_slice)
+        self.resolve_lookup(key, self.deps.lookup(key, self.current_prefix.as_deref())).map(Vec::as_slice)
     }
 
     fn lookup_resolvers(&self, key: &str) -> Option<&[ParsedResolver]> {
-        self.resolvers
-            .get(key)
-            .or_else(|| key.rsplit_once('.').and_then(|(_, short)| self.resolvers.get(short)))
-            .map(Vec::as_slice)
+        self.resolve_lookup(key, self.resolvers.lookup(key, self.current_prefix.as_deref())).map(Vec::as_slice)
     }
 
     fn lookup_settings(&self, key: &str) -> Option<&[Spanned<Expr>]> {
-        self.settings_exprs
-            .get(key)
-            .or_else(|| key.rsplit_once('.').and_then(|(_, short)| self.settings_exprs.get(short)))
-            .map(Vec::as_slice)
+        self.resolve_lookup(key, self.settings_exprs.lookup(key, self.current_prefix.as_deref())).map(Vec::as_slice)
     }
 }
 
@@ -341,11 +445,15 @@ pub fn extract_build(
             collect_env_stmts(stmts, None, &mut env);
         }
     }
+    env.current_prefix = None;
+    env.ambiguities.borrow_mut().clear();
+    env.track_ambiguities = true;
 
     // Extract plugins from `project/*.sbt`.
     for (file, stmts) in plugin_sbt_files {
         for stmt in stmts {
             extract_plugin_stmt(stmt, file, &env, &mut build.plugins, &mut build.warnings);
+            env.flush_ambiguities(file, stmt.line, &mut build.warnings);
         }
     }
 
@@ -353,6 +461,7 @@ pub fn extract_build(
     for (file, stmts) in root_sbt_files {
         for stmt in stmts {
             extract_root_stmt(stmt, file, &env, &mut build);
+            env.flush_ambiguities(file, stmt.line, &mut build.warnings);
         }
     }
 
@@ -360,6 +469,8 @@ pub fn extract_build(
 }
 
 fn collect_env_stmts(stmts: &[Spanned<Stmt>], prefix: Option<&str>, env: &mut SymbolEnv) {
+    let prev_prefix = env.current_prefix.clone();
+    env.current_prefix = prefix.map(str::to_string);
     for stmt in stmts {
         match &stmt.node {
             Stmt::ObjectDef { name, body } => {
@@ -368,6 +479,7 @@ fn collect_env_stmts(stmts: &[Spanned<Stmt>], prefix: Option<&str>, env: &mut Sy
                     None => name.clone(),
                 };
                 collect_env_stmts(body, Some(&next_prefix), env);
+                env.current_prefix = prefix.map(str::to_string);
             }
             Stmt::ValDef { name, value, .. } | Stmt::DefDef { name, value } => {
                 // Don't treat project definitions as plain value constants
@@ -397,6 +509,7 @@ fn collect_env_stmts(stmts: &[Spanned<Stmt>], prefix: Option<&str>, env: &mut Sy
             _ => {}
         }
     }
+    env.current_prefix = prev_prefix;
 }
 
 fn extract_settings_seq(expr: &Expr) -> Option<Vec<Spanned<Expr>>> {
@@ -996,15 +1109,16 @@ fn apply_setting_item(
     visited_refs: &mut HashSet<String>,
 ) {
     // Reference to a `val commonSettings = Seq(...)`
-    if let Some(path) = dotted_path(&expr.node)
-        && let Some(items) = env.lookup_settings(&path)
-    {
-        if visited_refs.insert(path) {
-            for item in items {
-                apply_setting_item(item, file, env, out, warnings, visited_refs);
+    if let Some(path) = dotted_path(&expr.node) {
+        if let Some(items) = env.lookup_settings(&path) {
+            if visited_refs.insert(path) {
+                for item in items {
+                    apply_setting_item(item, file, env, out, warnings, visited_refs);
+                }
             }
+            return;
         }
-        return;
+        env.flush_ambiguities(file, expr.line, warnings);
     }
 
     // `Seq(setting1, setting2)` or `List(...)` passed inside `.settings(...)`
@@ -1126,17 +1240,47 @@ fn apply_setting_item(
                 out.auto_scala_library = Some(b);
             }
         }
+        "crossPaths" => {
+            if let Expr::Bool(b) = rhs.node {
+                out.cross_paths = Some(b);
+            }
+        }
         "libraryDependencies" => {
-            let default_scope = if scope_has("Test") {
-                Scope::Test
+            let explicit_scope = if scope_has("Test") || scope_has("IntegrationTest") {
+                Some(Scope::Test)
             } else if scope_has("Provided") {
-                Scope::Provided
+                Some(Scope::Provided)
             } else if scope_has("Runtime") {
-                Scope::Runtime
+                Some(Scope::Runtime)
+            } else if scope_has("Compile") {
+                Some(Scope::Compile)
             } else {
-                Scope::Compile
+                None
             };
-            extract_deps_rhs(rhs, file, env, default_scope, out, warnings);
+            let default_scope = explicit_scope.unwrap_or(Scope::Compile);
+            match op.as_str() {
+                ":=" => {
+                    clear_deps_for_scope(out, explicit_scope);
+                    extract_deps_rhs(rhs, file, env, default_scope, out, warnings);
+                }
+                "+=" | "++=" => {
+                    extract_deps_rhs(rhs, file, env, default_scope, out, warnings);
+                }
+                "-=" | "--=" => {
+                    remove_deps_rhs(rhs, op, file, env, default_scope, out, warnings);
+                }
+                "~=" => {
+                    warnings.push(ImportWarning {
+                        file: Some(file.to_string()),
+                        line: Some(expr.line),
+                        kind: "unsupported-setting",
+                        message:
+                            "`libraryDependencies ~= ...` transforms dependencies dynamically and cannot be imported automatically; review dependencies manually"
+                                .to_string(),
+                    });
+                }
+                _ => {}
+            }
         }
         "dependencyOverrides" => {
             if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, Scope::Compile) {
@@ -1152,6 +1296,18 @@ fn apply_setting_item(
             }
         }
         "scalacOptions" => {
+            if scope_has("Test") || scope_has("IntegrationTest") {
+                let full_key = format!("{} / scalacOptions", scopes.join(" / "));
+                warnings.push(ImportWarning {
+                    file: Some(file.to_string()),
+                    line: Some(expr.line),
+                    kind: "unsupported-setting",
+                    message: format!(
+                        "`{full_key} {op} ...` is test-scoped; scpm does not support separate test-only `scalacOptions`, so it was skipped"
+                    ),
+                });
+                return;
+            }
             if op == ":=" {
                 out.scalac_options.clear();
             }
@@ -1297,7 +1453,6 @@ fn apply_setting_item(
         | "publishTo"
         | "onChangedBuildSource"
         | "cancelable"
-        | "crossPaths"
         | "testFrameworks"
         | "logBuffered"
         | "parallelExecution"
@@ -1306,6 +1461,26 @@ fn apply_setting_item(
         | "semanticdbVersion"
         | "scalaJSUseMainModuleInitializer" => {
             // Note: publishArtifact in Test is harmless too
+        }
+        "scalaJSLinkerConfig" | "jsEnv" | "scalaJSModuleInitializers" => {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(expr.line),
+                kind: "unsupported-setting",
+                message: format!(
+                    "Scala.js setting `{key} {op} ...` was not imported automatically; configure `js:` in `scpm.yaml` manually"
+                ),
+            });
+        }
+        "nativeConfig" | "nativeGC" | "nativeMode" | "nativeLTO" | "nativeCompileOptions" | "nativeLinkingOptions" => {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(expr.line),
+                kind: "unsupported-setting",
+                message: format!(
+                    "Scala Native setting `{key} {op} ...` was not imported automatically; configure `native:` in `scpm.yaml` manually"
+                ),
+            });
         }
         other => {
             let full_key =
@@ -1318,6 +1493,7 @@ fn apply_setting_item(
             });
         }
     }
+    env.flush_ambiguities(file, expr.line, warnings);
 }
 
 fn merge_settings_into_variant(target: &mut ExtractedSettings, selector: &str, sub: &ExtractedSettings) {
@@ -1369,6 +1545,161 @@ fn unpack_scoped_key(expr: &Expr) -> (Vec<String>, String) {
     }
 }
 
+fn clear_deps_for_scope(out: &mut ExtractedSettings, explicit_scope: Option<Scope>) {
+    match explicit_scope {
+        Some(sc) => {
+            out.dependencies.retain(|d| d.scope != sc);
+            for ov in out.variant_overrides.values_mut() {
+                ov.dependencies.retain(|d| d.scope != sc);
+            }
+        }
+        None => {
+            out.dependencies.clear();
+            out.compiler_plugins.clear();
+            for ov in out.variant_overrides.values_mut() {
+                ov.dependencies.clear();
+                ov.compiler_plugins.clear();
+            }
+        }
+    }
+}
+
+fn dep_matches_removal(existing: &ParsedDep, rem: &ParsedDep) -> bool {
+    existing.org == rem.org
+        && existing.name == rem.name
+        && existing.cross == rem.cross
+        && existing.scope == rem.scope
+        && existing.is_compiler_plugin == rem.is_compiler_plugin
+}
+
+fn remove_dep_from_list(list: &mut Vec<ParsedDep>, rem: &ParsedDep) -> bool {
+    let before = list.len();
+    list.retain(|d| !dep_matches_removal(d, rem));
+    list.len() < before
+}
+
+fn remove_dep(
+    rem: &ParsedDep,
+    selector: Option<&str>,
+    op: &str,
+    file: &str,
+    out: &mut ExtractedSettings,
+    warnings: &mut Vec<ImportWarning>,
+) {
+    if let Some(sel) = selector {
+        let removed_from_variant = out.variant_overrides.get_mut(sel).is_some_and(|ov| {
+            if rem.is_compiler_plugin {
+                remove_dep_from_list(&mut ov.compiler_plugins, rem)
+            } else {
+                remove_dep_from_list(&mut ov.dependencies, rem)
+            }
+        });
+        let present_in_base = if rem.is_compiler_plugin {
+            out.compiler_plugins.iter().any(|d| dep_matches_removal(d, rem))
+        } else {
+            out.dependencies.iter().any(|d| dep_matches_removal(d, rem))
+        };
+        if present_in_base || !removed_from_variant {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(rem.line),
+                kind: "unsupported-setting",
+                message: format!(
+                    "could not translate variant-scoped `libraryDependencies {op}` removal for `{}` (selector `{sel}`); review dependencies manually",
+                    rem.coord_string()
+                ),
+            });
+        }
+        return;
+    }
+
+    let mut removed = if rem.is_compiler_plugin {
+        remove_dep_from_list(&mut out.compiler_plugins, rem)
+    } else {
+        remove_dep_from_list(&mut out.dependencies, rem)
+    };
+    for ov in out.variant_overrides.values_mut() {
+        let hit = if rem.is_compiler_plugin {
+            remove_dep_from_list(&mut ov.compiler_plugins, rem)
+        } else {
+            remove_dep_from_list(&mut ov.dependencies, rem)
+        };
+        removed |= hit;
+    }
+    if !removed {
+        warnings.push(ImportWarning {
+            file: Some(file.to_string()),
+            line: Some(rem.line),
+            kind: "unsupported-setting",
+            message: format!(
+                "`libraryDependencies {op}` removal for `{}` did not match any previously extracted dependency; review manually",
+                rem.coord_string()
+            ),
+        });
+    }
+}
+
+fn remove_deps_rhs(
+    rhs: &Spanned<Expr>,
+    op: &str,
+    file: &str,
+    env: &SymbolEnv,
+    default_scope: Scope,
+    out: &mut ExtractedSettings,
+    warnings: &mut Vec<ImportWarning>,
+) {
+    if let Expr::Infix { lhs, op: join_op, rhs: right } = &rhs.node
+        && join_op == "++"
+    {
+        remove_deps_rhs(lhs, op, file, env, default_scope, out, warnings);
+        remove_deps_rhs(right, op, file, env, default_scope, out, warnings);
+        return;
+    }
+
+    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+        for (selector, branch_expr) in cond.branches {
+            if let Some(deps) = eval_dep_or_list(&branch_expr.node, branch_expr.line, env, default_scope) {
+                for dep in deps {
+                    remove_dep(&dep, selector.as_deref(), op, file, out, warnings);
+                }
+            } else if !is_empty_collection(&branch_expr.node) {
+                warnings.push(ImportWarning {
+                    file: Some(file.to_string()),
+                    line: Some(branch_expr.line),
+                    kind: "unsupported-setting",
+                    message: format!(
+                        "could not statically evaluate conditional `libraryDependencies {op}` removal; review manually"
+                    ),
+                });
+            }
+        }
+        if cond.untranslatable {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(rhs.line),
+                kind: "unsupported-setting",
+                message: format!(
+                    "could not fully translate conditional `libraryDependencies {op}` removal; review manually"
+                ),
+            });
+        }
+        return;
+    }
+
+    if let Some(deps) = eval_dep_or_list(&rhs.node, rhs.line, env, default_scope) {
+        for dep in deps {
+            remove_dep(&dep, None, op, file, out, warnings);
+        }
+    } else if !is_empty_collection(&rhs.node) {
+        warnings.push(ImportWarning {
+            file: Some(file.to_string()),
+            line: Some(rhs.line),
+            kind: "unsupported-setting",
+            message: format!("could not statically evaluate `libraryDependencies {op}` removal; review manually"),
+        });
+    }
+}
+
 fn extract_deps_rhs(
     rhs: &Spanned<Expr>,
     file: &str,
@@ -1387,8 +1718,8 @@ fn extract_deps_rhs(
     }
 
     // Handle `CrossVersion.partialVersion(...) match { ... }` or `if (scalaBinaryVersion.value == ...) ...`
-    if let Some(branches) = eval_conditional_branches(&rhs.node) {
-        for (selector, branch_expr) in branches {
+    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+        for (selector, branch_expr) in cond.branches {
             if let Some(deps) = eval_dep_or_list(&branch_expr.node, branch_expr.line, env, default_scope) {
                 for dep in deps {
                     record_dep(dep, selector.as_deref(), file, out, warnings);
@@ -1402,6 +1733,15 @@ fn extract_deps_rhs(
                         .to_string(),
                 });
             }
+        }
+        if cond.untranslatable {
+            warnings.push(ImportWarning {
+                file: Some(file.to_string()),
+                line: Some(rhs.line),
+                kind: "unsupported-setting",
+                message: "could not fully translate conditional `libraryDependencies` expression; review manually"
+                    .to_string(),
+            });
         }
         return;
     }
@@ -1467,9 +1807,9 @@ where
     {
         return extract_conditional_string_list_rec(inner, env, emit);
     }
-    if let Some(branches) = eval_conditional_branches(&rhs.node) {
-        let mut all_ok = true;
-        for (selector, branch_expr) in branches {
+    if let Some(cond) = eval_conditional_branches(&rhs.node) {
+        let mut all_ok = !cond.untranslatable;
+        for (selector, branch_expr) in cond.branches {
             if is_empty_collection(&branch_expr.node) {
                 continue;
             }
@@ -1493,13 +1833,83 @@ where
     false
 }
 
+/// Bitset of scpm-supported Scala binary version series (`2.12`, `2.13`, `3`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScalaSeriesMask(u8);
+
+impl ScalaSeriesMask {
+    const S212: Self = Self(1 << 0);
+    const S213: Self = Self(1 << 1);
+    const S3: Self = Self(1 << 2);
+    const EMPTY: Self = Self(0);
+    const SCALA2: Self = Self(Self::S212.0 | Self::S213.0);
+    const ALL: Self = Self(Self::S212.0 | Self::S213.0 | Self::S3.0);
+
+    const fn intersect(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    const fn is_all(self) -> bool {
+        self.0 == Self::ALL.0
+    }
+
+    fn selectors(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if (self.0 & Self::S212.0) != 0 {
+            out.push("2.12".to_string());
+        }
+        if (self.0 & Self::S213.0) != 0 {
+            out.push("2.13".to_string());
+        }
+        if (self.0 & Self::S3.0) != 0 {
+            out.push("3".to_string());
+        }
+        out
+    }
+}
+
+struct ConditionalBranches<'a> {
+    branches: Vec<(Option<String>, &'a Spanned<Expr>)>,
+    untranslatable: bool,
+}
+
+enum CaseMatch {
+    Exact(ScalaSeriesMask),
+    Wildcard,
+    Unknown,
+}
+
+fn unwrap_single_block(expr: &Spanned<Expr>) -> &Spanned<Expr> {
+    let mut cur = expr;
+    while let Expr::Block(stmts) = &cur.node
+        && stmts.len() == 1
+        && let Stmt::Expr(inner) = &stmts[0].node
+    {
+        cur = inner;
+    }
+    cur
+}
+
 /// Evaluates `CrossVersion.partialVersion(scalaVersion.value) match { ... }` or
-/// `if (scalaBinaryVersion.value == "3") ... else ...` into `(Option<selector>, branch_expr)` pairs.
-fn eval_conditional_branches(expr: &Expr) -> Option<Vec<(Option<String>, &Spanned<Expr>)>> {
+/// `if (scalaBinaryVersion.value == "3") ... else if (...) ... else ...` into
+/// first-match-wins `(Option<selector>, branch_expr)` pairs.
+fn eval_conditional_branches(expr: &Expr) -> Option<ConditionalBranches<'_>> {
+    eval_conditional_branches_in(expr, ScalaSeriesMask::ALL)
+}
+
+fn eval_conditional_branches_in(expr: &Expr, allowed: ScalaSeriesMask) -> Option<ConditionalBranches<'_>> {
     match expr {
         Expr::Block(stmts) if stmts.len() == 1 => {
             if let Stmt::Expr(inner) = &stmts[0].node {
-                return eval_conditional_branches(&inner.node);
+                return eval_conditional_branches_in(&inner.node, allowed);
             }
             None
         }
@@ -1511,37 +1921,107 @@ fn eval_conditional_branches(expr: &Expr) -> Option<Vec<(Option<String>, &Spanne
                 return None;
             }
             let mut out = Vec::new();
+            let mut remaining = allowed;
+            let mut prior_unknown = false;
+            let mut untranslatable = false;
+
             for case in cases {
-                if let Some(sel) = match_case_selector(case, is_partial_ver) {
-                    out.push((Some(sel), &case.body));
-                } else if !is_empty_collection(&case.body.node) {
-                    // Wildcard `_` with non-empty default: keep as fallback if unambiguous
-                    if matches!(&case.pattern.node, Expr::Ident(s) if s == "_") {
-                        out.push((None, &case.body));
+                match match_case_series(case, is_partial_ver) {
+                    CaseMatch::Exact(mask) => {
+                        if prior_unknown {
+                            if !is_empty_collection(&case.body.node) {
+                                untranslatable = true;
+                            }
+                            continue;
+                        }
+                        let eff = remaining.intersect(mask);
+                        remaining = remaining.difference(eff);
+                        if !eff.is_empty() && !is_empty_collection(&case.body.node) {
+                            for sel in eff.selectors() {
+                                out.push((Some(sel), &case.body));
+                            }
+                        }
+                    }
+                    CaseMatch::Wildcard => {
+                        if prior_unknown {
+                            if !is_empty_collection(&case.body.node) {
+                                untranslatable = true;
+                            }
+                            remaining = ScalaSeriesMask::EMPTY;
+                            continue;
+                        }
+                        let eff = remaining;
+                        remaining = ScalaSeriesMask::EMPTY;
+                        if !eff.is_empty() && !is_empty_collection(&case.body.node) {
+                            if eff.is_all() && allowed.is_all() {
+                                out.push((None, &case.body));
+                            } else {
+                                for sel in eff.selectors() {
+                                    out.push((Some(sel), &case.body));
+                                }
+                            }
+                        }
+                    }
+                    CaseMatch::Unknown => {
+                        prior_unknown = true;
+                        if !is_empty_collection(&case.body.node) {
+                            untranslatable = true;
+                        }
                     }
                 }
             }
-            Some(out)
+            Some(ConditionalBranches { branches: out, untranslatable })
         }
         Expr::If { cond, then_branch, else_branch } => {
-            let (then_sel, else_sel) = eval_scala_version_condition(&cond.node)?;
-            let mut out = vec![(Some(then_sel), then_branch.as_ref())];
-            if let Some(eb) = else_branch {
-                // Handle `else if (...)` chains recursively
-                if let Some(sub) = eval_conditional_branches(&eb.node) {
-                    out.extend(sub);
-                } else {
-                    out.push((else_sel, eb.as_ref()));
+            let cond_mask = eval_scala_version_condition_mask(&cond.node)?;
+            let then_mask = allowed.intersect(cond_mask);
+            let else_mask = allowed.difference(cond_mask);
+
+            let mut out = Vec::new();
+            let mut untranslatable = false;
+
+            if !then_mask.is_empty() && !is_empty_collection(&then_branch.node) {
+                for sel in then_mask.selectors() {
+                    out.push((Some(sel), then_branch.as_ref()));
                 }
             }
-            Some(out)
+
+            if let Some(eb) = else_branch {
+                let inner_eb = unwrap_single_block(eb);
+                if matches!(inner_eb.node, Expr::If { .. } | Expr::Match { .. }) {
+                    if let Some(sub) = eval_conditional_branches_in(&inner_eb.node, else_mask) {
+                        out.extend(sub.branches);
+                        untranslatable |= sub.untranslatable;
+                    } else if !else_mask.is_empty() {
+                        untranslatable = true;
+                    }
+                } else if !else_mask.is_empty() && !is_empty_collection(&inner_eb.node) {
+                    for sel in else_mask.selectors() {
+                        out.push((Some(sel), inner_eb));
+                    }
+                }
+            }
+
+            Some(ConditionalBranches { branches: out, untranslatable })
         }
         _ => None,
     }
 }
 
-fn match_case_selector(case: &MatchCase, is_partial_ver: bool) -> Option<String> {
+fn match_case_series(case: &MatchCase, is_partial_ver: bool) -> CaseMatch {
     if is_partial_ver {
+        if let Expr::Ident(s) = &case.pattern.node {
+            if case.guard.is_some() {
+                return CaseMatch::Unknown;
+            }
+            if s == "None" {
+                return CaseMatch::Exact(ScalaSeriesMask::EMPTY);
+            }
+            if s == "_" || s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
+                return CaseMatch::Wildcard;
+            }
+            return CaseMatch::Unknown;
+        }
         // `Some((2, 13))`, `Some((3, _))`, `Some((2, n)) if n >= 13`
         if let Expr::Apply { func, args } = &case.pattern.node
             && expr_head_name(&func.node).as_deref() == Some("Some")
@@ -1557,47 +2037,61 @@ fn match_case_selector(case: &MatchCase, is_partial_ver: bool) -> Option<String>
                 Expr::Int(n) => Some(*n),
                 _ => None,
             };
-            return match (major, minor) {
-                (Some(3), _) => Some("3".to_string()),
-                (Some(2), Some(13)) => Some("2.13".to_string()),
-                (Some(2), Some(12)) => Some("2.12".to_string()),
-                (Some(2), None) => {
-                    // Inspect guard e.g. `if n >= 13` or `if n <= 12`
-                    if let Some(guard) = &case.guard
-                        && let Some(sel) = guard_to_scala2_selector(&guard.node)
-                    {
-                        return Some(sel);
-                    }
-                    Some("2".to_string())
+            if let Some(guard) = &case.guard {
+                if major == Some(2)
+                    && minor.is_none()
+                    && let Some(mask) = guard_to_scala2_mask(&guard.node)
+                {
+                    return CaseMatch::Exact(mask);
                 }
-                _ => None,
+                return CaseMatch::Unknown;
+            }
+            return match (major, minor) {
+                (Some(3), None) => CaseMatch::Exact(ScalaSeriesMask::S3),
+                (Some(3), Some(_)) => CaseMatch::Unknown,
+                (Some(2), Some(13)) => CaseMatch::Exact(ScalaSeriesMask::S213),
+                (Some(2), Some(12)) => CaseMatch::Exact(ScalaSeriesMask::S212),
+                (Some(2), Some(_)) => CaseMatch::Exact(ScalaSeriesMask::EMPTY),
+                (Some(2), None) => CaseMatch::Exact(ScalaSeriesMask::SCALA2),
+                _ => CaseMatch::Unknown,
             };
         }
+        CaseMatch::Unknown
     } else {
-        // `case "3" => ...` / `case "2.13" => ...` / `case "2.12" => ...`
-        if let Expr::Str(s) = &case.pattern.node
-            && matches!(s.as_str(), "3" | "2.13" | "2.12")
-        {
-            return Some(s.clone());
+        if case.guard.is_some() {
+            return CaseMatch::Unknown;
+        }
+        match &case.pattern.node {
+            Expr::Ident(s) if s == "_" || s.chars().next().is_some_and(|c| c.is_ascii_lowercase()) => {
+                CaseMatch::Wildcard
+            }
+            Expr::Str(s) => match s.as_str() {
+                "3" => CaseMatch::Exact(ScalaSeriesMask::S3),
+                "2.13" => CaseMatch::Exact(ScalaSeriesMask::S213),
+                "2.12" => CaseMatch::Exact(ScalaSeriesMask::S212),
+                "2.11" | "2.10" => CaseMatch::Exact(ScalaSeriesMask::EMPTY),
+                _ => CaseMatch::Unknown,
+            },
+            _ => CaseMatch::Unknown,
         }
     }
-    None
 }
 
-fn guard_to_scala2_selector(guard: &Expr) -> Option<String> {
+fn guard_to_scala2_mask(guard: &Expr) -> Option<ScalaSeriesMask> {
     if let Expr::Infix { op, rhs, .. } = guard
         && let Expr::Int(n) = rhs.node
     {
         return match (op.as_str(), n) {
-            (">=", 13) | (">", 12) => Some("2.13".to_string()),
-            ("<=", 12) | ("<", 13) => Some("2.12".to_string()),
+            (">=", 13) | (">", 12) => Some(ScalaSeriesMask::S213),
+            ("<=", 12) | ("<", 13) => Some(ScalaSeriesMask::S212),
+            (">=", 12) | (">", 11) => Some(ScalaSeriesMask::SCALA2),
             _ => None,
         };
     }
     None
 }
 
-fn eval_scala_version_condition(cond: &Expr) -> Option<(String, Option<String>)> {
+fn eval_scala_version_condition_mask(cond: &Expr) -> Option<ScalaSeriesMask> {
     match cond {
         Expr::Infix { lhs, op, rhs } if op == "==" || op == "!=" => {
             let l = expr_summary(&lhs.node);
@@ -1605,17 +2099,16 @@ fn eval_scala_version_condition(cond: &Expr) -> Option<(String, Option<String>)>
                 return None;
             }
             if let Expr::Str(s) = &rhs.node {
-                let (matched, inverse) = match s.as_str() {
-                    "3" => ("3".to_string(), Some("2".to_string())),
-                    "2.13" => ("2.13".to_string(), Some("3".to_string())),
-                    "2.12" => ("2.12".to_string(), Some("2.13".to_string())),
+                let matched = match s.as_str() {
+                    "3" => ScalaSeriesMask::S3,
+                    "2.13" => ScalaSeriesMask::S213,
+                    "2.12" => ScalaSeriesMask::S212,
                     _ => return None,
                 };
                 if op == "==" {
-                    return Some((matched, inverse));
-                } else {
-                    return Some((inverse?, Some(matched)));
+                    return Some(matched);
                 }
+                return Some(ScalaSeriesMask::ALL.difference(matched));
             }
             None
         }
@@ -1626,16 +2119,16 @@ fn eval_scala_version_condition(cond: &Expr) -> Option<(String, Option<String>)>
                 && let Some(Spanned { node: Expr::Str(prefix), .. }) = args.first()
             {
                 if prefix.starts_with('3') {
-                    return Some(("3".to_string(), Some("2".to_string())));
+                    return Some(ScalaSeriesMask::S3);
                 }
                 if prefix.starts_with("2.13") {
-                    return Some(("2.13".to_string(), Some("3".to_string())));
+                    return Some(ScalaSeriesMask::S213);
                 }
                 if prefix.starts_with("2.12") {
-                    return Some(("2.12".to_string(), Some("2.13".to_string())));
+                    return Some(ScalaSeriesMask::S212);
                 }
                 if prefix.starts_with('2') {
-                    return Some(("2".to_string(), Some("3".to_string())));
+                    return Some(ScalaSeriesMask::SCALA2);
                 }
             }
             None
@@ -1751,6 +2244,7 @@ fn eval_dep(expr: &Expr, line: usize, env: &SymbolEnv, default_scope: Scope, for
                     let cv = dotted_path(&first.node).unwrap_or_default();
                     if cv.ends_with("full") || cv == "CrossVersion.Full" {
                         dep.cross = CrossKind::Full;
+                        dep.platform_cross = false;
                     } else if cv.ends_with("binary") {
                         dep.cross = CrossKind::Binary;
                     }
@@ -1794,16 +2288,18 @@ fn eval_dep(expr: &Expr, line: usize, env: &SymbolEnv, default_scope: Scope, for
             let org = eval_string(&org_expr.node, env)?;
             let name = eval_string(&name_expr.node, env)?;
             let version = eval_string(&rhs.node, env)?;
-            let cross = match cross_op.as_str() {
-                "%" => CrossKind::Java,
-                "%%" | "%%%" => CrossKind::Binary,
-                _ => CrossKind::Java,
+            let (cross, platform_cross) = match cross_op.as_str() {
+                "%" => (CrossKind::Java, false),
+                "%%" => (CrossKind::Binary, false),
+                "%%%" => (CrossKind::Binary, true),
+                _ => (CrossKind::Java, false),
             };
             return Some(ParsedDep {
                 org,
                 name,
                 version,
                 cross,
+                platform_cross,
                 scope: default_scope,
                 exclude: Vec::new(),
                 classifier: None,
@@ -1973,6 +2469,9 @@ fn eval_single_resolver(expr: &Expr, env: &SymbolEnv) -> Option<ParsedResolver> 
             if args.len() >= 2 {
                 let name = eval_string(&args[0].node, env)?;
                 let url = eval_string(&args[1].node, env)?;
+                if url.trim_end_matches('/') == "https://repo1.maven.org/maven2" {
+                    return Some(ParsedResolver { id: "central".into(), url: None });
+                }
                 return Some(ParsedResolver { id: slugify_id(&name), url: Some(url) });
             }
             None

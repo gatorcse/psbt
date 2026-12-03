@@ -365,7 +365,7 @@ pub enum ImportSource {
         /// Path to the sbt project directory (default `.`).
         #[arg(default_value = ".", value_name = "PATH")]
         path: PathBuf,
-        /// Preview planned files and warnings without writing anything to disk.
+        /// Preview planned files and warnings without modifying the output directory (validation uses temporary storage).
         #[arg(long)]
         dry_run: bool,
         /// Overwrite existing `scpm.yaml` / `scpm-workspace.yaml` files.

@@ -5,7 +5,8 @@
 //! All generated YAML files are deserialized against [`WorkspaceFile`] / [`ModuleFile`] and
 //! validated with [`crate::workspace::load`] and [`crate::graph::Graph::build`] before returning.
 //! Existing `scpm.yaml` / `scpm-workspace.yaml` files are never overwritten unless `--force` is
-//! passed, and `--dry-run` previews planned files and warnings without touching the filesystem.
+//! passed, and `--dry-run` previews planned files and warnings without modifying the output
+//! directory (validation still uses temporary storage).
 
 pub mod emit;
 pub mod extract;
@@ -14,8 +15,8 @@ pub mod plugins;
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::io::{self, Write as _};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -30,7 +31,8 @@ use self::plugins::{PluginMapping, PluginStatus};
 /// Options for `scpm import sbt`.
 #[derive(Debug, Default, Clone)]
 pub struct ImportOptions {
-    /// Print planned files and warnings without writing anything to disk.
+    /// Preview planned files and warnings without modifying the output directory
+    /// (validation still uses temporary storage).
     pub dry_run: bool,
     /// Overwrite existing `scpm.yaml` / `scpm-workspace.yaml` files.
     pub force: bool,
@@ -170,6 +172,12 @@ pub fn import_sbt(source_dir: &Path, opts: &ImportOptions) -> Result<ImportRepor
     let mut warnings = std::mem::take(&mut build.warnings);
     let plan = emit::build_plan(&source, &output_dir, &build, &mut warnings);
 
+    // Reject any relative output path that escapes the output root (via `..`, absolute paths,
+    // or symlinks redirecting outside the root) before validation or writing.
+    for f in &plan.files {
+        ensure_no_symlink_escape(&output_dir, &f.rel_path)?;
+    }
+
     // Validate every generated file in isolation and via `workspace::load` + `Graph::build`.
     validate_plan(&plan)?;
 
@@ -177,7 +185,7 @@ pub fn import_sbt(source_dir: &Path, opts: &ImportOptions) -> Result<ImportRepor
     let mut existing = Vec::new();
     let mut file_records = Vec::with_capacity(plan.files.len());
     for f in &plan.files {
-        let dest = join_rel_path(&output_dir, &f.rel_path);
+        let dest = join_safe_rel_path(&output_dir, &f.rel_path)?;
         let exists = dest.exists();
         if exists {
             existing.push(f.rel_path.clone());
@@ -211,7 +219,7 @@ pub fn import_sbt(source_dir: &Path, opts: &ImportOptions) -> Result<ImportRepor
     };
 
     if !opts.dry_run {
-        write_plan_transactional(&output_dir, &plan)?;
+        write_plan_transactional(&output_dir, &plan, opts.force)?;
         // Canonicalize output_dir now that it definitely exists
     }
 
@@ -253,68 +261,14 @@ fn validate_plan(plan: &EmissionPlan) -> Result<(), ImportError> {
     fs::create_dir_all(&val_dir).map_err(|e| ImportError::Io(format!("cannot create temp dir: {e}")))?;
     write_files_to_dir(&val_dir, &plan.files)?;
 
-    match workspace::load(&val_dir) {
-        Ok(ws) => {
-            Graph::build(&ws).map_err(ImportError::Invalid)?;
-            Ok(())
-        }
-        Err(diags) if plan.has_non_jvm_platforms && only_phase2_platform_errors(&diags) => {
-            // Re-validate everything else with non-JVM platforms replaced by `[jvm]` so any real
-            // config bug (bad selector, invalid dep, graph cycle) is still caught!
-            let jvm_tmp = tempfile::tempdir().map_err(|e| ImportError::Io(format!("cannot create temp dir: {e}")))?;
-            let jvm_dir = jvm_tmp.path().join("project");
-            fs::create_dir_all(&jvm_dir).map_err(|e| ImportError::Io(format!("cannot create temp dir: {e}")))?;
-            let jvm_files: Vec<EmittedFile> = plan
-                .files
-                .iter()
-                .map(|f| EmittedFile {
-                    rel_path: f.rel_path.clone(),
-                    content: strip_non_jvm_platforms_for_validation(&f.content),
-                    is_workspace_file: f.is_workspace_file,
-                    is_single_module: f.is_single_module,
-                })
-                .collect();
-            write_files_to_dir(&jvm_dir, &jvm_files)?;
-            let ws = workspace::load(&jvm_dir).map_err(ImportError::Invalid)?;
-            Graph::build(&ws).map_err(ImportError::Invalid)?;
-            Ok(())
-        }
-        Err(diags) => Err(ImportError::Invalid(diags)),
-    }
-}
-
-fn only_phase2_platform_errors(diags: &Diagnostics) -> bool {
-    !diags.is_empty()
-        && diags.0.iter().all(|d| {
-            d.key.as_deref() == Some("platforms")
-                && (d.message.contains("the `js` platform is not supported yet")
-                    || d.message.contains("the `native` platform is not supported yet"))
-        })
-}
-
-/// Replaces `platforms: [jvm, js, ...]` with `platforms: [jvm]` and removes `js:` / `native:`
-/// variant blocks strictly for secondary JVM-only validation of non-JVM cross-project builds.
-fn strip_non_jvm_platforms_for_validation(yaml: &str) -> String {
-    let Ok(mut val) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(yaml) else {
-        return yaml.to_string();
-    };
-    if let Some(map) = val.as_mapping_mut() {
-        if map.contains_key("platforms") {
-            map.insert("platforms".into(), serde_yaml_ng::Value::Sequence(vec!["jvm".into()]));
-        }
-        if let Some(serde_yaml_ng::Value::Mapping(variants)) = map.get_mut("variants") {
-            variants.retain(|k, _| {
-                k.as_str()
-                    .is_none_or(|s| !matches!(s, "js" | "native") && !s.starts_with("js-") && !s.starts_with("native-"))
-            });
-        }
-    }
-    serde_yaml_ng::to_string(&val).unwrap_or_else(|_| yaml.to_string())
+    let ws = workspace::load(&val_dir).map_err(ImportError::Invalid)?;
+    Graph::build(&ws).map_err(ImportError::Invalid)?;
+    Ok(())
 }
 
 fn write_files_to_dir(root: &Path, files: &[EmittedFile]) -> Result<(), ImportError> {
     for f in files {
-        let dest = join_rel_path(root, &f.rel_path);
+        let dest = ensure_no_symlink_escape(root, &f.rel_path)?;
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| ImportError::Io(format!("cannot create {}: {e}", parent.display())))?;
@@ -325,7 +279,7 @@ fn write_files_to_dir(root: &Path, files: &[EmittedFile]) -> Result<(), ImportEr
 }
 
 /// Writes all planned files with full rollback on any I/O error or post-write validation failure.
-fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan) -> Result<(), ImportError> {
+fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool) -> Result<(), ImportError> {
     enum UndoOp {
         RemoveDir(PathBuf),
         RemoveFile(PathBuf),
@@ -363,26 +317,74 @@ fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan) -> Result<()
 
     let result: Result<(), ImportError> = (|| {
         create_dirs(output_dir, &mut undo_stack)?;
+        let canon_root = output_dir
+            .canonicalize()
+            .map_err(|e| ImportError::Io(format!("cannot access {}: {e}", output_dir.display())))?;
+
         for f in &plan.files {
-            let dest = join_rel_path(output_dir, &f.rel_path);
+            let dest = ensure_no_symlink_escape(output_dir, &f.rel_path)?;
             if let Some(parent) = dest.parent() {
                 create_dirs(parent, &mut undo_stack)?;
+                let canon_parent = parent
+                    .canonicalize()
+                    .map_err(|e| ImportError::Io(format!("cannot access {}: {e}", parent.display())))?;
+                if !canon_parent.starts_with(&canon_root) {
+                    return Err(ImportError::Usage(format!(
+                        "refusing to write outside output root {}: `{}` resolves outside root",
+                        canon_root.display(),
+                        f.rel_path
+                    )));
+                }
             }
-            if dest.exists() {
-                let prev = fs::read(&dest)
-                    .map_err(|e| ImportError::Io(format!("cannot read existing {}: {e}", dest.display())))?;
-                undo_stack.push(UndoOp::RestoreFile(dest.clone(), prev));
-            } else {
+            // Re-verify the destination itself is not a symlink immediately before opening.
+            match fs::symlink_metadata(&dest) {
+                Ok(meta) if meta.file_type().is_symlink() => {
+                    return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", dest.display())));
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", dest.display()))),
+            }
+
+            if !force {
+                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        ImportError::Usage(format!(
+                            "refusing to overwrite existing scpm manifest(s) in {}: {}\n  help: pass --force to overwrite, or --dry-run to preview",
+                            output_dir.display(),
+                            f.rel_path
+                        ))
+                    } else {
+                        ImportError::Io(format!("cannot write {}: {e}", dest.display()))
+                    }
+                })?;
+                // Register rollback ONLY after creation succeeds.
                 undo_stack.push(UndoOp::RemoveFile(dest.clone()));
+                file.write_all(f.content.as_bytes())
+                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
+            } else {
+                let prev = match fs::read(&dest) {
+                    Ok(bytes) => Some(bytes),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(ImportError::Io(format!("cannot read existing {}: {e}", dest.display()))),
+                };
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&dest)
+                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
+                match prev {
+                    Some(bytes) => undo_stack.push(UndoOp::RestoreFile(dest.clone(), bytes)),
+                    None => undo_stack.push(UndoOp::RemoveFile(dest.clone())),
+                }
+                file.write_all(f.content.as_bytes())
+                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
             }
-            fs::write(&dest, &f.content)
-                .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
         }
-        // Final on-disk workspace::load verification (for JVM workspaces)
-        if !plan.has_non_jvm_platforms {
-            let ws = workspace::load(output_dir).map_err(ImportError::Invalid)?;
-            Graph::build(&ws).map_err(ImportError::Invalid)?;
-        }
+        // Final on-disk workspace::load + Graph::build verification.
+        let ws = workspace::load(output_dir).map_err(ImportError::Invalid)?;
+        Graph::build(&ws).map_err(ImportError::Invalid)?;
         Ok(())
     })();
 
@@ -392,15 +394,95 @@ fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan) -> Result<()
     result
 }
 
-/// Joins a `/`-separated relative path onto `base` using OS path components (never literal `/`).
-fn join_rel_path(base: &Path, rel: &str) -> PathBuf {
-    let mut p = base.to_path_buf();
-    for segment in rel.split('/') {
-        if !segment.is_empty() && segment != "." {
-            p.push(segment);
+/// Validates and splits a `/`-separated relative path into safe normal OS path segments,
+/// rejecting absolute paths, drive prefixes, and `..` parent traversal.
+fn parse_safe_rel_segments(rel: &str) -> Result<Vec<&str>, ImportError> {
+    if rel.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || Path::new(rel).is_absolute() {
+        return Err(ImportError::Usage(format!("refusing to write outside output root: `{rel}` is an absolute path")));
+    }
+    let mut segments = Vec::new();
+    for segment in rel.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(ImportError::Usage(format!(
+                "refusing to write outside output root: `{rel}` contains a `..` parent component"
+            )));
+        }
+        let mut comps = Path::new(segment).components();
+        match (comps.next(), comps.next()) {
+            (Some(Component::Normal(_)), None) => segments.push(segment),
+            _ => {
+                return Err(ImportError::Usage(format!(
+                    "refusing to write outside output root: `{rel}` contains an unsafe path component `{segment}`"
+                )));
+            }
         }
     }
-    p
+    if segments.is_empty() {
+        return Err(ImportError::Usage(format!("refusing to write to invalid relative path `{rel}`")));
+    }
+    Ok(segments)
+}
+
+/// Joins a validated `/`-separated relative path onto `base` using OS path components (never literal `/`).
+fn join_safe_rel_path(base: &Path, rel: &str) -> Result<PathBuf, ImportError> {
+    let segments = parse_safe_rel_segments(rel)?;
+    let mut p = base.to_path_buf();
+    for seg in segments {
+        p.push(seg);
+    }
+    Ok(p)
+}
+
+/// Joins a validated relative path onto `root` and verifies that no existing symlink along the
+/// path or at the destination can redirect writes outside `root`.
+fn ensure_no_symlink_escape(root: &Path, rel: &str) -> Result<PathBuf, ImportError> {
+    let segments = parse_safe_rel_segments(rel)?;
+    let mut dest = root.to_path_buf();
+    for seg in &segments {
+        dest.push(seg);
+    }
+
+    if !root.exists() {
+        return Ok(dest);
+    }
+    let canon_root =
+        root.canonicalize().map_err(|e| ImportError::Io(format!("cannot access {}: {e}", root.display())))?;
+
+    let mut cur = root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        cur.push(seg);
+        let is_last = idx + 1 == segments.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    if is_last {
+                        return Err(ImportError::Usage(format!(
+                            "refusing to write through symlink `{}`",
+                            cur.display()
+                        )));
+                    }
+                    let resolved = cur.canonicalize().map_err(|e| {
+                        ImportError::Usage(format!("refusing to write through broken symlink `{}`: {e}", cur.display()))
+                    })?;
+                    if !resolved.starts_with(&canon_root) {
+                        return Err(ImportError::Usage(format!(
+                            "refusing to write outside output root {}: `{}` resolves to {}",
+                            canon_root.display(),
+                            cur.display(),
+                            resolved.display()
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", cur.display()))),
+        }
+    }
+
+    Ok(dest)
 }
 
 fn collect_sbt_files(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
@@ -515,7 +597,10 @@ pub fn render_text(report: &ImportReport) -> String {
     }
 
     if report.dry_run {
-        let _ = writeln!(out, "\nDry run complete: no files were written. Re-run without --dry-run to apply.");
+        let _ = writeln!(
+            out,
+            "\nDry run complete: no files were written to the output directory. Re-run without --dry-run to apply."
+        );
     } else {
         let _ = writeln!(out, "\nNext:\n  scpm install\n  scpm compile\n  scpm test");
     }
@@ -605,5 +690,52 @@ libraryDependencies += "org.scala-js" %%% "scalajs-dom" % "2.8.0"
         assert!(report.warnings.iter().any(|w| w.kind == "scala-version"));
         let ws = workspace::load(&root).unwrap();
         assert_eq!(ws.modules[0].name, "minimal");
+    }
+
+    #[test]
+    fn write_plan_transactional_enforces_create_new_and_preserves_existing_file_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("ws");
+        fs::create_dir_all(out.join("a")).unwrap();
+        fs::create_dir_all(out.join("b")).unwrap();
+
+        // Pre-create b/scpm.yaml; a/scpm.yaml does not exist yet.
+        let sentinel = "# pre-existing b\nscala: 3.3.4\n";
+        fs::write(out.join("b").join(MODULE_FILE), sentinel).unwrap();
+
+        let plan = EmissionPlan {
+            kind: "workspace",
+            files: vec![
+                EmittedFile {
+                    rel_path: format!("a/{MODULE_FILE}"),
+                    content: "scala: 3.3.4\n".to_string(),
+                    is_workspace_file: false,
+                    is_single_module: false,
+                },
+                EmittedFile {
+                    rel_path: format!("b/{MODULE_FILE}"),
+                    content: "scala: 2.13.16\n".to_string(),
+                    is_workspace_file: false,
+                    is_single_module: false,
+                },
+            ],
+            modules: Vec::new(),
+        };
+
+        let err = write_plan_transactional(&out, &plan, false).unwrap_err();
+        assert!(matches!(err, ImportError::Usage(_)), "{err:?}");
+        // First file created by this call must be rolled back; pre-existing second file MUST remain intact!
+        assert!(!out.join("a").join(MODULE_FILE).exists());
+        assert_eq!(fs::read_to_string(out.join("b").join(MODULE_FILE)).unwrap(), sentinel);
+    }
+
+    #[test]
+    fn join_safe_rel_path_rejects_traversal_and_absolute_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(matches!(join_safe_rel_path(tmp.path(), "../scpm.yaml"), Err(ImportError::Usage(_))));
+        assert!(matches!(join_safe_rel_path(tmp.path(), "a/../../scpm.yaml"), Err(ImportError::Usage(_))));
+        assert!(matches!(join_safe_rel_path(tmp.path(), "/etc/scpm.yaml"), Err(ImportError::Usage(_))));
+        assert!(matches!(join_safe_rel_path(tmp.path(), ""), Err(ImportError::Usage(_))));
+        assert!(join_safe_rel_path(tmp.path(), "modules/core/scpm.yaml").is_ok());
     }
 }

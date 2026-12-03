@@ -24,10 +24,10 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
-fn scpm(dir: &Path) -> Command {
+fn scpm(dir: &Path, tmp_dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
-    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-user-config-import-sbt.yaml");
-    if !fs::metadata(&config).is_ok_and(|m| m.len() == 0) {
+    let config = tmp_dir.join(".scpm-empty-user-config.yaml");
+    if !config.exists() {
         fs::write(&config, "").unwrap();
     }
     cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config);
@@ -72,7 +72,8 @@ addCompilerPlugin("org.typelevel" % "kind-projector" % "0.13.3" cross CrossVersi
         ],
     );
 
-    let output = scpm(&root).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let output =
+        scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
     let json: Value = serde_json::from_slice(&output).expect("single valid JSON doc");
     assert_eq!(json["kind"], "single-module");
     assert_eq!(json["sbtVersion"], "1.10.6");
@@ -196,6 +197,7 @@ lazy val javalib = project
   .in(file("modules/javalib"))
   .settings(
     autoScalaLibrary := false,
+    crossPaths := false,
     libraryDependencies += "com.google.guava" % "guava" % "33.4.0-jre",
   )
 "#,
@@ -203,7 +205,7 @@ lazy val javalib = project
         ],
     );
 
-    let out = scpm(&root).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
     let json: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(json["kind"], "workspace");
     assert!(root.join(WORKSPACE_FILE).is_file());
@@ -270,7 +272,8 @@ lazy val javalib = project
     assert!(warnings.iter().any(|w| w["message"].as_str().unwrap().contains("test->test")));
 
     // `scpm ls` works directly on the imported workspace!
-    let ls_out = String::from_utf8(scpm(&root).args(["ls"]).assert().success().get_output().stdout.clone()).unwrap();
+    let ls_out =
+        String::from_utf8(scpm(&root, tmp.path()).args(["ls"]).assert().success().get_output().stdout.clone()).unwrap();
     assert!(ls_out.contains("core@jvm-2.13"), "{ls_out}");
     assert!(ls_out.contains("core@jvm-3"), "{ls_out}");
     assert!(ls_out.contains("javalib@jvm"), "{ls_out}");
@@ -336,9 +339,17 @@ lazy val cli = project
         ],
     );
 
-    let out = scpm(&root).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
     let json: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(json["kind"], "workspace");
+    // Non-JVM platforms are natively supported; must not claim compilation is "planned for Phase 2".
+    let warnings = json["warnings"].as_array();
+    if let Some(ws_warn) = warnings {
+        assert!(
+            ws_warn.iter().all(|w| !w["message"].as_str().unwrap_or("").contains("planned")),
+            "unexpected 'planned' warning: {ws_warn:#?}"
+        );
+    }
 
     // Verify `modules/core/scpm.yaml` deserializes cleanly into ModuleFile with platforms & source dirs!
     let core_yaml = fs::read_to_string(root.join("modules/core/scpm.yaml")).unwrap();
@@ -423,8 +434,13 @@ addCommandAlias("validate", ";scalafmtCheckAll;test")
     );
 
     // JSON mode: single clean JSON document with structured warnings including file & line
-    let json_bytes =
-        scpm(&root).args(["--json", "import", "sbt", "--dry-run"]).assert().success().get_output().stdout.clone();
+    let json_bytes = scpm(&root, tmp.path())
+        .args(["--json", "import", "sbt", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     let json: Value = serde_json::from_slice(&json_bytes).expect("single JSON doc on stdout");
     let warnings = json["warnings"].as_array().unwrap();
 
@@ -449,7 +465,8 @@ addCommandAlias("validate", ";scalafmtCheckAll;test")
     assert!(has_warning("addCommandAlias", "build.sbt"), "{warnings:#?}");
 
     // Text mode: prints `file:line:` warnings cleanly
-    let text_bytes = scpm(&root).args(["import", "sbt", "--dry-run"]).assert().success().get_output().stdout.clone();
+    let text_bytes =
+        scpm(&root, tmp.path()).args(["import", "sbt", "--dry-run"]).assert().success().get_output().stdout.clone();
     let text = String::from_utf8(text_bytes).unwrap();
     assert!(text.contains("build.sbt:"), "{text}");
     assert!(text.contains("project/plugins.sbt:"), "{text}");
@@ -475,7 +492,7 @@ libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0"
 
     // 1. --dry-run does not create scpm.yaml
     let dry = String::from_utf8(
-        scpm(&root).args(["import", "sbt", "--dry-run"]).assert().success().get_output().stdout.clone(),
+        scpm(&root, tmp.path()).args(["import", "sbt", "--dry-run"]).assert().success().get_output().stdout.clone(),
     )
     .unwrap();
     assert!(dry.contains("--- scpm.yaml ---"), "{dry}");
@@ -484,18 +501,19 @@ libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0"
 
     // 2. --output writes into a separate directory without modifying source
     let out_dir = tmp.path().join("exported");
-    scpm(tmp.path()).args(["import", "sbt", "demo", "--output", "exported"]).assert().success();
+    scpm(tmp.path(), tmp.path()).args(["import", "sbt", "demo", "--output", "exported"]).assert().success();
     assert!(!root.join(MODULE_FILE).exists());
     assert!(out_dir.join(MODULE_FILE).is_file());
     workspace::load(&out_dir).expect("exported output loads cleanly");
 
     // 3. Normal import writes scpm.yaml
-    scpm(&root).args(["import", "sbt"]).assert().success();
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
     assert!(root.join(MODULE_FILE).is_file());
 
     // 4. Re-running without --force refuses to overwrite (exit code 2) and keeps existing content
     fs::write(root.join(MODULE_FILE), "# sentinel\nscala: 3.3.4\n").unwrap();
-    let err_out = scpm(&root).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
+    let err_out =
+        scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
     let err_json: Value = serde_json::from_slice(&err_out).unwrap();
     assert_eq!(err_json["ok"], false);
     assert_eq!(err_json["error"]["kind"], "usage");
@@ -503,8 +521,13 @@ libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0"
     assert_eq!(fs::read_to_string(root.join(MODULE_FILE)).unwrap(), "# sentinel\nscala: 3.3.4\n");
 
     // 5. Re-running with --force overwrites cleanly
-    let force_out =
-        scpm(&root).args(["--json", "import", "sbt", "--force"]).assert().success().get_output().stdout.clone();
+    let force_out = scpm(&root, tmp.path())
+        .args(["--json", "import", "sbt", "--force"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
     let force_json: Value = serde_json::from_slice(&force_out).unwrap();
     assert_eq!(force_json["files"][0]["action"], "overwrite");
     let content = fs::read_to_string(root.join(MODULE_FILE)).unwrap();
@@ -514,7 +537,8 @@ libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0"
     // 6. Missing build.sbt fails cleanly with exit code 2
     let empty = tmp.path().join("empty");
     fs::create_dir_all(&empty).unwrap();
-    let missing_out = scpm(&empty).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
+    let missing_out =
+        scpm(&empty, tmp.path()).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
     let missing_json: Value = serde_json::from_slice(&missing_out).unwrap();
     assert_eq!(missing_json["error"]["kind"], "usage");
 }
@@ -537,7 +561,502 @@ scalacOptions ++= {
         )],
     );
 
-    scpm(&root).args(["import", "sbt"]).assert().success();
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
     let ws = workspace::load(&root).expect("loads without unmatched variant selector error");
     assert_eq!(ws.modules[0].variants[0].scalac_options, ["-Wunused:all"]);
+}
+
+#[test]
+fn match_wildcard_and_else_if_chains_apply_only_to_unmatched_variants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cond-chains");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+crossScalaVersions := Seq("2.12.20", "2.13.16", "3.3.4")
+
+scalacOptions ++= (CrossVersion.partialVersion(scalaVersion.value) match {
+  case Some((3, _)) => Seq("-from-match-3")
+  case _            => Seq("-from-match-fallback")
+})
+
+scalacOptions ++= {
+  if (scalaBinaryVersion.value == "3") Seq("-from-if-3")
+  else if (scalaBinaryVersion.value == "2.13") Seq("-from-if-213")
+  else Seq("-from-if-else-212")
+}
+"#,
+        )],
+    );
+
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
+    let ws = workspace::load(&root).expect("workspace loads cleanly");
+    let m = &ws.modules[0];
+    let opts = |id: &str| m.variants.iter().find(|v| v.id == id).unwrap().scalac_options.clone();
+
+    assert_eq!(opts("cond-chains@jvm-3"), ["-from-match-3", "-from-if-3"]);
+    assert_eq!(opts("cond-chains@jvm-2.13"), ["-from-match-fallback", "-from-if-213"]);
+    assert_eq!(opts("cond-chains@jvm-2.12"), ["-from-match-fallback", "-from-if-else-212"]);
+}
+
+#[test]
+fn test_scoped_scalac_options_warn_and_leave_module_options_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("test-scalac");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+scalacOptions ++= Seq("-deprecation", "-Werror")
+Test / scalacOptions := Seq("-Wconf:any:s")
+Test / scalacOptions ++= Seq("-unchecked")
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("Test / scalacOptions"))),
+        "{warnings:#?}"
+    );
+    let ws = workspace::load(&root).unwrap();
+    assert_eq!(ws.modules[0].variants[0].scalac_options, ["-deprecation", "-Werror"]);
+}
+
+#[test]
+fn library_dependencies_assign_replaces_scope_and_minus_removes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("dep-ops");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+libraryDependencies ++= Seq(
+  "org.typelevel" %% "cats-core" % "2.12.0",
+  "com.google.guava" % "guava" % "33.4.0-jre",
+  "org.scalameta" %% "munit" % "1.0.2" % Test,
+)
+// Replace Test scope only: compile deps must survive, munit must be replaced by scalatest.
+Test / libraryDependencies := Seq(
+  "org.scalatest" %% "scalatest" % "3.2.19" % Test,
+)
+// Remove guava via -= and cats-core via --=.
+libraryDependencies -= "com.google.guava" % "guava" % "33.4.0-jre"
+libraryDependencies --= Seq("org.typelevel" %% "cats-core" % "2.12.0")
+// Add fresh compile dep via +=.
+libraryDependencies += "dev.zio" %% "zio" % "2.1.14"
+// Unresolvable removal warns instead of appending.
+libraryDependencies -= unknownDep
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("libraryDependencies -="))),
+        "{warnings:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let v = &ws.modules[0].variants[0];
+    let deps: Vec<(String, Scope)> = v.dependencies.iter().map(|d| (d.coord.to_string(), d.scope)).collect();
+    assert!(deps.contains(&("dev.zio::zio".to_string(), Scope::Compile)), "{deps:#?}");
+    assert!(deps.contains(&("org.scalatest::scalatest".to_string(), Scope::Test)), "{deps:#?}");
+    assert!(!deps.iter().any(|(c, _)| c.contains("guava")), "{deps:#?}");
+    assert!(!deps.iter().any(|(c, _)| c.contains("cats-core")), "{deps:#?}");
+    assert!(!deps.iter().any(|(c, _)| c.contains("munit")), "{deps:#?}");
+}
+
+#[test]
+fn library_dependencies_unscoped_assign_replaces_prior_deps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("dep-replace-all");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0"
+libraryDependencies += "org.scalameta" %% "munit" % "1.0.2" % Test
+libraryDependencies := Seq(
+  "dev.zio" %% "zio" % "2.1.14",
+)
+"#,
+        )],
+    );
+
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
+    let ws = workspace::load(&root).unwrap();
+    let deps: Vec<String> = ws.modules[0].variants[0].dependencies.iter().map(|d| d.coord.to_string()).collect();
+    assert_eq!(deps, vec!["dev.zio::zio"]);
+}
+
+#[test]
+fn double_percent_on_non_jvm_warns_while_triple_percent_and_jvm_settings_succeed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("xplat-cross");
+    write_files(
+        &root,
+        &[
+            (
+                "project/plugins.sbt",
+                r#"
+addSbtPlugin("org.scala-js" % "sbt-scalajs" % "1.16.0")
+addSbtPlugin("org.portable-scala" % "sbt-scalajs-crossproject" % "1.3.2")
+"#,
+            ),
+            (
+                "build.sbt",
+                r#"
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val web = (project in file("web"))
+  .enablePlugins(ScalaJSPlugin)
+  .settings(
+    libraryDependencies += "org.scala-js" %%% "scalajs-dom" % "2.8.0",
+    libraryDependencies += "org.typelevel" %% "cats-core" % "2.12.0",
+  )
+
+lazy val shared = crossProject(JVMPlatform, JSPlatform)
+  .in(file("shared"))
+  .settings(
+    libraryDependencies += "org.typelevel" %%% "cats-kernel" % "2.12.0",
+    libraryDependencies += "org.example" %% "jvm-only-oops" % "1.0.0",
+  )
+  .jvmSettings(
+    libraryDependencies += "org.typelevel" %% "cats-effect" % "3.5.7",
+  )
+"#,
+            ),
+        ],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("cats-core") && m.contains("%%"))),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("jvm-only-oops") && m.contains("%%"))),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings.iter().all(|w| !w["message"].as_str().unwrap_or("").contains("cats-effect")),
+        "jvmSettings %% should not warn: {warnings:#?}"
+    );
+
+    let web_yaml = fs::read_to_string(root.join("web/scpm.yaml")).unwrap();
+    assert!(web_yaml.contains("org.scala-js::scalajs-dom"), "{web_yaml}");
+    assert!(!web_yaml.contains("cats-core"), "%% dep must not become platform-suffixed on JS: {web_yaml}");
+
+    let shared_yaml = fs::read_to_string(root.join("shared/scpm.yaml")).unwrap();
+    assert!(shared_yaml.contains("org.typelevel::cats-kernel"), "{shared_yaml}");
+    assert!(shared_yaml.contains("org.typelevel::cats-effect"), "{shared_yaml}");
+    assert!(!shared_yaml.contains("jvm-only-oops"), "{shared_yaml}");
+}
+
+#[test]
+fn build_local_val_beats_object_member_and_ambiguous_object_members_warn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("sym-scope");
+    write_files(
+        &root,
+        &[
+            (
+                "project/Versions.scala",
+                r#"
+object Versions {
+  val chosen = "2.13.16"
+  val ambig = "1.0.0"
+}
+object OtherVersions {
+  val ambig = "2.0.0"
+}
+"#,
+            ),
+            (
+                "build.sbt",
+                r#"
+val chosen = "3.3.4"
+scalaVersion := chosen
+libraryDependencies += "org.example" % "qualified-ok" % Versions.chosen
+libraryDependencies += "org.example" % "ambig-lib" % ambig
+"#,
+            ),
+        ],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["kind"] == "ambiguous-symbol"
+            && w["message"].as_str().is_some_and(|m| m.contains("ambig")
+                && m.contains("Versions.ambig")
+                && m.contains("OtherVersions.ambig"))),
+        "{warnings:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let v = &ws.modules[0].variants[0];
+    // Build-local `val chosen = "3.3.4"` wins over `Versions.chosen = "2.13.16"`.
+    assert_eq!(v.scala.as_ref().unwrap().full, "3.3.4");
+    // Explicit qualified `Versions.chosen` still resolves to "2.13.16".
+    let q = v.dependencies.iter().find(|d| d.coord.to_string() == "org.example:qualified-ok").unwrap();
+    assert_eq!(q.version.to_string(), "2.13.16");
+    // Ambiguous `ambig` must NOT silently pick one of the versions.
+    assert!(!v.dependencies.iter().any(|d| d.coord.to_string() == "org.example:ambig-lib"));
+}
+
+#[test]
+fn auto_scala_library_false_requires_positive_evidence_and_respects_scala_sources_or_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("auto-scala");
+    write_files(
+        &root,
+        &[
+            (
+                "build.sbt",
+                r#"
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val withScalaSrc = (project in file("with-scala-src")).settings(
+  autoScalaLibrary := false,
+  crossPaths := false,
+)
+
+lazy val withExplicitLib = (project in file("with-explicit-lib")).settings(
+  autoScalaLibrary := false,
+  crossPaths := false,
+  libraryDependencies += "org.scala-lang" % "scala-library" % "2.13.16",
+)
+
+lazy val bareAutoFalse = (project in file("bare-auto-false")).settings(
+  autoScalaLibrary := false,
+)
+
+lazy val javaWithSources = (project in file("java-with-sources")).settings(
+  autoScalaLibrary := false,
+)
+
+lazy val javaWithCrossPaths = (project in file("java-with-cross-paths")).settings(
+  autoScalaLibrary := false,
+  crossPaths := false,
+)
+"#,
+            ),
+            ("with-scala-src/src/main/scala/App.scala", "object App\n"),
+            ("java-with-sources/src/main/java/Lib.java", "public class Lib {}\n"),
+        ],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let ws = workspace::load(&root).unwrap();
+
+    // Modules with Scala sources, explicit scala-library, or no positive Java-only evidence keep Scala enabled.
+    assert!(ws.module("with-scala-src").unwrap().variants[0].scala.is_some());
+    assert!(ws.module("with-explicit-lib").unwrap().variants[0].scala.is_some());
+    assert!(ws.module("bare-auto-false").unwrap().variants[0].scala.is_some());
+
+    // Modules with positive Java-only evidence (Java sources or `crossPaths := false`, no Scala evidence) emit `scala: none`.
+    assert!(ws.module("java-with-sources").unwrap().variants[0].scala.is_none());
+    assert!(ws.module("java-with-cross-paths").unwrap().variants[0].scala.is_none());
+
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("with-scala-src"))));
+    assert!(warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("with-explicit-lib"))));
+    assert!(warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("bare-auto-false"))));
+}
+
+#[test]
+fn custom_resolver_named_central_is_retained_with_distinct_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("custom-central");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+resolvers += "Central" at "https://corp.example/maven2"
+"#,
+        )],
+    );
+
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
+    let yaml = fs::read_to_string(root.join(MODULE_FILE)).unwrap();
+    assert!(yaml.contains("- central\n"), "{yaml}");
+    assert!(yaml.contains("id: central-2\n"), "{yaml}");
+    assert!(yaml.contains("url: https://corp.example/maven2\n"), "{yaml}");
+    let ws = workspace::load(&root).unwrap();
+    assert_eq!(ws.config.repositories.len(), 2);
+}
+
+#[test]
+fn per_variant_version_conflict_tracking_does_not_leak_across_variants() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("variant-versions");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+scalaVersion := "3.3.4"
+crossScalaVersions := Seq("2.13.16", "3.3.4")
+
+libraryDependencies ++= (CrossVersion.partialVersion(scalaVersion.value) match {
+  case Some((2, 13)) => Seq("org.example" %% "lib" % "1.0.0")
+  case Some((3, _))  => Seq("org.example" %% "lib" % "2.0.0")
+  case _             => Nil
+})
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    assert!(
+        json.get("warnings")
+            .and_then(Value::as_array)
+            .is_none_or(|ws_w| ws_w.iter().all(|w| !w["message"].as_str().unwrap_or("").contains("conflicting"))),
+        "should not emit false cross-variant conflict warning: {json:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let m = &ws.modules[0];
+    let v213 = m.variants.iter().find(|v| v.id == "variant-versions@jvm-2.13").unwrap();
+    let v3 = m.variants.iter().find(|v| v.id == "variant-versions@jvm-3").unwrap();
+    assert_eq!(v213.dependencies[0].version.to_string(), "1.0.0");
+    assert_eq!(v3.dependencies[0].version.to_string(), "2.0.0");
+}
+
+#[test]
+fn catalog_ordering_is_deterministic_across_imports() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("det-catalog");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+ThisBuild / scalaVersion := "3.3.4"
+lazy val a = (project in file("a")).settings(
+  libraryDependencies ++= Seq(
+    "org.zeta" %% "z-lib" % "1.0.0",
+    "com.alpha" % "a-lib" % "2.0.0",
+    "dev.mid" %% "m-lib" % "3.0.0",
+  ),
+)
+lazy val b = (project in file("b")).settings(
+  libraryDependencies ++= Seq(
+    "dev.mid" %% "m-lib" % "3.0.0",
+    "org.zeta" %% "z-lib" % "1.0.0",
+    "com.alpha" % "a-lib" % "2.0.0",
+  ),
+)
+"#,
+        )],
+    );
+
+    let out1 = tmp.path().join("out1");
+    let out2 = tmp.path().join("out2");
+    scpm(tmp.path(), tmp.path()).args(["import", "sbt", "det-catalog", "--output", "out1"]).assert().success();
+    scpm(tmp.path(), tmp.path()).args(["import", "sbt", "det-catalog", "--output", "out2"]).assert().success();
+    let ws1 = fs::read_to_string(out1.join(WORKSPACE_FILE)).unwrap();
+    let ws2 = fs::read_to_string(out2.join(WORKSPACE_FILE)).unwrap();
+    assert_eq!(ws1, ws2);
+    let idx_a = ws1.find("com.alpha:a-lib").unwrap();
+    let idx_m = ws1.find("dev.mid::m-lib").unwrap();
+    let idx_z = ws1.find("org.zeta::z-lib").unwrap();
+    assert!(idx_a < idx_m && idx_m < idx_z, "catalog not sorted deterministically:\n{ws1}");
+}
+
+#[test]
+fn rejects_escaping_module_paths_and_symlink_redirection() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Parent traversal `..`
+    let root_traversal = tmp.path().join("traversal");
+    write_files(
+        &root_traversal,
+        &[(
+            "build.sbt",
+            r#"
+ThisBuild / scalaVersion := "3.3.4"
+lazy val evil = project in file("../escaped")
+"#,
+        )],
+    );
+    let err_out = scpm(&root_traversal, tmp.path())
+        .args(["--json", "import", "sbt"])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let err_json: Value = serde_json::from_slice(&err_out).unwrap();
+    assert_eq!(err_json["error"]["kind"], "usage");
+    assert!(!tmp.path().join("escaped/scpm.yaml").exists());
+
+    // 2. Absolute path
+    let root_abs = tmp.path().join("abs-path");
+    let outside = tmp.path().join("outside-abs");
+    fs::create_dir_all(&outside).unwrap();
+    write_files(
+        &root_abs,
+        &[(
+            "build.sbt",
+            &format!(
+                "ThisBuild / scalaVersion := \"3.3.4\"\nlazy val evil = project in file(\"{}\")\n",
+                outside.display().to_string().replace('\\', "/")
+            ),
+        )],
+    );
+    let err_out =
+        scpm(&root_abs, tmp.path()).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
+    let err_json: Value = serde_json::from_slice(&err_out).unwrap();
+    assert_eq!(err_json["error"]["kind"], "usage");
+    assert!(!outside.join(MODULE_FILE).exists());
+
+    // 3. Symlink redirection outside output root (Unix)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let root_sym = tmp.path().join("sym-escape");
+        let outside_sym = tmp.path().join("outside-sym");
+        fs::create_dir_all(&outside_sym).unwrap();
+        write_files(
+            &root_sym,
+            &[(
+                "build.sbt",
+                r#"
+ThisBuild / scalaVersion := "3.3.4"
+lazy val sub = project in file("modules/sub")
+"#,
+            )],
+        );
+        fs::create_dir_all(root_sym.join("modules")).unwrap();
+        symlink(&outside_sym, root_sym.join("modules/sub")).unwrap();
+
+        let err_out =
+            scpm(&root_sym, tmp.path()).args(["--json", "import", "sbt"]).assert().code(2).get_output().stdout.clone();
+        let err_json: Value = serde_json::from_slice(&err_out).unwrap();
+        assert_eq!(err_json["error"]["kind"], "usage");
+        assert!(!outside_sym.join(MODULE_FILE).exists());
+    }
 }
