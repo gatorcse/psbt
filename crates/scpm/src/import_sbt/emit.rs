@@ -145,11 +145,13 @@ fn emit_single_module(
     warnings: &mut Vec<ImportWarning>,
 ) -> EmissionPlan {
     let mut combined = build.build_settings.clone();
+    let mut module_only = build.root_settings.clone();
     combined.merge_from(&build.root_settings);
     let mut platforms = Vec::new();
     let mut cross_type = None;
     if let Some(rp) = root_project {
         combined.merge_from(&rp.settings);
+        module_only.merge_from(&rp.settings);
         platforms = rp.platforms.clone();
         cross_type = rp.cross_type;
     }
@@ -167,7 +169,8 @@ fn emit_single_module(
     let name = sanitize_module_name(&raw_name, warnings);
     let explicit_name_needed = name != out_dir_name || !valid_module_name(&out_dir_name);
 
-    let (java_only, scalas) = resolve_module_scalas(&name, source_dir, &combined, &build.build_settings, warnings);
+    let (java_only, scalas) =
+        resolve_module_scalas(&name, source_dir, &combined, &module_only, &build.build_settings, warnings);
 
     let mut module = resolve_module_fields(
         &name,
@@ -340,7 +343,8 @@ fn emit_workspace(
         }
 
         let mod_source_dir = join_rel_dir(source_dir, &p.dir);
-        let (java_only, scalas) = resolve_module_scalas(&name, &mod_source_dir, &merged, &ws_defaults, warnings);
+        let (java_only, scalas) =
+            resolve_module_scalas(&name, &mod_source_dir, &merged, &p.settings, &ws_defaults, warnings);
         let explicit_scala = if java_only {
             true
         } else {
@@ -549,20 +553,29 @@ fn resolve_scala_list(settings: &ExtractedSettings, warnings: &mut Vec<ImportWar
 fn resolve_module_scalas(
     module_name: &str,
     module_dir: &Path,
-    module: &ExtractedSettings,
+    effective: &ExtractedSettings,
+    module_own: &ExtractedSettings,
     ws_defaults: &ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
 ) -> (bool, Vec<ScalaVersion>) {
-    if module.auto_scala_library == Some(false) {
+    if effective.auto_scala_library.or(ws_defaults.auto_scala_library) == Some(false) {
         let sources = scan_module_sources(module_dir);
-        let all_deps =
-            || module.dependencies.iter().chain(module.variant_overrides.values().flat_map(|v| v.dependencies.iter()));
+        let all_deps = || {
+            effective
+                .dependencies
+                .iter()
+                .chain(effective.variant_overrides.values().flat_map(|v| v.dependencies.iter()))
+        };
         let has_explicit_scala_lib = all_deps().any(is_explicit_scala_library);
         let has_scala_cross_dep = all_deps().any(|d| d.cross != CrossKind::Java);
-        let has_compiler_plugins = !module.compiler_plugins.is_empty()
-            || module.variant_overrides.values().any(|v| !v.compiler_plugins.is_empty());
-        let has_explicit_scala_version = module.scala_version.is_some() || !module.cross_scala_versions.is_empty();
-        let has_positive_java_evidence = module.cross_paths == Some(false) || sources.has_java;
+        let has_compiler_plugins = !effective.compiler_plugins.is_empty()
+            || effective.variant_overrides.values().any(|v| !v.compiler_plugins.is_empty());
+        // Check module-level Scala version settings separately from inherited `ThisBuild` defaults
+        // so `ThisBuild / scalaVersion` does not defeat `autoScalaLibrary := false` on Java modules.
+        let has_explicit_scala_version =
+            module_own.scala_version.is_some() || !module_own.cross_scala_versions.is_empty();
+        let cross_paths = effective.cross_paths.or(ws_defaults.cross_paths);
+        let has_positive_java_evidence = cross_paths == Some(false) || sources.has_java;
 
         if sources.has_scala {
             warnings.push(ImportWarning {
@@ -582,10 +595,7 @@ fn resolve_module_scalas(
                     "module `{module_name}` sets `autoScalaLibrary := false` but explicitly depends on `scala-library`/`scala3-library`; keeping Scala enabled instead of emitting `scala: none`"
                 ),
             });
-        } else if module.cross_paths == Some(true)
-            || has_scala_cross_dep
-            || has_compiler_plugins
-            || has_explicit_scala_version
+        } else if cross_paths == Some(true) || has_scala_cross_dep || has_compiler_plugins || has_explicit_scala_version
         {
             warnings.push(ImportWarning {
                 file: None,
@@ -608,7 +618,7 @@ fn resolve_module_scalas(
             });
         }
     }
-    let mut scalas = resolve_scala_list(module, warnings);
+    let mut scalas = resolve_scala_list(effective, warnings);
     if scalas.is_empty() {
         scalas = resolve_scala_list(ws_defaults, warnings);
     }
@@ -658,24 +668,36 @@ fn resolve_module_fields(
         platforms.iter().copied().collect::<BTreeSet<_>>().into_iter().collect()
     };
 
-    let mut dependencies = IndexMap::new();
-    let mut provided_dependencies = IndexMap::new();
-    let mut runtime_dependencies = IndexMap::new();
-    let mut test_dependencies = IndexMap::new();
+    let mut base_deps = DepBuckets::default();
     let mut compiler_plugins = IndexMap::new();
-    let mut base_seen_versions: HashMap<String, String> = HashMap::new();
+    let mut variants: IndexMap<String, ResolvedVariant> = IndexMap::new();
+
+    // Concrete `(Platform, Option<scala_binary>)` variants of this module. Version-conflict
+    // tracking is keyed per concrete variant so overlapping selectors (e.g. `jvm` and `3` both
+    // matching `jvm-3`) share conflict detection and alignment while disjoint variants stay isolated.
+    let concrete_variants: Vec<ConcreteVariant> = if scalas.is_empty() {
+        effective_platforms.iter().map(|&p| (p, None)).collect()
+    } else {
+        let mut cvs = Vec::new();
+        for &p in &effective_platforms {
+            for s in &scalas {
+                cvs.push((p, Some(s.binary.clone())));
+            }
+        }
+        cvs
+    };
+    let mut variant_seen_versions: HashMap<ConcreteVariant, HashMap<String, String>> = HashMap::new();
 
     for dep in &settings.dependencies {
         insert_dep(
             dep,
             name,
-            &effective_platforms,
+            None,
+            &concrete_variants,
             java_only,
-            &mut dependencies,
-            &mut provided_dependencies,
-            &mut runtime_dependencies,
-            &mut test_dependencies,
-            &mut base_seen_versions,
+            &mut base_deps,
+            &mut variants,
+            &mut variant_seen_versions,
             warnings,
         );
     }
@@ -694,12 +716,6 @@ fn resolve_module_fields(
             compiler_plugins.insert(coord, dep_to_entry(plugin));
         }
     }
-
-    // Map variant overrides, expanding `"2"` and filtering to selectors that match this module's variants
-    let mut variants: IndexMap<String, ResolvedVariant> = IndexMap::new();
-    // Scope version-conflict tracking per variant, seeded from base deps so distinct variants
-    // (e.g., `2.13` vs `3`) can independently choose different dependency versions.
-    let mut variant_seen_versions: HashMap<String, HashMap<String, String>> = HashMap::new();
 
     // CrossType.Full source directories (`shared/src/...` + per-platform `<plat>/src/...`)
     let (sources, resources, test_sources, test_resources) =
@@ -728,16 +744,25 @@ fn resolve_module_fields(
             (None, None, None, None)
         };
 
+    // Map variant overrides, expanding `"2"` / `"<plat>-2"` and filtering to matching variants
     for (raw_sel, ov) in &settings.variant_overrides {
         let expanded = expand_selector(raw_sel, &scalas);
         for sel in expanded {
-            let matched_platforms = selector_matching_platforms(&sel, &effective_platforms, &scalas);
-            if matched_platforms.is_empty() {
+            let matched_variants = selector_matching_variants(&sel, &effective_platforms, &scalas);
+            if matched_variants.is_empty() {
                 continue;
             }
-            let seen = variant_seen_versions.entry(sel.clone()).or_insert_with(|| base_seen_versions.clone());
-            let rv = variants.entry(sel).or_default();
-            apply_overlay_to_variant(rv, ov, name, &matched_platforms, java_only, seen, warnings);
+            apply_overlay_to_variant(
+                &sel,
+                ov,
+                name,
+                &matched_variants,
+                java_only,
+                &mut base_deps,
+                &mut variants,
+                &mut variant_seen_versions,
+                warnings,
+            );
         }
     }
     variants.retain(|_, v| !v.is_empty());
@@ -772,12 +797,59 @@ fn resolve_module_fields(
         resources,
         test_sources,
         test_resources,
-        dependencies,
-        provided_dependencies,
-        runtime_dependencies,
-        test_dependencies,
+        dependencies: base_deps.dependencies,
+        provided_dependencies: base_deps.provided_dependencies,
+        runtime_dependencies: base_deps.runtime_dependencies,
+        test_dependencies: base_deps.test_dependencies,
         compiler_plugins,
         variants,
+    }
+}
+
+type ConcreteVariant = (Platform, Option<String>);
+
+#[derive(Default)]
+struct DepBuckets {
+    dependencies: IndexMap<String, DepEntry>,
+    provided_dependencies: IndexMap<String, DepEntry>,
+    runtime_dependencies: IndexMap<String, DepEntry>,
+    test_dependencies: IndexMap<String, DepEntry>,
+}
+
+impl DepBuckets {
+    fn insert(&mut self, scope: Scope, coord: String, entry: DepEntry) {
+        let target = match scope {
+            Scope::Compile => &mut self.dependencies,
+            Scope::Provided => &mut self.provided_dependencies,
+            Scope::Runtime => &mut self.runtime_dependencies,
+            Scope::Test => &mut self.test_dependencies,
+        };
+        target.insert(coord, entry);
+    }
+}
+
+fn insert_into_variant(rv: &mut ResolvedVariant, scope: Scope, coord: String, entry: DepEntry) {
+    let target = match scope {
+        Scope::Compile => &mut rv.dependencies,
+        Scope::Provided => &mut rv.provided_dependencies,
+        Scope::Runtime => &mut rv.runtime_dependencies,
+        Scope::Test => &mut rv.test_dependencies,
+    };
+    target.insert(coord, entry);
+}
+
+fn concrete_selector((plat, scala): &ConcreteVariant) -> String {
+    match scala {
+        Some(bin) => format!("{}-{bin}", plat.as_str()),
+        None => plat.as_str().to_string(),
+    }
+}
+
+fn jvm_selector_for(current_selector: Option<&str>) -> String {
+    match current_selector {
+        None => "jvm".to_string(),
+        Some(sel) if sel == "jvm" || sel.starts_with("jvm-") => sel.to_string(),
+        Some(sel) => format!("jvm-{sel}"),
     }
 }
 
@@ -790,21 +862,38 @@ fn expand_selector(raw: &str, scalas: &[ScalaVersion]) -> Vec<String> {
             }
         }
         out
+    } else if let Some(prefix) = raw.strip_suffix("-2") {
+        let mut out = Vec::new();
+        for s in scalas {
+            if s.binary.starts_with("2.") {
+                let sel = format!("{prefix}-{}", s.binary);
+                if !out.contains(&sel) {
+                    out.push(sel);
+                }
+            }
+        }
+        out
     } else {
         vec![raw.to_string()]
     }
 }
 
-fn selector_matching_platforms(selector: &str, platforms: &[Platform], scalas: &[ScalaVersion]) -> Vec<Platform> {
+fn selector_matching_variants(selector: &str, platforms: &[Platform], scalas: &[ScalaVersion]) -> Vec<ConcreteVariant> {
     let Ok(parsed) = VariantSelector::parse(selector) else {
         return Vec::new();
     };
     let mut matched = Vec::new();
     for &p in platforms {
-        let hits =
-            if scalas.is_empty() { parsed.matches(p, None) } else { scalas.iter().any(|s| parsed.matches(p, Some(s))) };
-        if hits {
-            matched.push(p);
+        if scalas.is_empty() {
+            if parsed.matches(p, None) {
+                matched.push((p, None));
+            }
+        } else {
+            for s in scalas {
+                if parsed.matches(p, Some(s)) {
+                    matched.push((p, Some(s.binary.clone())));
+                }
+            }
         }
     }
     matched
@@ -814,13 +903,12 @@ fn selector_matching_platforms(selector: &str, platforms: &[Platform], scalas: &
 fn insert_dep(
     dep: &ParsedDep,
     module_name: &str,
-    target_platforms: &[Platform],
+    current_selector: Option<&str>,
+    target_variants: &[ConcreteVariant],
     java_only: bool,
-    dependencies: &mut IndexMap<String, DepEntry>,
-    provided_dependencies: &mut IndexMap<String, DepEntry>,
-    runtime_dependencies: &mut IndexMap<String, DepEntry>,
-    test_dependencies: &mut IndexMap<String, DepEntry>,
-    seen_versions: &mut HashMap<String, String>,
+    base_deps: &mut DepBuckets,
+    variants: &mut IndexMap<String, ResolvedVariant>,
+    seen_versions: &mut HashMap<ConcreteVariant, HashMap<String, String>>,
     warnings: &mut Vec<ImportWarning>,
 ) {
     if java_only && dep.cross != CrossKind::Java {
@@ -835,22 +923,57 @@ fn insert_dep(
         });
         return;
     }
+
+    // Handle Scala-only `%%` dependencies on modules/selectors that include non-JVM platforms.
+    // When `Platform::Jvm` is also targeted, emit under the matching JVM variant selector
+    // (`jvm` / `jvm-<scala>`) while warning about the non-JVM platforms that cannot represent `%%`.
+    let mut redirected_selector: Option<String> = None;
+    let mut redirected_variants: Vec<ConcreteVariant> = Vec::new();
     if dep.cross == CrossKind::Binary && !dep.platform_cross {
-        let non_jvm: Vec<&str> = target_platforms.iter().filter(|p| **p != Platform::Jvm).map(|p| p.as_str()).collect();
+        let non_jvm: Vec<&str> = target_variants
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| *p != Platform::Jvm)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|p| p.as_str())
+            .collect();
         if !non_jvm.is_empty() {
+            let jvm_variants: Vec<ConcreteVariant> =
+                target_variants.iter().filter(|(p, _)| *p == Platform::Jvm).cloned().collect();
+            if jvm_variants.is_empty() {
+                warnings.push(ImportWarning {
+                    file: None,
+                    line: Some(dep.line),
+                    kind: "dependency",
+                    message: format!(
+                        "skipping Scala-only `%%` dependency `{}` on module `{module_name}` targeting non-JVM platform(s) [{}]; scpm's `::` adds platform suffixes on non-JVM platforms (use `%%%` for cross-platform dependencies, move JVM-only deps to `variants.jvm`, or specify an explicit `org:name_<scalaBin>` coordinate)",
+                        dep.coord_string(),
+                        non_jvm.join(", ")
+                    ),
+                });
+                return;
+            }
+            let jvm_sel = jvm_selector_for(current_selector);
             warnings.push(ImportWarning {
                 file: None,
                 line: Some(dep.line),
                 kind: "dependency",
                 message: format!(
-                    "skipping Scala-only `%%` dependency `{}` on module `{module_name}` targeting non-JVM platform(s) [{}]; scpm's `::` adds platform suffixes on non-JVM platforms (use `%%%` for cross-platform dependencies, move JVM-only deps to `variants.jvm`, or specify an explicit `org:name_<scalaBin>` coordinate)",
+                    "Scala-only `%%` dependency `{}` on module `{module_name}` cannot be represented on non-JVM platform(s) [{}]; emitted under `variants.{jvm_sel}` for JVM only (use `%%%` for cross-platform dependencies, or specify an explicit `org:name_<scalaBin>` coordinate for non-JVM platforms)",
                     dep.coord_string(),
                     non_jvm.join(", ")
                 ),
             });
-            return;
+            redirected_selector = Some(jvm_sel);
+            redirected_variants = jvm_variants;
         }
     }
+
+    let eff_selector: Option<&str> = redirected_selector.as_deref().or(current_selector);
+    let eff_variants: &[ConcreteVariant] =
+        if redirected_selector.is_some() { &redirected_variants } else { target_variants };
+
     let coord = dep.coord_string();
     if let Err(e) = Coord::parse(&coord) {
         warnings.push(ImportWarning {
@@ -861,69 +984,109 @@ fn insert_dep(
         });
         return;
     }
-    let mut entry = dep_to_entry(dep);
-    if let Some(prev) = seen_versions.get(&coord) {
-        if *prev != entry.version {
-            warnings.push(ImportWarning {
-                file: None,
-                line: Some(dep.line),
-                kind: "dependency",
-                message: format!(
-                    "`{coord}` declared with conflicting versions `{prev}` and `{}` across scopes; aligning to `{prev}` (scpm requires one version per coordinate)",
-                    entry.version
-                ),
-            });
-            entry.version = prev.clone();
+
+    let mut prior_versions: Vec<String> = Vec::new();
+    for cv in eff_variants {
+        if let Some(prev) = seen_versions.get(cv).and_then(|m| m.get(&coord))
+            && !prior_versions.contains(prev)
+        {
+            prior_versions.push(prev.clone());
         }
-    } else {
-        seen_versions.insert(coord.clone(), entry.version.clone());
     }
-    let target = match dep.scope {
-        Scope::Compile => dependencies,
-        Scope::Provided => provided_dependencies,
-        Scope::Runtime => runtime_dependencies,
-        Scope::Test => test_dependencies,
-    };
-    target.insert(coord, entry);
+
+    if prior_versions.len() > 1 {
+        // Overlapping concrete variants already disagree on `coord`'s version (e.g., `2.13` vs `3`);
+        // emit per concrete variant so each variant aligns to its own version without conflicts.
+        for cv in eff_variants {
+            let mut entry = dep_to_entry(dep);
+            if let Some(prev) = seen_versions.get(cv).and_then(|m| m.get(&coord)).cloned() {
+                if prev != entry.version {
+                    warnings.push(ImportWarning {
+                        file: None,
+                        line: Some(dep.line),
+                        kind: "dependency",
+                        message: format!(
+                            "`{coord}` declared with conflicting versions `{prev}` and `{}` across scopes; aligning to `{prev}` (scpm requires one version per coordinate)",
+                            entry.version
+                        ),
+                    });
+                    entry.version = prev;
+                }
+            } else {
+                seen_versions.entry(cv.clone()).or_default().insert(coord.clone(), entry.version.clone());
+            }
+            let sel = concrete_selector(cv);
+            insert_into_variant(variants.entry(sel).or_default(), dep.scope, coord.clone(), entry);
+        }
+        return;
+    }
+
+    let mut entry = dep_to_entry(dep);
+    if let Some(prev) = prior_versions.first()
+        && *prev != entry.version
+    {
+        warnings.push(ImportWarning {
+            file: None,
+            line: Some(dep.line),
+            kind: "dependency",
+            message: format!(
+                "`{coord}` declared with conflicting versions `{prev}` and `{}` across scopes; aligning to `{prev}` (scpm requires one version per coordinate)",
+                entry.version
+            ),
+        });
+        entry.version = prev.clone();
+    }
+    for cv in eff_variants {
+        seen_versions.entry(cv.clone()).or_default().insert(coord.clone(), entry.version.clone());
+    }
+
+    match eff_selector {
+        None => base_deps.insert(dep.scope, coord, entry),
+        Some(sel) => insert_into_variant(variants.entry(sel.to_string()).or_default(), dep.scope, coord, entry),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_overlay_to_variant(
-    rv: &mut ResolvedVariant,
+    selector: &str,
     ov: &VariantOverlay,
     module_name: &str,
-    target_platforms: &[Platform],
+    target_variants: &[ConcreteVariant],
     java_only: bool,
-    seen_versions: &mut HashMap<String, String>,
+    base_deps: &mut DepBuckets,
+    variants: &mut IndexMap<String, ResolvedVariant>,
+    seen_versions: &mut HashMap<ConcreteVariant, HashMap<String, String>>,
     warnings: &mut Vec<ImportWarning>,
 ) {
-    rv.scalac_options.extend(ov.scalac_options.iter().cloned());
-    rv.javac_options.extend(ov.javac_options.iter().cloned());
-    rv.jvm_options.extend(ov.jvm_options.iter().cloned());
-    for (k, v) in &ov.env {
-        rv.env.insert(k.clone(), v.clone());
+    {
+        let rv = variants.entry(selector.to_string()).or_default();
+        rv.scalac_options.extend(ov.scalac_options.iter().cloned());
+        rv.javac_options.extend(ov.javac_options.iter().cloned());
+        rv.jvm_options.extend(ov.jvm_options.iter().cloned());
+        for (k, v) in &ov.env {
+            rv.env.insert(k.clone(), v.clone());
+        }
+        for plugin in &ov.compiler_plugins {
+            if !java_only {
+                let coord = plugin.coord_string();
+                if Coord::parse(&coord).is_ok() {
+                    rv.compiler_plugins.insert(coord, dep_to_entry(plugin));
+                }
+            }
+        }
     }
     for dep in &ov.dependencies {
         insert_dep(
             dep,
             module_name,
-            target_platforms,
+            Some(selector),
+            target_variants,
             java_only,
-            &mut rv.dependencies,
-            &mut rv.provided_dependencies,
-            &mut rv.runtime_dependencies,
-            &mut rv.test_dependencies,
+            base_deps,
+            variants,
             seen_versions,
             warnings,
         );
-    }
-    for plugin in &ov.compiler_plugins {
-        if !java_only {
-            let coord = plugin.coord_string();
-            if Coord::parse(&coord).is_ok() {
-                rv.compiler_plugins.insert(coord, dep_to_entry(plugin));
-            }
-        }
     }
 }
 

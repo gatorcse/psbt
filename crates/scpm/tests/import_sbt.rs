@@ -641,11 +641,12 @@ fn library_dependencies_assign_replaces_scope_and_minus_removes() {
             r#"
 scalaVersion := "3.3.4"
 libraryDependencies ++= Seq(
+  "io.circe" %% "circe-core" % "0.14.10",
   "org.typelevel" %% "cats-core" % "2.12.0",
   "com.google.guava" % "guava" % "33.4.0-jre",
   "org.scalameta" %% "munit" % "1.0.2" % Test,
 )
-// Replace Test scope only: compile deps must survive, munit must be replaced by scalatest.
+// Replace Test scope only: unrelated compile dep (circe-core) must survive, munit must be replaced by scalatest.
 Test / libraryDependencies := Seq(
   "org.scalatest" %% "scalatest" % "3.2.19" % Test,
 )
@@ -671,6 +672,7 @@ libraryDependencies -= unknownDep
     let ws = workspace::load(&root).unwrap();
     let v = &ws.modules[0].variants[0];
     let deps: Vec<(String, Scope)> = v.dependencies.iter().map(|d| (d.coord.to_string(), d.scope)).collect();
+    assert!(deps.contains(&("io.circe::circe-core".to_string(), Scope::Compile)), "{deps:#?}");
     assert!(deps.contains(&("dev.zio::zio".to_string(), Scope::Compile)), "{deps:#?}");
     assert!(deps.contains(&("org.scalatest::scalatest".to_string(), Scope::Test)), "{deps:#?}");
     assert!(!deps.iter().any(|(c, _)| c.contains("guava")), "{deps:#?}");
@@ -766,7 +768,14 @@ lazy val shared = crossProject(JVMPlatform, JSPlatform)
     let shared_yaml = fs::read_to_string(root.join("shared/scpm.yaml")).unwrap();
     assert!(shared_yaml.contains("org.typelevel::cats-kernel"), "{shared_yaml}");
     assert!(shared_yaml.contains("org.typelevel::cats-effect"), "{shared_yaml}");
-    assert!(!shared_yaml.contains("jvm-only-oops"), "{shared_yaml}");
+    assert!(shared_yaml.contains("org.example::jvm-only-oops"), "{shared_yaml}");
+
+    let ws = workspace::load(&root).unwrap();
+    let shared = ws.module("shared").unwrap();
+    let jvm_v = shared.variants.iter().find(|v| v.id == "shared@jvm-3").unwrap();
+    let js_v = shared.variants.iter().find(|v| v.id == "shared@js-3").unwrap();
+    assert!(jvm_v.dependencies.iter().any(|d| d.coord.to_string() == "org.example::jvm-only-oops"));
+    assert!(!js_v.dependencies.iter().any(|d| d.coord.to_string() == "org.example::jvm-only-oops"));
 }
 
 #[test]
@@ -1059,4 +1068,319 @@ lazy val sub = project in file("modules/sub")
         assert_eq!(err_json["error"]["kind"], "usage");
         assert!(!outside_sym.join(MODULE_FILE).exists());
     }
+}
+
+#[test]
+fn repeated_settings_ref_expands_again_while_cycles_terminate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("settings-reexpand");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+val baseDeps = Seq(
+  libraryDependencies += "org.example" %% "reapplied" % "1.0.0",
+)
+val cycA = Seq(cycB)
+val cycB = Seq(cycA)
+
+lazy val app = (project in file("app")).settings(
+  scalaVersion := "3.3.4",
+  baseDeps,
+  libraryDependencies := Nil,
+  baseDeps,
+  cycA,
+)
+"#,
+        )],
+    );
+
+    scpm(&root, tmp.path()).args(["import", "sbt"]).assert().success();
+    let ws = workspace::load(&root).unwrap();
+    let app = ws.module("app").unwrap();
+    let deps: Vec<String> = app.variants[0].dependencies.iter().map(|d| d.coord.to_string()).collect();
+    assert_eq!(deps, vec!["org.example::reapplied"]);
+}
+
+#[test]
+fn dep_removal_matches_full_module_id_and_differs_between_minus_and_minus_minus() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("dep-removal-exact");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val exact = (project in file("exact")).settings(
+  libraryDependencies ++= Seq(
+    "org.example" %% "ver-lib" % "1.0.0",
+    ("org.example" % "clf-lib" % "1.0.0").classifier("linux"),
+    ("org.example" % "exc-lib" % "1.0.0").exclude("org.slf4j", "slf4j-api"),
+    ("org.example" % "intrans-lib" % "1.0.0").intransitive(),
+  ),
+  // Mismatched version/classifier/exclusions/intransitive must NOT remove existing deps:
+  libraryDependencies -= "org.example" %% "ver-lib" % "2.0.0",
+  libraryDependencies -= "org.example" % "clf-lib" % "1.0.0",
+  libraryDependencies -= "org.example" % "exc-lib" % "1.0.0",
+  libraryDependencies -= "org.example" % "intrans-lib" % "1.0.0",
+  // Exact match DOES remove:
+  libraryDependencies -= ("org.example" % "clf-lib" % "1.0.0").classifier("linux"),
+)
+
+lazy val dupDiff = (project in file("dup-diff")).settings(
+  libraryDependencies += "org.example" %% "dup-one" % "1.0.0",
+  libraryDependencies += "org.example" %% "dup-one" % "1.0.0",
+  libraryDependencies += "org.example" %% "dup-all" % "1.0.0",
+  libraryDependencies += "org.example" %% "dup-all" % "1.0.0",
+  // `--=` removes at most ONE matching occurrence per operand (one `dup-one` survives).
+  libraryDependencies --= Seq("org.example" %% "dup-one" % "1.0.0"),
+  // `-=` removes ALL matching occurrences (`dup-all` is completely gone).
+  libraryDependencies -= "org.example" %% "dup-all" % "1.0.0",
+)
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| m.contains("ver-lib"))),
+        "mismatched version removal should warn: {warnings:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let exact_deps: Vec<String> =
+        ws.module("exact").unwrap().variants[0].dependencies.iter().map(|d| d.coord.to_string()).collect();
+    assert!(exact_deps.contains(&"org.example::ver-lib".to_string()), "{exact_deps:#?}");
+    assert!(!exact_deps.contains(&"org.example:clf-lib".to_string()), "{exact_deps:#?}");
+    assert!(exact_deps.contains(&"org.example:exc-lib".to_string()), "{exact_deps:#?}");
+    assert!(exact_deps.contains(&"org.example:intrans-lib".to_string()), "{exact_deps:#?}");
+
+    let dup_deps: Vec<String> =
+        ws.module("dup-diff").unwrap().variants[0].dependencies.iter().map(|d| d.coord.to_string()).collect();
+    assert!(dup_deps.contains(&"org.example::dup-one".to_string()), "one copy should remain: {dup_deps:#?}");
+    assert!(!dup_deps.contains(&"org.example::dup-all".to_string()), "all copies should be removed: {dup_deps:#?}");
+}
+
+#[test]
+fn platform_scoped_library_dependencies_replace_clears_platform_deps_and_warns_on_shared() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("plat-clear");
+    write_files(
+        &root,
+        &[
+            (
+                "project/plugins.sbt",
+                r#"
+addSbtPlugin("org.scala-js" % "sbt-scalajs" % "1.16.0")
+addSbtPlugin("org.portable-scala" % "sbt-scalajs-crossproject" % "1.3.2")
+"#,
+            ),
+            (
+                "build.sbt",
+                r#"
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val shared = crossProject(JVMPlatform, JSPlatform)
+  .in(file("shared"))
+  .settings(
+    libraryDependencies += "org.typelevel" %%% "cats-core" % "2.12.0",
+  )
+  .jvmSettings(
+    libraryDependencies += "org.example" %% "jvm-old" % "1.0.0",
+  )
+  .jvmSettings(
+    libraryDependencies := Seq("org.example" %% "jvm-new" % "2.0.0"),
+  )
+"#,
+            ),
+        ],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w["message"].as_str().is_some_and(|m| {
+            m.contains("jvm") && m.contains("org.typelevel::cats-core") && m.contains("cannot drop shared")
+        })),
+        "expected warning for shared dep on jvmSettings := : {warnings:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let shared = ws.module("shared").unwrap();
+    let jvm_v = shared.variants.iter().find(|v| v.id == "shared@jvm-3").unwrap();
+    let jvm_coords: Vec<String> = jvm_v.dependencies.iter().map(|d| d.coord.to_string()).collect();
+    assert!(!jvm_coords.contains(&"org.example::jvm-old".to_string()), "{jvm_coords:#?}");
+    assert!(jvm_coords.contains(&"org.example::jvm-new".to_string()), "{jvm_coords:#?}");
+}
+
+#[test]
+fn scala_version_guards_and_subseries_conditions_evaluate_precisely_or_warn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("cond-precise");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+ThisBuild / crossScalaVersions := Seq("2.12.20", "2.13.16", "3.3.4")
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val good = (project in file("good")).settings(
+  scalacOptions ++= (CrossVersion.partialVersion(scalaVersion.value) match {
+    case Some((2, n)) if n >= 13 => Seq("-Xsource:3")
+    case Some((2, n)) if 12 >= n => Seq("-Xlint:unused")
+    case _                       => Nil
+  }),
+  // Sub-series check on configured 3.3.4 must evaluate to false for 3.5, NOT emit under all of 3!
+  scalacOptions ++= (if (scalaVersion.value.startsWith("3.5")) Seq("-Wwrong-for-33") else Seq("-Wright-for-33")),
+)
+
+lazy val s35 = (project in file("s35")).settings(
+  scalaVersion := "3.5.2",
+  scalacOptions ++= (if (scalaVersion.value.startsWith("3.5")) Seq("-Wfor-35") else Nil),
+)
+
+lazy val unreduced = (project in file("unreduced")).settings(
+  scalacOptions ++= (CrossVersion.partialVersion(scalaVersion.value) match {
+    case Some((2, n)) if unrelatedVar >= 13 => Seq("-Xbad-guard")
+    case _                                  => Nil
+  }),
+  // Non-scalaVersion key must not match as scalaVersion
+  scalacOptions ++= (if (scalaJSVersion.startsWith("1")) Seq("-Xbad-js") else Nil),
+  // Unsupported comparison operator on scalaVersion must warn
+  scalacOptions ++= (if (scalaVersion.value >= "3.5") Seq("-Xbad-cmp") else Nil),
+)
+
+lazy val splitSeries = (project in file("split-series")).settings(
+  crossScalaVersions := Seq("3.5.2", "3.9.0"),
+  scalaVersion := "3.5.2",
+  // Varies within Scala 3 (true for 3.5.2, false for 3.9.0) -> must warn rather than emit broad `3` selector!
+  scalacOptions ++= (if (scalaVersion.value.startsWith("3.5")) Seq("-Wambig-35") else Nil),
+)
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings.len() >= 4,
+        "expected warnings for unreduced guard, non-scala key, bad op, and split series: {warnings:#?}"
+    );
+
+    let ws = workspace::load(&root).unwrap();
+    let opts = |mod_name: &str, vid: &str| {
+        ws.module(mod_name).unwrap().variants.iter().find(|v| v.id == vid).unwrap().scalac_options.clone()
+    };
+
+    assert_eq!(opts("good", "good@jvm-2.13"), ["-Xsource:3", "-Wright-for-33"]);
+    assert_eq!(opts("good", "good@jvm-2.12"), ["-Xlint:unused", "-Wright-for-33"]);
+    assert_eq!(opts("good", "good@jvm-3"), ["-Wright-for-33"]);
+    assert_eq!(opts("s35", "s35@jvm-3"), ["-Wfor-35"]);
+    assert!(opts("unreduced", "unreduced@jvm-2.13").is_empty());
+    assert!(opts("unreduced", "unreduced@jvm-3").is_empty());
+    assert!(opts("split-series", "split-series@jvm-3").is_empty());
+}
+
+#[test]
+fn single_module_java_only_with_this_build_scala_version_emits_scala_none() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("java-single");
+    write_files(
+        &root,
+        &[(
+            "build.sbt",
+            r#"
+ThisBuild / scalaVersion := "3.3.4"
+autoScalaLibrary := false
+crossPaths := false
+libraryDependencies += "com.google.guava" % "guava" % "33.4.0-jre"
+"#,
+        )],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    assert!(
+        json.get("warnings")
+            .and_then(Value::as_array)
+            .is_none_or(|ws_w| ws_w.iter().all(|w| !w["message"].as_str().unwrap_or("").contains("autoScalaLibrary"))),
+        "ThisBuild / scalaVersion must not defeat autoScalaLibrary := false: {json:#?}"
+    );
+    let ws = workspace::load(&root).unwrap();
+    assert!(ws.modules[0].variants[0].scala.is_none(), "expected scala: none");
+}
+
+#[test]
+fn overlapping_variant_selectors_detect_conflicts_and_double_percent_redirects_to_jvm_scala() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("overlap-and-jvm-redirect");
+    write_files(
+        &root,
+        &[
+            (
+                "project/plugins.sbt",
+                r#"
+addSbtPlugin("org.scala-js" % "sbt-scalajs" % "1.16.0")
+addSbtPlugin("org.portable-scala" % "sbt-scalajs-crossproject" % "1.3.2")
+"#,
+            ),
+            (
+                "build.sbt",
+                r#"
+ThisBuild / crossScalaVersions := Seq("2.13.16", "3.3.4")
+ThisBuild / scalaVersion := "3.3.4"
+
+lazy val shared = crossProject(JVMPlatform, JSPlatform)
+  .in(file("shared"))
+  .settings(
+    // Scala-2.13-only `%%` dep on a crossProject should land in `variants.jvm-2.13` with warning for `js`.
+    libraryDependencies ++= (CrossVersion.partialVersion(scalaVersion.value) match {
+      case Some((2, 13)) => Seq("org.example" %% "s213-jvm-only" % "1.0.0")
+      case Some((3, _))  => Seq("org.example" % "overlap-lib" % "2.0.0" % Test)
+      case _             => Nil
+    }),
+  )
+  .jvmSettings(
+    // Overlaps with the `3` selector above on concrete variant `(jvm, 3)` with a conflicting version!
+    libraryDependencies += "org.example" % "overlap-lib" % "1.0.0",
+  )
+"#,
+            ),
+        ],
+    );
+
+    let out = scpm(&root, tmp.path()).args(["--json", "import", "sbt"]).assert().success().get_output().stdout.clone();
+    let json: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = json["warnings"].as_array().unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["message"].as_str().is_some_and(|m| m.contains("s213-jvm-only") && m.contains("jvm-2.13"))),
+        "{warnings:#?}"
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w["message"].as_str().is_some_and(|m| m.contains("overlap-lib") && m.contains("conflicting"))),
+        "overlapping selectors `jvm` and `3` must detect conflict on `jvm-3`: {warnings:#?}"
+    );
+
+    // Must load cleanly with zero load-time version conflicts!
+    let ws = workspace::load(&root).unwrap();
+    let shared = ws.module("shared").unwrap();
+    let has_dep = |vid: &str, coord: &str| {
+        shared.variants.iter().find(|v| v.id == vid).unwrap().dependencies.iter().any(|d| d.coord.to_string() == coord)
+    };
+    assert!(has_dep("shared@jvm-2.13", "org.example::s213-jvm-only"));
+    assert!(!has_dep("shared@jvm-3", "org.example::s213-jvm-only"));
+    assert!(!has_dep("shared@js-2.13", "org.example::s213-jvm-only"));
+    assert!(!has_dep("shared@js-3", "org.example::s213-jvm-only"));
 }

@@ -15,10 +15,11 @@ pub mod plugins;
 
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::config::{MODULE_FILE, ModuleFile, WORKSPACE_FILE, WorkspaceFile};
 use crate::diag::{Diagnostic, Diagnostics};
@@ -161,6 +162,10 @@ pub fn import_sbt(source_dir: &Path, opts: &ImportOptions) -> Result<ImportRepor
             }
             if out.exists() {
                 out.canonicalize().map_err(|e| ImportError::Io(format!("cannot access {}: {e}", out.display())))?
+            } else if out.is_relative() {
+                std::env::current_dir()
+                    .map_err(|e| ImportError::Io(format!("cannot determine current directory: {e}")))?
+                    .join(out)
             } else {
                 out.clone()
             }
@@ -278,33 +283,181 @@ fn write_files_to_dir(root: &Path, files: &[EmittedFile]) -> Result<(), ImportEr
     Ok(())
 }
 
-/// Writes all planned files with full rollback on any I/O error or post-write validation failure.
-fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool) -> Result<(), ImportError> {
-    enum UndoOp {
-        RemoveDir(PathBuf),
-        RemoveFile(PathBuf),
-        RestoreFile(PathBuf, Vec<u8>),
+/// Acquires an exclusive advisory lock keyed to `canon_root` so concurrent `scpm import sbt`
+/// runs targeting the same output directory cannot interleave writes or rollbacks.
+fn acquire_output_lock(canon_root: &Path) -> Result<fs::File, ImportError> {
+    let mut hasher = Sha256::new();
+    hasher.update(canon_root.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        // Include UID so different users on a shared `/tmp` never collide on the same lock file.
+        // SAFETY: `geteuid` has no preconditions and always succeeds.
+        let uid = unsafe { libc::geteuid() };
+        hasher.update(uid.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(32);
+    for b in &digest[..16] {
+        let _ = write!(hex, "{b:02x}");
+    }
+    let lock_path = std::env::temp_dir().join(format!("scpm-import-{hex}.lock"));
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(&lock_path)
+        .map_err(|e| ImportError::Io(format!("cannot open import lock {}: {e}", lock_path.display())))?;
+    file.lock().map_err(|e| ImportError::Io(format!("cannot lock {}: {e}", lock_path.display())))?;
+    Ok(file)
+}
+
+fn open_create_new_nofollow(path: &Path) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    opts.open(path)
+}
+
+fn read_file_nofollow(path: &Path) -> Result<Option<Vec<u8>>, ImportError> {
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", path.display())));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", path.display()))),
     }
 
-    let mut undo_stack: Vec<UndoOp> = Vec::new();
-    let rollback = |ops: Vec<UndoOp>| {
-        for op in ops.into_iter().rev() {
-            match op {
-                UndoOp::RemoveDir(d) => {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        #[cfg(unix)]
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", path.display())));
+        }
+        Err(e) => return Err(ImportError::Io(format!("cannot read existing {}: {e}", path.display()))),
+    };
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| ImportError::Io(format!("cannot read existing {}: {e}", path.display())))?;
+    Ok(Some(bytes))
+}
+
+/// Stages `bytes` into a new sibling temporary file in the destination's canonical parent
+/// directory and atomically renames it into place so existing hard links retain their original
+/// contents and symlinks are never followed.
+fn write_staged_atomic(canon_root: &Path, rel_path: &str, bytes: &[u8]) -> Result<PathBuf, ImportError> {
+    let dest = ensure_no_symlink_escape(canon_root, rel_path)?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| ImportError::Io(format!("destination `{}` has no parent directory", dest.display())))?;
+    let canon_parent =
+        parent.canonicalize().map_err(|e| ImportError::Io(format!("cannot access {}: {e}", parent.display())))?;
+    if !canon_parent.starts_with(canon_root) {
+        return Err(ImportError::Usage(format!(
+            "refusing to write outside output root {}: `{rel_path}` resolves outside root",
+            canon_root.display(),
+        )));
+    }
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", dest.display())));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", dest.display()))),
+    }
+
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".scpm-import-")
+        .tempfile_in(&canon_parent)
+        .map_err(|e| ImportError::Io(format!("cannot stage file in {}: {e}", canon_parent.display())))?;
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.flush())
+        .map_err(|e| ImportError::Io(format!("cannot write staged file for {}: {e}", dest.display())))?;
+
+    // Re-verify path components and root containment immediately before renaming into place.
+    let dest = ensure_no_symlink_escape(canon_root, rel_path)?;
+    let check_parent = dest
+        .parent()
+        .ok_or_else(|| ImportError::Io(format!("destination `{}` has no parent directory", dest.display())))?
+        .canonicalize()
+        .map_err(|e| ImportError::Io(format!("cannot access parent of {}: {e}", dest.display())))?;
+    if !check_parent.starts_with(canon_root) {
+        return Err(ImportError::Usage(format!(
+            "refusing to write outside output root {}: `{rel_path}` resolves outside root",
+            canon_root.display(),
+        )));
+    }
+    tmp.persist(&dest).map_err(|e| ImportError::Io(format!("cannot replace {}: {}", dest.display(), e.error)))?;
+    Ok(dest)
+}
+
+enum UndoOp {
+    RemoveDir(PathBuf),
+    RemoveFile { path: PathBuf, rel_path: String, written_bytes: Vec<u8> },
+    RestoreFile { path: PathBuf, rel_path: String, prev_bytes: Vec<u8>, written_bytes: Vec<u8> },
+}
+
+fn rollback_undo_ops(canon_root: Option<&Path>, ops: Vec<UndoOp>) {
+    for op in ops.into_iter().rev() {
+        match op {
+            UndoOp::RemoveDir(d) => {
+                if fs::symlink_metadata(&d).is_ok_and(|m| !m.file_type().is_symlink()) {
                     let _ = fs::remove_dir(&d);
                 }
-                UndoOp::RemoveFile(f) => {
-                    let _ = fs::remove_file(&f);
+            }
+            UndoOp::RemoveFile { path, rel_path, written_bytes } => {
+                if let Some(root) = canon_root
+                    && ensure_no_symlink_escape(root, &rel_path).is_ok()
+                    && read_file_nofollow(&path).ok().flatten().as_deref() == Some(written_bytes.as_slice())
+                {
+                    let _ = fs::remove_file(&path);
                 }
-                UndoOp::RestoreFile(f, bytes) => {
-                    let _ = fs::write(&f, bytes);
+            }
+            UndoOp::RestoreFile { path, rel_path, prev_bytes, written_bytes } => {
+                if let Some(root) = canon_root
+                    && ensure_no_symlink_escape(root, &rel_path).is_ok()
+                    && read_file_nofollow(&path).ok().flatten().as_deref() == Some(written_bytes.as_slice())
+                {
+                    let _ = write_staged_atomic(root, &rel_path, &prev_bytes);
                 }
             }
         }
+    }
+}
+
+/// Writes all planned files with full rollback on any I/O error or post-write validation failure.
+fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool) -> Result<(), ImportError> {
+    let abs_output = if output_dir.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| ImportError::Io(format!("cannot determine current directory: {e}")))?
+            .join(output_dir)
+    } else {
+        output_dir.to_path_buf()
     };
 
+    let mut undo_stack: Vec<UndoOp> = Vec::new();
+
     fn create_dirs(dir: &Path, undo_stack: &mut Vec<UndoOp>) -> Result<(), ImportError> {
-        let missing: Vec<PathBuf> = dir.ancestors().take_while(|a| !a.exists()).map(Path::to_path_buf).collect();
+        let missing: Vec<PathBuf> =
+            dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         for d in missing.into_iter().rev() {
             match fs::create_dir(&d) {
                 Ok(()) => undo_stack.push(UndoOp::RemoveDir(d)),
@@ -315,14 +468,19 @@ fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool)
         Ok(())
     }
 
+    let mut canon_root_holder: Option<PathBuf> = None;
+    let mut _lock_guard: Option<fs::File> = None;
+
     let result: Result<(), ImportError> = (|| {
-        create_dirs(output_dir, &mut undo_stack)?;
-        let canon_root = output_dir
+        create_dirs(&abs_output, &mut undo_stack)?;
+        let canon_root = abs_output
             .canonicalize()
-            .map_err(|e| ImportError::Io(format!("cannot access {}: {e}", output_dir.display())))?;
+            .map_err(|e| ImportError::Io(format!("cannot access {}: {e}", abs_output.display())))?;
+        _lock_guard = Some(acquire_output_lock(&canon_root)?);
+        canon_root_holder = Some(canon_root.clone());
 
         for f in &plan.files {
-            let dest = ensure_no_symlink_escape(output_dir, &f.rel_path)?;
+            let dest = ensure_no_symlink_escape(&canon_root, &f.rel_path)?;
             if let Some(parent) = dest.parent() {
                 create_dirs(parent, &mut undo_stack)?;
                 let canon_parent = parent
@@ -336,18 +494,11 @@ fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool)
                     )));
                 }
             }
-            // Re-verify the destination itself is not a symlink immediately before opening.
-            match fs::symlink_metadata(&dest) {
-                Ok(meta) if meta.file_type().is_symlink() => {
-                    return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", dest.display())));
-                }
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", dest.display()))),
-            }
+            // Re-verify all components and that the destination itself is not a symlink.
+            let dest = ensure_no_symlink_escape(&canon_root, &f.rel_path)?;
 
             if !force {
-                let mut file = fs::OpenOptions::new().write(true).create_new(true).open(&dest).map_err(|e| {
+                let mut file = open_create_new_nofollow(&dest).map_err(|e| {
                     if e.kind() == io::ErrorKind::AlreadyExists {
                         ImportError::Usage(format!(
                             "refusing to overwrite existing scpm manifest(s) in {}: {}\n  help: pass --force to overwrite, or --dry-run to preview",
@@ -355,42 +506,54 @@ fn write_plan_transactional(output_dir: &Path, plan: &EmissionPlan, force: bool)
                             f.rel_path
                         ))
                     } else {
+                        #[cfg(unix)]
+                        if e.raw_os_error() == Some(libc::ELOOP) {
+                            return ImportError::Usage(format!(
+                                "refusing to write through symlink `{}`",
+                                dest.display()
+                            ));
+                        }
                         ImportError::Io(format!("cannot write {}: {e}", dest.display()))
                     }
                 })?;
-                // Register rollback ONLY after creation succeeds.
-                undo_stack.push(UndoOp::RemoveFile(dest.clone()));
-                file.write_all(f.content.as_bytes())
-                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
-            } else {
-                let prev = match fs::read(&dest) {
-                    Ok(bytes) => Some(bytes),
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(ImportError::Io(format!("cannot read existing {}: {e}", dest.display()))),
-                };
-                let mut file = fs::OpenOptions::new()
-                    .write(true)
-                    .create(true)
-                    .truncate(true)
-                    .open(&dest)
-                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
-                match prev {
-                    Some(bytes) => undo_stack.push(UndoOp::RestoreFile(dest.clone(), bytes)),
-                    None => undo_stack.push(UndoOp::RemoveFile(dest.clone())),
+                if let Err(e) = file.write_all(f.content.as_bytes()).and_then(|()| file.flush()) {
+                    drop(file);
+                    let _ = fs::remove_file(&dest);
+                    return Err(ImportError::Io(format!("cannot write {}: {e}", dest.display())));
                 }
-                file.write_all(f.content.as_bytes())
-                    .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", dest.display())))?;
+                undo_stack.push(UndoOp::RemoveFile {
+                    path: dest,
+                    rel_path: f.rel_path.clone(),
+                    written_bytes: f.content.as_bytes().to_vec(),
+                });
+            } else {
+                let prev = read_file_nofollow(&dest)?;
+                let written_dest = write_staged_atomic(&canon_root, &f.rel_path, f.content.as_bytes())?;
+                match prev {
+                    Some(prev_bytes) => undo_stack.push(UndoOp::RestoreFile {
+                        path: written_dest,
+                        rel_path: f.rel_path.clone(),
+                        prev_bytes,
+                        written_bytes: f.content.as_bytes().to_vec(),
+                    }),
+                    None => undo_stack.push(UndoOp::RemoveFile {
+                        path: written_dest,
+                        rel_path: f.rel_path.clone(),
+                        written_bytes: f.content.as_bytes().to_vec(),
+                    }),
+                }
             }
         }
         // Final on-disk workspace::load + Graph::build verification.
-        let ws = workspace::load(output_dir).map_err(ImportError::Invalid)?;
+        let ws = workspace::load(&canon_root).map_err(ImportError::Invalid)?;
         Graph::build(&ws).map_err(ImportError::Invalid)?;
         Ok(())
     })();
 
     if result.is_err() {
-        rollback(undo_stack);
+        rollback_undo_ops(canon_root_holder.as_deref(), undo_stack);
     }
+    drop(_lock_guard);
     result
 }
 
@@ -451,7 +614,7 @@ fn ensure_no_symlink_escape(root: &Path, rel: &str) -> Result<PathBuf, ImportErr
     let canon_root =
         root.canonicalize().map_err(|e| ImportError::Io(format!("cannot access {}: {e}", root.display())))?;
 
-    let mut cur = root.to_path_buf();
+    let mut cur = canon_root.clone();
     for (idx, seg) in segments.iter().enumerate() {
         cur.push(seg);
         let is_last = idx + 1 == segments.len();
@@ -475,6 +638,7 @@ fn ensure_no_symlink_escape(root: &Path, rel: &str) -> Result<PathBuf, ImportErr
                             resolved.display()
                         )));
                     }
+                    return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", cur.display())));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => break,
@@ -482,7 +646,11 @@ fn ensure_no_symlink_escape(root: &Path, rel: &str) -> Result<PathBuf, ImportErr
         }
     }
 
-    Ok(dest)
+    let mut canon_dest = canon_root;
+    for seg in &segments {
+        canon_dest.push(seg);
+    }
+    Ok(canon_dest)
 }
 
 fn collect_sbt_files(dir: &Path) -> Result<Vec<PathBuf>, ImportError> {
@@ -737,5 +905,159 @@ libraryDependencies += "org.scala-js" %%% "scalajs-dom" % "2.8.0"
         assert!(matches!(join_safe_rel_path(tmp.path(), "/etc/scpm.yaml"), Err(ImportError::Usage(_))));
         assert!(matches!(join_safe_rel_path(tmp.path(), ""), Err(ImportError::Usage(_))));
         assert!(join_safe_rel_path(tmp.path(), "modules/core/scpm.yaml").is_ok());
+    }
+
+    #[test]
+    fn write_plan_transactional_force_replaces_via_rename_preserving_hard_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("force-hardlink");
+        fs::create_dir_all(&out).unwrap();
+
+        let original = "scala: 2.13.16\n";
+        let manifest = out.join(MODULE_FILE);
+        let hardlink = out.join("scpm.yaml.hardlink");
+        fs::write(&manifest, original).unwrap();
+        fs::hard_link(&manifest, &hardlink).unwrap();
+
+        let updated = "scala: 3.3.4\n";
+        let plan = EmissionPlan {
+            kind: "single-module",
+            files: vec![EmittedFile {
+                rel_path: MODULE_FILE.to_string(),
+                content: updated.to_string(),
+                is_workspace_file: false,
+                is_single_module: true,
+            }],
+            modules: Vec::new(),
+        };
+
+        write_plan_transactional(&out, &plan, true).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), updated);
+        // Hard-linked sibling must retain the original inode and contents (not truncated in place).
+        assert_eq!(fs::read_to_string(&hardlink).unwrap(), original);
+    }
+
+    #[test]
+    fn write_plan_transactional_force_rollback_restores_original_and_preserves_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("force-rollback");
+        fs::create_dir_all(&out).unwrap();
+
+        let original = "scala: 2.13.16\n";
+        let manifest = out.join(MODULE_FILE);
+        let hardlink = out.join("scpm.yaml.hardlink");
+        fs::write(&manifest, original).unwrap();
+        fs::hard_link(&manifest, &hardlink).unwrap();
+
+        // Invalid YAML triggers post-write workspace::load failure -> full rollback.
+        let plan = EmissionPlan {
+            kind: "single-module",
+            files: vec![EmittedFile {
+                rel_path: MODULE_FILE.to_string(),
+                content: "scala: [unterminated\n".to_string(),
+                is_workspace_file: false,
+                is_single_module: true,
+            }],
+            modules: Vec::new(),
+        };
+
+        let err = write_plan_transactional(&out, &plan, true).unwrap_err();
+        assert!(matches!(err, ImportError::Invalid(_)), "{err:?}");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+        assert_eq!(fs::read_to_string(&hardlink).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_plan_transactional_force_refuses_symlink_destination() {
+        use std::os::unix::fs::symlink;
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("force-symlink");
+        fs::create_dir_all(&out).unwrap();
+
+        let outside = tmp.path().join("outside.yaml");
+        fs::write(&outside, "secret: keep\n").unwrap();
+        symlink(&outside, out.join(MODULE_FILE)).unwrap();
+
+        let plan = EmissionPlan {
+            kind: "single-module",
+            files: vec![EmittedFile {
+                rel_path: MODULE_FILE.to_string(),
+                content: "scala: 3.3.4\n".to_string(),
+                is_workspace_file: false,
+                is_single_module: true,
+            }],
+            modules: Vec::new(),
+        };
+
+        let err = write_plan_transactional(&out, &plan, true).unwrap_err();
+        assert!(matches!(err, ImportError::Usage(_)), "{err:?}");
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret: keep\n");
+    }
+
+    #[test]
+    fn create_dirs_skips_empty_relative_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Verify relative path ancestors do not attempt to create `Path::new("")`.
+        let rel = Path::new("exported/nested");
+        let missing: Vec<PathBuf> =
+            rel.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
+        assert!(!missing.iter().any(|p| p.as_os_str().is_empty()), "{missing:?}");
+
+        // Also exercise `write_plan_transactional` with a nested non-existent output dir.
+        let out = tmp.path().join("missing-parent/exported");
+        let plan = EmissionPlan {
+            kind: "single-module",
+            files: vec![EmittedFile {
+                rel_path: MODULE_FILE.to_string(),
+                content: "scala: 3.3.4\n".to_string(),
+                is_workspace_file: false,
+                is_single_module: true,
+            }],
+            modules: Vec::new(),
+        };
+        write_plan_transactional(&out, &plan, false).unwrap();
+        assert!(out.join(MODULE_FILE).is_file());
+    }
+
+    #[test]
+    fn rollback_skips_files_modified_by_concurrent_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let out = tmp.path().join("concurrent-rollback");
+        fs::create_dir_all(&out).unwrap();
+        let canon_root = out.canonicalize().unwrap();
+
+        let created = canon_root.join("created.yaml");
+        let overwritten = canon_root.join("overwritten.yaml");
+        let untouched = canon_root.join("untouched.yaml");
+
+        // Simulate concurrent edits after our write:
+        fs::write(&created, b"concurrent-created\n").unwrap();
+        fs::write(&overwritten, b"concurrent-overwritten\n").unwrap();
+        fs::write(&untouched, b"written-by-us\n").unwrap();
+
+        let ops = vec![
+            UndoOp::RemoveFile {
+                path: created.clone(),
+                rel_path: "created.yaml".to_string(),
+                written_bytes: b"written-by-us\n".to_vec(),
+            },
+            UndoOp::RestoreFile {
+                path: overwritten.clone(),
+                rel_path: "overwritten.yaml".to_string(),
+                prev_bytes: b"old-content\n".to_vec(),
+                written_bytes: b"written-by-us\n".to_vec(),
+            },
+            UndoOp::RemoveFile {
+                path: untouched.clone(),
+                rel_path: "untouched.yaml".to_string(),
+                written_bytes: b"written-by-us\n".to_vec(),
+            },
+        ];
+
+        rollback_undo_ops(Some(&canon_root), ops);
+        assert_eq!(fs::read_to_string(&created).unwrap(), "concurrent-created\n");
+        assert_eq!(fs::read_to_string(&overwritten).unwrap(), "concurrent-overwritten\n");
+        assert!(!untouched.exists());
     }
 }
