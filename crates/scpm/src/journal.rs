@@ -85,9 +85,16 @@ impl Writer {
     }
 
     /// Replaces an existing file's content only if its current bytes match `expected_original`,
-    /// failing instead of clobbering concurrent external edits. On [`Self::undo`], the original
-    /// bytes are restored only if the file still holds what this write wrote (or if the write
-    /// failed mid-way).
+    /// failing instead of clobbering concurrent edits. On [`Self::undo`], the original bytes are
+    /// restored only if the file still holds what this write wrote (or if the write failed
+    /// mid-way).
+    ///
+    /// Callers editing workspace manifests must hold the workspace manifest edit lock
+    /// (`.scpm/manifest.lock`) across read, compare-and-write, and any rollback so concurrent
+    /// `scpm` processes are serialized. External editors operating outside `scpm`'s lock can
+    /// still race between the read check and the write/restore; this check is a best-effort
+    /// safeguard against clobbering external edits, not an OS-level atomic transaction against
+    /// unlocked external writers.
     pub fn replace_checked(&mut self, path: &Path, expected_original: &[u8], content: &str) -> Result<(), WriteError> {
         let current = fs::read(path).map_err(|e| io_error("read", path, e))?;
         if current != expected_original {
@@ -157,46 +164,71 @@ impl Writer {
             .collect()
     }
 
-    /// Takes back everything, newest first. Best effort: a directory that is no longer empty
-    /// stays.
-    pub fn undo(&mut self) {
+    /// Takes back everything, newest first, returning any restore errors encountered (with their
+    /// affected paths) so callers can surface partial rollback failures.
+    ///
+    /// A created directory that is no longer empty is left in place without error. For manifest
+    /// edits, callers should invoke `undo()` while still holding `.scpm/manifest.lock`; external
+    /// editors operating outside `scpm`'s lock can still race between the read check and restore.
+    pub fn undo(&mut self) -> Vec<WriteError> {
+        let mut errors = Vec::new();
         for op in self.ops.drain(..).rev() {
             match op {
                 Op::Created(path) if path.is_dir() => {
                     let _ = fs::remove_dir(&path);
                 }
                 Op::Created(path) => {
-                    let _ = fs::remove_file(&path);
+                    if let Err(e) = fs::remove_file(&path)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        errors.push(io_error("remove", &path, e));
+                    }
                 }
                 Op::Appended(path, original) | Op::Removed(path, original) => {
-                    let _ = fs::write(path, original);
+                    if let Err(e) = fs::write(&path, original) {
+                        errors.push(io_error("restore", &path, e));
+                    }
                 }
                 Op::Replaced { path, original, expected_on_undo } => {
                     let safe_to_restore = match expected_on_undo {
-                        Some(written) => fs::read(&path).ok().as_deref() == Some(written.as_slice()),
+                        Some(written) => match fs::read(&path) {
+                            Ok(current) => current == written,
+                            Err(e) => {
+                                errors.push(io_error("read", &path, e));
+                                false
+                            }
+                        },
                         None => true,
                     };
-                    if safe_to_restore {
-                        let _ = fs::write(path, original);
+                    if safe_to_restore && let Err(e) = fs::write(&path, original) {
+                        errors.push(io_error("restore", &path, e));
                     }
                 }
                 Op::Snapshot { path, original } => match original {
                     Some(bytes) => {
-                        if fs::read(&path).ok().as_deref() != Some(bytes.as_slice()) {
-                            let _ = fs::write(path, bytes);
+                        if fs::read(&path).ok().as_deref() != Some(bytes.as_slice())
+                            && let Err(e) = fs::write(&path, bytes)
+                        {
+                            errors.push(io_error("restore", &path, e));
                         }
                     }
                     None => {
-                        if path.exists() {
-                            let _ = fs::remove_file(path);
+                        if path.exists()
+                            && let Err(e) = fs::remove_file(&path)
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            errors.push(io_error("remove", &path, e));
                         }
                     }
                 },
                 Op::Renamed { from, to } => {
-                    let _ = fs::rename(to, from);
+                    if let Err(e) = fs::rename(&to, &from) {
+                        errors.push(io_error("restore", &from, e));
+                    }
                 }
             }
         }
+        errors
     }
 }
 
@@ -271,8 +303,26 @@ mod tests {
         fs::write(&existing, "new-lock\n").unwrap();
         fs::write(&created, "created-lock\n").unwrap();
 
-        w.undo();
+        let errs = w.undo();
+        assert!(errs.is_empty(), "{errs:?}");
         assert_eq!(fs::read_to_string(&existing).unwrap(), "old-lock\n");
         assert!(!created.exists());
+    }
+
+    #[test]
+    fn undo_returns_restore_errors_with_affected_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("scpm.yaml");
+        fs::write(&p, "v1\n").unwrap();
+
+        let mut w = Writer::default();
+        w.replace_checked(&p, b"v1\n", "v2\n").unwrap();
+        // Replace the file with a directory so undo's read/restore fails.
+        fs::remove_file(&p).unwrap();
+        fs::create_dir(&p).unwrap();
+
+        let errs = w.undo();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].0.contains("scpm.yaml"), "{errs:?}");
     }
 }

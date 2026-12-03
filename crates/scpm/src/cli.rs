@@ -595,6 +595,9 @@ impl From<install::InstallError> for Failure {
                 Failure::Config(diags)
             }
             install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d)) => Failure::Config(d.into()),
+            install::InstallError::Repo(crate::repo::RepoError::Config(msg)) => {
+                Failure::Config(crate::diag::Diagnostic::new(msg).into())
+            }
             other => Failure::Command(other.to_string()),
         }
     }
@@ -1113,6 +1116,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     }
                     Err(install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d))) => {
                         return Err(Failure::Config(d.into()));
+                    }
+                    Err(install::InstallError::Repo(crate::repo::RepoError::Config(msg))) => {
+                        return Err(Failure::Config(crate::diag::Diagnostic::new(msg).into()));
                     }
                     // A stale lock, a failed download, …: part of the run's one summary.
                     Err(e) => Err(run_error_from_install(&e)),

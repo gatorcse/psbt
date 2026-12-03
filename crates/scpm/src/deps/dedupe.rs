@@ -160,8 +160,8 @@ fn read_lock_duplicates(root: &Path, warnings: &mut Vec<String>) -> Vec<LockDupl
 
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
     let initial_ws = workspace::load(start)?;
-    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
-    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
+    let manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let ws = if manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
     let _graph = Graph::build(&ws)?;
     let mut warnings = ws.warnings.clone();
 
@@ -371,8 +371,9 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         })
         .collect();
 
+    let manifest_lock = manifest_lock.as_ref().expect("manifest lock acquired for non-dry-run");
     let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
-    let (install_summary, reloaded_ws) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    let (install_summary, reloaded_ws) = commit_manifests_and_install(&ws.root, manifest_lock, &staged, install_opts)?;
     let (locked, lockfile_written) = match install_summary {
         Some(summary) => {
             warnings.extend(summary.warnings);

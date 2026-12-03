@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -134,94 +134,178 @@ fn parse_add_spec(raw: &str, ws: &Workspace) -> Result<ParsedSpec, DepsError> {
     Ok(ParsedSpec { coord_key: coord.to_string(), coord: Some(coord), version: version_part })
 }
 
-/// Picks the latest non-prerelease version across `module`'s variants from configured repositories.
-fn resolve_latest_for_module(
+/// Existing catalog pin for `coord_key` in the target catalog, if `--catalog` is active and the
+/// entry already exists.
+fn existing_catalog_pin(ws: &Workspace, catalog: &Option<Option<String>>, coord_key: &str) -> Option<String> {
+    let target = catalog.as_ref()?;
+    match target {
+        None => ws.config.catalog.get(coord_key).map(|v| v.0.clone()),
+        Some(name) => ws.config.catalogs.get(name).and_then(|m| m.get(coord_key)).map(|v| v.0.clone()),
+    }
+}
+
+/// Collects every `(org, artifact)` pair that must support the resolved version for `coord`:
+/// - For direct additions (`catalog.is_none()`): all variants of the target `module`.
+/// - For `--catalog` additions: all variants of the target `module` PLUS every variant in the
+///   workspace that already consumes `coord` from that catalog.
+fn affected_artifacts_for_coord(
     ws: &Workspace,
     module: &Module,
-    coords: &[&Coord],
+    catalog: &Option<Option<String>>,
+    coord: &Coord,
+) -> BTreeSet<(String, String)> {
+    let mut pairs = BTreeSet::new();
+    for v in &module.variants {
+        pairs.insert((coord.org.clone(), artifact_name_for(v, coord)));
+    }
+    if let Some(target_cat) = catalog {
+        for v in ws.variants() {
+            let gen_deps = v.generators.values().filter_map(|g| g.tool.as_ref()).map(|t| &t.dependency);
+            for dep in v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms).chain(gen_deps) {
+                if dep.coord == *coord
+                    && let VersionSpec::Catalog { catalog: ref dep_cat } = VersionSpec::parse(&dep.spec)
+                    && dep_cat == target_cat
+                {
+                    pairs.insert((coord.org.clone(), artifact_name_for(v, coord)));
+                }
+            }
+        }
+    }
+    pairs
+}
+
+/// Snapshot of workspace inputs that determine omitted-version lookup results, used to detect
+/// concurrent workspace changes between pre-lock lookup and acquiring `.scpm/manifest.lock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LookupInputs {
+    module_name: String,
+    module_path: PathBuf,
+    settings_path: PathBuf,
+    /// Existing catalog pin for each omitted-version coord (preserved instead of overwritten).
+    existing_catalog_pins: BTreeMap<String, Option<String>>,
+    /// Affected `(org, artifact)` pairs for each omitted-version coord needing repository lookup.
+    artifacts_by_coord: BTreeMap<String, BTreeSet<(String, String)>>,
+    /// Canonical serialization of configured workspace repositories.
+    repos_fingerprint: String,
+}
+
+fn build_lookup_inputs(
+    ws: &Workspace,
+    module: &Module,
+    parsed: &[ParsedSpec],
+    catalog: &Option<Option<String>>,
+) -> LookupInputs {
+    let mut existing_catalog_pins = BTreeMap::new();
+    let mut artifacts_by_coord = BTreeMap::new();
+    for spec in parsed {
+        if spec.version.is_some() {
+            continue;
+        }
+        let Some(ref coord) = spec.coord else { continue };
+        let pin = existing_catalog_pin(ws, catalog, &spec.coord_key);
+        let needs_lookup = pin.is_none();
+        existing_catalog_pins.insert(spec.coord_key.clone(), pin);
+        if needs_lookup {
+            artifacts_by_coord.insert(spec.coord_key.clone(), affected_artifacts_for_coord(ws, module, catalog, coord));
+        }
+    }
+    let repos_fingerprint = serde_json::to_string(&ws.repositories()).unwrap_or_default();
+    LookupInputs {
+        module_name: module.name.clone(),
+        module_path: module_manifest_path(ws, module),
+        settings_path: settings_file_path(ws),
+        existing_catalog_pins,
+        artifacts_by_coord,
+        repos_fingerprint,
+    }
+}
+
+/// Picks the latest non-prerelease version across all affected artifacts for each coord in
+/// `inputs.artifacts_by_coord` from configured repositories.
+fn resolve_latest_for_add(
+    ws: &Workspace,
+    inputs: &LookupInputs,
+    catalog: &Option<Option<String>>,
     warnings: &mut Vec<String>,
 ) -> Result<BTreeMap<String, String>, DepsError> {
-    if coords.is_empty() {
+    if inputs.artifacts_by_coord.is_empty() {
         return Ok(BTreeMap::new());
     }
     let (repos, machine) = install::repositories(ws)?;
     let mut query_pairs: Vec<(String, String)> = Vec::new();
-    for coord in coords {
-        for v in &module.variants {
-            let art = artifact_name_for(v, coord);
-            let pair = (coord.org.clone(), art);
-            if !query_pairs.contains(&pair) {
-                query_pairs.push(pair);
+    for pairs in inputs.artifacts_by_coord.values() {
+        for pair in pairs {
+            if !query_pairs.contains(pair) {
+                query_pairs.push(pair.clone());
             }
         }
     }
     let fetched = fetch_versions_batch(&query_pairs, &repos, machine).map_err(DepsError::Command)?;
     let mut chosen = BTreeMap::new();
 
-    for coord in coords {
-        let mut per_variant: Vec<(String, Vec<String>)> = Vec::new();
+    for (coord_key, pairs) in &inputs.artifacts_by_coord {
+        let mut per_artifact: Vec<(String, Vec<String>)> = Vec::new();
         let mut read_errors: Vec<String> = Vec::new();
-        let mut seen_art = BTreeSet::new();
-        for v in &module.variants {
-            let art = artifact_name_for(v, coord);
-            if !seen_art.insert(art.clone()) {
-                continue;
-            }
-            match fetched.get(&(coord.org.clone(), art.clone())) {
+        for (org, art) in pairs {
+            let full = format!("{org}:{art}");
+            match fetched.get(&(org.clone(), art.clone())) {
                 Some(res) => {
                     if res.failed_completely() {
-                        read_errors.push(format!("{}:{art}: {}", coord.org, res.errors.join("; ")));
+                        read_errors.push(format!("{full}: {}", res.errors.join("; ")));
                     } else {
                         if !res.errors.is_empty() {
-                            warnings.push(format!(
-                                "{}:{art}: incomplete metadata search ({})",
-                                coord.org,
-                                res.errors.join("; ")
-                            ));
+                            warnings.push(format!("{full}: incomplete metadata search ({})", res.errors.join("; ")));
                         }
-                        per_variant.push((art, res.versions.clone()));
+                        per_artifact.push((full, res.versions.clone()));
                     }
                 }
-                None => read_errors.push(format!("{}:{art}: metadata query did not complete", coord.org)),
+                None => read_errors.push(format!("{full}: metadata query did not complete")),
             }
         }
         if !read_errors.is_empty() {
             return Err(DepsError::Command(format!(
-                "cannot resolve latest version of `{coord}`: metadata lookup failed: {}",
+                "cannot resolve latest version of `{coord_key}`: metadata lookup failed: {}",
                 read_errors.join("; ")
             )));
         }
-        if per_variant.is_empty() {
+        if per_artifact.is_empty() {
             return Err(DepsError::Command(format!(
-                "cannot resolve latest version of `{coord}`: no repositories queried"
+                "cannot resolve latest version of `{coord_key}`: no repositories queried"
             )));
         }
-        // Require a release published for EVERY variant of the module when adding a shared
-        // declaration (never fall back to the union across variants).
-        let common: Vec<String> = if per_variant.len() == 1 {
-            per_variant[0].1.clone()
+        // Require a release published for EVERY affected variant/consumer (never fall back to the
+        // union across variants).
+        let common: Vec<String> = if per_artifact.len() == 1 {
+            per_artifact[0].1.clone()
         } else {
-            per_variant[0]
+            per_artifact[0]
                 .1
                 .iter()
-                .filter(|ver| per_variant[1..].iter().all(|(_, list)| list.contains(ver)))
+                .filter(|ver| per_artifact[1..].iter().all(|(_, list)| list.contains(ver)))
                 .cloned()
                 .collect()
         };
         let best = pick_latest_release(&common).ok_or_else(|| {
-            let detail = if per_variant.len() > 1 && per_variant.iter().any(|(_, list)| !list.is_empty()) {
-                let arts: Vec<&str> = per_variant.iter().map(|(a, _)| a.as_str()).collect();
-                format!(
-                    "no common non-prerelease version is published for all variants of `{}` ({})",
-                    module.name,
-                    arts.join(", ")
-                )
+            let detail = if per_artifact.len() > 1 && per_artifact.iter().any(|(_, list)| !list.is_empty()) {
+                let arts: Vec<&str> = per_artifact.iter().map(|(a, _)| a.as_str()).collect();
+                if catalog.is_some() {
+                    format!(
+                        "no common non-prerelease version is published for all affected catalog consumers ({})",
+                        arts.join(", ")
+                    )
+                } else {
+                    format!(
+                        "no common non-prerelease version is published for all variants of `{}` ({})",
+                        inputs.module_name,
+                        arts.join(", ")
+                    )
+                }
             } else {
                 "no non-prerelease version found in configured repositories".to_string()
             };
-            DepsError::Command(format!("cannot resolve latest version of `{coord}`: {detail}"))
+            DepsError::Command(format!("cannot resolve latest version of `{coord_key}`: {detail}"))
         })?;
-        chosen.insert(coord.to_string(), best.to_string());
+        chosen.insert(coord_key.clone(), best.to_string());
     }
     Ok(chosen)
 }
@@ -272,16 +356,30 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let initial_module = resolve_target_module(&initial_ws, start, opts.module.as_deref())?;
     let mut warnings = initial_ws.warnings.clone();
 
-    let parsed: Vec<ParsedSpec> =
+    let initial_parsed: Vec<ParsedSpec> =
         opts.specs.iter().map(|s| parse_add_spec(s, &initial_ws)).collect::<Result<_, _>>()?;
 
-    // Resolve latest versions for specs that omitted `@<version>` before acquiring the manifest lock.
-    let need_latest: Vec<&Coord> =
-        parsed.iter().filter(|p| p.version.is_none()).filter_map(|p| p.coord.as_ref()).collect();
-    let latest_map = resolve_latest_for_module(&initial_ws, initial_module, &need_latest, &mut warnings)?;
+    // Resolve latest versions for specs that omitted `@<version>` before acquiring the manifest
+    // lock (preserving any existing catalog pin).
+    let initial_inputs = build_lookup_inputs(&initial_ws, initial_module, &initial_parsed, &catalog);
+    let mut latest_map = resolve_latest_for_add(&initial_ws, &initial_inputs, &catalog, &mut warnings)?;
 
-    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
-    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
+    let manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let (ws, parsed, active_inputs) = if manifest_lock.is_some() {
+        let reloaded_ws = workspace::load(&initial_ws.root)?;
+        let _reloaded_graph = Graph::build(&reloaded_ws)?;
+        let reloaded_module = resolve_target_module(&reloaded_ws, start, opts.module.as_deref())?;
+        let reloaded_parsed: Vec<ParsedSpec> =
+            opts.specs.iter().map(|s| parse_add_spec(s, &reloaded_ws)).collect::<Result<_, _>>()?;
+        let reloaded_inputs = build_lookup_inputs(&reloaded_ws, reloaded_module, &reloaded_parsed, &catalog);
+        if reloaded_inputs != initial_inputs {
+            warnings = reloaded_ws.warnings.clone();
+            latest_map = resolve_latest_for_add(&reloaded_ws, &reloaded_inputs, &catalog, &mut warnings)?;
+        }
+        (reloaded_ws, reloaded_parsed, reloaded_inputs)
+    } else {
+        (initial_ws, initial_parsed, initial_inputs)
+    };
     let module = resolve_target_module(&ws, start, opts.module.as_deref())?;
 
     let module_path = module_manifest_path(&ws, module);
@@ -307,9 +405,15 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let mut module_changed = false;
 
     for spec in &parsed {
-        let raw_version = match &spec.version {
-            Some(v) => v.clone(),
-            None => latest_map
+        let existing_pin = if spec.version.is_none() {
+            active_inputs.existing_catalog_pins.get(&spec.coord_key).cloned().flatten()
+        } else {
+            None
+        };
+        let raw_version = match (&spec.version, &existing_pin) {
+            (Some(v), _) => v.clone(),
+            (None, Some(pin)) => pin.clone(),
+            (None, None) => latest_map
                 .get(&spec.coord_key)
                 .cloned()
                 .ok_or_else(|| DepsError::Command(format!("missing resolved version for `{}`", spec.coord_key)))?,
@@ -321,31 +425,42 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                 spec.coord_key
             )));
         }
-        let formatted_version =
-            if is_workspace_dep { raw_version } else { apply_save_range(&raw_version, opts.save_range) };
+        let formatted_version = if is_workspace_dep || existing_pin.is_some() {
+            raw_version
+        } else {
+            apply_save_range(&raw_version, opts.save_range)
+        };
         let prev = existing_spec(&module_text, section, &spec.coord_key);
 
         let (manifest_spec, catalog_label) = match &catalog {
             Some(cat_name) => {
-                // Write version into catalog / catalogs.<name>, reference it in module manifest.
-                let target_text =
-                    if same_file { &mut module_text } else { settings_text.as_mut().expect("settings_text loaded") };
-                let edited = match cat_name {
-                    None => yaml_edit::upsert_map_entry(target_text, "catalog", &spec.coord_key, &formatted_version)?,
-                    Some(name) => yaml_edit::upsert_nested_map_entry(
-                        target_text,
-                        "catalogs",
-                        name,
-                        &spec.coord_key,
-                        &formatted_version,
-                    )?,
-                };
-                if edited != *target_text {
-                    *target_text = edited;
-                    if same_file {
-                        module_changed = true;
+                // Preserve an existing catalog pin when `@<version>` was omitted; otherwise write
+                // the version into catalog / catalogs.<name> and reference it in module manifest.
+                if existing_pin.is_none() {
+                    let target_text = if same_file {
+                        &mut module_text
                     } else {
-                        settings_changed = true;
+                        settings_text.as_mut().expect("settings_text loaded")
+                    };
+                    let edited = match cat_name {
+                        None => {
+                            yaml_edit::upsert_map_entry(target_text, "catalog", &spec.coord_key, &formatted_version)?
+                        }
+                        Some(name) => yaml_edit::upsert_nested_map_entry(
+                            target_text,
+                            "catalogs",
+                            name,
+                            &spec.coord_key,
+                            &formatted_version,
+                        )?,
+                    };
+                    if edited != *target_text {
+                        *target_text = edited;
+                        if same_file {
+                            module_changed = true;
+                        } else {
+                            settings_changed = true;
+                        }
                     }
                 }
                 let ref_spec = catalog_spec(cat_name.as_deref());
@@ -392,8 +507,9 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
         });
     }
 
+    let manifest_lock = manifest_lock.as_ref().expect("manifest lock acquired for non-dry-run");
     let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
-    let (install_summary, _) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    let (install_summary, _) = commit_manifests_and_install(&ws.root, manifest_lock, &staged, install_opts)?;
     if let Some(ref summary) = install_summary {
         warnings.extend(summary.warnings.iter().cloned());
     }
@@ -436,4 +552,60 @@ pub fn render_add(report: &AddReport) -> String {
         out.push_str("Updated scpm-lock.yaml\n");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_ws(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, content) in files {
+            let p = dir.path().join(rel);
+            if let Some(parent) = p.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&p, content).unwrap();
+        }
+        let ws = workspace::load(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn affected_artifacts_intersects_catalog_consumers_and_lookup_inputs_detect_changes() {
+        let (dir, ws) = write_ws(&[
+            ("scpm-workspace.yaml", "modules: ['modules/*']\ncatalog:\n  com.example::shared: 1.0.0\n"),
+            ("modules/a/scpm.yaml", "scala: 3.9.0\n"),
+            ("modules/b/scpm.yaml", "scala: 2.13.16\ndependencies:\n  com.example::shared: catalog\n"),
+        ]);
+        let mod_a = ws.module("a").unwrap();
+        let coord = Coord::parse("com.example::shared").unwrap();
+
+        // Catalog addition collects BOTH `a` (Scala 3) and `b` (Scala 2.13) consumers.
+        let cat_arts = affected_artifacts_for_coord(&ws, mod_a, &Some(None), &coord);
+        assert!(cat_arts.contains(&("com.example".into(), "shared_3".into())));
+        assert!(cat_arts.contains(&("com.example".into(), "shared_2.13".into())));
+
+        // Direct addition stays scoped strictly to module `a`.
+        let direct_arts = affected_artifacts_for_coord(&ws, mod_a, &None, &coord);
+        assert_eq!(direct_arts, BTreeSet::from([("com.example".into(), "shared_3".into())]));
+
+        // LookupInputs detects Scala/artifact and repository changes on reload.
+        let parsed = vec![parse_add_spec("com.example::fresh", &ws).unwrap()];
+        let snap1 = build_lookup_inputs(&ws, mod_a, &parsed, &None);
+
+        fs::write(dir.path().join("modules/a/scpm.yaml"), "scala: 2.13.16\n").unwrap();
+        let ws2 = workspace::load(dir.path()).unwrap();
+        let snap2 = build_lookup_inputs(&ws2, ws2.module("a").unwrap(), &parsed, &None);
+        assert_ne!(snap1, snap2, "Scala version / artifact set change must invalidate lookup snapshot");
+
+        fs::write(
+            dir.path().join("scpm-workspace.yaml"),
+            "modules: ['modules/*']\nrepositories:\n  - id: custom\n    url: https://example.com/maven/\ncatalog:\n  com.example::shared: 1.0.0\n",
+        )
+        .unwrap();
+        let ws3 = workspace::load(dir.path()).unwrap();
+        let snap3 = build_lookup_inputs(&ws3, ws3.module("a").unwrap(), &parsed, &None);
+        assert_ne!(snap2, snap3, "repository change must invalidate lookup snapshot");
+    }
 }

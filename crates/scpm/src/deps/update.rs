@@ -1,19 +1,23 @@
 //! `scpm update [selector...]`: re-resolve version ranges within declared bounds (default), or
 //! bump exact/catalog specs with `--latest`, updating manifests and `scpm-lock.yaml` safely.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
+use serde_yaml_ng::Value;
 
+use crate::coord::CrossKind;
 use crate::filter;
 use crate::graph::Graph;
 use crate::install::{self, InstallOptions, Reselect};
 use crate::lockfile::Lockfile;
+use crate::merge::{parse_with_visible_tags, untag_replace};
+use crate::selector::VariantSelector;
 use crate::semver::{MavenVersion, Range};
 use crate::version::VersionSpec;
-use crate::workspace::{self, Dependency, Scope, Workspace};
+use crate::workspace::{self, Dependency, Scope, Variant, Workspace};
 
 use super::metadata::fetch_versions_batch;
 use super::outdated::{current_version_of, pick_latest_for, update_baseline_of};
@@ -86,7 +90,7 @@ enum EditTarget {
     NamedCatalog { file: PathBuf, catalog: String, coord: String },
     ModuleSection { file: PathBuf, section: &'static str, coord: String },
     WorkspaceBom { file: PathBuf, coord: String },
-    Uneditable { module: String, section: &'static str, coord: String },
+    Uneditable { module: String, section: &'static str, coord: String, reason: String },
 }
 
 fn section_for_dep(dep: &Dependency, is_plugin: bool, is_bom: bool) -> &'static str {
@@ -104,11 +108,226 @@ fn section_for_dep(dep: &Dependency, is_plugin: bool, is_bom: bool) -> &'static 
     }
 }
 
-fn file_declares_key(text: &str, section: &str, key: &str) -> bool {
-    serde_yaml_ng::from_str::<serde_yaml_ng::Value>(text)
-        .ok()
-        .and_then(|raw| raw.as_mapping()?.get(section)?.as_mapping()?.contains_key(key).then_some(()))
-        .is_some()
+/// Catalog selection key matching [`crate::install::upgrade::catalog_key`], for ranged catalog
+/// dependencies only.
+fn dep_catalog_key(variant: &Variant, dep: &Dependency) -> Option<String> {
+    if !matches!(dep.version, VersionSpec::Range { .. }) {
+        return None;
+    }
+    let VersionSpec::Catalog { catalog } = VersionSpec::parse(&dep.spec) else { return None };
+    let scala_key = match (&variant.scala, dep.coord.cross) {
+        (Some(s), CrossKind::Full) => s.full.as_str(),
+        (Some(s), CrossKind::Binary) => s.binary.as_str(),
+        _ => "java",
+    };
+    Some(format!("{}/{}@{}-{scala_key}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform))
+}
+
+fn parse_yaml_for_provenance(text: &str) -> Option<Value> {
+    parse_with_visible_tags(text).or_else(|| serde_yaml_ng::from_str(text).ok())
+}
+
+fn yaml_key_str(k: &Value) -> Option<String> {
+    match k {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_extends_list(val: &Value) -> Vec<String> {
+    match val.as_mapping().and_then(|m| m.get("extends")) {
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Sequence(seq)) => seq.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => Vec::new(),
+    }
+}
+
+struct VariantOverlayEntry {
+    key: String,
+    selector: VariantSelector,
+    /// `(overlay_yaml, preset_name_if_from_preset)`
+    overlays: Vec<(Value, Option<String>)>,
+}
+
+/// Expanded provenance layers for one module, mirroring `workspace::expand` merge order:
+/// presets (depth-first) -> module base -> matching variant overlays (presets then module).
+struct ModuleProvenance {
+    module_name: String,
+    mod_path: PathBuf,
+    settings_path: PathBuf,
+    preset_bases: Vec<(String, Value)>,
+    module_base: Value,
+    variants: Vec<VariantOverlayEntry>,
+}
+
+impl ModuleProvenance {
+    fn build(
+        module_name: String,
+        mod_path: PathBuf,
+        settings_path: PathBuf,
+        settings_raw: Option<&Value>,
+        mod_raw: Option<&Value>,
+    ) -> Self {
+        let presets_map =
+            settings_raw.and_then(Value::as_mapping).and_then(|m| m.get("presets")).and_then(Value::as_mapping);
+        let mut preset_bases = Vec::new();
+        let mut variants = Vec::new();
+        let mut applied = HashSet::new();
+
+        fn add_variants(
+            target: &mut Vec<VariantOverlayEntry>,
+            raw_variants: Option<&Value>,
+            from_preset: Option<&str>,
+        ) {
+            let Some(v) = raw_variants else { return };
+            let (v, replace) = untag_replace(v.clone());
+            if replace {
+                target.clear();
+            }
+            let Value::Mapping(map) = v else { return };
+            for (k, overlay) in map {
+                let Some(key) = yaml_key_str(&k) else { continue };
+                let Ok(selector) = VariantSelector::parse(&key) else { continue };
+                match target.iter_mut().find(|e| e.key == key) {
+                    Some(entry) => entry.overlays.push((overlay, from_preset.map(str::to_string))),
+                    None => target.push(VariantOverlayEntry {
+                        key,
+                        selector,
+                        overlays: vec![(overlay, from_preset.map(str::to_string))],
+                    }),
+                }
+            }
+        }
+
+        fn apply_preset(
+            name: &str,
+            presets: &serde_yaml_ng::Mapping,
+            applied: &mut HashSet<String>,
+            stack: &mut Vec<String>,
+            preset_bases: &mut Vec<(String, Value)>,
+            variants: &mut Vec<VariantOverlayEntry>,
+        ) {
+            if applied.contains(name) || stack.iter().any(|s| s == name) {
+                return;
+            }
+            let Some(raw) = presets.get(name) else { return };
+            stack.push(name.to_string());
+            for parent in yaml_extends_list(raw) {
+                apply_preset(&parent, presets, applied, stack, preset_bases, variants);
+            }
+            stack.pop();
+            applied.insert(name.to_string());
+            preset_bases.push((name.to_string(), raw.clone()));
+            add_variants(variants, raw.as_mapping().and_then(|m| m.get("variants")), Some(name));
+        }
+
+        if let (Some(presets), Some(mr)) = (presets_map, mod_raw) {
+            for name in yaml_extends_list(mr) {
+                apply_preset(&name, presets, &mut applied, &mut Vec::new(), &mut preset_bases, &mut variants);
+            }
+        }
+        let module_base = mod_raw.cloned().unwrap_or(Value::Null);
+        add_variants(&mut variants, module_base.as_mapping().and_then(|m| m.get("variants")), None);
+
+        ModuleProvenance { module_name, mod_path, settings_path, preset_bases, module_base, variants }
+    }
+
+    fn resolve_target(
+        &self,
+        ws: &Workspace,
+        v: &Variant,
+        section: &'static str,
+        coord_str: &str,
+        is_bom: bool,
+    ) -> EditTarget {
+        enum DeclSource {
+            WorkspaceBom,
+            Preset(String),
+            ModuleBase,
+            VariantOverride { selector: String, preset: Option<String> },
+        }
+
+        fn apply_layer(
+            layer: &Value,
+            section: &str,
+            coord_str: &str,
+            src: &mut Option<DeclSource>,
+            make_src: impl FnOnce() -> DeclSource,
+        ) {
+            let Some(sec_val) = layer.as_mapping().and_then(|m| m.get(section)) else {
+                return;
+            };
+            let (unwrapped, replaced) = untag_replace(sec_val.clone());
+            if replaced {
+                *src = None;
+            }
+            if let Some(map) = unwrapped.as_mapping()
+                && let Some(entry) = map.get(coord_str)
+            {
+                if entry.is_null() {
+                    *src = None;
+                } else {
+                    *src = Some(make_src());
+                }
+            }
+        }
+
+        let mut source = if is_bom && ws.workspace_file.is_some() && ws.config.boms.contains_key(coord_str) {
+            Some(DeclSource::WorkspaceBom)
+        } else {
+            None
+        };
+
+        for (preset_name, raw) in &self.preset_bases {
+            apply_layer(raw, section, coord_str, &mut source, || DeclSource::Preset(preset_name.clone()));
+        }
+        apply_layer(&self.module_base, section, coord_str, &mut source, || DeclSource::ModuleBase);
+        for entry in &self.variants {
+            if !entry.selector.matches(v.platform, v.scala.as_ref()) {
+                continue;
+            }
+            for (overlay, from_preset) in &entry.overlays {
+                apply_layer(overlay, section, coord_str, &mut source, || DeclSource::VariantOverride {
+                    selector: entry.key.clone(),
+                    preset: from_preset.clone(),
+                });
+            }
+        }
+
+        match source {
+            Some(DeclSource::ModuleBase) => {
+                EditTarget::ModuleSection { file: self.mod_path.clone(), section, coord: coord_str.to_string() }
+            }
+            Some(DeclSource::WorkspaceBom) => {
+                EditTarget::WorkspaceBom { file: self.settings_path.clone(), coord: coord_str.to_string() }
+            }
+            Some(DeclSource::Preset(name)) => EditTarget::Uneditable {
+                module: self.module_name.clone(),
+                section,
+                coord: coord_str.to_string(),
+                reason: format!("inherited from preset `{name}`"),
+            },
+            Some(DeclSource::VariantOverride { selector, preset: Some(p) }) => EditTarget::Uneditable {
+                module: self.module_name.clone(),
+                section,
+                coord: coord_str.to_string(),
+                reason: format!("declared in preset `{p}` variant override `{selector}`"),
+            },
+            Some(DeclSource::VariantOverride { selector, preset: None }) => EditTarget::Uneditable {
+                module: self.module_name.clone(),
+                section,
+                coord: coord_str.to_string(),
+                reason: format!("declared in variant override `{selector}`"),
+            },
+            None => EditTarget::Uneditable {
+                module: self.module_name.clone(),
+                section,
+                coord: coord_str.to_string(),
+                reason: "not directly declared in this manifest".to_string(),
+            },
+        }
+    }
 }
 
 fn push_unique_warning(warnings: &mut Vec<String>, msg: String) {
@@ -169,16 +388,27 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         current_display: Option<String>,
         module_name: String,
         variant_id: String,
+        catalog_key: Option<String>,
         target: EditTarget,
+        in_selected: bool,
         is_selected_match: bool,
     }
 
     let mut all_occurrences: Vec<Occurrence> = Vec::new();
     let settings_text_cache = load_file(&mut original_texts, &mut file_texts, &settings_path)?;
+    let settings_raw = parse_yaml_for_provenance(&settings_text_cache);
 
     for m in &ws.modules {
         let mod_path = module_manifest_path(&ws, m);
         let mod_text = load_file(&mut original_texts, &mut file_texts, &mod_path)?;
+        let mod_raw = parse_yaml_for_provenance(&mod_text);
+        let provenance = ModuleProvenance::build(
+            m.name.clone(),
+            mod_path.clone(),
+            settings_path.clone(),
+            settings_raw.as_ref(),
+            mod_raw.as_ref(),
+        );
         for v in &m.variants {
             let in_selected = selected.contains(&v.id);
             let deps_iter = v
@@ -208,19 +438,9 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                         module: m.name.clone(),
                         section: "generators",
                         coord: coord_str.clone(),
+                        reason: "declared as a generator tool".to_string(),
                     },
-                    _ => {
-                        if file_declares_key(&mod_text, section, &coord_str) {
-                            EditTarget::ModuleSection { file: mod_path.clone(), section, coord: coord_str.clone() }
-                        } else if is_bom
-                            && ws.workspace_file.is_some()
-                            && file_declares_key(&settings_text_cache, "boms", &coord_str)
-                        {
-                            EditTarget::WorkspaceBom { file: settings_path.clone(), coord: coord_str.clone() }
-                        } else {
-                            EditTarget::Uneditable { module: m.name.clone(), section, coord: coord_str.clone() }
-                        }
-                    }
+                    _ => provenance.resolve_target(&ws, v, section, &coord_str, is_bom),
                 };
                 let matches_sel = !is_gen_tool
                     && in_selected
@@ -230,6 +450,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                 let current_display = current_version_of(lock.as_ref(), v, dep).or_else(|| baseline.clone());
                 let eligible_mode = opts.latest || matches!(dep.version, VersionSpec::Range { .. });
                 let is_selected_match = matches_sel && baseline.is_some() && eligible_mode;
+                let catalog_key = dep_catalog_key(v, dep);
 
                 all_occurrences.push(Occurrence {
                     coord_str,
@@ -241,7 +462,9 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                     current_display,
                     module_name: m.name.clone(),
                     variant_id: v.id.clone(),
+                    catalog_key,
                     target,
+                    in_selected,
                     is_selected_match,
                 });
             }
@@ -299,12 +522,11 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
 
         for (target, occs) in by_target {
-            if let EditTarget::Uneditable { module, section, coord } = target {
+            if let EditTarget::Uneditable { module, section, coord, reason } = target {
                 push_unique_warning(
                     &mut warnings,
                     format!(
-                        "cannot automatically update `{coord}` in `{module}` (`{section}`): not directly declared \
-                         there (likely inherited from a preset or variant override); edit it by hand"
+                        "cannot automatically update `{coord}` in `{module}` (`{section}`): {reason}; edit it by hand"
                     ),
                 );
                 continue;
@@ -451,25 +673,45 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
             };
 
             let prev = file_texts.get(&edit_path).map(String::as_str).unwrap_or("");
-            if edited == prev {
-                push_unique_warning(
-                    &mut warnings,
-                    format!(
-                        "no manifest change was produced for `{}` in {location} (spec already `{next_spec}`)",
-                        occs[0].coord_str
-                    ),
-                );
-                continue;
-            }
-            file_texts.insert(edit_path.clone(), edited);
-            modified_paths.insert(edit_path);
-
+            let is_range = occs.iter().any(|o| matches!(o.effective, VersionSpec::Range { .. }));
             let mut affected_variants: Vec<String> = Vec::new();
             for o in &occs {
                 if !affected_variants.contains(&o.variant_id) {
                     affected_variants.push(o.variant_id.clone());
                 }
             }
+            if edited == prev || (is_range && next_spec == eff_from) {
+                if is_range {
+                    // Existing range already permits `new_ver`; queue lockfile reselection so
+                    // `scpm-lock.yaml` advances without rewriting the manifest.
+                    for o in &occs {
+                        if matches!(o.effective, VersionSpec::Range { .. }) {
+                            reselect_pairs.insert((o.variant_id.clone(), o.coord_str.clone()));
+                        }
+                    }
+                    updates.push(DepUpdate {
+                        coord: occs[0].coord_str.clone(),
+                        from: from_display,
+                        to: new_ver,
+                        spec_from: eff_from.clone(),
+                        spec_to: eff_from,
+                        location: format!("{location} (lock)"),
+                        variants: affected_variants,
+                    });
+                } else {
+                    push_unique_warning(
+                        &mut warnings,
+                        format!(
+                            "no manifest change was produced for `{}` in {location} (spec already `{next_spec}`)",
+                            occs[0].coord_str
+                        ),
+                    );
+                }
+                continue;
+            }
+            file_texts.insert(edit_path.clone(), edited);
+            modified_paths.insert(edit_path);
+
             updates.push(DepUpdate {
                 coord: occs[0].coord_str.clone(),
                 from: from_display,
@@ -482,6 +724,17 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
     } else {
         // Default mode: re-resolve version ranges within their declared bounds in `scpm-lock.yaml`.
+        // Track catalog keys shared with variants outside `-F` so filtered updates never perturb
+        // unselected variants' locked selections.
+        let mut unselected_by_catalog_key: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for occ in &all_occurrences {
+            if !occ.in_selected
+                && let Some(ref key) = occ.catalog_key
+            {
+                unselected_by_catalog_key.entry(key.as_str()).or_default().insert(occ.variant_id.as_str());
+            }
+        }
+
         let mut updates_map: BTreeMap<(String, String, String, String), DepUpdate> = BTreeMap::new();
         for occ in all_occurrences.iter().filter(|o| o.is_selected_match) {
             let Some(ref baseline) = occ.baseline else { continue };
@@ -502,6 +755,23 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                 continue;
             };
             if MavenVersion::parse(&new_ver) <= MavenVersion::parse(baseline) {
+                continue;
+            }
+            if let Some(ref cat_key) = occ.catalog_key
+                && let Some(unselected) = unselected_by_catalog_key.get(cat_key.as_str())
+            {
+                let others: Vec<&str> = unselected.iter().copied().collect();
+                push_unique_warning(
+                    &mut warnings,
+                    format!(
+                        "skipped `{}` for `{}`: catalog selection `{cat_key}` is shared with unselected variant(s) {}; \
+                         include them in `-F` or run `scpm update {}` without `-F` to update the shared selection",
+                        occ.coord_str,
+                        occ.variant_id,
+                        others.join(", "),
+                        occ.coord_str,
+                    ),
+                );
                 continue;
             }
 
@@ -545,7 +815,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         });
     }
 
-    let _manifest_lock = acquire_manifest_lock(&ws.root)?;
+    let manifest_lock = acquire_manifest_lock(&ws.root)?;
     let staged: Vec<StagedFile> = modified_paths
         .iter()
         .filter_map(|path| {
@@ -558,6 +828,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     let reselect = if reselect_pairs.is_empty() { Reselect::None } else { Reselect::Pairs(reselect_pairs) };
     let (install_summary, _) = commit_manifests_and_install(
         &ws.root,
+        &manifest_lock,
         &staged,
         Some(InstallOptions { frozen: false, reselect, ..Default::default() }),
     )?;

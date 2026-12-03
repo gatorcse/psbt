@@ -48,13 +48,14 @@ pub struct OutdatedEntry {
     pub variants: Vec<String>,
 }
 
-/// A dependency whose available versions could not be checked (repository error or no metadata).
+/// A dependency whose available versions could not be checked (unlocked range, repository error, or no metadata).
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UncheckedEntry {
     pub coord: String,
     pub artifact: String,
-    pub current: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current: Option<String>,
     pub spec: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub catalog: Option<String>,
@@ -173,19 +174,25 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
 
     // Group dependencies by `(coord_str, artifact, effective_spec, catalog, current)`.
     let mut grouped: BTreeMap<DepGroupKey, (GroupInfo, BTreeSet<String>)> = BTreeMap::new();
+    let mut unlocked: BTreeMap<(String, String, String, Option<String>), BTreeSet<String>> = BTreeMap::new();
     let mut query_pairs: Vec<(String, String)> = Vec::new();
 
     for v in ws.variants().filter(|v| selected.contains(&v.id)) {
         for dep in v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms) {
-            let Some(current) = current_version_of(lock.as_ref(), v, dep) else {
-                continue;
-            };
             let artifact = artifact_name_for(v, &dep.coord);
             let catalog = match VersionSpec::parse(&dep.spec) {
                 VersionSpec::Catalog { catalog } => Some(catalog.unwrap_or_else(|| "default".to_string())),
                 _ => None,
             };
             let effective_str = dep.version.to_string();
+            let Some(current) = current_version_of(lock.as_ref(), v, dep) else {
+                let artifact_display = format!("{}:{artifact}", dep.coord.org);
+                unlocked
+                    .entry((dep.coord.to_string(), artifact_display, effective_str, catalog))
+                    .or_default()
+                    .insert(v.id.clone());
+                continue;
+            };
             let key = DepGroupKey {
                 coord: dep.coord.to_string(),
                 artifact: artifact.clone(),
@@ -219,7 +226,18 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
     let fetched = fetch_versions_batch(&query_pairs, &repos, machine).map_err(DepsError::Command)?;
 
     let mut entries: Vec<OutdatedEntry> = Vec::new();
-    let mut unchecked: Vec<UncheckedEntry> = Vec::new();
+    let mut unchecked: Vec<UncheckedEntry> = unlocked
+        .into_iter()
+        .map(|((coord, artifact, spec, catalog), variants)| UncheckedEntry {
+            coord,
+            artifact,
+            current: None,
+            spec,
+            catalog,
+            reason: "no locked version for this range (run `scpm install` to lock)".into(),
+            variants: variants.into_iter().collect(),
+        })
+        .collect();
     let mut up_to_date = 0usize;
 
     for (DepGroupKey { coord: coord_str, current, .. }, (info, variants)) in grouped {
@@ -230,7 +248,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
             unchecked.push(UncheckedEntry {
                 coord: coord_str,
                 artifact: artifact_display,
-                current,
+                current: Some(current),
                 spec: info.spec_display,
                 catalog: info.catalog,
                 reason: "metadata query did not complete".into(),
@@ -248,7 +266,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
             unchecked.push(UncheckedEntry {
                 coord: coord_str,
                 artifact: artifact_display,
-                current,
+                current: Some(current),
                 spec: info.spec_display,
                 catalog: info.catalog,
                 reason: res.errors.join("; "),
@@ -261,7 +279,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
             unchecked.push(UncheckedEntry {
                 coord: coord_str,
                 artifact: artifact_display,
-                current,
+                current: Some(current),
                 spec: info.spec_display,
                 catalog: info.catalog,
                 reason: if res.errors.is_empty() {
@@ -380,7 +398,7 @@ pub fn render_outdated(report: &OutdatedReport) -> String {
         if !report.outdated.is_empty() {
             out.push('\n');
         }
-        out.push_str("Unchecked dependencies (no version metadata / lookup failed):\n");
+        out.push_str("Unchecked dependencies (missing lock or metadata unavailable):\n");
         for u in &report.unchecked {
             out.push_str(&format!("  {} ({}): {}\n", u.coord, u.artifact, u.reason));
         }

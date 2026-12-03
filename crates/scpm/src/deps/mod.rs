@@ -256,10 +256,14 @@ pub(crate) fn extract_dep_spec_str(val: &serde_yaml_ng::Value) -> Option<String>
     }
 }
 
+/// Held advisory lock on `.scpm/manifest.lock`, serializing manifest read/edit/write/rollback
+/// across `scpm` processes and threads in one workspace.
+pub(crate) struct ManifestLock(#[allow(dead_code)] std::fs::File);
+
 /// Serializes manifest-mutating dependency commands (`add`, `remove`, `dedupe`, `update`) across
 /// processes and threads in one workspace using `.scpm/manifest.lock` (distinct from
 /// `.scpm/install.lock` so lock ordering is always `manifest.lock -> install.lock`).
-pub(crate) fn acquire_manifest_lock(root: &Path) -> Result<std::fs::File, DepsError> {
+pub(crate) fn acquire_manifest_lock(root: &Path) -> Result<ManifestLock, DepsError> {
     let dir = root.join(".scpm");
     std::fs::create_dir_all(&dir).map_err(|e| DepsError::Command(format!("cannot create {}: {e}", dir.display())))?;
     let path = dir.join("manifest.lock");
@@ -267,7 +271,7 @@ pub(crate) fn acquire_manifest_lock(root: &Path) -> Result<std::fs::File, DepsEr
     let file =
         std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
     match file.try_lock() {
-        Ok(()) => return Ok(file),
+        Ok(()) => return Ok(ManifestLock(file)),
         Err(std::fs::TryLockError::WouldBlock) => {
             eprintln!("waiting for another scpm manifest edit in this workspace to finish…");
             let _ = std::io::Write::flush(&mut std::io::stderr());
@@ -276,7 +280,7 @@ pub(crate) fn acquire_manifest_lock(root: &Path) -> Result<std::fs::File, DepsEr
     }
     loop {
         match file.lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(ManifestLock(file)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(err(e)),
         }
@@ -290,14 +294,60 @@ pub(crate) struct StagedFile {
     pub updated: String,
 }
 
+fn rollback_summary(undo_errs: &[WriteError]) -> String {
+    let joined = undo_errs.iter().map(|e| e.0.as_str()).collect::<Vec<_>>().join("; ");
+    format!("rollback also failed: {joined}")
+}
+
+fn attach_rollback_to_write(e: WriteError, undo_errs: &[WriteError]) -> DepsError {
+    if undo_errs.is_empty() {
+        e.into()
+    } else {
+        DepsError::Command(format!("{}; {}", e.0, rollback_summary(undo_errs)))
+    }
+}
+
+fn attach_rollback_to_install(err: InstallError, undo_errs: &[WriteError]) -> InstallError {
+    if undo_errs.is_empty() {
+        return err;
+    }
+    let summary = rollback_summary(undo_errs);
+    match err {
+        InstallError::MachineConfig(mut diags) => {
+            diags.push(crate::diag::Diagnostic::new(summary));
+            InstallError::MachineConfig(diags)
+        }
+        InstallError::Workspace(mut diags) => {
+            diags.push(crate::diag::Diagnostic::new(summary));
+            InstallError::Workspace(diags)
+        }
+        InstallError::Repo(crate::repo::RepoError::CredentialClash(mut diag)) => {
+            diag.message = format!("{}; {summary}", diag.message);
+            InstallError::Repo(crate::repo::RepoError::CredentialClash(diag))
+        }
+        InstallError::Repo(crate::repo::RepoError::Config(msg)) => {
+            InstallError::Repo(crate::repo::RepoError::Config(format!("{msg}; {summary}")))
+        }
+        InstallError::Resolve(msg) => InstallError::Resolve(format!("{msg}\n  error: {summary}")),
+        InstallError::Unsupported(msg) => InstallError::Unsupported(format!("{msg}\n  error: {summary}")),
+        InstallError::Systems(msg) => InstallError::Systems(format!("{msg}\n  error: {summary}")),
+        InstallError::WithNotice { error, notice } => {
+            InstallError::WithNotice { error: Box::new(attach_rollback_to_install(*error, undo_errs)), notice }
+        }
+        other => InstallError::WithNotice { error: Box::new(other), notice: summary },
+    }
+}
+
 /// Writes `staged` manifest edits with compare-before-write protection, validates the resulting
 /// workspace, optionally runs `install::install` with `scpm-lock.yaml` snapshotted into the same
 /// journal, and rolls back BOTH manifests and `scpm-lock.yaml` cleanly on any failure (including
 /// post-lockfile restore failures).
 ///
-/// Callers must hold [`acquire_manifest_lock`] for `root` across read, edit, and this call.
+/// Requires a held [`ManifestLock`] so compare-and-write and undo-check-and-restore are
+/// coordinated across `scpm` processes (external editors outside `scpm`'s lock can still race).
 pub(crate) fn commit_manifests_and_install(
     root: &Path,
+    _lock: &ManifestLock,
     staged: &[StagedFile],
     install_opts: Option<crate::install::InstallOptions>,
 ) -> Result<(Option<crate::install::InstallSummary>, Option<Workspace>), DepsError> {
@@ -305,16 +355,19 @@ pub(crate) fn commit_manifests_and_install(
 
     for file in staged {
         if let Err(e) = journal.replace_checked(&file.path, &file.original, &file.updated) {
-            journal.undo();
-            return Err(e.into());
+            let undo_errs = journal.undo();
+            return Err(attach_rollback_to_write(e, &undo_errs));
         }
     }
 
     let reloaded = if !staged.is_empty() || install_opts.is_some() {
         match crate::workspace::load(root).and_then(|w| crate::graph::Graph::build(&w).map(|g| (w, g))) {
             Ok(pair) => Some(pair),
-            Err(diags) => {
-                journal.undo();
+            Err(mut diags) => {
+                let undo_errs = journal.undo();
+                if !undo_errs.is_empty() {
+                    diags.push(crate::diag::Diagnostic::new(rollback_summary(&undo_errs)));
+                }
                 return Err(DepsError::Config(diags));
             }
         }
@@ -329,15 +382,15 @@ pub(crate) fn commit_manifests_and_install(
     let (new_ws, new_graph) = reloaded.expect("workspace loaded for install");
     let lock_path = root.join(crate::lockfile::LOCK_FILE);
     if let Err(e) = journal.snapshot_file(&lock_path) {
-        journal.undo();
-        return Err(e.into());
+        let undo_errs = journal.undo();
+        return Err(attach_rollback_to_write(e, &undo_errs));
     }
 
     match crate::install::install(&new_ws, &new_graph, opts) {
         Ok(summary) => Ok((Some(summary), Some(new_ws))),
         Err(e) => {
-            journal.undo();
-            Err(DepsError::Install(e))
+            let undo_errs = journal.undo();
+            Err(DepsError::Install(attach_rollback_to_install(e, &undo_errs)))
         }
     }
 }

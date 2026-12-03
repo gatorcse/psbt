@@ -476,7 +476,8 @@ fn configured_credentials_work_for_resolve_and_restore() {
         cmd
     };
     // Credentials for a plain-HTTP repository are a config error without the opt-in.
-    let err = stderr_of(with_creds(cache.path()).arg("install"));
+    let err = String::from_utf8_lossy(&with_creds(cache.path()).arg("install").assert().code(2).get_output().stderr)
+        .into_owned();
     assert!(err.contains("plain HTTP") && err.contains("allowInsecureCredentials"), "{err}");
     java_workspace(
         ws.path(),

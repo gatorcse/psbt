@@ -27,14 +27,26 @@ pub fn format_yaml_version(value: &str) -> String {
     if safe_plain { value.to_string() } else { format!("'{}'", value.replace('\'', "''")) }
 }
 
-/// Formats a YAML mapping key safely.
+/// Formats a YAML mapping key safely, emitting a plain unquoted key only when parsing it back as
+/// YAML yields `Value::String` equal to `key` (both standalone and in mapping-key position).
 fn format_yaml_key(key: &str) -> String {
     let safe_plain = !key.is_empty()
         && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':'))
         && !key.starts_with(':')
         && !key.ends_with(':')
-        && !key.contains(": ");
-    if safe_plain { key.to_string() } else { format!("'{}'", key.replace('\'', "''")) }
+        && !key.contains(": ")
+        && matches!(serde_yaml_ng::from_str::<Value>(key), Ok(Value::String(ref s)) if s == key)
+        && serde_yaml_ng::from_str::<Value>(&format!("{key}: 1"))
+            .ok()
+            .and_then(|v| v.as_mapping()?.keys().next().cloned())
+            == Some(Value::String(key.to_string()));
+    if safe_plain {
+        key.to_string()
+    } else if key.chars().any(char::is_control) {
+        serde_json::to_string(key).unwrap_or_else(|_| format!("'{}'", key.replace('\'', "''")))
+    } else {
+        format!("'{}'", key.replace('\'', "''"))
+    }
 }
 
 /// Detects the dominant line ending in `text`.
@@ -59,19 +71,43 @@ fn trim_eol(line: &str) -> (&str, &str) {
 }
 
 /// Parses a `key: rest` line (with leading indentation already stripped). Returns `(key, rest_after_colon)`.
+///
+/// For quoted keys (`"..."` or `'...'`), YAML 1.2 allows the value to immediately follow `:` without
+/// whitespace (e.g. JSON-style `"version":"1.2.3"` in flow mappings).
 fn parse_key_line(trimmed: &str) -> Option<(String, &str)> {
     match trimmed.chars().next()? {
-        q @ ('"' | '\'') => {
-            let close = trimmed[1..].find(q)? + 1;
+        '\'' => {
+            let bytes = trimmed.as_bytes();
+            let mut i = 1usize;
+            let mut key = String::new();
+            let mut closed = None;
+            while i < bytes.len() {
+                if bytes[i] == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        key.push('\'');
+                        i += 2;
+                        continue;
+                    }
+                    closed = Some(i);
+                    break;
+                }
+                let ch = trimmed[i..].chars().next()?;
+                key.push(ch);
+                i += ch.len_utf8();
+            }
+            let close = closed?;
+            let after_quote = trimmed[close + 1..].trim_start();
+            let rest = after_quote.strip_prefix(':')?;
+            Some((key, rest))
+        }
+        '"' => {
+            let close = trimmed[1..].find('"')? + 1;
             let key = &trimmed[1..close];
-            if q == '"' && key.contains('\\') {
+            if key.contains('\\') {
                 return None;
             }
             let after_quote = trimmed[close + 1..].trim_start();
             let rest = after_quote.strip_prefix(':')?;
-            if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-                return None;
-            }
             Some((key.to_string(), rest))
         }
         '#' | '-' | '{' | '[' | '?' | '%' | '&' | '*' | '!' | '|' | '>' | '@' | '`' | ',' | ']' | '}' => None,
@@ -354,14 +390,19 @@ struct ChildEntry {
     content_end: usize,
 }
 
-fn scan_children(
-    lines: &[&str],
-    header_idx: usize,
-    block_end: usize,
-    parent_indent: usize,
-) -> (usize, Vec<ChildEntry>) {
+struct ScannedChildren {
+    child_indent: usize,
+    entries: Vec<ChildEntry>,
+    /// True if any non-comment/blank child line at or below child indentation could not be parsed
+    /// by `parse_key_line` (e.g. escaped double-quoted key or complex `?` key).
+    has_unparsed: bool,
+}
+
+fn scan_children(lines: &[&str], header_idx: usize, block_end: usize, parent_indent: usize) -> ScannedChildren {
     let mut child_indent: Option<usize> = None;
     let mut entries: Vec<ChildEntry> = Vec::new();
+    let mut has_unparsed = false;
+    let mut in_unparsed = false;
     for (i, line) in lines.iter().enumerate().take(block_end).skip(header_idx + 1) {
         let (body, _) = trim_eol(line);
         if body.trim().is_empty() || body.trim_start().starts_with('#') {
@@ -375,12 +416,21 @@ fn scan_children(
         if ind == ci {
             if let Some((k, _)) = parse_key_line(&body[ind..]) {
                 entries.push(ChildEntry { key: k, start: i, content_end: i + 1 });
+                in_unparsed = false;
+            } else {
+                has_unparsed = true;
+                in_unparsed = true;
             }
-        } else if let Some(last) = entries.last_mut() {
-            last.content_end = i + 1;
+        } else if ind > ci {
+            if !in_unparsed && let Some(last) = entries.last_mut() {
+                last.content_end = i + 1;
+            }
+        } else {
+            has_unparsed = true;
+            in_unparsed = true;
         }
     }
-    (child_indent.unwrap_or(parent_indent + 2), entries)
+    ScannedChildren { child_indent: child_indent.unwrap_or(parent_indent + 2), entries, has_unparsed }
 }
 
 /// Inserts or updates `key: value` inside top-level mapping `section` in `text`, preserving
@@ -410,7 +460,9 @@ pub fn upsert_map_entry(text: &str, section: &str, key: &str, value: &str) -> Re
     if let Some(range) = blocks.range(section) {
         let header_idx = find_header_line(blocks.lines(), range.clone(), section, 0)
             .ok_or_else(|| EditError(format!("cannot locate `{section}:` header line")))?;
-        let (child_indent, children) = scan_children(blocks.lines(), header_idx, range.end, 0);
+        let scanned = scan_children(blocks.lines(), header_idx, range.end, 0);
+        let child_indent = scanned.child_indent;
+        let children = scanned.entries;
 
         if let Some(entry) = children.iter().find(|e| e.key == key) {
             // Update existing entry in place.
@@ -428,7 +480,7 @@ pub fn upsert_map_entry(text: &str, section: &str, key: &str, value: &str) -> Re
                     .ok_or_else(|| EditError(format!("cannot update `{key}` in `{section}`")))?;
             } else {
                 // Detailed block mapping (`DepDetails`): update its `version:` field.
-                let (_, sub_children) = scan_children(blocks.lines(), entry.start, entry.content_end, child_indent);
+                let sub_children = scan_children(blocks.lines(), entry.start, entry.content_end, child_indent).entries;
                 let ver_entry = sub_children
                     .iter()
                     .find(|e| e.key == "version")
@@ -493,15 +545,15 @@ pub fn remove_map_entry(text: &str, section: &str, key: &str) -> Result<Option<S
     };
     let header_idx = find_header_line(blocks.lines(), range.clone(), section, 0)
         .ok_or_else(|| EditError(format!("cannot locate `{section}:` header line")))?;
-    let (_, children) = scan_children(blocks.lines(), header_idx, range.end, 0);
-    let Some(entry) = children.iter().find(|e| e.key == key) else {
+    let scanned = scan_children(blocks.lines(), header_idx, range.end, 0);
+    let Some(entry) = scanned.entries.iter().find(|e| e.key == key) else {
         return Ok(None);
     };
 
     let mut owned: Vec<String> = blocks.lines().iter().map(|s| (*s).to_string()).collect();
-    if children.len() == 1 {
-        // Removing the sole entry: drop the header line and the entry lines so we don't leave a
-        // bare `section:` (which YAML reads as `null`).
+    if scanned.entries.len() == 1 && !scanned.has_unparsed {
+        // Removing the sole entry (with no unparsed sibling lines): drop the header line and the
+        // entry lines so we don't leave a bare `section:` (which YAML reads as `null`).
         owned.drain(header_idx..entry.content_end);
         // Clean up a double blank line left behind if needed.
         if header_idx < owned.len()
@@ -568,15 +620,19 @@ pub fn upsert_nested_map_entry(
                 "`{outer}` uses inline flow syntax; convert it to a block mapping to edit it automatically"
             )));
         } else {
-            let (inner_indent, inners) = scan_children(blocks.lines(), outer_header, range.end, 0);
+            let inner_scanned = scan_children(blocks.lines(), outer_header, range.end, 0);
+            let inner_indent = inner_scanned.child_indent;
+            let inners = inner_scanned.entries;
             if let Some(inner_entry) = inners.iter().find(|e| e.key == inner) {
                 let (inner_body, inner_eol) = trim_eol(&owned[inner_entry.start]);
                 let inner_ind = indent_of(inner_body);
                 let (_, inner_after_colon) = parse_key_line(&inner_body[inner_ind..])
                     .ok_or_else(|| EditError(format!("cannot parse `{outer}.{inner}:` header")))?;
                 let (_, inner_val, inner_comment) = split_value_and_comment(inner_after_colon);
-                let (leaf_indent, leaves) =
+                let leaf_scanned =
                     scan_children(blocks.lines(), inner_entry.start, inner_entry.content_end, inner_indent);
+                let leaf_indent = leaf_scanned.child_indent;
+                let leaves = leaf_scanned.entries;
                 if inner_val == "{}" {
                     let colon_offset = inner_body.len() - inner_after_colon.len();
                     let used_eol = if inner_eol.is_empty() { eol } else { inner_eol };
@@ -644,31 +700,28 @@ pub fn remove_nested_map_entry(text: &str, outer: &str, inner: &str, key: &str) 
     };
     let outer_header = find_header_line(blocks.lines(), range.clone(), outer, 0)
         .ok_or_else(|| EditError(format!("cannot locate `{outer}:` header line")))?;
-    let (inner_indent, inners) = scan_children(blocks.lines(), outer_header, range.end, 0);
-    let Some(inner_entry) = inners.iter().find(|e| e.key == inner) else {
+    let inners = scan_children(blocks.lines(), outer_header, range.end, 0);
+    let Some(inner_entry) = inners.entries.iter().find(|e| e.key == inner) else {
         return Ok(None);
     };
-    let (_, leaves) = scan_children(blocks.lines(), inner_entry.start, inner_entry.content_end, inner_indent);
-    let Some(leaf) = leaves.iter().find(|e| e.key == key) else {
+    let leaves = scan_children(blocks.lines(), inner_entry.start, inner_entry.content_end, inners.child_indent);
+    let Some(leaf) = leaves.entries.iter().find(|e| e.key == key) else {
         return Ok(None);
     };
 
     let mut owned: Vec<String> = blocks.lines().iter().map(|s| (*s).to_string()).collect();
-    if leaves.len() == 1 && inners.len() == 1 {
+    let drop_inner = leaves.entries.len() == 1 && !leaves.has_unparsed;
+    let drop_outer = drop_inner && inners.entries.len() == 1 && !inners.has_unparsed;
+    if drop_outer {
         owned.drain(outer_header..leaf.content_end);
-    } else if leaves.len() == 1 {
+    } else if drop_inner {
         owned.drain(inner_entry.start..leaf.content_end);
     } else {
         owned.drain(leaf.start..leaf.content_end);
     }
 
     let result: String = owned.concat();
-    let after: Value = if result.trim().is_empty() {
-        Value::Mapping(Default::default())
-    } else {
-        serde_yaml_ng::from_str(&result).map_err(|e| EditError(format!("edited YAML failed verification: {e}")))?
-    };
-    check_other_top_keys_unchanged(&raw_before, &after, outer)?;
+    verify_nested_remove(&result, &raw_before, outer, inner, key)?;
     Ok(Some(result))
 }
 
@@ -715,6 +768,29 @@ fn verify_upsert(result: &str, before: &Value, section: &str, key: &str, expecte
             parsed.0
         )));
     }
+    // Verify other fields of a detailed mapping entry (e.g. `exclude`, `transitive`) are preserved.
+    if let Some(before_entry) = before
+        .as_mapping()
+        .and_then(|m| m.get(Value::String(section.to_string())))
+        .and_then(Value::as_mapping)
+        .and_then(|m| m.get(Value::String(key.to_string())))
+        .and_then(Value::as_mapping)
+    {
+        let after_entry = entry.as_mapping().ok_or_else(|| {
+            EditError(format!("internal error: editing `{section}.{key}` lost detailed mapping fields"))
+        })?;
+        for (fk, fv) in before_entry {
+            if fk.as_str() == Some("version") {
+                continue;
+            }
+            if after_entry.get(fk) != Some(fv) {
+                return Err(EditError(format!(
+                    "internal error: editing `{section}.{key}` unexpectedly altered field `{}`",
+                    fk.as_str().unwrap_or("?")
+                )));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -755,13 +831,70 @@ fn verify_remove(result: &str, before: &Value, section: &str, key: &str) -> Resu
         serde_yaml_ng::from_str(result).map_err(|e| EditError(format!("edited YAML failed verification: {e}")))?
     };
     check_other_top_keys_unchanged(before, &after, section)?;
-    let still_present = after
-        .as_mapping()
-        .and_then(|m| m.get(Value::String(section.to_string())))
-        .and_then(Value::as_mapping)
-        .is_some_and(|m| m.contains_key(Value::String(key.to_string())));
-    if still_present {
-        return Err(EditError(format!("edited YAML still contained `{section}.{key}`")));
+    let sec_key = Value::String(section.to_string());
+    let entry_key = Value::String(key.to_string());
+    let mut expected_map =
+        before.as_mapping().and_then(|m| m.get(&sec_key)).and_then(Value::as_mapping).cloned().unwrap_or_default();
+    expected_map.remove(&entry_key);
+
+    let after_sec = after.as_mapping().and_then(|m| m.get(&sec_key));
+    if expected_map.is_empty() {
+        let ok = after_sec.is_none() || after_sec.and_then(Value::as_mapping).is_some_and(|m| m.is_empty());
+        if !ok {
+            return Err(EditError(format!("edited YAML did not cleanly remove `{section}.{key}`")));
+        }
+    } else {
+        let Some(after_map) = after_sec.and_then(Value::as_mapping) else {
+            return Err(EditError(format!(
+                "internal error: removing `{section}.{key}` unexpectedly dropped remaining entries in `{section}`"
+            )));
+        };
+        if after_map != &expected_map {
+            return Err(EditError(format!(
+                "internal error: removing `{section}.{key}` unexpectedly altered sibling entries in `{section}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_nested_remove(result: &str, before: &Value, outer: &str, inner: &str, key: &str) -> Result<(), EditError> {
+    let after: Value = if result.trim().is_empty() {
+        Value::Mapping(Default::default())
+    } else {
+        serde_yaml_ng::from_str(result).map_err(|e| EditError(format!("edited YAML failed verification: {e}")))?
+    };
+    check_other_top_keys_unchanged(before, &after, outer)?;
+    let outer_key = Value::String(outer.to_string());
+    let inner_key = Value::String(inner.to_string());
+    let entry_key = Value::String(key.to_string());
+    let mut expected_outer =
+        before.as_mapping().and_then(|m| m.get(&outer_key)).and_then(Value::as_mapping).cloned().unwrap_or_default();
+    if let Some(inner_val) = expected_outer.get_mut(&inner_key)
+        && let Some(inner_map) = inner_val.as_mapping_mut()
+    {
+        inner_map.remove(&entry_key);
+        if inner_map.is_empty() {
+            expected_outer.remove(&inner_key);
+        }
+    }
+    let after_outer = after.as_mapping().and_then(|m| m.get(&outer_key));
+    if expected_outer.is_empty() {
+        let ok = after_outer.is_none() || after_outer.and_then(Value::as_mapping).is_some_and(|m| m.is_empty());
+        if !ok {
+            return Err(EditError(format!("edited YAML did not cleanly remove `{outer}.{inner}.{key}`")));
+        }
+    } else {
+        let Some(after_map) = after_outer.and_then(Value::as_mapping) else {
+            return Err(EditError(format!(
+                "internal error: removing `{outer}.{inner}.{key}` unexpectedly dropped remaining entries in `{outer}`"
+            )));
+        };
+        if after_map != &expected_outer {
+            return Err(EditError(format!(
+                "internal error: removing `{outer}.{inner}.{key}` unexpectedly altered sibling entries in `{outer}`"
+            )));
+        }
     }
     Ok(())
 }
@@ -880,5 +1013,53 @@ dependencies:
         let yaml2 = "modules: ['modules/*']\ncatalogs:\n  spark: {} # spark deps\n";
         let u2 = upsert_nested_map_entry(yaml2, "catalogs", "spark", "org.apache.spark::spark-sql", "3.5.0").unwrap();
         assert!(u2.contains("catalogs:\n  spark: # spark deps\n    org.apache.spark::spark-sql: 3.5.0\n"), "{u2}");
+    }
+
+    #[test]
+    fn formats_yaml_keys_safely_for_numeric_bool_and_null_strings() {
+        assert_eq!(format_yaml_key("org.typelevel::cats-core"), "org.typelevel::cats-core");
+        assert_eq!(format_yaml_key("spark"), "spark");
+        for special in ["123", "1.0", "true", "false", "null", "Null", "NULL", "-"] {
+            let formatted = format_yaml_key(special);
+            assert_ne!(formatted, special, "key `{special}` must be quoted");
+            let parsed: Value = serde_yaml_ng::from_str(&format!("{formatted}: 1")).unwrap();
+            let k = parsed.as_mapping().unwrap().keys().next().unwrap();
+            assert_eq!(k, &Value::String(special.to_string()), "key `{special}` must round-trip as YAML string");
+        }
+        let added = upsert_nested_map_entry("modules: ['a']\n", "catalogs", "123", "com.example:lib", "1.0.0").unwrap();
+        assert!(added.contains("  '123':\n"), "{added}");
+    }
+
+    #[test]
+    fn flow_mapping_accepts_quoted_keys_without_space_after_colon() {
+        let yaml = "\
+name: app
+dependencies:
+  com.example:lib: {\"version\":\"1.2.3\",\"exclude\":[\"org.slf4j:slf4j-api\"],\"transitive\":false}
+  com.example:lib2: {'version':'1.0.0', exclude: ['a:b']}
+";
+        let u1 = upsert_map_entry(yaml, "dependencies", "com.example:lib", "2.0.0").unwrap();
+        assert!(u1.contains("\"version\": 2.0.0"), "{u1}");
+        assert!(u1.contains("\"exclude\":[\"org.slf4j:slf4j-api\"]") && u1.contains("\"transitive\":false"), "{u1}");
+
+        let u2 = upsert_map_entry(&u1, "dependencies", "com.example:lib2", "^1.5.0").unwrap();
+        assert!(u2.contains("'version': '^1.5.0'"), "{u2}");
+        assert!(u2.contains("exclude: ['a:b']"), "{u2}");
+    }
+
+    #[test]
+    fn remove_map_entry_preserves_unparsed_sibling_lines_and_section_header() {
+        // Double-quoted key with backslash escape is intentionally unparsed by `parse_key_line`,
+        // yet is a valid YAML sibling entry in `dependencies`.
+        let yaml = "\
+name: app
+dependencies:
+  com.example:removable: 1.0.0
+  \"com.example:kept\\\\x\": 2.0.0
+";
+        let edited = remove_map_entry(yaml, "dependencies", "com.example:removable").unwrap().unwrap();
+        assert!(edited.contains("dependencies:\n"), "section header must stay for unparsed sibling: {edited}");
+        assert!(edited.contains("\"com.example:kept\\\\x\": 2.0.0"), "unparsed sibling must stay: {edited}");
+        assert!(!edited.contains("com.example:removable"), "{edited}");
     }
 }

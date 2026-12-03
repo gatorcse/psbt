@@ -250,8 +250,8 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
         return Err(DepsError::Usage("specify at least one dependency to remove".into()));
     }
     let initial_ws = workspace::load(start)?;
-    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
-    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
+    let manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let ws = if manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
     let _graph = Graph::build(&ws)?;
     let module = resolve_target_module(&ws, start, opts.module.as_deref())?;
     let mut warnings = ws.warnings.clone();
@@ -390,8 +390,9 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
         });
     }
 
+    let manifest_lock = manifest_lock.as_ref().expect("manifest lock acquired for non-dry-run");
     let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
-    let (install_summary, _) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    let (install_summary, _) = commit_manifests_and_install(&ws.root, manifest_lock, &staged, install_opts)?;
     if let Some(ref summary) = install_summary {
         warnings.extend(summary.warnings.iter().cloned());
     }

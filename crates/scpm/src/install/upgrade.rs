@@ -140,52 +140,38 @@ pub(super) fn catalog_key(variant: &Variant, dep: &Dependency) -> Option<String>
 }
 
 /// Migrates legacy catalog selection keys in existing lockfiles:
-/// - Java coordinates (`org:name`) previously keyed by Scala binary version move to the shared
-///   `@<platform>-java` key (warning if legacy selections disagree across Scala versions).
-/// - Full cross-version coordinates (`org:::name`) previously keyed by Scala binary version move
-///   to `@<platform>-<full>` ONLY when unambiguous (a single full Scala version in the workspace
-///   maps from that legacy key); if multiple full Scala versions share the same legacy key, it is
-///   not migrated to any single consumer and a warning is emitted instead.
+/// - Java coordinates (`org:name`) previously keyed by Scala binary version always name the exact
+///   same artifact (`org:name`), so they move to the shared `@<platform>-java` key (warning if
+///   legacy selections disagree across Scala versions).
+/// - Full cross-version coordinates (`org:::name`) previously keyed by Scala binary version
+///   (`@<platform>-<binary>`) do not identify which full Scala version artifact (`name_<full>`)
+///   they were resolved for, so they are NEVER blindly copied to `@<platform>-<full>`; a warning
+///   is emitted and the range resolves fresh for the new full-version key instead.
 pub(super) fn migrate_catalog_keys(
     ws: &Workspace,
     catalogs: &mut BTreeMap<String, CatalogSelection>,
     warnings: &mut Vec<String>,
 ) {
-    // Track how many distinct new keys map from each legacy `CrossKind::Full` key so an ambiguous
-    // legacy key (e.g. `@jvm-3` shared by both Scala 3.3.4 and 3.5.0) is never migrated to only
-    // one consumer.
-    let mut full_legacy_targets: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-    for v in ws.variants() {
-        for dep in versioned(v) {
-            if dep.coord.cross == CrossKind::Full
-                && let (Some(key), Some(legacy)) = (catalog_key(v, dep), legacy_catalog_key(v, dep))
-            {
-                full_legacy_targets.entry(legacy).or_default().insert(key);
-            }
-        }
-    }
-
     let mut migrated: BTreeMap<String, String> = BTreeMap::new();
     for v in ws.variants() {
         for dep in versioned(v) {
             let (Some(key), Some(legacy)) = (catalog_key(v, dep), legacy_catalog_key(v, dep)) else { continue };
             let Some(sel) = catalogs.get(&legacy).cloned() else { continue };
             if dep.coord.cross == CrossKind::Full {
-                let target_count = full_legacy_targets.get(&legacy).map_or(0, std::collections::BTreeSet::len);
-                if target_count > 1 {
+                // Legacy `@<platform>-<binary>` keys for `:::` coordinates are ambiguous across
+                // full Scala versions (even in a single-variant workspace whose Scala patch
+                // version may have changed since locking). Never copy them to `@<platform>-<full>`;
+                // let `Selector::select` resolve the range fresh for the exact full Scala artifact.
+                if !catalogs.contains_key(&key) {
                     let warning = format!(
-                        "{}: the lock has a legacy catalog selection `{legacy}` ({}) shared by multiple full Scala versions; \
-                         full cross-version (`:::`) coordinates are now keyed by full Scala version, so each variant will select its own version when it re-locks",
+                        "{}: the lock has a legacy catalog selection `{legacy}` ({}) keyed by Scala binary version; \
+                         full cross-version (`:::`) coordinates are now keyed by full Scala version, so `{key}` will \
+                         be resolved fresh when it re-locks",
                         dep.coord, sel.version
                     );
                     if !warnings.contains(&warning) {
                         warnings.push(warning);
                     }
-                    continue;
-                }
-                if !catalogs.contains_key(&key) {
-                    catalogs.insert(key.clone(), sel);
-                    migrated.insert(key, legacy);
                 }
                 continue;
             }
@@ -284,7 +270,7 @@ mod tests {
         assert_eq!(catalog_key(va, &va.dependencies[1]).as_deref(), Some("default/org.example:java@jvm-java"));
         assert_eq!(catalog_key(va, &va.dependencies[1]), catalog_key(vb, &vb.dependencies[1]));
 
-        // Ambiguous legacy `@jvm-3` shared by 3.3.4 and 3.5.0 is NOT migrated to either consumer.
+        // Ambiguous legacy `@jvm-3` for `:::` is NOT migrated to either full Scala version.
         let mut catalogs = BTreeMap::from([(
             "default/org.example:::plug@jvm-3".to_string(),
             CatalogSelection { range: "^1.0.0".into(), version: "1.2.0".into() },
@@ -293,21 +279,31 @@ mod tests {
         migrate_catalog_keys(&ws, &mut catalogs, &mut warnings);
         assert!(!catalogs.contains_key("default/org.example:::plug@jvm-3.3.4"));
         assert!(!catalogs.contains_key("default/org.example:::plug@jvm-3.5.0"));
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("full Scala versions"), "{warnings:?}");
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.contains("keyed by full Scala version")), "{warnings:?}");
 
-        // Unambiguous single full Scala version IS migrated cleanly.
+        // Even with a single full Scala version, legacy `@jvm-3` for `:::` does not identify
+        // which full Scala artifact it belonged to, so it is NOT copied (resolves fresh instead).
         let (_dir2, ws_single) = load_ws(&[(
             "scpm.yaml",
-            "name: solo\nscala: 3.5.0\ncatalog:\n  org.example:::plug: '^1.0.0'\ncompilerPlugins:\n  org.example:::plug: catalog\n",
+            "name: solo\nscala: 3.5.0\ncatalog:\n  org.example:::plug: '^1.0.0'\n  org.example:java: '^1.0.0'\ndependencies:\n  org.example:java: catalog\ncompilerPlugins:\n  org.example:::plug: catalog\n",
         )]);
-        let mut catalogs2 = BTreeMap::from([(
-            "default/org.example:::plug@jvm-3".to_string(),
-            CatalogSelection { range: "^1.0.0".into(), version: "1.2.0".into() },
-        )]);
+        let mut catalogs2 = BTreeMap::from([
+            (
+                "default/org.example:::plug@jvm-3".to_string(),
+                CatalogSelection { range: "^1.0.0".into(), version: "1.2.0".into() },
+            ),
+            (
+                "default/org.example:java@jvm-3".to_string(),
+                CatalogSelection { range: "^1.0.0".into(), version: "1.4.0".into() },
+            ),
+        ]);
         let mut warnings2 = Vec::new();
         migrate_catalog_keys(&ws_single, &mut catalogs2, &mut warnings2);
-        assert_eq!(catalogs2["default/org.example:::plug@jvm-3.5.0"].version, "1.2.0");
-        assert!(warnings2.is_empty());
+        assert!(!catalogs2.contains_key("default/org.example:::plug@jvm-3.5.0"));
+        // Java coordinate always names the exact same artifact (`org.example:java`), so it IS migrated.
+        assert_eq!(catalogs2["default/org.example:java@jvm-java"].version, "1.4.0");
+        assert_eq!(warnings2.len(), 1);
+        assert!(warnings2[0].contains("org.example:::plug@jvm-3.5.0"), "{warnings2:?}");
     }
 }

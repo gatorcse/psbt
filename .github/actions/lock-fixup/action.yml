@@ -4,6 +4,8 @@ description: >-
   commits/pushes any lockfile changes. Callers on pull_request events should check out the PR head
   branch (`actions/checkout` with `ref: ${{ github.head_ref }}`) and grant `contents: write`
   permission so commits are based on the PR branch tip rather than the synthetic merge commit.
+  Pushing requires a same-repository PR and writable checkout credentials (fork PRs cannot push
+  back to the head branch).
 inputs:
   working-directory:
     description: "Directory containing the scpm workspace root."
@@ -49,9 +51,23 @@ runs:
         BRANCH_PREFIXES: ${{ inputs.branch-prefixes }}
         HEAD_REF: ${{ github.head_ref }}
         REF_NAME: ${{ github.ref_name }}
+        REF_TYPE: ${{ github.ref_type }}
+        FULL_REF: ${{ github.ref }}
       run: |
         set -euo pipefail
+        if [[ -z "$HEAD_REF" && ( "$REF_TYPE" == "tag" || "$FULL_REF" == refs/tags/* ) ]]; then
+          echo "Skipping lock fix-up: ref '$FULL_REF' is a tag, not a branch"
+          echo "branch=" >> "$GITHUB_OUTPUT"
+          echo "allowed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         branch="${HEAD_REF:-$REF_NAME}"
+        if [[ -z "$branch" ]]; then
+          echo "Skipping lock fix-up: could not determine target branch"
+          echo "branch=" >> "$GITHUB_OUTPUT"
+          echo "allowed=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         echo "branch=$branch" >> "$GITHUB_OUTPUT"
         if [[ -z "$BRANCH_PREFIXES" ]]; then
           echo "allowed=true" >> "$GITHUB_OUTPUT"

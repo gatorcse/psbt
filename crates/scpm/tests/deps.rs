@@ -505,6 +505,7 @@ fn version_scheme_conflict_policy_error_warn_off_and_override() {
         doc["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("version conflict")),
         "{doc}"
     );
+    assert!(ws.path().join("scpm-lock.yaml").is_file(), "warn install must write scpm-lock.yaml");
 
     // 2b. Tightening `warn` -> default (`error`) WITHOUT deleting scpm-lock.yaml must recheck and fail!
     fs::write(&manifest, &base).unwrap();
@@ -606,22 +607,33 @@ fn renovate_preset_and_lock_fixup_action_are_valid() {
         assert_eq!(mgr["customType"], "jsonata");
         assert_eq!(mgr["fileFormat"], "yaml");
         assert_eq!(mgr["datasourceTemplate"], "maven");
+        let patterns = mgr["managerFilePatterns"].as_array().expect("managerFilePatterns");
+        assert!(!patterns.is_empty());
         let exprs = mgr["matchStrings"].as_array().expect("matchStrings");
         assert!(!exprs.is_empty());
         for expr in exprs {
             let s = expr.as_str().expect("string matchString");
             assert!(s.contains("depName") && s.contains("currentValue"), "{s}");
             assert!(!s.contains("[0..1]"), "invalid JSONata slice syntax in {s}");
-            assert!(
-                s.contains("catalog.scala") && s.contains("'number'"),
-                "must resolve catalog scala & numeric versions: {s}"
-            );
-            // Verify balanced parentheses and braces in the JSONata expression.
+            // Verify balanced delimiters outside single-quoted string literals.
             let mut paren = 0i32;
             let mut brace = 0i32;
             let mut bracket = 0i32;
+            let mut in_single = false;
+            let mut prev_escape = false;
             for c in s.chars() {
+                if in_single {
+                    if prev_escape {
+                        prev_escape = false;
+                    } else if c == '\\' {
+                        prev_escape = true;
+                    } else if c == '\'' {
+                        in_single = false;
+                    }
+                    continue;
+                }
                 match c {
+                    '\'' => in_single = true,
                     '(' => paren += 1,
                     ')' => paren -= 1,
                     '{' => brace += 1,
@@ -632,11 +644,80 @@ fn renovate_preset_and_lock_fixup_action_are_valid() {
                 }
                 assert!(paren >= 0 && brace >= 0 && bracket >= 0, "unbalanced in {s}");
             }
+            assert!(!in_single, "unclosed single-quoted literal in {s}");
             assert_eq!((paren, brace, bracket), (0, 0, 0), "unclosed delimiters in {s}");
         }
     }
 
-    // Validate lock-fixup composite GitHub Action YAML structure.
+    // If `node` + `jsonata` are available in the environment, evaluate the real JSONata expressions
+    // against fixture documents covering `catalog:`, unknown Scala, JS/Native platforms, and multi-platform.
+    let node_eval = std::process::Command::new("node")
+        .arg("-e")
+        .arg(
+            r#"
+            let jsonata;
+            try { jsonata = require('jsonata'); } catch { process.exit(42); }
+            const fs = require('fs');
+            const assert = require('assert');
+            const preset = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+            const modExpr = jsonata(preset.customManagers[0].matchStrings[0]);
+            const wsExpr = jsonata(preset.customManagers[1].matchStrings[0]);
+            (async () => {
+              // 1. `catalog:` (empty name) resolves to catalog.scala, JS platform emits `_sjs1_`.
+              const r1 = await modExpr.evaluate({
+                scala: 'catalog:',
+                platforms: ['js'],
+                catalog: { scala: '3.9.0' },
+                dependencies: { 'org.typelevel::cats-core': '2.12.0', 'org.slf4j:slf4j-api': 2.0 },
+                compilerPlugins: { 'org.scalameta:::plug': '1.0.0' },
+              });
+              const a1 = Array.isArray(r1) ? r1 : [r1];
+              assert(a1.some(x => x.depName === 'org.typelevel:cats-core_sjs1_3' && x.currentValue === '2.12.0'));
+              assert(a1.some(x => x.depName === 'org.slf4j:slf4j-api' && x.currentValue === '2'));
+              assert(a1.some(x => x.depName === 'org.scalameta:plug_3.9.0' && x.currentValue === '1.0.0'));
+
+              // 2. Module without local `scala` emits plain Java `:` deps and does NOT guess Scala 3 for `::`.
+              const r2 = await modExpr.evaluate({
+                dependencies: { 'org.typelevel::cats-core': '2.12.0', 'org.slf4j:slf4j-api': '2.0.16' },
+              });
+              const a2 = Array.isArray(r2) ? r2 : [r2];
+              assert.deepStrictEqual(a2, [{ depName: 'org.slf4j:slf4j-api', currentValue: '2.0.16' }]);
+
+              // 3. Multi-platform module skips ambiguous `::` deps while keeping plain Java deps.
+              const r3 = await modExpr.evaluate({
+                scala: '3.9.0',
+                platforms: ['jvm', 'js'],
+                dependencies: { 'org.typelevel::cats-core': '2.12.0', 'org.slf4j:slf4j-api': '2.0.16' },
+              });
+              const a3 = Array.isArray(r3) ? r3 : [r3];
+              assert.deepStrictEqual(a3, [{ depName: 'org.slf4j:slf4j-api', currentValue: '2.0.16' }]);
+
+              // 4. Workspace with `toolchain.scala: catalog:` and native preset.
+              const r4 = await wsExpr.evaluate({
+                toolchain: { scala: 'catalog:' },
+                catalog: { scala: '2.13.16', 'org.typelevel::cats-core': '2.12.0' },
+                presets: { nat: { platforms: ['native'], dependencies: { 'io.circe::circe-core': '0.14.10' } } },
+              });
+              const a4 = Array.isArray(r4) ? r4 : [r4];
+              assert(a4.some(x => x.depName === 'org.typelevel:cats-core_2.13'));
+              assert(a4.some(x => x.depName === 'io.circe:circe-core_native0.5_2.13'));
+            })().catch(e => { console.error(e); process.exit(1); });
+            "#,
+        )
+        .arg(&preset_path)
+        .output();
+    if let Ok(out) = node_eval
+        && out.status.code() != Some(42)
+    {
+        assert!(
+            out.status.success(),
+            "JSONata evaluation failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Validate lock-fixup composite GitHub Action YAML structure and tag-ref rejection.
     let action_path = repo_root.join(".github/actions/lock-fixup/action.yml");
     let action_text = fs::read_to_string(&action_path).expect("action.yml exists");
     let action: serde_yaml_ng::Value = serde_yaml_ng::from_str(&action_text).expect("valid YAML");
@@ -646,6 +727,29 @@ fn renovate_preset_and_lock_fixup_action_are_valid() {
     assert!(action_text.contains("CI=false"), "must run scpm install with CI=false");
     assert!(action_text.contains("scpm-lock.yaml"));
     assert!(action_text.contains("HEAD:refs/heads/"), "must push explicit refspec for detached HEAD safety");
+
+    // Exercise the guard step's bash script directly to verify tag refs are rejected.
+    #[cfg(unix)]
+    {
+        let guard_script = steps[0]["run"].as_str().expect("guard step run script");
+        let tmp = tempfile::tempdir().unwrap();
+        let gh_out = tmp.path().join("gh-output");
+        fs::write(&gh_out, "").unwrap();
+        let status = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(guard_script)
+            .env("GITHUB_OUTPUT", &gh_out)
+            .env("BRANCH_PREFIXES", "")
+            .env("HEAD_REF", "")
+            .env("REF_NAME", "v1.0.0")
+            .env("REF_TYPE", "tag")
+            .env("FULL_REF", "refs/tags/v1.0.0")
+            .status()
+            .expect("bash runs");
+        assert!(status.success());
+        let out_text = fs::read_to_string(&gh_out).unwrap();
+        assert!(out_text.contains("allowed=false"), "tag ref must be rejected: {out_text}");
+    }
 }
 
 #[test]
@@ -1050,4 +1154,250 @@ catalogs:
     )
     .unwrap();
     assert!(text.contains("Unchecked dependencies") && text.contains("com.example:missing"), "{text}");
+}
+
+#[test]
+fn outdated_reports_unlocked_ranges_as_unchecked() {
+    let mut files = HashMap::new();
+    add_metadata(&mut files, "com.example", "ranged", &["1.0.0", "1.2.0"]);
+    add_metadata(&mut files, "com.example", "exact", &["1.0.0", "1.1.0"]);
+    let server = Server::maven(files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!(
+            "name: app\nscala: none\n{}\ndependencies:\n  com.example:ranged: '^1.0.0'\n  com.example:exact: 1.0.0\n",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+
+    // No scpm-lock.yaml: `com.example:ranged` has no locked version and must appear in `unchecked`.
+    let out =
+        scpm_cmd(ws.path(), cache.path()).args(["--json", "outdated"]).assert().success().get_output().stdout.clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    let unchecked = doc["unchecked"].as_array().expect("unchecked array present");
+    assert_eq!(unchecked.len(), 1, "{doc}");
+    assert_eq!(unchecked[0]["coord"], "com.example:ranged");
+    assert!(unchecked[0].get("current").is_none(), "unlocked range must omit `current`: {unchecked:?}");
+    assert!(
+        unchecked[0]["reason"].as_str().unwrap_or("").contains("no locked version for this range"),
+        "{unchecked:?}"
+    );
+}
+
+#[test]
+fn add_catalog_preserves_existing_pin_and_direct_stays_scoped_to_module() {
+    let mut files = HashMap::new();
+    add_metadata(&mut files, "com.example", "shared_3", &["1.0.0", "2.0.0"]);
+    add_metadata(&mut files, "com.example", "shared_2.13", &["1.0.0"]);
+    add_metadata(&mut files, "com.example", "direct_3", &["3.0.0"]);
+    let server = Server::maven(files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!("modules: ['modules/*']\n{}\ncatalog:\n  com.example::shared: 1.0.0\n", repo_yaml(&server)),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(ws.path().join("modules/a/scpm.yaml"), "scala: 3.9.0\n").unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: 2.13.16\ndependencies:\n  com.example::shared: catalog\n")
+        .unwrap();
+
+    // Adding `com.example::shared --catalog` with omitted version must preserve the existing `1.0.0`
+    // catalog pin instead of overwriting it with Scala-3-only `2.0.0`.
+    scpm_cmd(ws.path(), cache.path())
+        .args(["add", "-m", "a", "com.example::shared", "--catalog", "--no-lock"])
+        .assert()
+        .success();
+    let ws_yaml = fs::read_to_string(ws.path().join("scpm-workspace.yaml")).unwrap();
+    let a_yaml = fs::read_to_string(ws.path().join("modules/a/scpm.yaml")).unwrap();
+    assert!(ws_yaml.contains("com.example::shared: 1.0.0"), "existing catalog pin must be preserved: {ws_yaml}");
+    assert!(a_yaml.contains("com.example::shared: catalog"), "{a_yaml}");
+
+    // Direct addition stays scoped to target module `a`.
+    scpm_cmd(ws.path(), cache.path()).args(["add", "-m", "a", "com.example::direct", "--no-lock"]).assert().success();
+    let a_yaml = fs::read_to_string(ws.path().join("modules/a/scpm.yaml")).unwrap();
+    assert!(a_yaml.contains("com.example::direct: 3.0.0"), "{a_yaml}");
+}
+
+#[test]
+fn update_provenance_wide_range_latest_and_filtered_shared_catalog() {
+    let mut files = HashMap::new();
+    add_metadata(&mut files, "com.example", "overridden_2.13", &["1.0.0", "1.5.0"]);
+    add_metadata(&mut files, "com.example", "overridden_3", &["1.0.0", "1.5.0", "2.0.0"]);
+    add_metadata(&mut files, "com.example", "wide", &["1.0.0", "2.0.0"]);
+    add_artifact(&mut files, "com.example", "wide", "1.0.0", None, &[]);
+    add_artifact(&mut files, "com.example", "wide", "2.0.0", None, &[]);
+    add_metadata(&mut files, "com.example", "shared", &["1.0.0", "1.2.0"]);
+    let server = Server::maven(files, None);
+
+    // 1. Variant override provenance: `update --latest -F app@jvm-3` must NOT edit base `dependencies`.
+    let ws1 = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws1.path().join("scpm.yaml"),
+        format!(
+            "\
+name: app
+scala: [2.13.16, 3.9.0]
+{}
+dependencies:
+  com.example::overridden: 1.0.0
+variants:
+  '3':
+    dependencies:
+      com.example::overridden: 1.5.0
+",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+    let out = scpm_cmd(ws1.path(), cache.path())
+        .args(["--json", "update", "--latest", "--dry-run", "-F", "app@jvm-3"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert!(doc["updates"].as_array().unwrap().is_empty(), "variant override must not edit base: {doc}");
+    assert!(
+        doc["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("variant override `3`")),
+        "expected variant override warning: {doc}"
+    );
+
+    // 2. Wide range already permitting `--latest` version (`>=1.0.0 <3.0.0`, locked at 1.0.0, latest 2.0.0)
+    // must plan a lockfile update instead of dropping it in `edited == prev`.
+    let ws2 = tempfile::tempdir().unwrap();
+    fs::write(
+        ws2.path().join("scpm.yaml"),
+        format!(
+            "name: app\nscala: none\nlock:\n  systems: [linux-x86_64]\n{}\ndependencies:\n  com.example:wide: '>=1.0.0 <3.0.0'\n",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws2.path().join("scpm-lock.yaml"),
+        "lockfileVersion: 2\nsystems: [linux-x86_64]\njdk: '25'\nvariants:\n  app@jvm:\n    specifiers:\n      com.example:wide:\n        spec: '>=1.0.0 <3.0.0'\n        version: 1.0.0\n    inputsHash: sha256:0\n    compileClasspath: []\n    runtimeClasspath: []\n    testCompileClasspath: []\n    testRuntimeClasspath: []\nartifacts: {}\n",
+    )
+    .unwrap();
+    let out = scpm_cmd(ws2.path(), cache.path())
+        .args(["--json", "update", "--latest", "--dry-run"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    let ups = doc["updates"].as_array().unwrap();
+    assert_eq!(ups.len(), 1, "wide range must not be dropped: {doc}");
+    assert_eq!(ups[0]["coord"], "com.example:wide");
+    assert_eq!(ups[0]["to"], "2.0.0");
+
+    if resolver_available() {
+        let before_manifest = fs::read_to_string(ws2.path().join("scpm.yaml")).unwrap();
+        scpm_cmd(ws2.path(), cache.path()).args(["update", "--latest"]).assert().success();
+        assert_eq!(fs::read_to_string(ws2.path().join("scpm.yaml")).unwrap(), before_manifest);
+        let lock_text = fs::read_to_string(ws2.path().join("scpm-lock.yaml")).unwrap();
+        let lock: Value = serde_yaml_ng::from_str(&lock_text).unwrap();
+        assert_eq!(lock["variants"]["app@jvm"]["specifiers"]["com.example:wide"]["version"], "2.0.0");
+    }
+
+    // 3. Filtered `scpm update -F a` (non-`--latest`) must not perturb unselected `b@jvm-3`
+    // sharing the same catalog selection key.
+    let ws3 = tempfile::tempdir().unwrap();
+    fs::write(
+        ws3.path().join("scpm-workspace.yaml"),
+        format!(
+            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\n{}\ncatalog:\n  com.example:shared: '^1.0.0'\n",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(ws3.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws3.path().join("modules/b")).unwrap();
+    fs::write(ws3.path().join("modules/a/scpm.yaml"), "dependencies:\n  com.example:shared: catalog\n").unwrap();
+    fs::write(ws3.path().join("modules/b/scpm.yaml"), "dependencies:\n  com.example:shared: catalog\n").unwrap();
+    fs::write(
+        ws3.path().join("scpm-lock.yaml"),
+        "\
+lockfileVersion: 2
+systems: [linux-x86_64]
+jdk: '25'
+catalogs:
+  default/com.example:shared@jvm-java:
+    range: '^1.0.0'
+    version: 1.0.0
+variants:
+  a@jvm-3:
+    specifiers:
+      com.example:shared:
+        spec: catalog
+        version: 1.0.0
+    inputsHash: sha256:0
+    compileClasspath: []
+    runtimeClasspath: []
+    testCompileClasspath: []
+    testRuntimeClasspath: []
+  b@jvm-3:
+    specifiers:
+      com.example:shared:
+        spec: catalog
+        version: 1.0.0
+    inputsHash: sha256:0
+    compileClasspath: []
+    runtimeClasspath: []
+    testCompileClasspath: []
+    testRuntimeClasspath: []
+artifacts: {}
+",
+    )
+    .unwrap();
+    let out = scpm_cmd(ws3.path(), cache.path())
+        .args(["--json", "update", "--dry-run", "-F", "a"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    assert!(doc["updates"].as_array().unwrap().is_empty(), "shared catalog must not update unselected b@jvm-3: {doc}");
+    assert!(
+        doc["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap_or("").contains("b@jvm-3")),
+        "expected warning naming unselected consumer b@jvm-3: {doc}"
+    );
+}
+
+#[test]
+fn repo_config_error_exits_2_with_config_json_kind_for_install_and_ci() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        "\
+name: badrepo
+scala: none
+repositories:
+  - id: bad
+    url: http://127.0.0.1:9/maven/
+    credentials:
+      user: env:TEST_USER
+      password: env:TEST_PASS
+",
+    )
+    .unwrap();
+
+    for sub in ["install", "ci"] {
+        let out = scpm_cmd(ws.path(), cache.path()).args(["--json", sub]).assert().code(2).get_output().stdout.clone();
+        let doc: Value = serde_json::from_slice(&out).expect("single JSON error doc");
+        assert_eq!(doc["ok"], false, "{sub}: {doc}");
+        assert_eq!(doc["error"]["kind"], "config", "{sub}: {doc}");
+    }
 }
