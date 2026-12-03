@@ -20,8 +20,12 @@ repositories and mirrors. After changing resolver dependencies in `deps/resolver
 `build.sbt`, run `scripts/helper-list.sh` and commit the updated [`helpers.txt`](helpers.txt);
 CI runs `sbt helperList` and fails on any mismatch. See [internal-docs/releasing.md](../internal-docs/releasing.md).
 The `deps/*.txt` files list each helper's third-party dependencies as `org:name:version`, one
-per line, with full artifact names (`zinc_3`, not `zinc` with `::`). The CLI resolves them
-with coursier. `build.sbt` reads the same files, so the build and the CLI cannot drift apart.
+per line, with full artifact names (`zinc_3`, not `zinc` with `::`), and `build.sbt` reads the
+same files so the sbt build and the CLI cannot drift apart. For `compile-worker` and
+`test-runner`, the CLI resolves their `deps/*.txt` entries at runtime via the Coursier resolver
+sidecar. For `resolver`, `build.sbt` resolves `deps/resolver.txt` at build time and
+`sbt helperList` pins the resulting closure in [`helpers.txt`](helpers.txt), which `scpm`'s Rust
+fetcher restores directly into the Coursier cache without running Coursier.
 
 ## Build
 

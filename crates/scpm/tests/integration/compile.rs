@@ -1647,8 +1647,10 @@ fn dev_build_discovers_local_worker_and_test_runner_jars() {
     if !prerequisites() {
         return;
     }
-    if scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_err() {
-        support::skip("needs the test runner jar (run `sbt package` in worker/)");
+    if scpm::helpers::checkout_build(scpm::helpers::Helper::CompileWorker).is_none()
+        || scpm::helpers::checkout_build(scpm::helpers::Helper::TestRunner).is_none()
+    {
+        support::skip("needs both compile-worker and test-runner jars built in worker/ (run `sbt package` in worker/)");
         return;
     }
     let ws = locked_workspace();

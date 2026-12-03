@@ -75,6 +75,9 @@ pub struct FetchReport {
     /// (an unset credential variable) while another repository had the file.
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /// Winning destination path per [`FetchItem::key`] (both already-present and fetched items).
+    #[serde(skip)]
+    pub paths: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +211,9 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
             }
         }
         report.present = checked_present.len();
+        for item in checked_present {
+            report.paths.insert(item.key, item.dest);
+        }
     } else {
         report.verified = present.len();
         let before_stamps: Vec<Option<FileStamp>> = present
@@ -219,6 +225,7 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
                 write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
                 report.present += 1;
+                report.paths.insert(item.key, item.dest);
             } else {
                 let record_verdict = take_verdict_flag(&item.dest) || item.cache_verdict;
                 missing.push((item, true, record_verdict));
@@ -264,7 +271,8 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
     let (results, attempted) = runtime.block_on(download_all(&client, downloads, opts.verify, proxy));
     for (r, repair) in results {
         match r {
-            Ok(Fetched { downloaded, rehashed, warnings }) => {
+            Ok(Fetched { downloaded, rehashed, warnings, key, dest }) => {
+                report.paths.insert(key, dest);
                 for w in warnings {
                     if !report.warnings.contains(&w) {
                         report.warnings.push(w);
@@ -474,6 +482,8 @@ struct Fetched {
     rehashed: bool,
     /// Worth a warning though the file is present (see [`fetch_with_fallbacks`]).
     warnings: Vec<String>,
+    key: String,
+    dest: PathBuf,
 }
 
 /// Makes `item` present. `replace` downloads even if a file of the right size is present (it
@@ -505,7 +515,13 @@ async fn fetch_one(
             !verify && !replace && record_verdict && read_verdict(&item.dest, &meta).is_some_and(|h| h == item.sha256);
         if verdict_ok || !(replace || verify || item.verify_cached || record_verdict) {
             release(lock, &lock_path);
-            return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
+            return Ok(Fetched {
+                downloaded: None,
+                rehashed,
+                warnings: Vec::new(),
+                key: item.key.clone(),
+                dest: item.dest.clone(),
+            });
         }
         // A queued repair was already counted as verified; a new file wasn't.
         rehashed = !replace;
@@ -517,7 +533,13 @@ async fn fetch_one(
                 write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
             }
             release(lock, &lock_path);
-            return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
+            return Ok(Fetched {
+                downloaded: None,
+                rehashed,
+                warnings: Vec::new(),
+                key: item.key.clone(),
+                dest: item.dest.clone(),
+            });
         }
         remove_verdict(&item.dest);
     }
@@ -546,7 +568,13 @@ async fn fetch_one(
                     }
                 }
                 release(lock, &lock_path);
-                return renamed.map(|()| Fetched { downloaded: Some(bytes), rehashed, warnings: Vec::new() });
+                return renamed.map(|()| Fetched {
+                    downloaded: Some(bytes),
+                    rehashed,
+                    warnings: Vec::new(),
+                    key: item.key.clone(),
+                    dest: item.dest.clone(),
+                });
             }
             Err(e) if retryable(&e) => last_error = Some(e),
             Err(e) => {
@@ -922,7 +950,7 @@ pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let _ = tmp.persist(&vpath);
 }
 
-fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
+pub(crate) fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
     if let Some(stamp) = before
         && file_stamp(path).as_ref() == Some(stamp)
     {

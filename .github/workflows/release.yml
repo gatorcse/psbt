@@ -172,11 +172,12 @@ jobs:
               assert hashlib.sha256(data).hexdigest() == sha, coord
               dest.write_bytes(data)
           PY
-          python3 - "$tmp/mirror" "$tmp/mirror.log" << 'PY' &
+          python3 - "$tmp/mirror" "$tmp/mirror.log" "$tmp/reject-resolver" << 'PY' &
           import http.server, pathlib, sys
 
           mirror_dir = pathlib.Path(sys.argv[1]).resolve()
           log_file = open(sys.argv[2], "w", buffering=1)
+          reject_flag = pathlib.Path(sys.argv[3])
 
           class Handler(http.server.SimpleHTTPRequestHandler):
               def __init__(self, *args, **kwargs):
@@ -186,6 +187,9 @@ jobs:
                   target = (mirror_dir / rel).resolve()
                   if rel and target.is_file() and mirror_dir in target.parents:
                       log_file.write(f"LOCAL_HIT {rel}\n")
+                      if reject_flag.exists():
+                          self.send_error(500, f"unexpected resolver GET during cache reuse: {rel}")
+                          return
                       return super().do_GET()
                   self.send_response(302)
                   self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
@@ -194,6 +198,10 @@ jobs:
                   rel = self.path.lstrip("/")
                   target = (mirror_dir / rel).resolve()
                   if rel and target.is_file() and mirror_dir in target.parents:
+                      log_file.write(f"LOCAL_HIT {rel}\n")
+                      if reject_flag.exists():
+                          self.send_error(500, f"unexpected resolver HEAD during cache reuse: {rel}")
+                          return
                       return super().do_HEAD()
                   self.send_response(302)
                   self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
@@ -244,10 +252,10 @@ jobs:
             exit 1
           fi
 
-          # Verify pre-warmed Coursier cache reuse: remove mirror and re-lock without re-downloading
-          # the 19 resolver deps.
+          # Verify pre-warmed Coursier cache reuse: keep the local mirror configured (rejecting any
+          # resolver JAR request) and re-lock without re-downloading the 19 resolver deps.
           : > "$tmp/mirror.log"
-          : > "$SCPM_CONFIG"
+          touch "$tmp/reject-resolver"
           rm -f scpm-lock.yaml
           CI=false "$scpm" install
           [ ! -s "$tmp/mirror.log" ]
@@ -269,6 +277,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: scpm-*
           path: dist
           merge-multiple: true
       - name: Checksums

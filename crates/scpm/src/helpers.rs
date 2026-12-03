@@ -16,10 +16,11 @@
 //! 4. embedded JARs materialized into `<cache>/scpm/helpers/<sha256>.jar` (plus, for the
 //!    resolver, its pinned third-party Maven dependencies restored into the Coursier cache).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::credentials::CoursierCredentials;
 use crate::fetch::{self, FetchItem, FetchOptions, FetchReport};
@@ -245,7 +246,7 @@ pub fn jars_with_verify(
                 }
             };
             let fallback_repos;
-            let repos = match repos.filter(|r| !r.is_empty()) {
+            let repos = match repos {
                 Some(r) => r,
                 None => {
                     fallback_repos = machine.apply(vec![Repo::central()]);
@@ -306,6 +307,12 @@ fn from_env(helper: Helper, value: &std::ffi::OsStr, released: bool) -> Result<J
         )
     });
     Ok(Jars { paths: vec![path], notice, pinned: None })
+}
+
+/// Discovers a helper's local checkout build under `worker/target/out/jvm` above the running
+/// binary, ignoring environment overrides.
+pub fn checkout_build(helper: Helper) -> Option<Vec<PathBuf>> {
+    local_build(helper)
 }
 
 /// A source checkout's own build of `helper`, above the running binary.
@@ -374,6 +381,13 @@ pub(crate) fn materialize_embedded(
     materialize_embedded_parts(dir, emb.sha256, emb.size, emb.name, emb.bytes, verify)
 }
 
+fn embedded_dest_lock(dest: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = crate::lock(map);
+    Arc::clone(guard.entry(dest.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))))
+}
+
 fn materialize_embedded_parts(
     dir: &Path,
     sha256: &str,
@@ -392,6 +406,8 @@ fn materialize_embedded_parts(
 
     let io_err = |path: &Path, e: std::io::Error| HelperError::Setup(format!("cannot write {}: {e}", path.display()));
     fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+    let thread_lock = embedded_dest_lock(&dest);
+    let _thread_guard = crate::lock(&thread_lock);
     let lock_path = fetch::lock_path(&dest);
     let lock = fetch::acquire(&lock_path, name)
         .map_err(|e| HelperError::Setup(format!("cannot lock {}: {e}", dest.display())))?;
@@ -479,7 +495,17 @@ fn restore_resolver_deps(
     verify: bool,
 ) -> Result<Vec<PathBuf>, HelperError> {
     let coursier_cache = crate::cache::cache_dir();
-    let mut prepared = resolver_dep_fetch_items(deps, repos, &coursier_cache)?;
+    restore_resolver_deps_in(deps, repos, machine, &coursier_cache, verify)
+}
+
+fn restore_resolver_deps_in(
+    deps: &[PinnedJar],
+    repos: &[Repo],
+    machine: &Machine,
+    coursier_cache: &Path,
+    verify: bool,
+) -> Result<Vec<PathBuf>, HelperError> {
+    let mut prepared = resolver_dep_fetch_items(deps, repos, coursier_cache)?;
     let mut resolved_paths: Vec<Option<PathBuf>> = vec![None; deps.len()];
     let mut to_fetch: Vec<(usize, FetchItem)> = Vec::new();
     let mut cache_roots: Option<Vec<PathBuf>> = None;
@@ -498,7 +524,7 @@ fn restore_resolver_deps(
             continue;
         }
         let maven_path = crate::cache::maven_path(&jar.coord).expect("validated in resolver_dep_fetch_items");
-        let roots = cache_roots.get_or_insert_with(|| collect_coursier_repo_roots(&coursier_cache));
+        let roots = cache_roots.get_or_insert_with(|| collect_coursier_repo_roots(coursier_cache));
         if let Some(found) = find_cached_in_roots(roots, &maven_path, &jar.sha256, jar.size, verify) {
             resolved_paths[*idx] = Some(found);
             continue;
@@ -514,9 +540,11 @@ fn restore_resolver_deps(
 
     if !to_fetch.is_empty() {
         let items: Vec<FetchItem> = to_fetch.iter().map(|(_, i)| i.clone()).collect();
-        fetch::fetch_all(items, FetchOptions { verify, proxy: machine.proxy.clone() }).map_err(HelperError::Fetch)?;
+        let report = fetch::fetch_all(items, FetchOptions { verify, proxy: machine.proxy.clone() })
+            .map_err(HelperError::Fetch)?;
         for (idx, item) in to_fetch {
-            resolved_paths[idx] = Some(item.dest);
+            let dest = report.paths.get(&item.key).cloned().unwrap_or(item.dest);
+            resolved_paths[idx] = Some(dest);
         }
     }
 
@@ -553,8 +581,12 @@ const MAVEN_GROUP_TLDS: &[&str] = &[
     "aopalliance",
 ];
 
+const MAX_COURSIER_HOST_DEPTH: usize = 6;
+const MAX_COURSIER_HOST_DIRS: usize = 512;
+
 /// Collects candidate repository root directories in `cache` (e.g. `<cache>/https/repo1.maven.org/maven2`)
-/// up to depth 3 under each `<scheme>/<host>`, skipping hidden files and deep group trees.
+/// up to depth 6 under each `<scheme>/<host>` (capped at 512 directories total), skipping hidden
+/// files and deep group trees.
 fn collect_coursier_repo_roots(cache: &Path) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
@@ -569,15 +601,22 @@ fn collect_coursier_repo_roots(cache: &Path) -> Vec<PathBuf> {
         push_root(central);
     }
 
-    fn walk_host_subtrees(dir: &Path, depth: usize, push_root: &mut impl FnMut(PathBuf)) {
+    fn walk_host_subtrees(dir: &Path, depth: usize, visited: &mut usize, push_root: &mut impl FnMut(PathBuf)) {
+        if *visited >= MAX_COURSIER_HOST_DIRS {
+            return;
+        }
+        *visited += 1;
         push_root(dir.to_path_buf());
-        if depth >= 3 {
+        if depth >= MAX_COURSIER_HOST_DEPTH {
             return;
         }
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
+            if *visited >= MAX_COURSIER_HOST_DIRS {
+                break;
+            }
             let path = entry.path();
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -590,13 +629,14 @@ fn collect_coursier_repo_roots(cache: &Path) -> Vec<PathBuf> {
             if depth >= 1 && MAVEN_GROUP_TLDS.contains(&name.as_ref()) {
                 continue;
             }
-            walk_host_subtrees(&path, depth + 1, push_root);
+            walk_host_subtrees(&path, depth + 1, visited, push_root);
         }
     }
 
     let Ok(schemes) = fs::read_dir(cache) else {
         return roots;
     };
+    let mut visited = 0usize;
     for scheme in schemes.flatten() {
         let scheme_name = scheme.file_name();
         if scheme_name.to_string_lossy().starts_with('.') || !scheme.file_type().is_ok_and(|t| t.is_dir()) {
@@ -606,11 +646,14 @@ fn collect_coursier_repo_roots(cache: &Path) -> Vec<PathBuf> {
             continue;
         };
         for host in hosts.flatten() {
+            if visited >= MAX_COURSIER_HOST_DIRS {
+                return roots;
+            }
             let host_name = host.file_name();
             if host_name.to_string_lossy().starts_with('.') || !host.file_type().is_ok_and(|t| t.is_dir()) {
                 continue;
             }
-            walk_host_subtrees(&host.path(), 0, &mut push_root);
+            walk_host_subtrees(&host.path(), 0, &mut visited, &mut push_root);
         }
     }
     roots
@@ -636,9 +679,22 @@ fn find_cached_in_roots(roots: &[PathBuf], maven_path: &str, sha256: &str, size:
 /// cached resolver dependencies in the Coursier cache), bypassing `.scpm-sha256` verdicts and
 /// repairing mismatched jars. Used by `scpm install --verify`.
 pub fn verify_cached(repos: Option<&[Repo]>, machine: &Machine) -> Result<FetchReport, HelperError> {
+    let (_, list) = active_list()?;
+    let helpers_dir = cache_dir().ok();
+    let coursier_cache = crate::cache::cache_dir();
+    verify_cached_in(&list.deps, repos, machine, helpers_dir.as_deref(), &coursier_cache)
+}
+
+fn verify_cached_in(
+    deps: &[PinnedJar],
+    repos: Option<&[Repo]>,
+    machine: &Machine,
+    helpers_dir: Option<&Path>,
+    coursier_cache: &Path,
+) -> Result<FetchReport, HelperError> {
     let mut report = FetchReport::default();
 
-    if let Ok(dir) = cache_dir()
+    if let Some(dir) = helpers_dir
         && dir.is_dir()
     {
         for helper in Helper::ALL {
@@ -649,7 +705,7 @@ pub fn verify_cached(repos: Option<&[Repo]>, machine: &Machine) -> Result<FetchR
                 continue;
             }
             report.verified += 1;
-            let (_, repaired) = materialize_embedded(&dir, emb, true)?;
+            let (_, repaired) = materialize_embedded(dir, emb, true)?;
             report.present += 1;
             if repaired {
                 report.repaired += 1;
@@ -657,24 +713,75 @@ pub fn verify_cached(repos: Option<&[Repo]>, machine: &Machine) -> Result<FetchR
         }
     }
 
-    let (_, list) = active_list()?;
     let fallback_repos;
-    let repos = match repos.filter(|r| !r.is_empty()) {
+    let repos = match repos {
         Some(r) => r,
         None => {
             fallback_repos = machine.apply(vec![Repo::central()]);
             &fallback_repos
         }
     };
-    let coursier_cache = crate::cache::cache_dir();
-    let prepared = resolver_dep_fetch_items(&list.deps, repos, &coursier_cache)?;
+    let prepared = resolver_dep_fetch_items(deps, repos, coursier_cache)?;
+    let roots = if coursier_cache.is_dir() { collect_coursier_repo_roots(coursier_cache) } else { Vec::new() };
     let mut items = Vec::new();
-    for (_, mut sources) in prepared {
-        if sources.is_empty() {
+    let mut repair_expected_keys = HashSet::new();
+
+    for (idx, mut sources) in prepared {
+        let jar = &deps[idx];
+        let maven_path = crate::cache::maven_path(&jar.coord).expect("validated in resolver_dep_fetch_items");
+        let configured_dests: HashSet<PathBuf> = sources.iter().map(|s| s.dest.clone()).collect();
+        let has_configured = sources.iter().any(|s| s.dest.exists() || fetch::has_verdict(&s.dest));
+        let mut valid_old_copy = false;
+        let mut corrupt_old_path: Option<PathBuf> = None;
+
+        for root in &roots {
+            let candidate = root.join(&maven_path);
+            if configured_dests.contains(&candidate) {
+                continue;
+            }
+            if !candidate.exists() {
+                if fetch::has_verdict(&candidate) {
+                    fetch::remove_verdict(&candidate);
+                }
+                continue;
+            }
+            if let Ok(meta) = fs::metadata(&candidate)
+                && meta.len() == jar.size
+            {
+                let before = fetch::file_stamp(&candidate);
+                let matched = fetch::sha256_file(&candidate).is_ok_and(|h| h == jar.sha256);
+                report.verified += 1;
+                if matched {
+                    fetch::write_verdict_if_unchanged(&candidate, before.as_ref(), &jar.sha256);
+                    report.present += 1;
+                    valid_old_copy = true;
+                    continue;
+                }
+            }
+            fetch::remove_verdict(&candidate);
+            let _ = fs::remove_file(&candidate);
+            corrupt_old_path.get_or_insert(candidate);
+        }
+
+        let needs_old_root_repair = corrupt_old_path.is_some() && !valid_old_copy && !has_configured;
+        if let Some(corrupt_path) = corrupt_old_path
+            && needs_old_root_repair
+            && sources.is_empty()
+        {
+            let group = repo::group_of(&jar.coord);
+            return Err(HelperError::Setup(format!(
+                "{}: corrupt cached jar at {} cannot be repaired: {}",
+                jar.coord,
+                corrupt_path.display(),
+                repo::no_repository_for(group)
+            )));
+        }
+
+        if sources.is_empty() || (!has_configured && !needs_old_root_repair) {
             continue;
         }
-        if !sources.iter().any(|s| s.dest.exists() || fetch::has_verdict(&s.dest)) {
-            continue;
+        if needs_old_root_repair {
+            repair_expected_keys.insert(jar.coord.clone());
         }
         // Prefer repairing/verifying whichever copy exists on disk first.
         if let Some(pos) = sources.iter().position(|s| s.dest.exists())
@@ -695,6 +802,11 @@ pub fn verify_cached(repos: Option<&[Repo]>, machine: &Machine) -> Result<FetchR
         report.bytes += dep_report.bytes;
         report.verified += dep_report.verified;
         report.repaired += dep_report.repaired;
+        for key in repair_expected_keys {
+            if dep_report.paths.contains_key(&key) {
+                report.repaired += 1;
+            }
+        }
         report.warnings.extend(dep_report.warnings);
     }
 
@@ -802,5 +914,185 @@ mod tests {
         bad.reverse();
         fs::write(&central_cached, &bad).unwrap();
         assert_eq!(find_cached_in_roots(&roots, &mpath, &sha, bytes.len() as u64, true), None);
+    }
+
+    #[test]
+    fn concurrent_embedded_materialization_uses_in_process_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = b"concurrent-embedded-helper-bytes";
+        let sha = fetch::hex(&sha2::Sha256::digest(bytes));
+        let size = bytes.len() as u64;
+        let expected_dest = dir.path().join(format!("{sha}.jar"));
+
+        let n = 8;
+        let barrier = Arc::new(std::sync::Barrier::new(n));
+        let results: Vec<_> = std::thread::scope(|s| {
+            (0..n)
+                .map(|_| {
+                    let dir = dir.path();
+                    let sha = &sha;
+                    let barrier = Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        materialize_embedded_parts(dir, sha, size, "scpm-concurrent.jar", bytes, false)
+                    })
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|h| h.join().unwrap())
+                .collect()
+        });
+
+        for res in results {
+            let (path, repaired) = res.unwrap();
+            assert_eq!(path, expected_dest);
+            assert!(!repaired);
+        }
+        assert_eq!(fs::read(&expected_dest).unwrap(), bytes);
+        assert!(fetch::has_verdict(&expected_dest));
+    }
+
+    #[test]
+    fn coursier_cache_lookup_finds_five_segment_mirror_prefix() {
+        let cache = tempfile::tempdir().unwrap();
+        let bytes = b"deep-mirror-jar-bytes";
+        let sha = fetch::hex(&sha2::Sha256::digest(bytes));
+        let coord = "io.get-coursier:coursier_3:2.1.27";
+        let mpath = crate::cache::maven_path(coord).unwrap();
+
+        let deep_cached = cache.path().join("https/corp.example/artifactory/eng/team/maven/releases").join(&mpath);
+        fs::create_dir_all(deep_cached.parent().unwrap()).unwrap();
+        fs::write(&deep_cached, bytes).unwrap();
+
+        let roots = collect_coursier_repo_roots(cache.path());
+        let found = find_cached_in_roots(&roots, &mpath, &sha, bytes.len() as u64, false).unwrap();
+        assert_eq!(found, deep_cached);
+    }
+
+    fn spawn_http_repo(
+        body: Option<&'static [u8]>,
+    ) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            while stop_rx.try_recv().is_err() {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 1024];
+                        let _ = stream.read(&mut buf);
+                        match body {
+                            Some(data) => {
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    data.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes());
+                                let _ = stream.write_all(data);
+                            }
+                            None => {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}/maven/"), stop_tx, handle)
+    }
+
+    fn test_repo(id: &str, url: String) -> Repo {
+        Repo { id: id.to_string(), url, ..Repo::central() }
+    }
+
+    #[test]
+    fn restore_resolver_deps_returns_fallback_path_when_primary_404s() {
+        const BYTES: &[u8] = b"fallback-resolver-dep-bytes";
+        let sha = fetch::hex(&sha2::Sha256::digest(BYTES));
+        let coord = "org.example:fallback-dep:1.0.0";
+        let mpath = crate::cache::maven_path(coord).unwrap();
+        let deps = vec![PinnedJar { sha256: sha, size: BYTES.len() as u64, coord: coord.to_string() }];
+
+        let (url_primary, stop1, h1) = spawn_http_repo(None);
+        let (url_fallback, stop2, h2) = spawn_http_repo(Some(BYTES));
+        let repos = vec![test_repo("primary", url_primary), test_repo("fallback", url_fallback.clone())];
+        let cache = tempfile::tempdir().unwrap();
+        let machine = Machine::none();
+
+        let paths = restore_resolver_deps_in(&deps, &repos, &machine, cache.path(), false).unwrap();
+        let _ = stop1.send(());
+        let _ = stop2.send(());
+        let _ = h1.join();
+        let _ = h2.join();
+
+        let expected_fallback =
+            crate::cache::cache_path(cache.path(), &format!("{url_fallback}{mpath}"), None).unwrap();
+        assert_eq!(paths, vec![expected_fallback.clone()]);
+        assert_eq!(fs::read(&expected_fallback).unwrap(), BYTES);
+    }
+
+    #[test]
+    fn verify_cached_detects_and_repairs_tampered_copy_under_old_repo_root() {
+        const BYTES: &[u8] = b"valid-resolver-dep-bytes";
+        let sha = fetch::hex(&sha2::Sha256::digest(BYTES));
+        let coord = "org.example:old-root-dep:1.0.0";
+        let mpath = crate::cache::maven_path(coord).unwrap();
+        let deps = vec![PinnedJar { sha256: sha.clone(), size: BYTES.len() as u64, coord: coord.to_string() }];
+
+        let cache = tempfile::tempdir().unwrap();
+        let old_cached = cache.path().join("https/old-mirror.example/maven2").join(&mpath);
+        fs::create_dir_all(old_cached.parent().unwrap()).unwrap();
+
+        // 1. Valid copy in an old repo root is re-hashed, gets a verdict, and counts as verified+present.
+        fs::write(&old_cached, BYTES).unwrap();
+        let machine = Machine::none();
+        let report_ok = verify_cached_in(&deps, Some(&[]), &machine, None, cache.path()).unwrap();
+        assert_eq!(report_ok.verified, 1);
+        assert_eq!(report_ok.present, 1);
+        assert_eq!(report_ok.repaired, 0);
+        assert!(fetch::has_verdict(&old_cached));
+
+        // 2. Corrupt old-root copy while preserving `(len, mtime)` + stale verdict, with no allowed
+        // repo to repair it: deletes corrupt copy & verdict and fails clearly.
+        let orig_mtime = fs::metadata(&old_cached).unwrap().modified().unwrap();
+        let mut corrupt = BYTES.to_vec();
+        corrupt.reverse();
+        fs::write(&old_cached, &corrupt).unwrap();
+        OpenOptions::new().write(true).open(&old_cached).unwrap().set_modified(orig_mtime).unwrap();
+
+        let err = verify_cached_in(&deps, Some(&[]), &machine, None, cache.path()).unwrap_err();
+        assert!(err.to_string().contains("corrupt cached jar"), "{err}");
+        assert!(!old_cached.exists(), "corrupt old-root copy must be deleted");
+        assert!(!fetch::has_verdict(&old_cached), "stale verdict must be cleared");
+
+        // 3. Same tampered old-root copy with an allowed repo: cleans the stale copy/verdict and
+        // repairs by fetching a verified copy into the configured repository cache path.
+        fs::write(&old_cached, &corrupt).unwrap();
+        OpenOptions::new().write(true).open(&old_cached).unwrap().set_modified(orig_mtime).unwrap();
+        let stamp = fetch::file_stamp(&old_cached).unwrap();
+        fetch::write_verdict(&old_cached, &stamp, &sha);
+
+        let (url_repo, stop, handle) = spawn_http_repo(Some(BYTES));
+        let repos = vec![test_repo("repair", url_repo.clone())];
+        let report_repaired = verify_cached_in(&deps, Some(&repos), &machine, None, cache.path()).unwrap();
+        let _ = stop.send(());
+        let _ = handle.join();
+
+        assert_eq!(report_repaired.verified, 1);
+        assert_eq!(report_repaired.downloaded, 1);
+        assert_eq!(report_repaired.repaired, 1);
+        assert!(!old_cached.exists(), "corrupt old-root copy must be removed");
+        assert!(!fetch::has_verdict(&old_cached), "stale verdict must be cleared");
+        let repaired_dest = crate::cache::cache_path(cache.path(), &format!("{url_repo}{mpath}"), None).unwrap();
+        assert_eq!(fs::read(&repaired_dest).unwrap(), BYTES);
     }
 }
