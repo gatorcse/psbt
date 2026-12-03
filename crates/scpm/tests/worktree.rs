@@ -45,7 +45,10 @@ struct PrivateDaemon {
 
 impl PrivateDaemon {
     fn new() -> Self {
+        #[cfg(unix)]
         let dir = tempfile::Builder::new().prefix("scpm-wt-").tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let dir = tempfile::Builder::new().prefix("scpm-wt-").tempdir().unwrap();
         PrivateDaemon { dir }
     }
 
@@ -429,4 +432,65 @@ fn worktree_prune_supports_dry_run_and_cleans_stale_metadata_and_daemon() {
     assert!(again_doc["gitPruned"].as_array().unwrap().is_empty(), "{again_doc:#}");
     assert!(again_doc["metadataRemoved"].as_array().unwrap().is_empty(), "{again_doc:#}");
     assert!(again_doc["daemonWorkspacesRemoved"].as_array().unwrap().is_empty(), "{again_doc:#}");
+}
+
+#[test]
+fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
+    if !has_git() {
+        return;
+    }
+    let daemon = PrivateDaemon::new();
+    let base = tempfile::tempdir().unwrap();
+    let wt_main = base.path().join("main");
+    let wt_next = base.path().join("next");
+    fs::create_dir_all(&wt_main).unwrap();
+    fs::write(wt_main.join(".gitignore"), ".scpm/\n").unwrap();
+    fs::write(wt_main.join("README.md"), "v1\n").unwrap();
+    init_git_repo(&wt_main);
+
+    let mod_out = wt_main.join(".scpm").join("out").join("mod@jvm-3");
+    fs::create_dir_all(&mod_out).unwrap();
+    fs::write(mod_out.join("before.class"), b"before").unwrap();
+
+    // Hold the source workspace lock to simulate an in-flight build in `wt_main`.
+    let lock_guard = scpm::compile::workspace_lock(&wt_main).unwrap();
+
+    let wt_main_clone = wt_main.clone();
+    let wt_next_clone = wt_next.clone();
+    let daemon_dir = daemon.path().to_path_buf();
+    let handle = std::thread::spawn(move || {
+        scpm_plain(&wt_main_clone, &daemon_dir)
+            .args(["--json", "worktree", "add"])
+            .arg(&wt_next_clone)
+            .args(["-b", "locked-seed"])
+            .output()
+            .unwrap()
+    });
+
+    // Wait until `git worktree add` has created `wt_next/.git` so the child is blocked on the
+    // source workspace lock before seeding begins.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !wt_next.join(".git").exists() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(wt_next.join(".git").exists(), "git worktree add did not create worktree in time");
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(
+        !wt_next.join(".scpm").join("out").exists(),
+        "worktree add must not publish .scpm/out while the source workspace lock is held"
+    );
+
+    // Finish the simulated build and release the lock; seeding should now include `after.class`.
+    fs::write(mod_out.join("after.class"), b"after").unwrap();
+    drop(lock_guard);
+
+    let out = handle.join().unwrap();
+    assert!(
+        out.status.success(),
+        "worktree add failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("before.class")).unwrap(), b"before");
+    assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("after.class")).unwrap(), b"after");
 }

@@ -162,6 +162,9 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, WorktreeError> 
         let source = choose_seed_source(&new_wt, &commit, &current_wt, &rel_ws, &existing, explicit_from.as_deref());
         match source {
             Some((source_wt, src_out)) => {
+                let source_ws_root = src_out.parent().and_then(Path::parent).unwrap_or(&source_wt);
+                let _source_lock = crate::compile::workspace_lock(source_ws_root)
+                    .map_err(|e| WorktreeError::Command(format!("locking source workspace: {e}")))?;
                 let dst_out = out_dir_for(&new_wt, &rel_ws);
                 let (mode, files) = seed_out_dir(&src_out, &dst_out)?;
                 SeedReport { mode, source: (files > 0).then_some(source_wt), files }
@@ -475,18 +478,38 @@ fn has_seedable_outputs(dir: &Path) -> bool {
 
 /// Clones `.scpm/out/` from `src_out` into `dst_out`, using copy-on-write where supported and
 /// falling back to a metadata-preserving copy otherwise.
+///
+/// Clones into a sibling staging directory under `dst_out`'s parent first and atomically renames
+/// it into `dst_out` only after the entire tree copy succeeds, removing the staged directory on
+/// any failure so incomplete outputs are never left at `.scpm/out`.
 pub fn seed_out_dir(src_out: &Path, dst_out: &Path) -> Result<(SeedMode, usize), WorktreeError> {
-    fs::create_dir_all(dst_out)
-        .map_err(|e| WorktreeError::Command(format!("cannot create {}: {e}", dst_out.display())))?;
-    let mut stats = CloneStats::default();
-    clone_tree(src_out, dst_out, &mut stats)?;
-    let mode = if stats.files == 0 {
-        SeedMode::None
-    } else if stats.used_copy {
-        SeedMode::Copy
-    } else {
-        SeedMode::Cow
+    let parent = match dst_out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => {
+            return Err(WorktreeError::Command(format!("invalid destination path {}", dst_out.display())));
+        }
     };
+    fs::create_dir_all(parent)
+        .map_err(|e| WorktreeError::Command(format!("cannot create {}: {e}", parent.display())))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".out-seed-")
+        .tempdir_in(parent)
+        .map_err(|e| WorktreeError::Command(format!("cannot create staging directory in {}: {e}", parent.display())))?;
+
+    let mut stats = CloneStats::default();
+    clone_tree(src_out, staging.path(), &mut stats)?;
+    if stats.files == 0 {
+        return Ok((SeedMode::None, 0));
+    }
+
+    let staging_path = staging.keep();
+    if let Err(e) = fs::rename(&staging_path, dst_out) {
+        let _ = fs::remove_dir_all(&staging_path);
+        return Err(WorktreeError::Command(format!("cannot publish seeded outputs to {}: {e}", dst_out.display())));
+    }
+
+    let mode = if stats.used_copy { SeedMode::Copy } else { SeedMode::Cow };
     Ok((mode, stats.files))
 }
 
@@ -788,6 +811,67 @@ bare
             1_700_000_000,
             "product mtime must be preserved for Zinc stamps"
         );
+        let leftover: Vec<_> = fs::read_dir(dst.path().join(".scpm"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".out-seed-"))
+            .collect();
+        assert!(leftover.is_empty(), "staging directories must not remain: {leftover:?}");
+    }
+
+    #[test]
+    fn seed_out_dir_cleans_staging_dir_and_leaves_no_partial_out_on_failure() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let src_out = src.path().join(".scpm").join("out");
+        let dst_parent = dst.path().join(".scpm");
+        let dst_out = dst_parent.join("out");
+
+        // 1. Failing clone (missing source) creates neither `dst_out` nor leftover staging dirs.
+        assert!(seed_out_dir(&src_out, &dst_out).is_err());
+        assert!(!dst_out.exists(), "failed seed must not create .scpm/out");
+        let leftover = |parent: &Path| -> Vec<PathBuf> {
+            fs::read_dir(parent)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".out-seed-")))
+                .collect()
+        };
+        assert!(leftover(&dst_parent).is_empty(), "staging dir must be removed on clone failure");
+
+        // 2. Mid-clone failure (unreadable subdirectory on non-root Unix) leaves no partial `.scpm/out`
+        //    and removes the staging directory.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+
+            fs::create_dir_all(src_out.join("aaa")).unwrap();
+            fs::write(src_out.join("aaa").join("ok.class"), b"partial").unwrap();
+            let blocked = src_out.join("zzz-blocked");
+            fs::create_dir_all(&blocked).unwrap();
+            fs::write(blocked.join("secret.class"), b"secret").unwrap();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+            let res = seed_out_dir(&src_out, &dst_out);
+            let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700));
+            assert!(res.is_err(), "unreadable subdirectory must fail seeding");
+            assert!(!dst_out.exists(), "mid-clone failure must not leave partial .scpm/out");
+            assert!(leftover(&dst_parent).is_empty(), "staging dir must be removed after mid-clone failure");
+        }
+
+        // 3. Publish failure (non-empty `dst_out` already exists) preserves existing `dst_out`
+        //    and cleans up the staging directory.
+        let src2 = tempfile::tempdir().unwrap();
+        let src2_out = src2.path().join(".scpm").join("out");
+        fs::create_dir_all(src2_out.join("mod")).unwrap();
+        fs::write(src2_out.join("mod").join("A.class"), b"new").unwrap();
+        fs::create_dir_all(&dst_out).unwrap();
+        fs::write(dst_out.join("existing.txt"), b"keep").unwrap();
+
+        assert!(seed_out_dir(&src2_out, &dst_out).is_err(), "rename onto non-empty dst_out must fail");
+        assert_eq!(fs::read(dst_out.join("existing.txt")).unwrap(), b"keep");
+        assert!(leftover(&dst_parent).is_empty(), "staging dir must be removed on rename failure");
     }
 
     #[test]

@@ -5,7 +5,7 @@
 //! resources, upstream modules, and locked dependencies.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use indexmap::IndexMap;
@@ -35,6 +35,7 @@ pub struct ConsoleSpec {
     pub variant: String,
     pub scala_version: String,
     pub test: bool,
+    pub cwd: PathBuf,
     pub program: PathBuf,
     pub args: Vec<String>,
     pub main_class: String,
@@ -47,14 +48,23 @@ pub struct ConsoleSpec {
 /// Builds the REPL command specification for `v`.
 ///
 /// The caller is expected to have installed dependencies and compiled `v` (and its upstream
-/// workspace modules) first.
-pub fn build_spec(tc: &Toolchain, v: &Variant, test: bool, extra_args: &[String]) -> Result<ConsoleSpec, ConsoleError> {
+/// workspace modules) first. `cwd` is the effective invocation directory (selected by `-C/--dir`
+/// or the current working directory).
+pub fn build_spec(
+    tc: &Toolchain,
+    v: &Variant,
+    test: bool,
+    cwd: &Path,
+    extra_args: &[String],
+) -> Result<ConsoleSpec, ConsoleError> {
     let Some(scala) = &v.scala else {
         return Err(ConsoleError::JavaOnly(v.id.clone()));
     };
 
-    let compiler_classpath = repl_compiler_classpath(tc, scala)?;
-    let mut classpath = console_classpath(tc, v, test)?;
+    let compiler_classpath: Vec<PathBuf> =
+        repl_compiler_classpath(tc, scala)?.into_iter().map(|p| normalize_java_path(&p)).collect();
+    let mut classpath: Vec<PathBuf> =
+        console_classpath(tc, v, test)?.into_iter().map(|p| normalize_java_path(&p)).collect();
     // Scala 3.8+ REPL auto-imports `dotty.vendored.pprint.pprintln` from `scala3-repl_3`
     // against the REPL's `-classpath`, so include the `scala3-repl_3` jar there too.
     if scala3_uses_separate_repl(&scala.full) {
@@ -101,6 +111,7 @@ pub fn build_spec(tc: &Toolchain, v: &Variant, test: bool, extra_args: &[String]
         variant: v.id.clone(),
         scala_version: scala.full.clone(),
         test,
+        cwd: normalize_java_path(cwd),
         program: java.path,
         args,
         main_class,
@@ -114,7 +125,7 @@ pub fn build_spec(tc: &Toolchain, v: &Variant, test: bool, extra_args: &[String]
 /// current process with the JVM (`exec`), so TTY control, JLine, and signals work natively.
 pub fn exec(spec: &ConsoleSpec) -> Result<i32, ConsoleError> {
     let mut cmd = Command::new(&spec.program);
-    cmd.args(&spec.args).envs(spec.env.iter());
+    cmd.current_dir(&spec.cwd).args(&spec.args).envs(spec.env.iter());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -192,8 +203,33 @@ fn repl_compiler_classpath(
     Ok(artifacts.into_iter().map(|a| a.file.clone()).collect())
 }
 
+/// Strips Windows verbatim prefixes (`\\?\C:\...` -> `C:\...` and `\\?\UNC\server\share` ->
+/// `\\server\share`) so Windows `\\?\` paths are never handed to Java.
+fn normalize_java_path(path: &Path) -> PathBuf {
+    if cfg!(windows)
+        && let Some(clean) = path.to_str().and_then(strip_windows_verbatim_prefix)
+    {
+        return PathBuf::from(clean);
+    }
+    path.to_path_buf()
+}
+
+fn strip_windows_verbatim_prefix(path: &str) -> Option<String> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if rest.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(r"UNC\")) {
+        let unc = &rest[4..];
+        return (!unc.is_empty()).then(|| format!(r"\\{unc}"));
+    }
+    let b = rest.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+        return Some(rest.to_string());
+    }
+    None
+}
+
 fn join_paths_string(paths: &[PathBuf]) -> Result<String, ConsoleError> {
-    std::env::join_paths(paths)
+    let normalized: Vec<PathBuf> = paths.iter().map(|p| normalize_java_path(p)).collect();
+    std::env::join_paths(&normalized)
         .map(|os| os.to_string_lossy().into_owned())
         .map_err(|e| ConsoleError::Launch(format!("cannot build classpath: {e}")))
 }
@@ -361,5 +397,25 @@ mod tests {
         assert_eq!(shell_quote("/a/b:/c/d"), "/a/b:/c/d");
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn strips_windows_verbatim_drive_and_unc_prefixes() {
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\C:\ws\.scpm\out\app\classes").as_deref(),
+            Some(r"C:\ws\.scpm\out\app\classes")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\UNC\server\share\libs\dep.jar").as_deref(),
+            Some(r"\\server\share\libs\dep.jar")
+        );
+        assert_eq!(
+            strip_windows_verbatim_prefix(r"\\?\unc\server\share\dep.jar").as_deref(),
+            Some(r"\\server\share\dep.jar")
+        );
+        assert_eq!(strip_windows_verbatim_prefix(r"C:\ws\dep.jar"), None);
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\C:"), None);
+        assert_eq!(strip_windows_verbatim_prefix(r"\\?\UNC\"), None);
+        assert_eq!(strip_windows_verbatim_prefix("/unix/path/dep.jar"), None);
     }
 }

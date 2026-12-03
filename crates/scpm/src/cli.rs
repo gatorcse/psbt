@@ -1300,7 +1300,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     };
                 }
             }
-            let spec = crate::console::build_spec(&tc, v, test, &args).map_err(|e| match e {
+            let spec = crate::console::build_spec(&tc, v, test, &cwd, &args).map_err(|e| match e {
                 crate::console::ConsoleError::JavaOnly(_) => Failure::Usage(e.to_string()),
                 other => Failure::Command(other.to_string()),
             })?;

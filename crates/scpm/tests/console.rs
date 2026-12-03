@@ -184,4 +184,59 @@ fn console_omits_target_in_single_module_project() {
     let spec: Value = serde_json::from_slice(&out.stdout).expect("single JSON spec document");
     assert_eq!(spec["variant"], "solo@jvm-3");
     assert_eq!(spec["mainClass"], "dotty.tools.repl.Main");
+    assert_eq!(
+        PathBuf::from(spec["cwd"].as_str().unwrap()).canonicalize().unwrap(),
+        dir.path().canonicalize().unwrap(),
+        "{spec:#}"
+    );
+}
+
+#[test]
+fn console_runs_in_effective_dir_selected_by_dash_c_and_default_cwd() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let expected_ws = ws.path().canonicalize().unwrap();
+
+    // 1. Invoking from `elsewhere` with `-C <ws>` runs the REPL inside `<ws>`.
+    let script = "{ println(\"REPL_CWD=\" + new java.io.File(\".\").getCanonicalPath) }\n";
+    let out = scpm(ws.path())
+        .current_dir(elsewhere.path())
+        .args(["console", "app", "--", "-color:never"])
+        .write_stdin(script)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "console -C failed:\nstdout:\n{stdout}\nstderr:\n{stderr}");
+    let reported_cwd = stdout
+        .lines()
+        .find_map(|line| line.split_once("REPL_CWD=").map(|(_, rest)| rest))
+        .unwrap_or_else(|| panic!("missing REPL_CWD line:\nstdout:\n{stdout}\nstderr:\n{stderr}"));
+    assert_eq!(
+        PathBuf::from(reported_cwd.trim()).canonicalize().unwrap(),
+        expected_ws,
+        "expected REPL to run in -C directory:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // 2. Without `-C`, `--print-command --json` records the caller's current working directory.
+    let sub = ws.path().join("modules").join("app");
+    let expected_sub = sub.canonicalize().unwrap();
+    let out = Command::cargo_bin("scpm")
+        .unwrap()
+        .current_dir(&sub)
+        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+        .env("SCPM_WORKER_JAR", worker_jar())
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .envs(shared_daemon::env())
+        .timeout(std::time::Duration::from_secs(300))
+        .args(["--json", "console", "app", "--print-command"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let spec: Value = serde_json::from_slice(&out.stdout).expect("single JSON spec document");
+    assert_eq!(PathBuf::from(spec["cwd"].as_str().unwrap()).canonicalize().unwrap(), expected_sub, "{spec:#}");
 }
