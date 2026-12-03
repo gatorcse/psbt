@@ -704,7 +704,7 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     let silent = "Thread.sleep(Long.MAX_VALUE);";
     // Answers `initialize` (id 1), then nothing.
     let init_only = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
-        System.out.println(\"{\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":1,\\\"resolverVersion\\\":\\\"fake\\\",\\\"coursierVersion\\\":\\\"fake\\\",\\\"javaVersion\\\":\\\"25\\\",\\\"pid\\\":1}}\"); System.out.flush(); \
+        System.out.println(\"{\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":2,\\\"resolverVersion\\\":\\\"fake\\\",\\\"coursierVersion\\\":\\\"fake\\\",\\\"javaVersion\\\":\\\"25\\\",\\\"pid\\\":1}}\"); System.out.flush(); \
         Thread.sleep(Long.MAX_VALUE);";
     for (name, body, method) in [("silent", silent, "initialize"), ("init-only", init_only, "resolve")] {
         let Some(classes) = fake_resolver(&ws.path().join(name), body) else { return };
@@ -734,6 +734,17 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(err.contains("did not answer `resolve`"), "{err}");
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "stopped in time");
+
+    // A stale protocol-v1 helper is rejected at initialize with a restaging diagnostic.
+    let stale_v1 = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
+        System.out.println(\"{\\\"id\\\":1,\\\"error\\\":{\\\"code\\\":\\\"unsupported_protocol\\\",\\\"message\\\":\\\"the resolver speaks protocol 1, not 2\\\"}}\"); System.out.flush();";
+    let Some(classes) = fake_resolver(&ws.path().join("stale-v1"), stale_v1) else { return };
+    let out = scpm(ws.path(), cache.path()).env("SCPM_RESOLVER_CLASSPATH", &classes).arg("install").assert().failure();
+    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    assert!(
+        err.contains("expected protocol 2") && err.contains("resolver/stage"),
+        "expected restaging diagnostic for stale v1 helper: {err}"
+    );
 }
 
 #[test]

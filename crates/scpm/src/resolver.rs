@@ -27,7 +27,7 @@ use crate::worker::{Spawn, Worker, WorkerError};
 /// Replaces the pinned jars with a local classpath (development; prints a notice).
 pub const CLASSPATH_ENV: &str = "SCPM_RESOLVER_CLASSPATH"; // Helper::Resolver.env_var()
 
-const PROTOCOL_VERSION: u64 = 1;
+pub(crate) const PROTOCOL_VERSION: u64 = 2;
 const MAIN_CLASS: &str = "scpm.resolver.Main";
 
 /// One coursier resolution.
@@ -279,12 +279,19 @@ impl Sidecar {
                     }
                     allow_aot = false;
                 }
+                Err(ResolverError::Worker(WorkerError::Remote { code, message })) if code == "unsupported_protocol" => {
+                    return Err(ResolverError::Setup(format!(
+                        "{message}; expected protocol {PROTOCOL_VERSION} — restage the resolver helper \
+                         (`cd worker && sbt \"resolver/stage\"`) or unset `{CLASSPATH_ENV}`"
+                    )));
+                }
                 Err(e) => return Err(e),
             }
         };
         if init.protocol_version != PROTOCOL_VERSION {
             return Err(ResolverError::Setup(format!(
-                "the resolver sidecar speaks protocol {}, expected {PROTOCOL_VERSION}",
+                "the resolver sidecar speaks protocol {}, expected {PROTOCOL_VERSION}; restage the resolver helper \
+                 (`cd worker && sbt \"resolver/stage\"`) or unset `{CLASSPATH_ENV}`",
                 init.protocol_version
             )));
         }
@@ -502,8 +509,9 @@ impl Sidecar {
     }
 
     fn shutdown_ref_with(&self, limit: Duration) {
+        let deadline = Instant::now() + limit;
         let _: Result<Value, _> = self.worker.request_typed_timeout("shutdown", &Empty {}, Some(limit));
-        self.worker.close(Some(limit));
+        self.worker.close(Some(deadline.saturating_duration_since(Instant::now())));
     }
 }
 
@@ -636,6 +644,15 @@ impl ResolverSlot {
         res
     }
 
+    fn ensure_reaper(&self, st: &mut SlotState) {
+        if !st.reaper_running {
+            let weak = Arc::downgrade(&self.inner);
+            if std::thread::Builder::new().name("scpm-resolver-idle".into()).spawn(move || idle_reaper(weak)).is_ok() {
+                st.reaper_running = true;
+            }
+        }
+    }
+
     fn lease(&self, machine: &Machine) -> Result<SidecarLease, ResolverError> {
         let (cp, notice) = classpath(machine)?;
         let key = SidecarKey { classpath: classpath_stamp(&cp), proxy: proxy_spec(machine) };
@@ -653,6 +670,7 @@ impl ResolverSlot {
                 live.last_used = Instant::now();
                 live.active += 1;
                 let sidecar = live.sidecar.clone();
+                self.ensure_reaper(&mut st);
                 log_sidecar_event("reuse", sidecar.pid());
                 return Ok(SidecarLease {
                     inner: self.inner.clone(),
@@ -677,6 +695,7 @@ impl ResolverSlot {
                 live.last_used = Instant::now();
                 live.active += 1;
                 let sidecar = live.sidecar.clone();
+                self.ensure_reaper(&mut st);
                 log_sidecar_event("reuse", sidecar.pid());
                 return Ok(SidecarLease {
                     inner: self.inner.clone(),
@@ -692,8 +711,9 @@ impl ResolverSlot {
         if let Some(old) = old
             && let Ok(sidecar) = Arc::try_unwrap(old.sidecar)
         {
-            log_sidecar_event("stop", sidecar.pid());
+            let pid = sidecar.pid();
             sidecar.shutdown();
+            log_sidecar_event("stop", pid);
         }
 
         let started = Arc::new(Sidecar::start_with(machine, true, Some((cp, notice)))?);
@@ -702,23 +722,15 @@ impl ResolverSlot {
             let mut st = crate::lock(&self.inner.state);
             if st.closed {
                 drop(st);
-                log_sidecar_event("stop", started.pid());
+                let pid = started.pid();
                 started.shutdown_ref();
+                log_sidecar_event("stop", pid);
                 return Err(ResolverError::Setup("the resolver sidecar is shutting down".into()));
             }
             st.generation += 1;
             let current_gen = st.generation;
             st.live = Some(LiveSidecar { sidecar: started.clone(), key, last_used: Instant::now(), active: 1 });
-            if !st.reaper_running {
-                let weak = Arc::downgrade(&self.inner);
-                if std::thread::Builder::new()
-                    .name("scpm-resolver-idle".into())
-                    .spawn(move || idle_reaper(weak))
-                    .is_ok()
-                {
-                    st.reaper_running = true;
-                }
-            }
+            self.ensure_reaper(&mut st);
             self.inner.wake.notify_all();
             current_gen
         };
@@ -756,7 +768,7 @@ impl ResolverSlot {
             st.live.take()
         };
         if let Some(old) = old {
-            log_sidecar_event("stop", old.sidecar.pid());
+            let pid = old.sidecar.pid();
             if old.active > 0 && limit.is_some() {
                 old.sidecar.worker.kill("was stopped (server exiting)");
             } else if let Some(limit) = limit {
@@ -764,6 +776,7 @@ impl ResolverSlot {
             } else {
                 old.sidecar.shutdown_ref();
             }
+            log_sidecar_event("stop", pid);
         }
     }
 }
@@ -808,8 +821,9 @@ impl Drop for SidecarLease {
         // If this lease was the last holder of a retired (or dead) sidecar, shut it down cleanly
         // outside the mutex.
         if let Some(sidecar) = self.sidecar.take().and_then(|s| Arc::try_unwrap(s).ok()) {
-            log_sidecar_event("stop", sidecar.pid());
+            let pid = sidecar.pid();
             sidecar.shutdown();
+            log_sidecar_event("stop", pid);
         }
     }
 }
@@ -850,8 +864,9 @@ fn idle_reaper(weak: std::sync::Weak<SlotInner>) {
             }
         };
         if let Some(old) = to_shutdown {
-            log_sidecar_event("idle-stop", old.sidecar.pid());
+            let pid = old.sidecar.pid();
             old.sidecar.shutdown_ref();
+            log_sidecar_event("idle-stop", pid);
         }
     }
 }

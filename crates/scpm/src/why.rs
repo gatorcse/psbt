@@ -85,12 +85,28 @@ pub fn format_path(p: &WhyPath) -> String {
     let via = if p.declared_by == p.variant { String::new() } else { format!(" (via {})", p.declared_by) };
     let mut parts = Vec::with_capacity(p.chain.len());
     for (i, coord) in p.chain.iter().enumerate() {
-        let eviction = if i == 0 {
-            p.evictions.iter().find(|e| e.from == p.declared_by && e.to == module_of(coord))
-        } else {
+        if i == 0 {
+            let root_mod = module_of(coord);
+            let root_evs: Vec<&Eviction> =
+                p.evictions.iter().filter(|e| e.to == root_mod && !e.from.contains(':')).collect();
+            if root_evs.is_empty() {
+                parts.push(coord.clone());
+            } else {
+                let notes: Vec<String> = root_evs
+                    .iter()
+                    .map(|ev| {
+                        if ev.from == p.declared_by {
+                            format!("requested {}, got {}", ev.requested, ev.resolved)
+                        } else {
+                            format!("{} requested {}, got {}", ev.from, ev.requested, ev.resolved)
+                        }
+                    })
+                    .collect();
+                parts.push(format!("{coord} ({})", notes.join("; ")));
+            }
+        } else if let Some(ev) =
             p.evictions.iter().find(|e| e.from == module_of(&p.chain[i - 1]) && e.to == module_of(coord))
-        };
-        if let Some(ev) = eviction {
+        {
             parts.push(format!("{coord} (requested {}, got {})", ev.requested, ev.resolved));
         } else {
             parts.push(coord.clone());
@@ -232,17 +248,20 @@ pub fn why_with_resolver(
                 let root_mod = module_of(&chain[0]);
                 let declared_by = declared_by(ws, id, &owners, &root_mod);
                 let mut evictions: Vec<Eviction> = Vec::new();
-                if let Some(resolved) = version_of(&chain[0])
-                    && let Some(requested) = root_requested_version(ws, lock, id, &declared_by, &root_mod)
-                    && !requested.is_empty()
-                    && requested != resolved
-                {
-                    evictions.push(Eviction {
-                        from: declared_by.clone(),
-                        to: root_mod,
-                        requested,
-                        resolved: resolved.to_string(),
-                    });
+                if let Some(resolved) = version_of(&chain[0]) {
+                    for owner in &owners {
+                        if let Some(requested) = root_requested_version(ws, lock, id, owner, &root_mod)
+                            && !requested.is_empty()
+                            && requested != resolved
+                        {
+                            evictions.push(Eviction {
+                                from: owner.clone(),
+                                to: root_mod.clone(),
+                                requested,
+                                resolved: resolved.to_string(),
+                            });
+                        }
+                    }
                 }
                 evictions.extend(chain.windows(2).filter_map(|w| {
                     let from = module_of(&w[0]);
@@ -406,6 +425,18 @@ mod tests {
             }],
         };
         assert_eq!(format_path(&direct), "app@jvm: org.fix:base:1.0 (requested 0.1, got 1.0)");
+        let upstream = WhyPath {
+            variant: "app@jvm".into(),
+            declared_by: "app@jvm".into(),
+            chain: vec!["org.fix:base:2.0".into()],
+            evictions: vec![Eviction {
+                from: "util@jvm".into(),
+                to: "org.fix:base".into(),
+                requested: "1.0".into(),
+                resolved: "2.0".into(),
+            }],
+        };
+        assert_eq!(format_path(&upstream), "app@jvm: org.fix:base:2.0 (util@jvm requested 1.0, got 2.0)");
         let t1 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 12, step_limit_hit: false };
         assert!(format_truncated(&t1).contains("12 more chains to g:x omitted"), "{}", format_truncated(&t1));
         let t2 = Truncated { variant: "a@jvm".into(), module: "g:x".into(), omitted: 1, step_limit_hit: true };

@@ -186,7 +186,7 @@ Errors carry `code`, `message` and `data`.
 
 ### `initialize`
 
-Params: `protocolVersion` (1), `proxy` (`{http?, https?, noProxy[]}`, each server `{host, port}`;
+Params: `protocolVersion` (2), `proxy` (`{http?, https?, noProxy[]}`, each server `{host, port}`;
 absent for a direct connection), `trust` (`{pemBundle}`: the system PEM bundle on Linux, `null`
 elsewhere, where the OS store is used), `userAgent`. Result: `protocolVersion`, `resolverVersion`,
 `coursierVersion`, `javaVersion`, `pid`. If the start-up check found a setting the sidecar must

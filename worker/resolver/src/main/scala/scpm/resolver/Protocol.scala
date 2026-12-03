@@ -5,7 +5,7 @@ import com.github.plokhotnyuk.jsoniter_scala.macros.*
 
 /** Message types of the resolver sidecar's protocol (design §5.2.1, docs/worker-protocol.md). */
 object Protocol:
-  val Version = 1
+  val Version = 2
 
 /** A JSON value kept as raw bytes, so envelopes can be decoded before their payload type is known. */
 opaque type RawJson = Array[Byte]

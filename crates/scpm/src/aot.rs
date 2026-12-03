@@ -407,9 +407,15 @@ fn train_cache(
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let probe = b"{\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n\
-                      {\"id\":2,\"method\":\"shutdown\",\"params\":{}}\n";
-        let _ = stdin.write_all(probe);
+        let protocol_version = match helper {
+            Helper::Resolver => crate::resolver::PROTOCOL_VERSION,
+            _ => 1,
+        };
+        let probe = format!(
+            "{{\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":{protocol_version}}}}}\n\
+             {{\"id\":2,\"method\":\"shutdown\",\"params\":{{}}}}\n"
+        );
+        let _ = stdin.write_all(probe.as_bytes());
         let _ = stdin.flush();
     }
 
