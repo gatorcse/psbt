@@ -329,22 +329,26 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     let CompilerOptions { scalac: scalac_options, javac: javac_options, .. } = compiler_options(tc, v, node.test)?;
 
     // The fingerprint covers everything that can change the output; equal fingerprints let us
-    // skip the worker entirely.
+    // skip the worker entirely. Paths inside the workspace are hashed relative to `ws.root`
+    // and sources by content sha256 so a CoW-seeded worktree at a different path with fresh
+    // git checkout mtimes gets a fast no-op hit without starting a JVM.
     let mut h = Sha256::new();
     // The variant's own compiler bridge (its boot name carries the Zinc version for Scala 2).
-    h.update(format!("v2\n{}\n{scala}\n{}\n{tools}", node.task(), install::bridge_boot(&scala)));
+    h.update(format!("v3\n{}\n{scala}\n{}\n{tools}", node.task(), install::bridge_boot(&scala)));
     for f in &sources {
-        let meta = fs::metadata(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        h.update(format!("src {} {} {mtime}\n", f.display(), meta.len()));
+        let bytes = fs::read(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
+        let digest = fetch::hex(&Sha256::digest(&bytes));
+        let rel = portable_path(&ws.root, f);
+        h.update(format!("src {rel} {} {digest}\n", bytes.len()));
     }
     for (key, path) in &classpath {
-        h.update(format!("cp {}\n", key.clone().unwrap_or_else(|| path.display().to_string())));
+        h.update(format!("cp {}\n", key.clone().unwrap_or_else(|| portable_path(&ws.root, path))));
     }
     for up in upstream {
         h.update(format!("up {up}\n"));
     }
-    h.update(format!("scalac {scalac_options:?}\njavac {javac_options:?}\n"));
+    let hashed_scalac: Vec<String> = scalac_options.iter().map(|o| portable_plugin_option(&ws.root, o)).collect();
+    h.update(format!("scalac {hashed_scalac:?}\njavac {javac_options:?}\n"));
     let fingerprint = fetch::hex(&h.finalize());
 
     // The Scala library goes to the worker separately (after hashing, so a library change
@@ -392,6 +396,31 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         analysis,
         fingerprint_file: out_dir.join(fp_name),
     })
+}
+
+fn portable_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+/// Normalizes `-Xplugin:` paths inside `root` to workspace-relative form for fingerprinting.
+fn portable_plugin_option(root: &Path, option: &str) -> String {
+    match option.strip_prefix("-Xplugin:") {
+        Some(plugins) => {
+            let plugins: Vec<String> = plugins
+                .split(',')
+                .map(|cp| {
+                    if cp.is_empty() {
+                        return String::new();
+                    }
+                    let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
+                    let sep = if cfg!(windows) { ";" } else { ":" };
+                    entries.join(sep)
+                })
+                .collect();
+            format!("-Xplugin:{}", plugins.join(","))
+        }
+        None => option.to_string(),
+    }
 }
 
 /// `-Xplugin:` paths relative to the workspace root, made absolute: the compiler would
@@ -884,6 +913,7 @@ pub fn compile(
                                 status: TaskStatus::Skipped,
                                 duration_ms: 0,
                                 message: None,
+                                compiled_sources: None,
                             });
                             Ok(None)
                         }
@@ -918,11 +948,11 @@ pub fn compile(
 /// Compiles one node; returns its fingerprint, or `None` if it didn't compile.
 fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, CompileError> {
     let task = plan.node.task();
-    let end = |status: TaskStatus, duration_ms: u64, message: Option<String>| {
-        worker.reporter.emit(Event::TaskEnd { task: task.clone(), status, duration_ms, message });
+    let end = |status: TaskStatus, duration_ms: u64, message: Option<String>, compiled_sources: Option<u64>| {
+        worker.reporter.emit(Event::TaskEnd { task: task.clone(), status, duration_ms, message, compiled_sources });
     };
     if fs::read_to_string(&plan.fingerprint_file).is_ok_and(|old| old == plan.fingerprint) && plan.classes.is_dir() {
-        end(TaskStatus::UpToDate, 0, None);
+        end(TaskStatus::UpToDate, 0, None, Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
     let diagnostics_file = plan.fingerprint_file.with_extension("diagnostics.json");
@@ -934,7 +964,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         remove_stale(&diagnostics_file, false)?;
         fs::create_dir_all(&plan.classes).map_err(|e| CompileError::Setup(e.to_string()))?;
         let _ = fs::write(&plan.fingerprint_file, &plan.fingerprint);
-        end(TaskStatus::Ok, 0, Some("no sources".into()));
+        end(TaskStatus::Ok, 0, Some("no sources".into()), Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
     worker.reporter.emit(Event::TaskStart { task: task.clone() });
@@ -945,7 +975,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         Ok(r) => r,
         Err(e) => {
             let _ = fs::remove_file(&plan.fingerprint_file);
-            end(TaskStatus::Crashed, elapsed, Some(e.to_string()));
+            end(TaskStatus::Crashed, elapsed, Some(e.to_string()), None);
             return Ok(None);
         }
     };
@@ -969,7 +999,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     if fs::write(&tmp, serde_json::to_vec(&diagnostics).unwrap_or_default()).is_ok() {
         let _ = fs::rename(&tmp, &diagnostics_file);
     }
-    end(status, elapsed, result.message);
+    end(status, elapsed, result.message, Some(result.compiled_sources));
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))
 }
 
