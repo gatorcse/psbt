@@ -226,8 +226,9 @@ fn is_readonly_or_unwritable(dir: &Path, meta: &fs::Metadata) -> bool {
         use std::ffi::CString;
         use std::os::unix::ffi::OsStrExt;
         if let Ok(c_path) = CString::new(dir.as_os_str().as_bytes()) {
-            // SAFETY: c_path is NUL-terminated and W_OK only queries permissions without mutating.
-            if unsafe { libc::access(c_path.as_ptr(), libc::W_OK) } != 0 {
+            // SAFETY: c_path is NUL-terminated and W_OK | X_OK only queries permissions without mutating.
+            let rc = unsafe { libc::access(c_path.as_ptr(), libc::W_OK | libc::X_OK) };
+            if rc != 0 {
                 return true;
             }
         }
@@ -643,5 +644,19 @@ mod tests {
         let err = check_coursier_cache_dir(&dangling);
         assert_eq!(err.status, CheckStatus::Error, "{err:?}");
         assert!(err.message.contains("not a directory"), "{err:?}");
+
+        // Missing cache beneath a mode-0600 parent (writable but not searchable) must fail;
+        // mode-0700 parent passes.
+        let parent = tmp.path().join("parent-perm");
+        fs::create_dir(&parent).unwrap();
+        let missing_child = parent.join("nested/cache");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o600)).unwrap();
+        let err = check_coursier_cache_dir(&missing_child);
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(err.status, CheckStatus::Error, "{err:?}");
+        assert!(err.message.contains("read-only"), "{err:?}");
+
+        let ok = check_coursier_cache_dir(&missing_child);
+        assert_eq!(ok.status, CheckStatus::Ok, "{ok:?}");
     }
 }

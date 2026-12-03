@@ -1831,6 +1831,7 @@ fn doctor_reports_workspace_outside_and_warnings() {
     let outside = doctor_json(empty.path(), true);
     assert_eq!(outside["ok"], true, "{outside:#}");
     assert!(!daemon_dir.exists(), "doctor must not create missing daemon dir");
+    assert!(!home.path().join("daemon-fb").exists(), "doctor must not create missing fallback daemon dir");
     let checks = outside["checks"].as_array().unwrap();
     for id in ["jdk", "jdk.arch", "aot", "cache.coursier", "cache.helpers", "cache.aot", "daemons", "workspace"] {
         assert!(checks.iter().any(|c| c["id"] == id), "missing {id}: {outside:#}");
@@ -1921,15 +1922,21 @@ fn doctor_reports_workspace_outside_and_warnings() {
     );
 
     // Doctor preserves daemon directory permissions and leftover files while still reporting failures.
+    // Match `daemon::existing_dir()` fallback selection when `daemon_dir`'s socket probe > 100 bytes.
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir_all(&daemon_dir).unwrap();
-    fs::set_permissions(&daemon_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    let stale_info = daemon_dir.join("dead000000000000.json");
-    let failed_marker = daemon_dir.join("dead000000000000.failed");
+    let effective_daemon_dir = if daemon_dir.join(format!("{}.sock", "0".repeat(16))).as_os_str().len() > 100 {
+        home.path().join("daemon-fb")
+    } else {
+        daemon_dir.clone()
+    };
+    fs::create_dir_all(&effective_daemon_dir).unwrap();
+    fs::set_permissions(&effective_daemon_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let stale_info = effective_daemon_dir.join("dead000000000000.json");
+    let failed_marker = effective_daemon_dir.join("dead000000000000.failed");
     fs::write(&stale_info, "{}").unwrap();
     fs::write(&failed_marker, "boom").unwrap();
     let daemon_doc = doctor_json(empty.path(), true);
-    assert_eq!(fs::metadata(&daemon_dir).unwrap().permissions().mode() & 0o777, 0o755);
+    assert_eq!(fs::metadata(&effective_daemon_dir).unwrap().permissions().mode() & 0o777, 0o755);
     assert!(stale_info.exists(), "doctor must not remove stale daemon files");
     assert!(failed_marker.exists(), "doctor must not remove daemon failure markers");
     assert!(
