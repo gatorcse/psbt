@@ -606,6 +606,7 @@ fn clone_or_copy_file(src: &Path, dst: &Path) -> io::Result<bool> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(unreachable_patterns)] // On Linux, ENOTSUP == EOPNOTSUPP; on macOS they are distinct.
 fn is_cow_unsupported(err: &io::Error) -> bool {
     matches!(
         err.raw_os_error(),
@@ -613,6 +614,7 @@ fn is_cow_unsupported(err: &io::Error) -> bool {
     )
 }
 
+#[cfg(not(target_os = "linux"))]
 fn copy_preserving_metadata(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::metadata(src)?;
     fs::copy(src, dst)?;
