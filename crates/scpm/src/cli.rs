@@ -67,6 +67,11 @@ pub enum Command {
         #[command(subcommand)]
         to: ConvertTarget,
     },
+    /// Import an existing project from another build tool.
+    Import {
+        #[command(subcommand)]
+        source: ImportSource,
+    },
     /// List modules and their variants.
     Ls,
     /// Print the resolved configuration of modules or variants.
@@ -216,6 +221,26 @@ pub enum ConvertTarget {
         /// Where the module goes, relative to the root (default `modules/<name>`).
         #[arg(long, value_name = "DIR")]
         module_dir: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ImportSource {
+    /// Import an sbt project (`build.sbt`, `project/plugins.sbt`, `project/*.scala`) into
+    /// `scpm-workspace.yaml` and `scpm.yaml` manifests.
+    Sbt {
+        /// Path to the sbt project directory (default `.`).
+        #[arg(default_value = ".", value_name = "PATH")]
+        path: PathBuf,
+        /// Preview planned files and warnings without writing anything to disk.
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite existing `scpm.yaml` / `scpm-workspace.yaml` files.
+        #[arg(long)]
+        force: bool,
+        /// Write generated manifests into DIR instead of the sbt project root.
+        #[arg(long, value_name = "DIR")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -477,6 +502,32 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 print_json(&report)?;
             } else {
                 print_convert(&report)?;
+            }
+            Ok(())
+        }
+        Command::Import { source: ImportSource::Sbt { path, dry_run, force, output } } => {
+            let target = start.join(&path);
+            let output = output.map(|o| start.join(o));
+            let opts = crate::import_sbt::ImportOptions { dry_run, force, output };
+            let report = crate::import_sbt::import_sbt(&target, &opts).map_err(|e| {
+                let message = e.to_string();
+                match e {
+                    crate::import_sbt::ImportError::Invalid(d) => {
+                        if !cli.json {
+                            eprintln!("error: {message}");
+                        }
+                        Failure::Config(d)
+                    }
+                    crate::import_sbt::ImportError::Io(_) => Failure::Command(message),
+                    crate::import_sbt::ImportError::Usage(_) => Failure::Usage(message),
+                }
+            })?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                let mut out = io::stdout().lock();
+                out.write_all(crate::import_sbt::render_text(&report).as_bytes())?;
+                out.flush()?;
             }
             Ok(())
         }

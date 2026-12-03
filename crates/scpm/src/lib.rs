@@ -24,6 +24,7 @@ pub mod foreign;
 pub mod graph;
 pub mod helpers;
 pub mod ide;
+pub mod import_sbt;
 pub mod init;
 pub mod install;
 pub mod journal;
