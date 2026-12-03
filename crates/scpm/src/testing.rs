@@ -2,13 +2,17 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::compile::{CompileError, Toolchain, classes_dir};
 use crate::install::{self, ClasspathKind};
@@ -77,6 +81,16 @@ pub struct TestOptions {
     /// The JUnit report's file name in `test-reports/` (`None`: `junit.xml`). Several runs of
     /// one variant in one request (per-suite selections) each need their own.
     pub report_name: Option<String>,
+    /// Extra JVM options passed to the forked test JVM (e.g. `--jvm-opt` / `--debug`).
+    pub extra_jvm_options: Vec<String>,
+    /// Debug mode: run variants sequentially and stream logs immediately so JDWP port banners
+    /// appear before the suspended JVM waits for a debugger.
+    pub debug: bool,
+}
+
+/// JVM agentlib flag that suspends the JVM and opens a JDWP debug listener on `127.0.0.1:<port>`.
+pub fn jdwp_option(port: u16) -> String {
+    format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{port}")
 }
 
 /// `.scpm/out/<id>/test-classes`.
@@ -184,10 +198,11 @@ pub fn run_tests(
     reporter: &Arc<Reporter>,
     cancel: &CancelToken,
 ) -> bool {
-    reporter.set_stream_logs(variants.len() == 1);
+    reporter.set_stream_logs(variants.len() == 1 || opts.debug);
     let all_ok = Mutex::new(true);
     let queue = Mutex::new(variants.to_vec());
-    let parallelism = std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4);
+    let parallelism =
+        if opts.debug { 1 } else { std::thread::available_parallelism().map(|n| n.get() / 2).unwrap_or(2).clamp(1, 4) };
     std::thread::scope(|s| {
         for _ in 0..parallelism {
             s.spawn(|| {
@@ -266,11 +281,13 @@ fn fork_runner(
     let mut classpath = runner_cp.to_vec();
     classpath.extend(runtime_classpath(tc, v, true)?);
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let mut jvm_options = v.jvm_options.clone();
+    jvm_options.extend(opts.extra_jvm_options.iter().cloned());
     let spec = worker::Spawn {
         name: "the test JVM",
         classpath: &classpath,
         main: "scpm.testrunner.Main",
-        jvm_options: &v.jvm_options,
+        jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
         cwd: Some(&module_dir),
         log_file: None,
@@ -453,11 +470,22 @@ fn esc(s: &str) -> String {
 /// is replaced by the JVM, so signals and exit codes behave exactly as for `java` itself;
 /// elsewhere the exit code is passed back.
 pub fn exec_main(tc: &Toolchain, v: &Variant, main_class: Option<&str>, args: &[String]) -> Result<i32, CompileError> {
+    exec_main_with(tc, v, main_class, &[], args)
+}
+
+/// Like [`exec_main`], with extra JVM options prepended after `v.jvm_options`.
+pub fn exec_main_with(
+    tc: &Toolchain,
+    v: &Variant,
+    main_class: Option<&str>,
+    extra_jvm_options: &[String],
+    args: &[String],
+) -> Result<i32, CompileError> {
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
         CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
     })?;
     let java = worker::java()?;
-    let mut cmd = main_command(tc, v, main, &[], args)?;
+    let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -493,6 +521,22 @@ pub fn main_command(
 /// `discover` method (it loads the compiled test classes without running anything). Needs
 /// the variant's tests compiled.
 pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<String>)>, CompileError> {
+    match discover_tests_with_cancel(tc, v, None)? {
+        Some(suites) => Ok(suites),
+        None => unreachable!("discovery without cancel token never returns Cancelled"),
+    }
+}
+
+type DiscoveredSuites = Vec<(String, Vec<String>)>;
+
+fn discover_tests_with_cancel(
+    tc: &Toolchain,
+    v: &Variant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<DiscoveredSuites>, CompileError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
     let mut classpath = runner_classpath(tc)?;
     // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
     classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
@@ -512,13 +556,41 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         aot: None,
         cancel: None,
     };
-    let runner = Worker::spawn(spec, |_| {})?;
+    let runner = Arc::new(Worker::spawn(spec, |_| {})?);
     let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };
-    let result: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let result: Result<DiscoverResult, _> = std::thread::scope(|s| {
+        let runner_ref = runner.clone();
+        s.spawn(move || {
+            loop {
+                match done_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                            runner_ref.kill("was stopped (request cancelled)");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let res: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
+        let _ = done_tx.send(());
+        res
+    });
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        runner.kill("was stopped (request cancelled)");
+        if let Ok(r) = Arc::try_unwrap(runner) {
+            let _ = r.wait_timeout(Some(EXIT_GRACE));
+        }
+        return Ok(None);
+    }
     if result.is_err() {
         runner.kill("did not finish test discovery in time");
     }
-    let _ = runner.wait_timeout(Some(EXIT_GRACE));
+    if let Ok(r) = Arc::try_unwrap(runner) {
+        let _ = r.wait_timeout(Some(EXIT_GRACE));
+    }
     let result = result?;
     if result.status != "ok" {
         return Err(CompileError::Setup(format!(
@@ -527,7 +599,105 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
             result.message.as_deref().unwrap_or("the test runner crashed")
         )));
     }
-    Ok(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect())
+    Ok(Some(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect()))
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedTestClasses {
+    fingerprint: String,
+    #[serde(default)]
+    runtime_hash: String,
+    suites: Vec<(String, Vec<String>)>,
+}
+
+fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
+    let mut h = Sha256::new();
+    h.update(v.jvm_options.join("\0").as_bytes());
+    if let Some(vlock) = lock.variants.get(&v.id) {
+        for entry in ClasspathKind::TestRuntime.entries(vlock) {
+            match entry {
+                ClasspathEntry::Module { module } => {
+                    h.update(format!("M:{module}\n").as_bytes());
+                    match fs::read_to_string(root.join(".scpm/out").join(module).join("fingerprint")) {
+                        Ok(fp) => h.update(format!("MF:{fp}\n").as_bytes()),
+                        Err(_) => h.update(b"MF:missing\n"),
+                    }
+                }
+                ClasspathEntry::Artifact(key) => h.update(format!("A:{key}\n").as_bytes()),
+            }
+        }
+    }
+    crate::fetch::hex(&h.finalize())
+}
+
+/// Result of [`discover_tests_cached`].
+#[derive(Debug)]
+pub enum DiscoveryOutcome {
+    Suites(String, Vec<(String, Vec<String>)>),
+    Uncompiled,
+    Cancelled,
+}
+
+/// Discovers test classes for `v` under the workspace build lock, reusing `.scpm/out/<id>/test-classes.json`
+/// whenever `.scpm/out/<id>/test-fingerprint` and the test runtime classpath match. Holding the
+/// workspace lock prevents caching partial suites from an overlapping compile.
+pub fn discover_tests_cached(
+    tc: &Toolchain,
+    v: &Variant,
+    cancel: Option<&AtomicBool>,
+) -> Result<DiscoveryOutcome, CompileError> {
+    let _ws_lock = match cancel {
+        Some(flag) => match crate::compile::workspace_lock_unless(&tc.ws.root, flag)? {
+            Some(guard) => guard,
+            None => return Ok(DiscoveryOutcome::Cancelled),
+        },
+        None => crate::compile::workspace_lock(&tc.ws.root)?,
+    };
+    let out_dir = tc.ws.root.join(".scpm/out").join(&v.id);
+    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+        return Ok(DiscoveryOutcome::Uncompiled);
+    };
+    let runtime_hash = test_runtime_hash(&tc.ws.root, tc.lock, v);
+    let cache_path = out_dir.join("test-classes.json");
+    if let Ok(bytes) = fs::read(&cache_path)
+        && let Ok(cached) = serde_json::from_slice::<CachedTestClasses>(&bytes)
+        && cached.fingerprint == fingerprint
+        && cached.runtime_hash == runtime_hash
+    {
+        return Ok(DiscoveryOutcome::Suites(fingerprint, cached.suites));
+    }
+    let Some(suites) = discover_tests_with_cancel(tc, v, cancel)? else {
+        return Ok(DiscoveryOutcome::Cancelled);
+    };
+    let cached = CachedTestClasses { fingerprint: fingerprint.clone(), runtime_hash, suites: suites.clone() };
+    if let Ok(bytes) = serde_json::to_vec(&cached)
+        && let Ok(mut tmp) = tempfile::Builder::new().prefix(".test-classes.").suffix(".tmp").tempfile_in(&out_dir)
+        && tmp.write_all(&bytes).is_ok()
+    {
+        let _ = tmp.persist(&cache_path);
+    }
+    Ok(DiscoveryOutcome::Suites(fingerprint, suites))
+}
+
+/// Reads previously discovered test suites for `v` if `.scpm/out/<id>/test-classes.json` matches
+/// the current `.scpm/out/<id>/test-fingerprint` and test runtime classpath. Never spawns a JVM.
+pub fn read_cached_discovered_tests(
+    root: &Path,
+    lock: &crate::lockfile::Lockfile,
+    v: &Variant,
+) -> Vec<(String, Vec<String>)> {
+    let out_dir = root.join(".scpm/out").join(&v.id);
+    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+        return Vec::new();
+    };
+    let Ok(bytes) = fs::read(out_dir.join("test-classes.json")) else {
+        return Vec::new();
+    };
+    let runtime_hash = test_runtime_hash(root, lock, v);
+    match serde_json::from_slice::<CachedTestClasses>(&bytes) {
+        Ok(cached) if cached.fingerprint == fingerprint && cached.runtime_hash == runtime_hash => cached.suites,
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -575,5 +745,39 @@ mod tests {
         token.cancel("first");
         token.cancel("second");
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn test_runtime_hash_tracks_runtime_module_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("scpm-workspace.yaml"), "modules:\n  - modules/*\n").unwrap();
+        for (m, body) in
+            [("app", "scala: none\nruntimeDependencies:\n  rtlib: workspace:*\n"), ("rtlib", "scala: none\n")]
+        {
+            let p = root.join("modules").join(m);
+            fs::create_dir_all(p.join("src/main/java")).unwrap();
+            fs::write(p.join("scpm.yaml"), body).unwrap();
+        }
+        let ws = crate::workspace::load(root).unwrap();
+        let v = ws.variant("app@jvm").unwrap();
+        let mut lock = crate::lockfile::Lockfile::default();
+        lock.variants.insert(
+            v.id.clone(),
+            crate::lockfile::VariantLock {
+                test_runtime_classpath: crate::lockfile::Classpath::plain([ClasspathEntry::Module {
+                    module: "rtlib@jvm".into(),
+                }]),
+                ..Default::default()
+            },
+        );
+        let before = test_runtime_hash(root, &lock, v);
+        fs::create_dir_all(root.join(".scpm/out/rtlib@jvm")).unwrap();
+        fs::write(root.join(".scpm/out/rtlib@jvm/fingerprint"), "fp-v1").unwrap();
+        let after_write = test_runtime_hash(root, &lock, v);
+        assert_ne!(before, after_write);
+        fs::write(root.join(".scpm/out/rtlib@jvm/fingerprint"), "fp-v2").unwrap();
+        let after_update = test_runtime_hash(root, &lock, v);
+        assert_ne!(after_write, after_update);
     }
 }

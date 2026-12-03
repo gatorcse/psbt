@@ -404,7 +404,7 @@ pub mod daemon {
         pub active_requests: u64,
     }
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct DaemonStatus {
         pub key: String,

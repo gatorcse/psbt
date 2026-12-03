@@ -35,6 +35,7 @@ use crate::resolver::ResolverSlot;
 use crate::testing::CancelToken;
 use crate::workspace;
 
+mod debug;
 mod exec;
 mod model;
 mod protocol;
@@ -74,7 +75,7 @@ pub(super) const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_s
 pub(super) const TEST_TIMEOUT_SECS: u64 = 1800;
 
 /// The requests served on their own threads (lifecycle requests are answered inline).
-const METHODS: [&str; 18] = [
+const METHODS: [&str; 19] = [
     "workspace/buildTargets",
     "workspace/reload",
     "buildTarget/sources",
@@ -92,15 +93,14 @@ const METHODS: [&str; 18] = [
     "buildTarget/compile",
     "buildTarget/test",
     "buildTarget/run",
+    "debugSession/start",
     "buildTarget/cleanCache",
 ];
 
 pub(super) type Rpc<T> = Result<T, (i64, String)>;
 /// Config and lock files with their modification time and size.
-pub(super) type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
+type Stamp = Vec<(PathBuf, Option<(SystemTime, u64)>)>;
 pub(super) type Out = Arc<Mutex<Box<dyn Write + Send>>>;
-
-type TestClasses = (String, String, Vec<Value>);
 
 /// What the read loop does with a message.
 enum Dispatch {
@@ -138,9 +138,12 @@ pub struct Server {
     shutdown: AtomicBool,
     /// Files with diagnostics published, per target URI (to clear them when they go away).
     published: Mutex<HashMap<String, BTreeSet<String>>>,
-    /// Discovered test classes per variant.
-    test_classes: Mutex<HashMap<String, TestClasses>>,
     next_task: AtomicU64,
+    /// Running DAP debug adapters spawned by `debugSession/start`.
+    debug_sessions: Mutex<HashMap<u64, Arc<debug::DebugSessionHandle>>>,
+    next_debug_session: AtomicU64,
+    /// Cached jar paths for debug adapter + expression compiler + decoder coordinates.
+    debug_tool_cache: Mutex<HashMap<Vec<String>, Vec<PathBuf>>>,
 }
 
 impl Server {
@@ -165,8 +168,10 @@ impl Server {
             initialized: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
             published: Mutex::new(HashMap::new()),
-            test_classes: Mutex::new(HashMap::new()),
             next_task: AtomicU64::new(0),
+            debug_sessions: Mutex::new(HashMap::new()),
+            next_debug_session: AtomicU64::new(0),
+            debug_tool_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -203,6 +208,7 @@ impl Server {
             // once; a request that can't be cancelled (a resolve in progress) is not waited for
             // beyond a short grace period: the process exits under it.
             server.cancel_all();
+            server.stop_debug_sessions();
             let deadline = std::time::Instant::now() + EXIT_GRACE;
             while !lock(&server.requests).is_empty() && std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(20));
@@ -274,6 +280,7 @@ impl Server {
                 if let Some((key, _)) = running {
                     self.cancel_key(&key);
                 }
+                self.stop_debug_sessions();
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
             }
             _ if self.shutdown.load(Ordering::SeqCst) => {
@@ -311,7 +318,7 @@ impl Server {
                 "compileProvider": languages,
                 "testProvider": languages,
                 "runProvider": languages,
-                "debugProvider": {"languageIds": []},
+                "debugProvider": languages,
                 "inverseSourcesProvider": true,
                 "dependencySourcesProvider": true,
                 "dependencyModulesProvider": true,
@@ -375,6 +382,7 @@ impl Server {
             .unwrap_or_else(|_| Err((INTERNAL_ERROR, format!("internal error in `{method}`"))));
         lock(&self.requests).remove(&key);
         let reply = if flag.load(Ordering::SeqCst) {
+            self.stop_debug_sessions_for_request(&flag);
             error_reply(id, REQUEST_CANCELLED, "request cancelled")
         } else {
             match result {
@@ -434,10 +442,11 @@ impl Server {
                     .collect();
                 Ok(json!({"target": {"uri": r.uri}, "classes": classes}))
             }),
-            "buildTarget/scalaTestClasses" => self.scala_test_classes(params),
+            "buildTarget/scalaTestClasses" => self.scala_test_classes(params, flag),
             "buildTarget/compile" => self.compile(params, key, flag),
             "buildTarget/test" => self.test(params, key, flag),
             "buildTarget/run" => self.run(params, key, flag),
+            "debugSession/start" => self.debug_session_start(params, key, flag),
             "buildTarget/cleanCache" => self.clean_cache(params, key, flag),
             _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
         }
@@ -461,9 +470,8 @@ mod tests {
     use super::exec::{TestRun, add_suites};
     use super::model::mark_unseen;
     use super::protocol::{bsp_diagnostic, classpath_uri, query_escape, strip_drive_slash, uri_or_path, uri_to_path};
-    use super::targets::modified_utf8;
     use super::*;
-    use crate::ide::file_uri;
+    use crate::ide::{file_uri, modified_utf8};
     use crate::report::{Diagnostic, Severity};
 
     #[test]

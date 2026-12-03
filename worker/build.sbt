@@ -120,9 +120,11 @@ lazy val compileWorker = project
   .in(file("compile-worker"))
   .settings(
     name := "scpm-compile-worker",
+    Compile / mainClass := Some("scpm.worker.Main"),
     libraryDependencies ++= workerDeps ++ Seq(
+      "ch.epfl.scala" %% "scala-debug-adapter" % "4.2.13" % "provided",
       "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-macros" %
-        workerDepVersion("jsoniter-scala-core_3") % "compile-internal",
+        workerDepVersion("jsoniter-scala-core_3") % "compile-internal,test-internal",
       "org.scalameta" %% "munit" % "1.3.6" % Test
     )
   )
