@@ -694,69 +694,21 @@ fn generated_roots_appear_in_metals_idea_and_bsp_and_bsp_compile_runs_generators
 
     // 3. BSP `buildTarget/sources`, `buildTarget/resources`, and `buildTarget/compile` running stale generators!
     let root = dir.path().canonicalize().unwrap();
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .arg("bsp")
-        .current_dir(&root)
-        .env("COURSIER_CACHE", cache_dir())
-        .env("SCPM_WORKER_JAR", worker_jar())
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .envs(shared_daemon::env())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut bsp = BspSession::start(&root, &[]);
 
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-
-    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
-        let body = msg.to_string();
-        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        stdin.flush().unwrap();
-    };
-    let read_reply = |reader: &mut BufReader<std::process::ChildStdout>, id: u64| -> Value {
-        loop {
-            let mut len: Option<usize> = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected BSP EOF");
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    len = Some(v.trim().parse().unwrap());
-                }
-            }
-            let mut buf = vec![0u8; len.expect("Content-Length")];
-            reader.read_exact(&mut buf).unwrap();
-            let msg: Value = serde_json::from_slice(&buf).unwrap();
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                return msg;
-            }
+    bsp.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
+        "params": {
+            "displayName": "test", "version": "1", "bspVersion": "2.1.0",
+            "rootUri": scpm::ide::file_uri(&root),
+            "capabilities": {"languageIds": ["scala", "java"]}
         }
-    };
+    }));
+    assert!(bsp.read_reply(1, BspSession::DEFAULT_TIMEOUT)["result"].is_object());
+    bsp.send(&json!({"jsonrpc": "2.0", "method": "build/initialized"}));
 
-    send(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
-            "params": {
-                "displayName": "test", "version": "1", "bspVersion": "2.1.0",
-                "rootUri": scpm::ide::file_uri(&root),
-                "capabilities": {"languageIds": ["scala", "java"]}
-            }
-        }),
-    );
-    assert!(read_reply(&mut reader, 1)["result"].is_object());
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/initialized"}));
-
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
-    let targets = read_reply(&mut reader, 2)["result"]["targets"].as_array().unwrap().clone();
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
+    let targets = bsp.read_reply(2, BspSession::DEFAULT_TIMEOUT)["result"]["targets"].as_array().unwrap().clone();
     let main_uri = targets.iter().find(|t| t["displayName"] == "app@jvm-3").expect("app@jvm-3 target")["id"]["uri"]
         .as_str()
         .unwrap()
@@ -770,11 +722,8 @@ fn generated_roots_appear_in_metals_idea_and_bsp_and_bsp_compile_runs_generators
         .to_string();
 
     // Check `buildTarget/sources` has `generated: true` for `.scpm/gen/app/mainGen/` and `testGen/`.
-    send(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/sources", "params": {"targets": [{"uri": main_uri}, {"uri": test_uri}]}}),
-    );
-    let src_reply = read_reply(&mut reader, 3);
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/sources", "params": {"targets": [{"uri": main_uri}, {"uri": test_uri}]}}));
+    let src_reply = bsp.read_reply(3, BspSession::DEFAULT_TIMEOUT);
     let items = src_reply["result"]["items"].as_array().unwrap();
     let main_srcs = items.iter().find(|i| i["target"]["uri"] == main_uri).unwrap()["sources"].as_array().unwrap();
     assert!(
@@ -792,11 +741,8 @@ fn generated_roots_appear_in_metals_idea_and_bsp_and_bsp_compile_runs_generators
     );
 
     // Check `buildTarget/resources` includes `.scpm/gen/app/resGen/`.
-    send(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 4, "method": "buildTarget/resources", "params": {"targets": [{"uri": main_uri}]}}),
-    );
-    let res_reply = read_reply(&mut reader, 4);
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 4, "method": "buildTarget/resources", "params": {"targets": [{"uri": main_uri}]}}));
+    let res_reply = bsp.read_reply(4, BspSession::DEFAULT_TIMEOUT);
     let res_uris = res_reply["result"]["items"][0]["resources"].as_array().unwrap();
     assert!(
         res_uris.iter().any(|u| u.as_str().is_some_and(|s| s.ends_with("/.scpm/gen/app/resGen/"))),
@@ -804,21 +750,14 @@ fn generated_roots_appear_in_metals_idea_and_bsp_and_bsp_compile_runs_generators
     );
 
     // Call `buildTarget/compile` (without running CLI compile first!) -> must run stale generators and compile cleanly!
-    send(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 5, "method": "buildTarget/compile", "params": {"targets": [{"uri": main_uri}, {"uri": test_uri}]}}),
-    );
-    let compile_reply = read_reply(&mut reader, 5);
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 5, "method": "buildTarget/compile", "params": {"targets": [{"uri": main_uri}, {"uri": test_uri}]}}));
+    let compile_reply = bsp.read_reply(5, BspSession::DEFAULT_TIMEOUT);
     assert_eq!(compile_reply["result"]["statusCode"], 1, "BSP compile reply: {compile_reply:#}");
     assert!(root.join(".scpm/gen/app/mainGen/GenMain.scala").is_file());
     assert!(root.join(".scpm/gen/app/testGen/GenTestHelper.scala").is_file());
     assert!(root.join(".scpm/out/app@jvm-3/classes/app/App$.class").is_file());
 
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 6, "method": "build/shutdown"}));
-    let _ = read_reply(&mut reader, 6);
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/exit"}));
-    let status = child.wait().unwrap();
-    assert!(status.success());
+    bsp.shutdown(6);
 }
 
 #[test]
@@ -1117,6 +1056,150 @@ fn compiles_target_with_generator_on_transitive_provided_upstream() {
     assert_eq!(task_status(&doc, "app@jvm-3#compile").as_deref(), Some("ok"));
 }
 
+#[cfg(unix)]
+struct BspSession {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    rx: std::sync::mpsc::Receiver<Value>,
+    stderr: std::sync::Arc<std::sync::Mutex<String>>,
+    notifications: Vec<Value>,
+}
+
+#[cfg(unix)]
+impl BspSession {
+    const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+    fn start(root: &Path, extra_envs: &[(&str, &Path)]) -> Self {
+        let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+        cmd.arg("bsp")
+            .current_dir(root)
+            .env("COURSIER_CACHE", cache_dir())
+            .env("SCPM_WORKER_JAR", worker_jar())
+            .env_remove("CI")
+            .env_remove("GITHUB_ACTIONS")
+            .envs(shared_daemon::env())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in extra_envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().unwrap();
+        let stdin = child.stdin.take();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let stderr = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let stderr_buf = std::sync::Arc::clone(&stderr);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stderr_pipe.read_to_end(&mut bytes);
+            if let Ok(mut guard) = stderr_buf.lock() {
+                *guard = String::from_utf8_lossy(&bytes).into_owned();
+            }
+        });
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            loop {
+                let mut len: Option<usize> = None;
+                loop {
+                    let mut line = String::new();
+                    if stdout.read_line(&mut line).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.eq_ignore_ascii_case("content-length")
+                    {
+                        len = v.trim().parse().ok();
+                    }
+                }
+                let Some(n) = len else { return };
+                let mut buf = vec![0u8; n];
+                if stdout.read_exact(&mut buf).is_err() {
+                    return;
+                }
+                let Ok(msg) = serde_json::from_slice::<Value>(&buf) else { return };
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { child, stdin, rx, stderr, notifications: Vec::new() }
+    }
+
+    fn stderr_text(&self) -> String {
+        self.stderr.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    fn kill_and_reap(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    fn send(&mut self, msg: &Value) {
+        let body = msg.to_string();
+        let stdin = self.stdin.as_mut().expect("BSP stdin open");
+        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn read_reply(&mut self, id: u64, timeout: Duration) -> Value {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            match self.rx.recv_timeout(remaining) {
+                Ok(msg) if msg.get("id").and_then(Value::as_u64) == Some(id) && msg.get("method").is_none() => {
+                    return msg;
+                }
+                Ok(msg) if msg.get("method").is_some() => self.notifications.push(msg),
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.kill_and_reap();
+                    panic!("timed out after {timeout:?} waiting for BSP reply {id}\nstderr:\n{}", self.stderr_text());
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    self.kill_and_reap();
+                    panic!("unexpected BSP EOF waiting for reply {id}\nstderr:\n{}", self.stderr_text());
+                }
+            }
+        }
+    }
+
+    fn shutdown(mut self, shutdown_id: u64) {
+        self.send(&json!({"jsonrpc": "2.0", "id": shutdown_id, "method": "build/shutdown"}));
+        let _ = self.read_reply(shutdown_id, Duration::from_secs(15));
+        self.send(&json!({"jsonrpc": "2.0", "method": "build/exit"}));
+        self.stdin.take();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let status = loop {
+            match self.child.try_wait().unwrap() {
+                Some(st) => break st,
+                None if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                None => {
+                    self.kill_and_reap();
+                    panic!("BSP server did not exit in time\nstderr:\n{}", self.stderr_text());
+                }
+            }
+        };
+        assert!(status.success(), "BSP server exited with {status}\nstderr:\n{}", self.stderr_text());
+    }
+}
+
+#[cfg(unix)]
+impl Drop for BspSession {
+    fn drop(&mut self) {
+        self.stdin.take();
+        if self.child.try_wait().ok().flatten().is_none() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn bsp_cancel_request_stops_running_generator_without_publishing() {
@@ -1133,8 +1216,8 @@ fn bsp_cancel_request_stops_running_generator_without_publishing() {
                 r#"generators:
   slow:
     run: |
-      printf 'started\n' > "${workspaceDir}/started.flag"
       printf 'package app\nobject Partial { val x = 1 }\n' > "${outDir}/Partial.scala"
+      printf 'started\n' > "${workspaceDir}/started.flag"
       sleep 30
 "#,
             ),
@@ -1146,88 +1229,37 @@ fn bsp_cancel_request_stops_running_generator_without_publishing() {
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
     let root = dir.path().canonicalize().unwrap();
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .arg("bsp")
-        .current_dir(&root)
-        .env("COURSIER_CACHE", cache_dir())
-        .env("SCPM_WORKER_JAR", worker_jar())
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .envs(shared_daemon::env())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut bsp = BspSession::start(&root, &[]);
 
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-
-    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
-        let body = msg.to_string();
-        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        stdin.flush().unwrap();
-    };
-    let read_reply = |reader: &mut BufReader<std::process::ChildStdout>, id: u64| -> Value {
-        loop {
-            let mut len: Option<usize> = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected BSP EOF");
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    len = Some(v.trim().parse().unwrap());
-                }
-            }
-            let mut buf = vec![0u8; len.expect("Content-Length")];
-            reader.read_exact(&mut buf).unwrap();
-            let msg: Value = serde_json::from_slice(&buf).unwrap();
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                return msg;
-            }
+    bsp.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
+        "params": {
+            "displayName": "test", "version": "1", "bspVersion": "2.1.0",
+            "rootUri": scpm::ide::file_uri(&root),
+            "capabilities": {"languageIds": ["scala", "java"]}
         }
-    };
+    }));
+    assert!(bsp.read_reply(1, BspSession::DEFAULT_TIMEOUT)["result"].is_object());
+    bsp.send(&json!({"jsonrpc": "2.0", "method": "build/initialized"}));
 
-    send(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
-            "params": {
-                "displayName": "test", "version": "1", "bspVersion": "2.1.0",
-                "rootUri": scpm::ide::file_uri(&root),
-                "capabilities": {"languageIds": ["scala", "java"]}
-            }
-        }),
-    );
-    assert!(read_reply(&mut reader, 1)["result"].is_object());
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/initialized"}));
-
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
-    let targets = read_reply(&mut reader, 2)["result"]["targets"].as_array().unwrap().clone();
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
+    let targets = bsp.read_reply(2, BspSession::DEFAULT_TIMEOUT)["result"]["targets"].as_array().unwrap().clone();
     let main_uri =
         targets.iter().find(|t| t["displayName"] == "app@jvm-3").unwrap()["id"]["uri"].as_str().unwrap().to_string();
 
-    send(
-        &mut stdin,
-        &json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/compile", "params": {"targets": [{"uri": main_uri}]}}),
-    );
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/compile", "params": {"targets": [{"uri": main_uri}]}}));
 
-    // Wait for the generator shell process to start, then cancel the BSP compile request.
+    // Wait for `Partial.scala` to be written and `started.flag` to appear, then cancel.
     let flag = root.join("started.flag");
     let wait_start = std::time::Instant::now();
     while !flag.is_file() && wait_start.elapsed() < Duration::from_secs(15) {
         std::thread::sleep(Duration::from_millis(20));
     }
-    assert!(flag.is_file(), "generator never started");
+    assert!(flag.is_file(), "generator never started\nstderr:\n{}", bsp.stderr_text());
 
     let cancel_started = std::time::Instant::now();
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 3}}));
-    let reply = read_reply(&mut reader, 3);
+    bsp.send(&json!({"jsonrpc": "2.0", "method": "$/cancelRequest", "params": {"id": 3}}));
+    let reply = bsp.read_reply(3, Duration::from_secs(15));
     assert_eq!(reply["error"]["code"], -32800, "expected REQUEST_CANCELLED: {reply:#}");
     assert!(
         cancel_started.elapsed() < Duration::from_secs(10),
@@ -1239,11 +1271,7 @@ fn bsp_cancel_request_stops_running_generator_without_publishing() {
         "cancelled generator must not publish staged output"
     );
 
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 4, "method": "build/shutdown"}));
-    let _ = read_reply(&mut reader, 4);
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/exit"}));
-    let status = child.wait().unwrap();
-    assert!(status.success());
+    bsp.shutdown(4);
 }
 
 #[test]
@@ -1291,86 +1319,58 @@ generators:
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
 
     let root = dir.path().canonicalize().unwrap();
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-        .arg("bsp")
-        .current_dir(&root)
-        .env("COURSIER_CACHE", cache_dir())
-        .env("SCPM_WORKER_JAR", worker_jar())
-        .env("SCPM_TEST_RUNNER_JAR", test_runner_jar)
-        .env_remove("CI")
-        .env_remove("GITHUB_ACTIONS")
-        .envs(shared_daemon::env())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut bsp = BspSession::start(&root, &[("SCPM_TEST_RUNNER_JAR", &test_runner_jar)]);
 
-    let mut stdin = child.stdin.take().unwrap();
-    let mut reader = BufReader::new(child.stdout.take().unwrap());
-
-    let send = |stdin: &mut std::process::ChildStdin, msg: &Value| {
-        let body = msg.to_string();
-        write!(stdin, "Content-Length: {}\r\n\r\n{body}", body.len()).unwrap();
-        stdin.flush().unwrap();
-    };
-    let read_reply = |reader: &mut BufReader<std::process::ChildStdout>, id: u64| -> Value {
-        loop {
-            let mut len: Option<usize> = None;
-            loop {
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).unwrap() > 0, "unexpected BSP EOF");
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':')
-                    && k.eq_ignore_ascii_case("content-length")
-                {
-                    len = Some(v.trim().parse().unwrap());
-                }
-            }
-            let mut buf = vec![0u8; len.expect("Content-Length")];
-            reader.read_exact(&mut buf).unwrap();
-            let msg: Value = serde_json::from_slice(&buf).unwrap();
-            if msg.get("id").and_then(Value::as_u64) == Some(id) {
-                return msg;
-            }
+    bsp.send(&json!({
+        "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
+        "params": {
+            "displayName": "test", "version": "1", "bspVersion": "2.1.0",
+            "rootUri": scpm::ide::file_uri(&root),
+            "capabilities": {"languageIds": ["scala", "java"]}
         }
-    };
+    }));
+    assert!(bsp.read_reply(1, BspSession::DEFAULT_TIMEOUT)["result"].is_object());
+    bsp.send(&json!({"jsonrpc": "2.0", "method": "build/initialized"}));
 
-    send(
-        &mut stdin,
-        &json!({
-            "jsonrpc": "2.0", "id": 1, "method": "build/initialize",
-            "params": {
-                "displayName": "test", "version": "1", "bspVersion": "2.1.0",
-                "rootUri": scpm::ide::file_uri(&root),
-                "capabilities": {"languageIds": ["scala", "java"]}
-            }
-        }),
-    );
-    assert!(read_reply(&mut reader, 1)["result"].is_object());
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/initialized"}));
-
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
-    let targets = read_reply(&mut reader, 2)["result"]["targets"].as_array().unwrap().clone();
+    bsp.send(&json!({"jsonrpc": "2.0", "id": 2, "method": "workspace/buildTargets"}));
+    let targets = bsp.read_reply(2, BspSession::DEFAULT_TIMEOUT)["result"]["targets"].as_array().unwrap().clone();
     let test_uri = targets.iter().find(|t| t["displayName"] == "app@jvm-3:test").unwrap()["id"]["uri"]
         .as_str()
         .unwrap()
         .to_string();
 
-    send(
-        &mut stdin,
+    bsp.send(
         &json!({"jsonrpc": "2.0", "id": 3, "method": "buildTarget/test", "params": {"targets": [{"uri": test_uri}]}}),
     );
-    let reply = read_reply(&mut reader, 3);
+    let reply = bsp.read_reply(3, BspSession::DEFAULT_TIMEOUT);
     assert_eq!(reply["result"]["statusCode"], 1, "BSP test with generated suite failed: {reply:#}");
     assert!(root.join(".scpm/gen/app/genTests/GenSuite.scala").is_file());
 
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "id": 4, "method": "build/shutdown"}));
-    let _ = read_reply(&mut reader, 4);
-    send(&mut stdin, &json!({"jsonrpc": "2.0", "method": "build/exit"}));
-    let status = child.wait().unwrap();
-    assert!(status.success());
+    // Verify `GenSuite` actually executed and passed via both BSP `test-finish` / `test-report`
+    // notifications and the JUnit XML report (not just an empty `statusCode == 1`).
+    let saw_gen_suite_pass = bsp.notifications.iter().any(|n| {
+        n["method"] == "build/taskFinish"
+            && n["params"]["dataKind"] == "test-finish"
+            && n["params"]["data"]["displayName"]
+                .as_str()
+                .is_some_and(|s| s.contains("GenSuite") && s.contains("generated test passes"))
+            && n["params"]["data"]["status"] == 1
+    });
+    assert!(
+        saw_gen_suite_pass,
+        "expected BSP test-finish notification for passing app.GenSuite, got notifications:\n{:#?}",
+        bsp.notifications
+    );
+    let saw_test_report = bsp.notifications.iter().any(|n| {
+        n["method"] == "build/taskFinish"
+            && n["params"]["dataKind"] == "test-report"
+            && n["params"]["data"]["passed"] == 1
+            && n["params"]["data"]["failed"] == 0
+    });
+    assert!(saw_test_report, "expected BSP test-report with passed == 1");
+    let junit = fs::read_to_string(root.join(".scpm/out/app@jvm-3/test-reports/junit.xml"))
+        .expect("JUnit XML report should be written for generated test suite");
+    assert!(junit.contains("GenSuite") && junit.contains("generated test passes"), "unexpected JUnit XML:\n{junit}");
+
+    bsp.shutdown(4);
 }
