@@ -293,7 +293,8 @@ pub fn repositories(config: &[Repository]) -> Result<Vec<Repo>, RepoError> {
         }
         Ok(var.to_string())
     };
-    config
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let repos: Vec<Repo> = config
         .iter()
         .map(|r| match r {
             Repository::Named(name) if name == "central" => {
@@ -356,7 +357,16 @@ pub fn repositories(config: &[Repository]) -> Result<Vec<Repo>, RepoError> {
                 })
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    for r in &repos {
+        if !seen_ids.insert(r.id.clone()) {
+            return Err(RepoError::Config(format!(
+                "duplicate repository id `{}`; each entry in `repositories` must have a unique `id`",
+                r.id
+            )));
+        }
+    }
+    Ok(repos)
 }
 
 pub(crate) fn is_plain_http(url: &str) -> bool {
@@ -732,5 +742,25 @@ mod tests {
         let bearer = Auth::Bearer("tok3n".into());
         let shown = format!("{basic:?} {bearer:?}");
         assert!(shown.contains("alice") && !shown.contains("hunter2") && !shown.contains("tok3n"), "{shown}");
+    }
+
+    #[test]
+    fn rejects_duplicate_repository_ids() {
+        let err = repositories(&[Repository::Named("central".into()), Repository::Named("central".into())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate repository id `central`"), "{err}");
+
+        let def = |url: &str| {
+            Repository::Full(crate::config::RepositoryDef {
+                id: "acme".into(),
+                url: url.into(),
+                credentials: None,
+                allow_insecure_credentials: false,
+                groups: Some(vec!["com.acme".into()]),
+            })
+        };
+        let err = repositories(&[def("https://a.example/m"), def("https://b.example/m")]).unwrap_err().to_string();
+        assert!(err.contains("duplicate repository id `acme`"), "{err}");
     }
 }

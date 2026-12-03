@@ -8,15 +8,18 @@ use std::path::Path;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
+use crate::config::{GeneratorTool, ModuleFile};
 use crate::diag::closest;
 use crate::graph::Graph;
-use crate::install::{self, InstallOptions, InstallSummary};
-use crate::journal::Writer;
+use crate::install::{InstallOptions, InstallSummary};
 use crate::version::VersionSpec;
 use crate::workspace::{self, Workspace};
 
 use super::yaml_edit;
-use super::{DepScope, DepsError, module_manifest_path, rel_display, resolve_target_module, settings_file_path};
+use super::{
+    DepScope, DepsError, StagedFile, acquire_manifest_lock, commit_manifests_and_install, extract_dep_spec_str,
+    module_manifest_path, rel_display, resolve_target_module, settings_file_path,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
@@ -68,19 +71,136 @@ fn read_section_entries(text: &str, section: &str) -> Vec<(String, String)> {
     map.iter()
         .filter_map(|(k, v)| {
             let key = k.as_str()?.to_string();
-            let spec = match v {
-                Value::String(s) => s.clone(),
-                Value::Mapping(dm) => dm.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
+            let spec = extract_dep_spec_str(v).unwrap_or_default();
             Some((key, spec))
         })
         .collect()
 }
 
-/// Checks if any module in `ws` (other than `skip_module`, whose edited text is checked
-/// separately) still references `coord` from `catalog_name` (`None` = default catalog).
+fn spec_matches_catalog(spec: &str, catalog_name: Option<&str>) -> bool {
+    match VersionSpec::parse(spec) {
+        VersionSpec::Catalog { catalog } => catalog.as_deref() == catalog_name,
+        _ => false,
+    }
+}
+
+/// Splits a compact generator tool spec (`org:name:version`, `org::name:catalog:foo`, etc.) into
+/// `(coord, version_spec)`.
+fn split_compact_tool_spec(spec: &str) -> Option<(&str, &str)> {
+    let first_colon = spec.find(':')?;
+    if first_colon == 0 {
+        return None;
+    }
+    let sep_len = spec[first_colon..].bytes().take_while(|&b| b == b':').count();
+    if !(1..=3).contains(&sep_len) {
+        return None;
+    }
+    let rest = &spec[first_colon + sep_len..];
+    let ver_colon = rest.find(':')?;
+    if ver_colon == 0 {
+        return None;
+    }
+    let coord = &spec[..first_colon + sep_len + ver_colon];
+    let version = &rest[ver_colon + 1..];
+    (!version.is_empty()).then_some((coord, version))
+}
+
+fn mapping_references_catalog(map: &serde_yaml_ng::Mapping, coord: &str, catalog_name: Option<&str>) -> bool {
+    for section in DepScope::ALL.iter().map(|s| s.yaml_key()).chain(std::iter::once("boms")) {
+        if let Some(entries) = map.get(section).and_then(Value::as_mapping)
+            && let Some(val) = entries.get(coord)
+            && extract_dep_spec_str(val).is_some_and(|spec| spec_matches_catalog(&spec, catalog_name))
+        {
+            return true;
+        }
+    }
+    if let Some(gens) = map.get("generators").and_then(Value::as_mapping) {
+        for gen_val in gens.values() {
+            let Some(tool_val) = gen_val.as_mapping().and_then(|g| g.get("tool")) else {
+                continue;
+            };
+            match tool_val {
+                Value::String(s) => {
+                    if let Some((c, v)) = split_compact_tool_spec(s)
+                        && c == coord
+                        && spec_matches_catalog(v, catalog_name)
+                    {
+                        return true;
+                    }
+                }
+                Value::Mapping(tm) => {
+                    let c = tm.get("coord").and_then(Value::as_str);
+                    let v = tm.get("version").and_then(extract_dep_spec_str);
+                    if c == Some(coord) && v.as_deref().is_some_and(|s| spec_matches_catalog(s, catalog_name)) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(variants) = map.get("variants").and_then(Value::as_mapping) {
+        for v_val in variants.values() {
+            if let Some(vm) = v_val.as_mapping()
+                && mapping_references_catalog(vm, coord, catalog_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn module_file_references_catalog(mf: &ModuleFile, coord: &str, catalog_name: Option<&str>) -> bool {
+    let dep_maps = [
+        &mf.dependencies,
+        &mf.test_dependencies,
+        &mf.provided_dependencies,
+        &mf.runtime_dependencies,
+        &mf.compiler_plugins,
+    ];
+    for map in dep_maps {
+        if let Some(spec) = map.get(coord)
+            && spec_matches_catalog(&spec.version().0, catalog_name)
+        {
+            return true;
+        }
+    }
+    if let Some(ver) = mf.boms.get(coord)
+        && spec_matches_catalog(&ver.0, catalog_name)
+    {
+        return true;
+    }
+    for gen_def in mf.generators.values() {
+        let Some(tool) = &gen_def.tool else { continue };
+        match tool {
+            GeneratorTool::Compact(s) => {
+                if let Some((c, v)) = split_compact_tool_spec(s)
+                    && c == coord
+                    && spec_matches_catalog(v, catalog_name)
+                {
+                    return true;
+                }
+            }
+            GeneratorTool::Detailed(d) => {
+                if d.coord == coord && spec_matches_catalog(&d.version.0, catalog_name) {
+                    return true;
+                }
+            }
+        }
+    }
+    for v_override in mf.variants.values() {
+        if module_file_references_catalog(v_override, coord, catalog_name) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks whether ANY consumer in the workspace — across all scopes, BOMs, generator tools,
+/// workspace presets, variant overrides, and every module (including the edited module) — still
+/// references `coord` from `catalog_name` (`None` = default catalog). Both dry-run and apply use
+/// this exact check.
 fn catalog_still_referenced(
     ws: &Workspace,
     skip_module: &str,
@@ -88,26 +208,35 @@ fn catalog_still_referenced(
     coord: &str,
     catalog_name: Option<&str>,
 ) -> bool {
-    let matches_ref = |spec: &str| match VersionSpec::parse(spec) {
-        VersionSpec::Catalog { catalog } => catalog.as_deref() == catalog_name,
-        _ => false,
-    };
-    // Check remaining sections of the edited module first.
-    for scope in DepScope::ALL {
-        for (k, spec) in read_section_entries(edited_module_text, scope.yaml_key()) {
-            if k == coord && matches_ref(&spec) {
-                return true;
-            }
+    // 1. Check the edited module's staged YAML (all scopes, BOMs, generator tools, variant overrides).
+    if let Ok(raw) = serde_yaml_ng::from_str::<Value>(edited_module_text)
+        && let Some(map) = raw.as_mapping()
+        && mapping_references_catalog(map, coord, catalog_name)
+    {
+        return true;
+    }
+    // 2. Check workspace-level BOMs and presets (which modules may extend, including the edited module).
+    if ws.config.boms.get(coord).is_some_and(|v| spec_matches_catalog(&v.0, catalog_name)) {
+        return true;
+    }
+    for preset in ws.config.presets.values() {
+        if module_file_references_catalog(preset, coord, catalog_name) {
+            return true;
         }
     }
-    // Check all other modules in the workspace.
+    if coord == "scala" && ws.config.toolchain.scala.as_ref().is_some_and(|v| spec_matches_catalog(&v.0, catalog_name))
+    {
+        return true;
+    }
+    // 3. Check all other modules in the workspace (dependencies, plugins, BOMs, and generator tools).
     for m in &ws.modules {
         if m.name == skip_module {
             continue;
         }
         for v in &m.variants {
-            for dep in v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms) {
-                if dep.coord.to_string() == coord && matches_ref(&dep.spec) {
+            let gen_deps = v.generators.values().filter_map(|g| g.tool.as_ref()).map(|t| &t.dependency);
+            for dep in v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms).chain(gen_deps) {
+                if dep.coord.to_string() == coord && spec_matches_catalog(&dep.spec, catalog_name) {
                     return true;
                 }
             }
@@ -120,7 +249,9 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     if opts.coords.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to remove".into()));
     }
-    let ws = workspace::load(start)?;
+    let initial_ws = workspace::load(start)?;
+    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
     let _graph = Graph::build(&ws)?;
     let module = resolve_target_module(&ws, start, opts.module.as_deref())?;
     let mut warnings = ws.warnings.clone();
@@ -129,9 +260,10 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     let settings_path = settings_file_path(&ws);
     let same_file = module_path == settings_path;
 
-    let mut module_text = fs::read_to_string(&module_path)
+    let module_orig = fs::read_to_string(&module_path)
         .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", module_path.display())))?;
-    let mut settings_text = if !same_file && opts.prune_catalog {
+    let mut module_text = module_orig.clone();
+    let settings_orig = if !same_file && opts.prune_catalog {
         Some(
             fs::read_to_string(&settings_path)
                 .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", settings_path.display())))?,
@@ -139,6 +271,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     } else {
         None
     };
+    let mut settings_text = settings_orig.clone();
 
     let search_scopes: Vec<DepScope> = match opts.scope {
         Some(s) => vec![s],
@@ -168,7 +301,10 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
                 if opts.prune_catalog
                     && let VersionSpec::Catalog { catalog } = VersionSpec::parse(prev_spec)
                 {
-                    maybe_prune.push((coord.to_string(), catalog));
+                    let key = (coord.to_string(), catalog);
+                    if !maybe_prune.contains(&key) {
+                        maybe_prune.push(key);
+                    }
                 }
                 removed.push(RemovedDep {
                     coord: coord.to_string(),
@@ -217,9 +353,12 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
                     } else {
                         settings_changed = true;
                     }
-                    let label = cat_name.unwrap_or_else(|| "default".to_string());
+                    let label = cat_name.clone().unwrap_or_else(|| "default".to_string());
                     for r in &mut removed {
-                        if r.coord == coord {
+                        if r.coord == coord
+                            && let VersionSpec::Catalog { catalog } = VersionSpec::parse(&r.previous_spec)
+                            && catalog == cat_name
+                        {
                             r.pruned_catalog = Some(label.clone());
                         }
                     }
@@ -229,11 +368,14 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     }
 
     let mut files_modified = Vec::new();
-    if settings_changed {
+    let mut staged = Vec::new();
+    if settings_changed && let (Some(orig), Some(st)) = (settings_orig, settings_text) {
         files_modified.push(rel_display(&ws.root, &settings_path));
+        staged.push(StagedFile { path: settings_path, original: orig.into_bytes(), updated: st });
     }
     if module_changed {
         files_modified.push(rel_display(&ws.root, &module_path));
+        staged.push(StagedFile { path: module_path, original: module_orig.into_bytes(), updated: module_text });
     }
 
     if opts.dry_run {
@@ -248,45 +390,11 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
         });
     }
 
-    let mut journal = Writer::default();
-    let write_res: Result<(), DepsError> = (|| {
-        if let Some(ref st) = settings_text
-            && settings_changed
-        {
-            journal.replace(&settings_path, st)?;
-        }
-        if module_changed {
-            journal.replace(&module_path, &module_text)?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        journal.undo();
-        return Err(e);
+    let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
+    let (install_summary, _) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    if let Some(ref summary) = install_summary {
+        warnings.extend(summary.warnings.iter().cloned());
     }
-
-    let (new_ws, new_graph) = match workspace::load(&ws.root).and_then(|w| Graph::build(&w).map(|g| (w, g))) {
-        Ok(pair) => pair,
-        Err(diags) => {
-            journal.undo();
-            return Err(DepsError::Config(diags));
-        }
-    };
-
-    let install_summary = if opts.no_lock {
-        None
-    } else {
-        match install::install(&new_ws, &new_graph, InstallOptions { frozen: false, ..Default::default() }) {
-            Ok(summary) => {
-                warnings.extend(summary.warnings.iter().cloned());
-                Some(summary)
-            }
-            Err(e) => {
-                journal.undo();
-                return Err(DepsError::Install(e));
-            }
-        }
-    };
 
     Ok(RemoveReport {
         module: module.name.clone(),

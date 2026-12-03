@@ -10,15 +10,17 @@ use serde_yaml_ng::Value;
 
 use crate::coord::Coord;
 use crate::graph::Graph;
-use crate::install::{self, InstallOptions};
-use crate::journal::Writer;
+use crate::install::InstallOptions;
 use crate::lockfile::Lockfile;
-use crate::semver::MavenVersion;
+use crate::semver::{MavenVersion, Range};
 use crate::version::VersionSpec;
 use crate::workspace;
 
 use super::yaml_edit;
-use super::{DepScope, DepsError, module_manifest_path, rel_display, settings_file_path};
+use super::{
+    DepScope, DepsError, StagedFile, acquire_manifest_lock, commit_manifests_and_install, extract_dep_spec_str,
+    module_manifest_path, rel_display, settings_file_path,
+};
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupeOptions {
@@ -91,11 +93,8 @@ fn scan_module_direct_deps(module_name: &str, file: &Path, text: &str) -> Vec<(S
             if Coord::parse(coord_str).is_err() {
                 continue;
             }
-            let spec = match v {
-                Value::String(s) => s.clone(),
-                Value::Mapping(m) => m.get("version").and_then(Value::as_str).unwrap_or("").to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => continue,
+            let Some(spec) = extract_dep_spec_str(v) else {
+                continue;
             };
             if spec.is_empty() {
                 continue;
@@ -148,17 +147,32 @@ fn find_lock_duplicates(lock: &Lockfile) -> Vec<LockDuplicate> {
         .collect()
 }
 
+fn read_lock_duplicates(root: &Path, warnings: &mut Vec<String>) -> Vec<LockDuplicate> {
+    match Lockfile::read(root) {
+        Ok(Some(l)) => find_lock_duplicates(&l),
+        Ok(None) => Vec::new(),
+        Err(e) => {
+            warnings.push(format!("cannot read scpm-lock.yaml to check cross-variant duplicates: {e}"));
+            Vec::new()
+        }
+    }
+}
+
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
-    let ws = workspace::load(start)?;
+    let initial_ws = workspace::load(start)?;
+    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
     let _graph = Graph::build(&ws)?;
     let mut warnings = ws.warnings.clone();
 
     let settings_path = settings_file_path(&ws);
+    let mut original_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut file_texts: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut modified_paths: BTreeSet<PathBuf> = BTreeSet::new();
 
     let settings_text = fs::read_to_string(&settings_path)
         .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", settings_path.display())))?;
+    original_texts.insert(settings_path.clone(), settings_text.clone());
     file_texts.insert(settings_path.clone(), settings_text);
 
     // Scan every module manifest in the workspace.
@@ -170,6 +184,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         } else {
             let t = fs::read_to_string(&path)
                 .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))?;
+            original_texts.insert(path.clone(), t.clone());
             file_texts.insert(path.clone(), t.clone());
             t
         };
@@ -203,8 +218,15 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         let direct_exact_occs: Vec<&DirectOcc> = occs.iter().filter(|o| o.exact_version.is_some()).collect();
 
         if let Some(ref cat_spec) = cat_entry {
-            // Coordinate already exists in workspace `catalog:`: bump catalog if a module had a
-            // higher exact version, and point direct exact declarations to `catalog`.
+            // Coordinate already exists in workspace `catalog:`:
+            // - For an exact catalog entry, raise it to the highest workspace exact version so no
+            //   module is downgraded when switching to `catalog`.
+            // - For a ranged catalog entry, only replace a direct pin when the catalog range
+            //   actually includes that pinned version; otherwise keep the direct pin and warn.
+            let cat_range = match VersionSpec::parse(cat_spec) {
+                VersionSpec::Range { range } => Range::parse(&range).ok(),
+                _ => None,
+            };
             if let Some(ref cv) = cat_exact
                 && MavenVersion::parse(&highest) > MavenVersion::parse(cv)
             {
@@ -225,6 +247,22 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
                 });
             }
             for occ in &direct_exact_occs {
+                let Some(ref ev) = occ.exact_version else { continue };
+                let allowed_by_catalog = if cat_exact.is_some() {
+                    true
+                } else if let Some(ref range) = cat_range {
+                    range.matches(&MavenVersion::parse(ev))
+                } else {
+                    false
+                };
+                if !allowed_by_catalog {
+                    warnings.push(format!(
+                        "kept direct pin `{coord}: {ev}` in {} ({}): default catalog constraint `{cat_spec}` does not include `{ev}`",
+                        rel_display(&ws.root, &occ.file),
+                        occ.scope.yaml_key()
+                    ));
+                    continue;
+                }
                 let cur = file_texts.get(&occ.file).expect("loaded").clone();
                 let edited = yaml_edit::upsert_map_entry(&cur, occ.scope.yaml_key(), coord, "catalog")?;
                 if edited != cur {
@@ -312,8 +350,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let files_modified: Vec<String> = modified_paths.iter().map(|p| rel_display(&ws.root, p)).collect();
 
     if opts.dry_run || modified_paths.is_empty() {
-        let lock_duplicates =
-            Lockfile::read(&ws.root).ok().flatten().map(|l| find_lock_duplicates(&l)).unwrap_or_default();
+        let lock_duplicates = read_lock_duplicates(&ws.root, &mut warnings);
         return Ok(DedupeReport {
             dry_run: opts.dry_run,
             locked: false,
@@ -325,41 +362,27 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         });
     }
 
-    let mut journal = Writer::default();
-    for path in &modified_paths {
-        if let Some(new_text) = file_texts.get(path)
-            && let Err(e) = journal.replace(path, new_text)
-        {
-            journal.undo();
-            return Err(e.into());
-        }
-    }
+    let staged: Vec<StagedFile> = modified_paths
+        .iter()
+        .filter_map(|path| {
+            let updated = file_texts.get(path)?.clone();
+            let original = original_texts.get(path)?.as_bytes().to_vec();
+            Some(StagedFile { path: path.clone(), original, updated })
+        })
+        .collect();
 
-    let (new_ws, new_graph) = match workspace::load(&ws.root).and_then(|w| Graph::build(&w).map(|g| (w, g))) {
-        Ok(pair) => pair,
-        Err(diags) => {
-            journal.undo();
-            return Err(DepsError::Config(diags));
+    let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
+    let (install_summary, reloaded_ws) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    let (locked, lockfile_written) = match install_summary {
+        Some(summary) => {
+            warnings.extend(summary.warnings);
+            (true, summary.lockfile_written)
         }
+        None => (false, false),
     };
 
-    let (locked, lockfile_written) = if opts.no_lock {
-        (false, false)
-    } else {
-        match install::install(&new_ws, &new_graph, InstallOptions { frozen: false, ..Default::default() }) {
-            Ok(summary) => {
-                warnings.extend(summary.warnings);
-                (true, summary.lockfile_written)
-            }
-            Err(e) => {
-                journal.undo();
-                return Err(DepsError::Install(e));
-            }
-        }
-    };
-
-    let lock_duplicates =
-        Lockfile::read(&new_ws.root).ok().flatten().map(|l| find_lock_duplicates(&l)).unwrap_or_default();
+    let scan_root = reloaded_ws.as_ref().map_or(ws.root.as_path(), |w| w.root.as_path());
+    let lock_duplicates = read_lock_duplicates(scan_root, &mut warnings);
 
     Ok(DedupeReport { dry_run: false, locked, actions, lock_duplicates, files_modified, lockfile_written, warnings })
 }

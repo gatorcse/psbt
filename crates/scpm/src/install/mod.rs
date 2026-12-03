@@ -73,6 +73,8 @@ pub enum Reselect {
     None,
     /// Re-select range specifiers matching `variants` (all if `None`) and `coords` (all if `None`).
     Matching { variants: Option<BTreeSet<String>>, coords: Option<BTreeSet<String>> },
+    /// Re-select only the exact `(variant_id, coord)` pairs listed.
+    Pairs(BTreeSet<(String, String)>),
 }
 
 impl Reselect {
@@ -87,6 +89,7 @@ impl Reselect {
                 variants.as_ref().is_none_or(|vs| vs.contains(variant_id))
                     && coords.as_ref().is_none_or(|cs| cs.contains(coord))
             }
+            Reselect::Pairs(pairs) => pairs.iter().any(|(v, c)| v == variant_id && c == coord),
         }
     }
 }
@@ -485,6 +488,23 @@ fn acquire_install_lock(root: &Path) -> Result<std::fs::File, InstallError> {
     }
 }
 
+/// Variant `inputsHash` including non-default `policy.versionConflicts` (`warn`/`off`), so
+/// tightening the policy (e.g. `warn` -> `error` or `off` -> `warn`/`error`) invalidates the
+/// locked entry and rechecks eviction compatibility while leaving existing default-policy locks
+/// untouched.
+fn variant_inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[Repo], ctx: &LockContext) -> String {
+    let base = inputs_hash(ws, graph, v, repos, ctx);
+    match crate::version_scheme::ConflictPolicy::from_config(ws.config.policy.version_conflicts.as_deref()) {
+        crate::version_scheme::ConflictPolicy::Error => base,
+        crate::version_scheme::ConflictPolicy::Warn => {
+            plan::sha256_json(&serde_json::json!([base, "versionConflicts:warn"]))
+        }
+        crate::version_scheme::ConflictPolicy::Off => {
+            plan::sha256_json(&serde_json::json!([base, "versionConflicts:off"]))
+        }
+    }
+}
+
 /// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
 fn install_moving(
     ws: &Workspace,
@@ -521,7 +541,7 @@ fn install_moving(
 
     let table = &crate::natives::BUILT_IN;
     let hashes: BTreeMap<String, String> =
-        ws.variants().map(|v| (v.id.clone(), inputs_hash(ws, graph, v, &repos, &ctx))).collect();
+        ws.variants().map(|v| (v.id.clone(), variant_inputs_hash(ws, graph, v, &repos, &ctx))).collect();
     let mut stale: Vec<String> = hashes
         .iter()
         .filter(|(id, hash)| previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
@@ -857,26 +877,20 @@ fn install_moving(
     }
 
     // Eviction compatibility checks (`versionScheme` + `policy.versionConflicts`, design §5.5).
+    // Checked across every locked system in `ctx.systems` so OS/arch-specific evictions are caught.
     let conflict_policy =
         crate::version_scheme::ConflictPolicy::from_config(ws.config.policy.version_conflicts.as_deref());
     if conflict_policy != crate::version_scheme::ConflictPolicy::Off && !requests.is_empty() && !ctx.systems.is_empty()
     {
         let resolved_files: HashMap<String, std::path::PathBuf> =
             all.iter().flat_map(|req| results[*req].artifacts()).map(|a| (a.key.clone(), a.file.clone())).collect();
-        let mut graph_cache: HashMap<&ResolveRequest, crate::resolver::DependencyGraph> = HashMap::new();
+        let mut graph_cache: HashMap<(&ResolveRequest, &str), crate::resolver::DependencyGraph> = HashMap::new();
         let mut conflict_msgs: Vec<String> = Vec::new();
         let s = sidecar.get()?;
-        let system = &ctx.systems[0];
         for ((variant_id, _kind), req) in &requests {
             if req.dependencies.is_empty() && req.intransitive.is_empty() {
                 continue;
             }
-            if !graph_cache.contains_key(req) {
-                let dep_graph =
-                    s.graph(req, system, &ctx.jdk, &repos, &cache).map_err(|e| with_notice(e.into(), &repos, true))?;
-                graph_cache.insert(req, dep_graph);
-            }
-            let dep_graph = &graph_cache[req];
             let overrides: std::collections::HashSet<String> = req
                 .forced
                 .iter()
@@ -885,19 +899,29 @@ fn install_moving(
                     Some(format!("{}:{}", p.next()?, p.next()?))
                 })
                 .collect();
-            let conflicts = crate::version_scheme::find_conflicts(
-                variant_id,
-                req,
-                dep_graph,
-                &resolved_files,
-                &overrides,
-                &cache,
-                &repos,
-            );
-            for c in conflicts {
-                let formatted = crate::version_scheme::format_conflict(&c, ws.settings_file());
-                if !conflict_msgs.contains(&formatted) {
-                    conflict_msgs.push(formatted);
+            for system in &ctx.systems {
+                let cache_key = (req, system.as_str());
+                if let std::collections::hash_map::Entry::Vacant(e) = graph_cache.entry(cache_key) {
+                    let dep_graph = s
+                        .graph(req, system, &ctx.jdk, &repos, &cache)
+                        .map_err(|e| with_notice(e.into(), &repos, true))?;
+                    e.insert(dep_graph);
+                }
+                let dep_graph = &graph_cache[&cache_key];
+                let conflicts = crate::version_scheme::find_conflicts(
+                    variant_id,
+                    req,
+                    dep_graph,
+                    &resolved_files,
+                    &overrides,
+                    &cache,
+                    &repos,
+                );
+                for c in conflicts {
+                    let formatted = crate::version_scheme::format_conflict(&c, ws.settings_file());
+                    if !conflict_msgs.contains(&formatted) {
+                        conflict_msgs.push(formatted);
+                    }
                 }
             }
         }
@@ -1138,6 +1162,37 @@ mod tests {
         // Other errors are left alone.
         let e = with_moved_set(InstallError::Stale(vec!["a@jvm".into()]), &to, &from);
         assert!(matches!(e, InstallError::Stale(_)));
+    }
+
+    #[test]
+    fn variant_inputs_hash_tracks_conflict_policy_without_changing_default() {
+        let (_d1, ws_default, g1) = workspace(&[("a", "{}\n")]);
+        let (_d2, mut ws_warn, g2) = workspace(&[("a", "{}\n")]);
+        ws_warn.config.policy.version_conflicts = Some("warn".into());
+        let (_d3, mut ws_off, g3) = workspace(&[("a", "{}\n")]);
+        ws_off.config.policy.version_conflicts = Some("off".into());
+        let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: None, jdk: "25".into() };
+        let base = inputs_hash(&ws_default, &g1, ws_default.variant("a@jvm-3").unwrap(), &[], &ctx);
+        let h_default = variant_inputs_hash(&ws_default, &g1, ws_default.variant("a@jvm-3").unwrap(), &[], &ctx);
+        let h_warn = variant_inputs_hash(&ws_warn, &g2, ws_warn.variant("a@jvm-3").unwrap(), &[], &ctx);
+        let h_off = variant_inputs_hash(&ws_off, &g3, ws_off.variant("a@jvm-3").unwrap(), &[], &ctx);
+        assert_eq!(h_default, base, "default error policy preserves existing lock hashes");
+        assert_ne!(h_warn, h_default);
+        assert_ne!(h_off, h_default);
+        assert_ne!(h_warn, h_off);
+    }
+
+    #[test]
+    fn reselect_pairs_matches_only_exact_variant_coord_pairs() {
+        let reselect = Reselect::Pairs(BTreeSet::from([
+            ("a@jvm-3".into(), "com.example::foo".into()),
+            ("b@jvm-3".into(), "com.example::bar".into()),
+        ]));
+        assert!(reselect.matches("a@jvm-3", "com.example::foo"));
+        assert!(reselect.matches("b@jvm-3", "com.example::bar"));
+        assert!(!reselect.matches("a@jvm-3", "com.example::bar"));
+        assert!(!reselect.matches("b@jvm-3", "com.example::foo"));
+        assert!(!reselect.matches("a@jvm-2.13", "com.example::foo"));
     }
 
     #[test]

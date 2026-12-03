@@ -145,30 +145,166 @@ fn replace_scalar_on_line(line: &str, new_val: &str) -> Option<String> {
     Some(format!("{}{sep}{}{comment_part}{eol}", &body[..colon_offset], format_yaml_version(new_val)))
 }
 
+/// Finds the matching closing `}` for the `{` at `open_idx`, respecting single/double quotes and
+/// nested `{}` / `[]`.
+fn find_matching_brace(s: &str, open_idx: usize) -> Option<usize> {
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = s.as_bytes();
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'{' => brace_depth += 1,
+            b'}' => {
+                brace_depth = brace_depth.checked_sub(1)?;
+                if brace_depth == 0 && bracket_depth == 0 {
+                    return Some(i);
+                }
+            }
+            b'[' => bracket_depth += 1,
+            b']' => {
+                bracket_depth = bracket_depth.checked_sub(1)?;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits the interior of a flow mapping (`a: 1, b: "x, y"`) into top-level `(start, end)` byte
+/// ranges, ignoring commas inside single/double quotes or nested `{}` / `[]`.
+fn split_flow_entries(inside: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut entry_start = 0usize;
+    let bytes = inside.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_single = true,
+            b'"' => in_double = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if brace_depth == 0 && bracket_depth == 0 => {
+                ranges.push((entry_start, i));
+                entry_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    ranges.push((entry_start, inside.len()));
+    ranges
+}
+
 /// Replaces `version: <old>` inside an inline flow mapping such as `{version: 1.0, exclude: [...]}`.
 fn replace_flow_version(line: &str, new_val: &str) -> Option<String> {
     let (body, eol) = trim_eol(line);
-    let brace_open = body.find('{')?;
-    let brace_close = body.rfind('}')?;
+    let indent = indent_of(body);
+    let (_, after_outer_colon) = parse_key_line(&body[indent..])?;
+    let outer_offset = body.len() - after_outer_colon.len();
+    let (outer_leading, outer_val, _) = split_value_and_comment(after_outer_colon);
+    if !outer_val.starts_with('{') {
+        return None;
+    }
+    let brace_open = outer_offset + outer_leading.len();
+    let brace_close = find_matching_brace(body, brace_open)?;
     if brace_close <= brace_open {
         return None;
     }
     let inside = &body[brace_open + 1..brace_close];
-    let key_pos = inside.find("version:")?;
-    // Ensure `version` is a whole key (at start or after `,` / whitespace).
-    if key_pos > 0 && !matches!(inside.as_bytes()[key_pos - 1], b' ' | b'\t' | b',') {
-        return None;
+    for (start, end) in split_flow_entries(inside) {
+        let entry = &inside[start..end];
+        let trim_start = entry.len() - entry.trim_start_matches([' ', '\t']).len();
+        let trimmed = &entry[trim_start..];
+        let Some((key, after_colon)) = parse_key_line(trimmed) else {
+            continue;
+        };
+        if key != "version" {
+            continue;
+        }
+        let colon_rel = trimmed.len() - after_colon.len();
+        let ws_len = after_colon.len() - after_colon.trim_start_matches([' ', '\t']).len();
+        let val_slice = &after_colon[ws_len..];
+        let val_trimmed = val_slice.trim_end_matches([' ', '\t']);
+        if val_trimmed.is_empty() {
+            return None;
+        }
+        let colon_abs = brace_open + 1 + start + trim_start + colon_rel;
+        let val_end_abs = colon_abs + ws_len + val_trimmed.len();
+        let sep = if ws_len == 0 { " " } else { &after_colon[..ws_len] };
+        return Some(format!(
+            "{}{sep}{}{}{eol}",
+            &body[..colon_abs],
+            format_yaml_version(new_val),
+            &body[val_end_abs..]
+        ));
     }
-    let after = &inside[key_pos + "version:".len()..];
-    let ws_len = after.len() - after.trim_start().len();
-    let val_start = &after[ws_len..];
-    let val_len = val_start.find(',').unwrap_or(val_start.len());
-    let val_trimmed = val_start[..val_len].trim_end();
-    let trailing = &val_start[val_trimmed.len()..];
-    let prefix = &body[..brace_open + 1 + key_pos + "version:".len()];
-    let suffix = &body[brace_close..];
-    let sep = if ws_len == 0 { " " } else { &after[..ws_len] };
-    Some(format!("{prefix}{sep}{}{trailing}{suffix}{eol}", format_yaml_version(new_val)))
+    None
 }
 
 /// Parses `text` and checks if it's an empty document (or `{}`), returning `Ok(None)` when empty
@@ -415,31 +551,68 @@ pub fn upsert_nested_map_entry(
     if let Some(range) = blocks.range(outer) {
         let outer_header = find_header_line(blocks.lines(), range.clone(), outer, 0)
             .ok_or_else(|| EditError(format!("cannot locate `{outer}:` header line")))?;
-        let (inner_indent, inners) = scan_children(blocks.lines(), outer_header, range.end, 0);
-        if let Some(inner_entry) = inners.iter().find(|e| e.key == inner) {
-            let (leaf_indent, leaves) =
-                scan_children(blocks.lines(), inner_entry.start, inner_entry.content_end, inner_indent);
-            if let Some(leaf) = leaves.iter().find(|e| e.key == key) {
-                owned[leaf.start] = replace_scalar_on_line(&owned[leaf.start], value)
-                    .ok_or_else(|| EditError(format!("cannot update `{key}` in `{outer}.{inner}`")))?;
+        let (outer_body, outer_eol) = trim_eol(&owned[outer_header]);
+        let outer_trimmed = if outer_header == 0 { outer_body.trim_start_matches('\u{feff}') } else { outer_body };
+        let (_, outer_after_colon) =
+            parse_key_line(outer_trimmed).ok_or_else(|| EditError(format!("cannot parse `{outer}:` header")))?;
+        let (_, outer_val, outer_comment) = split_value_and_comment(outer_after_colon);
+        if outer_val == "{}" {
+            let colon_offset = outer_body.len() - outer_after_colon.len();
+            let used_eol = if outer_eol.is_empty() { eol } else { outer_eol };
+            owned[outer_header] = format!("{}{outer_comment}{used_eol}", &outer_body[..colon_offset]);
+            owned.insert(outer_header + 1, format!("  {}:{eol}", format_yaml_key(inner)));
+            owned
+                .insert(outer_header + 2, format!("    {}: {}{eol}", format_yaml_key(key), format_yaml_version(value)));
+        } else if !outer_val.is_empty() {
+            return Err(EditError(format!(
+                "`{outer}` uses inline flow syntax; convert it to a block mapping to edit it automatically"
+            )));
+        } else {
+            let (inner_indent, inners) = scan_children(blocks.lines(), outer_header, range.end, 0);
+            if let Some(inner_entry) = inners.iter().find(|e| e.key == inner) {
+                let (inner_body, inner_eol) = trim_eol(&owned[inner_entry.start]);
+                let inner_ind = indent_of(inner_body);
+                let (_, inner_after_colon) = parse_key_line(&inner_body[inner_ind..])
+                    .ok_or_else(|| EditError(format!("cannot parse `{outer}.{inner}:` header")))?;
+                let (_, inner_val, inner_comment) = split_value_and_comment(inner_after_colon);
+                let (leaf_indent, leaves) =
+                    scan_children(blocks.lines(), inner_entry.start, inner_entry.content_end, inner_indent);
+                if inner_val == "{}" {
+                    let colon_offset = inner_body.len() - inner_after_colon.len();
+                    let used_eol = if inner_eol.is_empty() { eol } else { inner_eol };
+                    let spaces = " ".repeat(leaf_indent);
+                    let new_line = format!("{spaces}{}: {}{eol}", format_yaml_key(key), format_yaml_version(value));
+                    owned[inner_entry.start] = format!("{}{inner_comment}{used_eol}", &inner_body[..colon_offset]);
+                    owned.insert(inner_entry.start + 1, new_line);
+                } else if !inner_val.is_empty() {
+                    return Err(EditError(format!(
+                        "`{outer}.{inner}` uses inline flow syntax; convert it to a block mapping to edit it automatically"
+                    )));
+                } else if let Some(leaf) = leaves.iter().find(|e| e.key == key) {
+                    owned[leaf.start] = replace_scalar_on_line(&owned[leaf.start], value)
+                        .ok_or_else(|| EditError(format!("cannot update `{key}` in `{outer}.{inner}`")))?;
+                } else {
+                    let spaces = " ".repeat(leaf_indent);
+                    let new_line = format!("{spaces}{}: {}{eol}", format_yaml_key(key), format_yaml_version(value));
+                    let insert_at = leaves.last().map_or(inner_entry.start + 1, |e| e.content_end);
+                    if insert_at > 0 && !owned[insert_at - 1].ends_with('\n') {
+                        owned[insert_at - 1].push_str(eol);
+                    }
+                    owned.insert(insert_at, new_line);
+                }
             } else {
-                let spaces = " ".repeat(leaf_indent);
-                let new_line = format!("{spaces}{}: {}{eol}", format_yaml_key(key), format_yaml_version(value));
-                let insert_at = leaves.last().map_or(inner_entry.start + 1, |e| e.content_end);
+                let sp1 = " ".repeat(inner_indent);
+                let sp2 = " ".repeat(inner_indent + 2);
+                let insert_at = inners.last().map_or(outer_header + 1, |e| e.content_end);
                 if insert_at > 0 && !owned[insert_at - 1].ends_with('\n') {
                     owned[insert_at - 1].push_str(eol);
                 }
-                owned.insert(insert_at, new_line);
+                owned.insert(insert_at, format!("{sp1}{}:{eol}", format_yaml_key(inner)));
+                owned.insert(
+                    insert_at + 1,
+                    format!("{sp2}{}: {}{eol}", format_yaml_key(key), format_yaml_version(value)),
+                );
             }
-        } else {
-            let sp1 = " ".repeat(inner_indent);
-            let sp2 = " ".repeat(inner_indent + 2);
-            let insert_at = inners.last().map_or(outer_header + 1, |e| e.content_end);
-            if insert_at > 0 && !owned[insert_at - 1].ends_with('\n') {
-                owned[insert_at - 1].push_str(eol);
-            }
-            owned.insert(insert_at, format!("{sp1}{}:{eol}", format_yaml_key(inner)));
-            owned.insert(insert_at + 1, format!("{sp2}{}: {}{eol}", format_yaml_key(key), format_yaml_version(value)));
         }
     } else {
         if let Some(last) = owned.last_mut()
@@ -679,5 +852,33 @@ testDependencies:
         assert_eq!(format_yaml_version("catalog:spark"), "catalog:spark");
         assert_eq!(format_yaml_version("^1.2.3"), "'^1.2.3'");
         assert_eq!(format_yaml_version(">=1.2 <2"), "'>=1.2 <2'");
+    }
+
+    #[test]
+    fn flow_mapping_version_preserves_quoted_commas_and_other_fields() {
+        let yaml = "\
+name: app
+dependencies:
+  com.example:lib: {version: '[1.0, 2.0)', exclude: ['org.slf4j:slf4j-api']} # keep {braces}
+  com.example:lib2: {exclude: ['a:b'], version: \"[1.0,2.0)\", transitive: false}
+";
+        let u1 = upsert_map_entry(yaml, "dependencies", "com.example:lib", "2.1.0").unwrap();
+        assert!(
+            u1.contains("com.example:lib: {version: 2.1.0, exclude: ['org.slf4j:slf4j-api']} # keep {braces}"),
+            "{u1}"
+        );
+        let u2 = upsert_map_entry(&u1, "dependencies", "com.example:lib2", "3.0.0").unwrap();
+        assert!(u2.contains("com.example:lib2: {exclude: ['a:b'], version: 3.0.0, transitive: false}"), "{u2}");
+    }
+
+    #[test]
+    fn expands_empty_flow_mappings_in_nested_catalogs_preserving_comments() {
+        let yaml = "modules: ['modules/*']\ncatalogs: {} # named catalogs\n";
+        let u1 = upsert_nested_map_entry(yaml, "catalogs", "spark", "org.apache.spark::spark-sql", "3.5.0").unwrap();
+        assert!(u1.contains("catalogs: # named catalogs\n  spark:\n    org.apache.spark::spark-sql: 3.5.0\n"), "{u1}");
+
+        let yaml2 = "modules: ['modules/*']\ncatalogs:\n  spark: {} # spark deps\n";
+        let u2 = upsert_nested_map_entry(yaml2, "catalogs", "spark", "org.apache.spark::spark-sql", "3.5.0").unwrap();
+        assert!(u2.contains("catalogs:\n  spark: # spark deps\n    org.apache.spark::spark-sql: 3.5.0\n"), "{u2}");
     }
 }

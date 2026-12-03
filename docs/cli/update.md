@@ -1,6 +1,6 @@
 # `scpm update`
 
-Re-resolve version ranges within their declared bounds, or bump dependency specs to the latest compatible versions with `--latest`.
+Re-resolve version ranges within their declared bounds, or bump exact and catalog dependency specs in manifests to the latest available releases (including major versions) with `--latest`.
 
 ## Examples
 

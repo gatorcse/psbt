@@ -10,7 +10,6 @@ use serde::Serialize;
 use crate::coord::Coord;
 use crate::graph::Graph;
 use crate::install::{self, InstallOptions, InstallSummary};
-use crate::journal::Writer;
 use crate::semver::{MavenVersion, Range, latest_release};
 use crate::version::VersionSpec;
 use crate::workspace::{self, Module, Workspace};
@@ -18,7 +17,8 @@ use crate::workspace::{self, Module, Workspace};
 use super::metadata::fetch_versions_batch;
 use super::yaml_edit;
 use super::{
-    DepScope, DepsError, artifact_name_for, catalog_spec, module_manifest_path, normalize_catalog_arg, rel_display,
+    DepScope, DepsError, StagedFile, acquire_manifest_lock, artifact_name_for, catalog_spec,
+    commit_manifests_and_install, extract_dep_spec_str, module_manifest_path, normalize_catalog_arg, rel_display,
     resolve_target_module, settings_file_path,
 };
 
@@ -159,8 +159,8 @@ fn resolve_latest_for_module(
     let mut chosen = BTreeMap::new();
 
     for coord in coords {
-        let mut per_variant: Vec<Vec<String>> = Vec::new();
-        let mut errors: Vec<String> = Vec::new();
+        let mut per_variant: Vec<(String, Vec<String>)> = Vec::new();
+        let mut read_errors: Vec<String> = Vec::new();
         let mut seen_art = BTreeSet::new();
         for v in &module.variants {
             let art = artifact_name_for(v, coord);
@@ -168,44 +168,56 @@ fn resolve_latest_for_module(
                 continue;
             }
             match fetched.get(&(coord.org.clone(), art.clone())) {
-                Some(Ok(versions)) => per_variant.push(versions.clone()),
-                Some(Err(e)) => errors.push(format!("{}:{art}: {e}", coord.org)),
-                None => {}
+                Some(res) => {
+                    if res.failed_completely() {
+                        read_errors.push(format!("{}:{art}: {}", coord.org, res.errors.join("; ")));
+                    } else {
+                        if !res.errors.is_empty() {
+                            warnings.push(format!(
+                                "{}:{art}: incomplete metadata search ({})",
+                                coord.org,
+                                res.errors.join("; ")
+                            ));
+                        }
+                        per_variant.push((art, res.versions.clone()));
+                    }
+                }
+                None => read_errors.push(format!("{}:{art}: metadata query did not complete", coord.org)),
             }
+        }
+        if !read_errors.is_empty() {
+            return Err(DepsError::Command(format!(
+                "cannot resolve latest version of `{coord}`: metadata lookup failed: {}",
+                read_errors.join("; ")
+            )));
         }
         if per_variant.is_empty() {
             return Err(DepsError::Command(format!(
-                "cannot resolve latest version of `{coord}`: {}",
-                if errors.is_empty() { "no repositories queried".into() } else { errors.join("; ") }
+                "cannot resolve latest version of `{coord}`: no repositories queried"
             )));
         }
-        // Prefer versions published for ALL variants of the module; fall back to the union.
+        // Require a release published for EVERY variant of the module when adding a shared
+        // declaration (never fall back to the union across variants).
         let common: Vec<String> = if per_variant.len() == 1 {
-            per_variant[0].clone()
+            per_variant[0].1.clone()
         } else {
-            let intersected: Vec<String> = per_variant[0]
+            per_variant[0]
+                .1
                 .iter()
-                .filter(|ver| per_variant[1..].iter().all(|list| list.contains(ver)))
+                .filter(|ver| per_variant[1..].iter().all(|(_, list)| list.contains(ver)))
                 .cloned()
-                .collect();
-            if intersected.is_empty() {
-                let union: BTreeSet<String> = per_variant.iter().flatten().cloned().collect();
-                if !union.is_empty() {
-                    warnings.push(format!(
-                        "`{coord}` has no version common to all variants of `{}`; picked from available versions",
-                        module.name
-                    ));
-                }
-                union.into_iter().collect()
-            } else {
-                intersected
-            }
+                .collect()
         };
         let best = pick_latest_release(&common).ok_or_else(|| {
-            let detail = if errors.is_empty() {
-                "no non-prerelease version found in configured repositories".to_string()
+            let detail = if per_variant.len() > 1 && per_variant.iter().any(|(_, list)| !list.is_empty()) {
+                let arts: Vec<&str> = per_variant.iter().map(|(a, _)| a.as_str()).collect();
+                format!(
+                    "no common non-prerelease version is published for all variants of `{}` ({})",
+                    module.name,
+                    arts.join(", ")
+                )
             } else {
-                errors.join("; ")
+                "no non-prerelease version found in configured repositories".to_string()
             };
             DepsError::Command(format!("cannot resolve latest version of `{coord}`: {detail}"))
         })?;
@@ -245,12 +257,7 @@ fn apply_save_range(version: &str, save_range: bool) -> String {
 fn existing_spec(text: &str, section: &str, key: &str) -> Option<String> {
     let raw: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
     let val = raw.as_mapping()?.get(section)?.as_mapping()?.get(key)?;
-    match val {
-        serde_yaml_ng::Value::String(s) => Some(s.clone()),
-        serde_yaml_ng::Value::Mapping(m) => m.get("version").and_then(|v| v.as_str()).map(str::to_string),
-        serde_yaml_ng::Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
+    extract_dep_spec_str(val)
 }
 
 pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
@@ -260,25 +267,31 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
         ));
     }
     let catalog = normalize_catalog_arg(opts.catalog.clone())?;
-    let ws = workspace::load(start)?;
-    let _graph = Graph::build(&ws)?;
-    let module = resolve_target_module(&ws, start, opts.module.as_deref())?;
-    let mut warnings = ws.warnings.clone();
+    let initial_ws = workspace::load(start)?;
+    let _graph = Graph::build(&initial_ws)?;
+    let initial_module = resolve_target_module(&initial_ws, start, opts.module.as_deref())?;
+    let mut warnings = initial_ws.warnings.clone();
 
-    let parsed: Vec<ParsedSpec> = opts.specs.iter().map(|s| parse_add_spec(s, &ws)).collect::<Result<_, _>>()?;
+    let parsed: Vec<ParsedSpec> =
+        opts.specs.iter().map(|s| parse_add_spec(s, &initial_ws)).collect::<Result<_, _>>()?;
 
-    // Resolve latest versions for specs that omitted `@<version>`.
+    // Resolve latest versions for specs that omitted `@<version>` before acquiring the manifest lock.
     let need_latest: Vec<&Coord> =
         parsed.iter().filter(|p| p.version.is_none()).filter_map(|p| p.coord.as_ref()).collect();
-    let latest_map = resolve_latest_for_module(&ws, module, &need_latest, &mut warnings)?;
+    let latest_map = resolve_latest_for_module(&initial_ws, initial_module, &need_latest, &mut warnings)?;
+
+    let _manifest_lock = (!opts.dry_run).then(|| acquire_manifest_lock(&initial_ws.root)).transpose()?;
+    let ws = if _manifest_lock.is_some() { workspace::load(&initial_ws.root)? } else { initial_ws };
+    let module = resolve_target_module(&ws, start, opts.module.as_deref())?;
 
     let module_path = module_manifest_path(&ws, module);
     let settings_path = settings_file_path(&ws);
     let same_file = module_path == settings_path;
 
-    let mut module_text = fs::read_to_string(&module_path)
+    let module_orig = fs::read_to_string(&module_path)
         .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", module_path.display())))?;
-    let mut settings_text = if !same_file && catalog.is_some() {
+    let mut module_text = module_orig.clone();
+    let settings_orig = if !same_file && catalog.is_some() {
         Some(
             fs::read_to_string(&settings_path)
                 .map_err(|e| DepsError::Command(format!("cannot read {}: {e}", settings_path.display())))?,
@@ -286,6 +299,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     } else {
         None
     };
+    let mut settings_text = settings_orig.clone();
 
     let section = opts.scope.yaml_key();
     let mut added: Vec<AddedDep> = Vec::new();
@@ -355,11 +369,14 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     }
 
     let mut files_modified = Vec::new();
-    if settings_changed {
+    let mut staged = Vec::new();
+    if settings_changed && let (Some(orig), Some(st)) = (settings_orig, settings_text) {
         files_modified.push(rel_display(&ws.root, &settings_path));
+        staged.push(StagedFile { path: settings_path, original: orig.into_bytes(), updated: st });
     }
     if module_changed {
         files_modified.push(rel_display(&ws.root, &module_path));
+        staged.push(StagedFile { path: module_path, original: module_orig.into_bytes(), updated: module_text });
     }
 
     if opts.dry_run {
@@ -375,48 +392,11 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
         });
     }
 
-    // Write via journal so any validation or lock failure rolls back cleanly.
-    let mut journal = Writer::default();
-    let write_res: Result<(), DepsError> = (|| {
-        if let Some(ref st) = settings_text
-            && settings_changed
-        {
-            journal.replace(&settings_path, st)?;
-        }
-        if module_changed {
-            journal.replace(&module_path, &module_text)?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        journal.undo();
-        return Err(e);
+    let install_opts = (!opts.no_lock).then(|| InstallOptions { frozen: false, ..Default::default() });
+    let (install_summary, _) = commit_manifests_and_install(&ws.root, &staged, install_opts)?;
+    if let Some(ref summary) = install_summary {
+        warnings.extend(summary.warnings.iter().cloned());
     }
-
-    // Verify the edited workspace loads cleanly.
-    let (new_ws, new_graph) = match workspace::load(&ws.root).and_then(|w| Graph::build(&w).map(|g| (w, g))) {
-        Ok(pair) => pair,
-        Err(diags) => {
-            journal.undo();
-            return Err(DepsError::Config(diags));
-        }
-    };
-
-    // Re-lock unless `--no-lock`.
-    let install_summary = if opts.no_lock {
-        None
-    } else {
-        match install::install(&new_ws, &new_graph, InstallOptions { frozen: false, ..Default::default() }) {
-            Ok(summary) => {
-                warnings.extend(summary.warnings.iter().cloned());
-                Some(summary)
-            }
-            Err(e) => {
-                journal.undo();
-                return Err(DepsError::Install(e));
-            }
-        }
-    };
 
     Ok(AddReport {
         module: module.name.clone(),

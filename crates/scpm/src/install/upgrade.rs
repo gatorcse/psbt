@@ -125,35 +125,70 @@ impl Selector<'_> {
     }
 }
 
-/// `<catalog>/<key>@<platform>-<scala binary>` for catalog references, else `None`. A Java
-/// coordinate (`org:name`) names the same artifact on every Scala version, so it gets one
-/// selection per platform (`@<platform>-java`).
+/// `<catalog>/<key>@<platform>-<scala>` for catalog references, else `None`:
+/// - `CrossKind::Java` (`org:name`) names the same artifact on every Scala version -> `@<platform>-java`.
+/// - `CrossKind::Binary` (`org::name`) is shared per Scala binary version -> `@<platform>-<binary>`.
+/// - `CrossKind::Full` (`org:::name`) is published per exact Scala version -> `@<platform>-<full>`.
 pub(super) fn catalog_key(variant: &Variant, dep: &Dependency) -> Option<String> {
     let VersionSpec::Catalog { catalog } = VersionSpec::parse(&dep.spec) else { return None };
-    let binary = match &variant.scala {
-        Some(s) if dep.coord.cross != CrossKind::Java => s.binary.as_str(),
+    let scala_key = match (&variant.scala, dep.coord.cross) {
+        (Some(s), CrossKind::Full) => s.full.as_str(),
+        (Some(s), CrossKind::Binary) => s.binary.as_str(),
         _ => "java",
     };
-    Some(format!("{}/{}@{}-{binary}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform))
+    Some(format!("{}/{}@{}-{scala_key}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform))
 }
 
-/// Locks written before Java coordinates shared one catalog selection keyed them by the
-/// variant's Scala version. Moves such selections to the shared key (when it has none yet), so
-/// they survive pruning and are honoured: a range is never re-selected implicitly (§5.5).
-///
-/// Legacy selections of one coordinate for different Scala versions can disagree. They can't
-/// all survive under one shared key, so the first (in variant order) is kept and the others
-/// are named in a warning: those variants move to the shared version on their next re-lock.
+/// Migrates legacy catalog selection keys in existing lockfiles:
+/// - Java coordinates (`org:name`) previously keyed by Scala binary version move to the shared
+///   `@<platform>-java` key (warning if legacy selections disagree across Scala versions).
+/// - Full cross-version coordinates (`org:::name`) previously keyed by Scala binary version move
+///   to `@<platform>-<full>` ONLY when unambiguous (a single full Scala version in the workspace
+///   maps from that legacy key); if multiple full Scala versions share the same legacy key, it is
+///   not migrated to any single consumer and a warning is emitted instead.
 pub(super) fn migrate_catalog_keys(
     ws: &Workspace,
     catalogs: &mut BTreeMap<String, CatalogSelection>,
     warnings: &mut Vec<String>,
 ) {
+    // Track how many distinct new keys map from each legacy `CrossKind::Full` key so an ambiguous
+    // legacy key (e.g. `@jvm-3` shared by both Scala 3.3.4 and 3.5.0) is never migrated to only
+    // one consumer.
+    let mut full_legacy_targets: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for v in ws.variants() {
+        for dep in versioned(v) {
+            if dep.coord.cross == CrossKind::Full
+                && let (Some(key), Some(legacy)) = (catalog_key(v, dep), legacy_catalog_key(v, dep))
+            {
+                full_legacy_targets.entry(legacy).or_default().insert(key);
+            }
+        }
+    }
+
     let mut migrated: BTreeMap<String, String> = BTreeMap::new();
     for v in ws.variants() {
         for dep in versioned(v) {
             let (Some(key), Some(legacy)) = (catalog_key(v, dep), legacy_catalog_key(v, dep)) else { continue };
             let Some(sel) = catalogs.get(&legacy).cloned() else { continue };
+            if dep.coord.cross == CrossKind::Full {
+                let target_count = full_legacy_targets.get(&legacy).map_or(0, std::collections::BTreeSet::len);
+                if target_count > 1 {
+                    let warning = format!(
+                        "{}: the lock has a legacy catalog selection `{legacy}` ({}) shared by multiple full Scala versions; \
+                         full cross-version (`:::`) coordinates are now keyed by full Scala version, so each variant will select its own version when it re-locks",
+                        dep.coord, sel.version
+                    );
+                    if !warnings.contains(&warning) {
+                        warnings.push(warning);
+                    }
+                    continue;
+                }
+                if !catalogs.contains_key(&key) {
+                    catalogs.insert(key.clone(), sel);
+                    migrated.insert(key, legacy);
+                }
+                continue;
+            }
             match catalogs.get(&key) {
                 None => {
                     catalogs.insert(key.clone(), sel);
@@ -182,9 +217,97 @@ pub(super) fn migrate_catalog_keys(
     }
 }
 
-/// The pre-sharing catalog key of a Java coordinate in a Scala variant, if it differs.
+/// The pre-migration catalog key of a Java or full cross-version coordinate in a Scala variant,
+/// if it differs from [`catalog_key`].
 pub(super) fn legacy_catalog_key(variant: &Variant, dep: &Dependency) -> Option<String> {
     let VersionSpec::Catalog { catalog } = VersionSpec::parse(&dep.spec) else { return None };
-    let scala = variant.scala.as_ref().filter(|_| dep.coord.cross == CrossKind::Java)?;
-    Some(format!("{}/{}@{}-{}", catalog.as_deref().unwrap_or("default"), dep.coord, variant.platform, scala.binary))
+    let scala = variant.scala.as_ref()?;
+    match dep.coord.cross {
+        CrossKind::Java => Some(format!(
+            "{}/{}@{}-{}",
+            catalog.as_deref().unwrap_or("default"),
+            dep.coord,
+            variant.platform,
+            scala.binary
+        )),
+        CrossKind::Full if scala.binary != scala.full => Some(format!(
+            "{}/{}@{}-{}",
+            catalog.as_deref().unwrap_or("default"),
+            dep.coord,
+            variant.platform,
+            scala.binary
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load_ws(files: &[(&str, &str)]) -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, content) in files {
+            let p = dir.path().join(rel);
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&p, content).unwrap();
+        }
+        let ws = crate::workspace::load(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn full_cross_catalog_key_uses_full_scala_version_and_avoids_ambiguous_migration() {
+        let (_dir, ws) = load_ws(&[
+            (
+                "scpm-workspace.yaml",
+                "modules: ['modules/*']\ncatalog:\n  org.example:::plug: '^1.0.0'\n  org.example::lib: '^1.0.0'\n  org.example:java: '^1.0.0'\n",
+            ),
+            (
+                "modules/a/scpm.yaml",
+                "scala: 3.3.4\ndependencies:\n  org.example::lib: catalog\n  org.example:java: catalog\ncompilerPlugins:\n  org.example:::plug: catalog\n",
+            ),
+            (
+                "modules/b/scpm.yaml",
+                "scala: 3.5.0\ndependencies:\n  org.example::lib: catalog\n  org.example:java: catalog\ncompilerPlugins:\n  org.example:::plug: catalog\n",
+            ),
+        ]);
+        let va = ws.variant("a@jvm-3").unwrap();
+        let vb = ws.variant("b@jvm-3").unwrap();
+
+        // Full cross (`:::`) gets distinct keys per full Scala version; binary (`::`) and Java (`:`) share.
+        assert_eq!(catalog_key(va, &va.compiler_plugins[0]).as_deref(), Some("default/org.example:::plug@jvm-3.3.4"));
+        assert_eq!(catalog_key(vb, &vb.compiler_plugins[0]).as_deref(), Some("default/org.example:::plug@jvm-3.5.0"));
+        assert_eq!(catalog_key(va, &va.dependencies[0]), catalog_key(vb, &vb.dependencies[0]));
+        assert_eq!(catalog_key(va, &va.dependencies[1]).as_deref(), Some("default/org.example:java@jvm-java"));
+        assert_eq!(catalog_key(va, &va.dependencies[1]), catalog_key(vb, &vb.dependencies[1]));
+
+        // Ambiguous legacy `@jvm-3` shared by 3.3.4 and 3.5.0 is NOT migrated to either consumer.
+        let mut catalogs = BTreeMap::from([(
+            "default/org.example:::plug@jvm-3".to_string(),
+            CatalogSelection { range: "^1.0.0".into(), version: "1.2.0".into() },
+        )]);
+        let mut warnings = Vec::new();
+        migrate_catalog_keys(&ws, &mut catalogs, &mut warnings);
+        assert!(!catalogs.contains_key("default/org.example:::plug@jvm-3.3.4"));
+        assert!(!catalogs.contains_key("default/org.example:::plug@jvm-3.5.0"));
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("full Scala versions"), "{warnings:?}");
+
+        // Unambiguous single full Scala version IS migrated cleanly.
+        let (_dir2, ws_single) = load_ws(&[(
+            "scpm.yaml",
+            "name: solo\nscala: 3.5.0\ncatalog:\n  org.example:::plug: '^1.0.0'\ncompilerPlugins:\n  org.example:::plug: catalog\n",
+        )]);
+        let mut catalogs2 = BTreeMap::from([(
+            "default/org.example:::plug@jvm-3".to_string(),
+            CatalogSelection { range: "^1.0.0".into(), version: "1.2.0".into() },
+        )]);
+        let mut warnings2 = Vec::new();
+        migrate_catalog_keys(&ws_single, &mut catalogs2, &mut warnings2);
+        assert_eq!(catalogs2["default/org.example:::plug@jvm-3.5.0"].version, "1.2.0");
+        assert!(warnings2.is_empty());
+    }
 }

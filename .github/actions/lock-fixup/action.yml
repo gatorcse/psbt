@@ -1,5 +1,9 @@
 name: "scpm Lock Fix-up"
-description: "Regenerates scpm-lock.yaml on dependency-update PR branches (Renovate, Dependabot, etc.) and commits/pushes any lockfile changes."
+description: >-
+  Regenerates scpm-lock.yaml on dependency-update PR branches (Renovate, Dependabot, etc.) and
+  commits/pushes any lockfile changes. Callers on pull_request events should check out the PR head
+  branch (`actions/checkout` with `ref: ${{ github.head_ref }}`) and grant `contents: write`
+  permission so commits are based on the PR branch tip rather than the synthetic merge commit.
 inputs:
   working-directory:
     description: "Directory containing the scpm workspace root."
@@ -48,6 +52,7 @@ runs:
       run: |
         set -euo pipefail
         branch="${HEAD_REF:-$REF_NAME}"
+        echo "branch=$branch" >> "$GITHUB_OUTPUT"
         if [[ -z "$BRANCH_PREFIXES" ]]; then
           echo "allowed=true" >> "$GITHUB_OUTPUT"
           exit 0
@@ -80,6 +85,7 @@ runs:
       working-directory: ${{ inputs.working-directory }}
       env:
         ALLOWED: ${{ steps.guard.outputs.allowed }}
+        TARGET_BRANCH: ${{ steps.guard.outputs.branch }}
         COMMIT_MESSAGE: ${{ inputs.commit-message }}
         DO_PUSH: ${{ inputs.push }}
         GIT_USER_NAME: ${{ inputs.git-user-name }}
@@ -100,6 +106,11 @@ runs:
         git add scpm-lock.yaml
         git commit -m "$COMMIT_MESSAGE"
         if [[ "$DO_PUSH" == "true" ]]; then
-          git push
+          # Push using an explicit refspec so detached HEAD checkouts still push to the target PR branch.
+          if [[ -n "$TARGET_BRANCH" ]]; then
+            git push origin "HEAD:refs/heads/${TARGET_BRANCH}"
+          else
+            git push
+          fi
         fi
         echo "updated=true" >> "$GITHUB_OUTPUT"

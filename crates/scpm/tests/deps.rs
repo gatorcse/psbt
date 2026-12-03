@@ -506,8 +506,15 @@ fn version_scheme_conflict_policy_error_warn_off_and_override() {
         "{doc}"
     );
 
+    // 2b. Tightening `warn` -> default (`error`) WITHOUT deleting scpm-lock.yaml must recheck and fail!
+    fs::write(&manifest, &base).unwrap();
+    let err = String::from_utf8(
+        scpm_cmd(ws.path(), cache.path()).arg("install").assert().code(1).get_output().stderr.clone(),
+    )
+    .unwrap();
+    assert!(err.contains("version conflict") && err.contains("com.example:leaf"), "{err}");
+
     // 3. `policy.versionConflicts: off`: succeeds with no conflict warning.
-    let _ = fs::remove_file(ws.path().join("scpm-lock.yaml"));
     fs::write(&manifest, format!("{base}policy:\n  versionConflicts: off\n")).unwrap();
     let out =
         scpm_cmd(ws.path(), cache.path()).args(["--json", "install"]).assert().success().get_output().stdout.clone();
@@ -518,7 +525,6 @@ fn version_scheme_conflict_policy_error_warn_off_and_override() {
     );
 
     // 4. Default policy (`error`) + explicit `overrides:` pin: succeeds cleanly!
-    let _ = fs::remove_file(ws.path().join("scpm-lock.yaml"));
     fs::write(&manifest, format!("{base}overrides:\n  com.example:leaf: 2.0.0\n")).unwrap();
     scpm_cmd(ws.path(), cache.path()).arg("install").assert().success();
 }
@@ -605,6 +611,11 @@ fn renovate_preset_and_lock_fixup_action_are_valid() {
         for expr in exprs {
             let s = expr.as_str().expect("string matchString");
             assert!(s.contains("depName") && s.contains("currentValue"), "{s}");
+            assert!(!s.contains("[0..1]"), "invalid JSONata slice syntax in {s}");
+            assert!(
+                s.contains("catalog.scala") && s.contains("'number'"),
+                "must resolve catalog scala & numeric versions: {s}"
+            );
             // Verify balanced parentheses and braces in the JSONata expression.
             let mut paren = 0i32;
             let mut brace = 0i32;
@@ -634,4 +645,409 @@ fn renovate_preset_and_lock_fixup_action_are_valid() {
     assert!(steps.len() >= 3);
     assert!(action_text.contains("CI=false"), "must run scpm install with CI=false");
     assert!(action_text.contains("scpm-lock.yaml"));
+    assert!(action_text.contains("HEAD:refs/heads/"), "must push explicit refspec for detached HEAD safety");
+}
+
+#[test]
+fn remove_prune_catalog_checks_all_consumers_and_matches_catalog_label() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        "\
+modules: ['modules/*']
+toolchain:
+  scala: 3.9.0
+catalog:
+  com.example:in-bom: 1.0.0
+  com.example:in-preset: 1.0.0
+  com.example:in-gen: 1.0.0
+  com.example:dual: 1.0.0
+catalogs:
+  extra:
+    com.example:dual: 1.0.0
+presets:
+  common:
+    dependencies:
+      com.example:in-preset: catalog
+",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "\
+dependencies:
+  com.example:in-bom: catalog
+  com.example:in-preset: catalog
+  com.example:in-gen: catalog
+  com.example:dual: catalog
+testDependencies:
+  com.example:dual: catalog:extra
+boms:
+  com.example:in-bom: catalog
+generators:
+  codegen:
+    tool: com.example:in-gen:catalog
+    run: echo hi
+",
+    )
+    .unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "dependencies:\n  com.example:dual: catalog\n").unwrap();
+
+    // Removing in-bom, in-preset, in-gen with --prune-catalog must NOT prune any of them because
+    // BOMs, presets, and generator tools still reference them (both dry-run and apply agree).
+    let dry = scpm_cmd(ws.path(), cache.path())
+        .args([
+            "--json",
+            "remove",
+            "-m",
+            "a",
+            "com.example:in-bom",
+            "com.example:in-preset",
+            "com.example:in-gen",
+            "com.example:dual",
+            "--prune-catalog",
+            "--dry-run",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let dry_doc: Value = serde_json::from_slice(&dry).unwrap();
+
+    let applied = scpm_cmd(ws.path(), cache.path())
+        .args([
+            "--json",
+            "remove",
+            "-m",
+            "a",
+            "com.example:in-bom",
+            "com.example:in-preset",
+            "com.example:in-gen",
+            "com.example:dual",
+            "--prune-catalog",
+            "--no-lock",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let app_doc: Value = serde_json::from_slice(&applied).unwrap();
+    assert_eq!(dry_doc["removed"], app_doc["removed"], "dry-run and apply must match identically");
+
+    let ws_yaml = fs::read_to_string(ws.path().join("scpm-workspace.yaml")).unwrap();
+    assert!(ws_yaml.contains("com.example:in-bom: 1.0.0"), "BOM consumer must keep catalog entry: {ws_yaml}");
+    assert!(ws_yaml.contains("com.example:in-preset: 1.0.0"), "preset consumer must keep catalog entry: {ws_yaml}");
+    assert!(
+        ws_yaml.contains("com.example:in-gen: 1.0.0"),
+        "generator tool consumer must keep catalog entry: {ws_yaml}"
+    );
+    assert!(ws_yaml.contains("com.example:dual: 1.0.0"), "module b must keep default catalog entry: {ws_yaml}");
+    assert!(!ws_yaml.contains("extra:"), "unused named catalog `extra` must be pruned: {ws_yaml}");
+
+    // Only the `catalog:extra` removal gets `prunedCatalog: "extra"`; the default catalog removal gets none!
+    let rows = app_doc["removed"].as_array().unwrap();
+    let dual_compile = rows.iter().find(|r| r["coord"] == "com.example:dual" && r["scope"] == "compile").unwrap();
+    let dual_test = rows.iter().find(|r| r["coord"] == "com.example:dual" && r["scope"] == "test").unwrap();
+    assert!(dual_compile.get("prunedCatalog").is_none(), "default catalog was not pruned: {dual_compile}");
+    assert_eq!(dual_test["prunedCatalog"], "extra");
+}
+
+#[test]
+fn update_latest_updates_boms_respects_shared_catalog_consumers_and_manifest_baseline() {
+    let mut files = HashMap::new();
+    // Shared catalog dep: Scala 3 has 2.0.0, Scala 2.13 only goes up to 1.5.0.
+    add_metadata(&mut files, "com.example", "shared_3", &["1.0.0", "1.5.0", "2.0.0"]);
+    add_metadata(&mut files, "com.example", "shared_2.13", &["1.0.0", "1.5.0"]);
+    add_metadata(&mut files, "com.example", "my-bom", &["1.0.0", "1.4.0"]);
+    add_metadata(&mut files, "com.example", "ahead", &["1.0.0", "1.5.0"]);
+    add_metadata(&mut files, "com.example", "preset-lib", &["1.0.0", "2.0.0"]);
+    let server = Server::maven(files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "\
+modules: ['modules/*']
+{}
+catalog:
+  com.example::shared: 1.0.0
+presets:
+  base:
+    dependencies:
+      com.example:preset-lib: 1.0.0
+",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "\
+scala: 3.9.0
+extends: [base]
+dependencies:
+  com.example::shared: catalog
+  com.example:ahead: 2.0.0
+boms:
+  com.example:my-bom: 1.0.0
+",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("modules/b/scpm.yaml"),
+        "\
+scala: 2.13.16
+dependencies:
+  com.example::shared: catalog
+",
+    )
+    .unwrap();
+    // Stale lock says `ahead` was 1.0.0 while manifest is already 2.0.0.
+    fs::write(
+        ws.path().join("scpm-lock.yaml"),
+        "\
+lockfileVersion: 2
+systems: [linux-x86_64]
+jdk: '25'
+variants:
+  a@jvm-3:
+    specifiers:
+      com.example::shared:
+        spec: catalog
+        version: 1.0.0
+      com.example:ahead:
+        spec: 1.0.0
+        version: 1.0.0
+      com.example:my-bom:
+        spec: 1.0.0
+        version: 1.0.0
+      com.example:preset-lib:
+        spec: 1.0.0
+        version: 1.0.0
+    inputsHash: sha256:0
+    compileClasspath: []
+    runtimeClasspath: []
+    testCompileClasspath: []
+    testRuntimeClasspath: []
+  b@jvm-2.13:
+    specifiers:
+      com.example::shared:
+        spec: catalog
+        version: 1.0.0
+    inputsHash: sha256:0
+    compileClasspath: []
+    runtimeClasspath: []
+    testCompileClasspath: []
+    testRuntimeClasspath: []
+artifacts: {}
+",
+    )
+    .unwrap();
+
+    // Run `update --latest --dry-run -F a`:
+    let out = scpm_cmd(ws.path(), cache.path())
+        .args(["--json", "update", "--latest", "--dry-run", "-F", "a"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    let updates = doc["updates"].as_array().unwrap();
+
+    // 1. Shared catalog entry must choose 1.5.0 (common to BOTH `a@jvm-3` AND `b@jvm-2.13` outside `-F`), not 2.0.0!
+    let shared = updates.iter().find(|u| u["coord"] == "com.example::shared").expect("shared update");
+    assert_eq!(shared["to"], "1.5.0", "must pick highest common version across all consumers: {shared}");
+    let shared_variants = shared["variants"].as_array().unwrap();
+    assert!(shared_variants.iter().any(|v| v == "a@jvm-3") && shared_variants.iter().any(|v| v == "b@jvm-2.13"));
+
+    // 2. Module BOM under `boms:` is planned and editable.
+    let bom = updates.iter().find(|u| u["coord"] == "com.example:my-bom").expect("BOM update");
+    assert_eq!(bom["to"], "1.4.0");
+    assert!(bom["location"].as_str().unwrap().contains("boms"), "{bom}");
+
+    // 3. `ahead` (manifest exact 2.0.0, stale lock 1.0.0, repo max 1.5.0) must NOT downgrade!
+    assert!(!updates.iter().any(|u| u["coord"] == "com.example:ahead"), "must not downgrade ahead: {updates:?}");
+
+    // 4. Preset-inherited `preset-lib` must NOT produce a fake "Updated" row; emits warning instead.
+    assert!(!updates.iter().any(|u| u["coord"] == "com.example:preset-lib"), "preset dep is uneditable: {updates:?}");
+    let warnings = doc["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap_or("").contains("com.example:preset-lib")),
+        "expected uneditable warning: {warnings:?}"
+    );
+}
+
+#[test]
+fn dedupe_guards_ranged_catalog_supports_numeric_detailed_version_and_warns_corrupt_lock() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        "\
+modules: ['modules/*']
+toolchain:
+  scala: 3.9.0
+catalog:
+  com.example:ranged: '^1.0.0'
+",
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "\
+dependencies:
+  com.example:ranged: 2.0.0
+  com.example:num:
+    version: 2
+    transitive: false
+",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("modules/b/scpm.yaml"),
+        "\
+dependencies:
+  com.example:ranged: 1.2.0
+  com.example:num: 3
+",
+    )
+    .unwrap();
+    // Corrupt lockfile must surface a warning, not silently return empty duplicates.
+    fs::write(ws.path().join("scpm-lock.yaml"), "lockfileVersion: [invalid yaml\n").unwrap();
+
+    let out = scpm_cmd(ws.path(), cache.path())
+        .args(["--json", "dedupe", "--no-lock"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    let warnings = doc["warnings"].as_array().unwrap();
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap_or("").contains("does not include `2.0.0`")),
+        "expected catalog constraint conflict warning: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.as_str().unwrap_or("").contains("cannot read scpm-lock.yaml")),
+        "expected corrupt lockfile warning: {warnings:?}"
+    );
+
+    let a_yaml = fs::read_to_string(ws.path().join("modules/a/scpm.yaml")).unwrap();
+    let b_yaml = fs::read_to_string(ws.path().join("modules/b/scpm.yaml")).unwrap();
+    // Module A keeps its 2.0.0 direct pin (not downgraded to `^1.0.0`), while its detailed numeric `2` bumped to `3`!
+    assert!(a_yaml.contains("com.example:ranged: 2.0.0"), "{a_yaml}");
+    assert!(a_yaml.contains("version: 3"), "{a_yaml}");
+    // Module B's 1.2.0 is inside `^1.0.0`, so it aligned to `catalog`.
+    assert!(b_yaml.contains("com.example:ranged: catalog"), "{b_yaml}");
+}
+
+#[test]
+fn add_requires_common_release_across_variants_and_surfaces_metadata_errors() {
+    let mut files = HashMap::new();
+    // Disjoint versions across 2.13 and 3: no common release exists.
+    add_metadata(&mut files, "com.example", "disjoint_2.13", &["1.0.0"]);
+    add_metadata(&mut files, "com.example", "disjoint_3", &["2.0.0"]);
+    // Invalid XML triggers metadata read failure on 3 while 2.13 succeeds.
+    add_metadata(&mut files, "com.example", "broken_2.13", &["1.0.0"]);
+    files.insert("/maven/com/example/broken_3/maven-metadata.xml".into(), b"<metadata><unclosed".to_vec());
+    let server = Server::maven(files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(ws.path().join("scpm.yaml"), format!("name: cross\nscala: [2.13.16, 3.9.0]\n{}\n", repo_yaml(&server)))
+        .unwrap();
+
+    // Disjoint variants: must error instead of picking from the union.
+    let err1 = String::from_utf8(
+        scpm_cmd(ws.path(), cache.path())
+            .args(["add", "com.example::disjoint", "--no-lock"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone(),
+    )
+    .unwrap();
+    assert!(err1.contains("no common non-prerelease version"), "{err1}");
+
+    // Metadata error on one variant: must fail with metadata lookup failure, not silently ignore that variant.
+    let err2 = String::from_utf8(
+        scpm_cmd(ws.path(), cache.path())
+            .args(["add", "com.example::broken", "--no-lock"])
+            .assert()
+            .code(1)
+            .get_output()
+            .stderr
+            .clone(),
+    )
+    .unwrap();
+    assert!(err2.contains("metadata lookup failed"), "{err2}");
+}
+
+#[test]
+fn outdated_keeps_named_catalogs_separate_and_reports_unchecked_dependencies() {
+    let mut files = HashMap::new();
+    add_metadata(&mut files, "com.example", "lib", &["1.0.0", "1.2.0"]);
+    // `com.example:missing` intentionally has no metadata (404).
+    let server = Server::maven(files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "\
+modules: ['modules/*']
+toolchain:
+  scala: 3.9.0
+{}
+catalogs:
+  c1:
+    com.example:lib: 1.0.0
+  c2:
+    com.example:lib: 1.0.0
+",
+            repo_yaml(&server)
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "dependencies:\n  com.example:lib: catalog:c1\n  com.example:missing: 0.1.0\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "dependencies:\n  com.example:lib: catalog:c2\n").unwrap();
+
+    let out =
+        scpm_cmd(ws.path(), cache.path()).args(["--json", "outdated"]).assert().success().get_output().stdout.clone();
+    let doc: Value = serde_json::from_slice(&out).unwrap();
+    let rows = doc["outdated"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "c1 and c2 must not be merged: {rows:?}");
+    assert!(rows.iter().any(|r| r["catalog"] == "c1"));
+    assert!(rows.iter().any(|r| r["catalog"] == "c2"));
+
+    let unchecked = doc["unchecked"].as_array().expect("unchecked array present");
+    assert_eq!(unchecked.len(), 1);
+    assert_eq!(unchecked[0]["coord"], "com.example:missing");
+
+    let text = String::from_utf8(
+        scpm_cmd(ws.path(), cache.path()).arg("outdated").assert().success().get_output().stdout.clone(),
+    )
+    .unwrap();
+    assert!(text.contains("Unchecked dependencies") && text.contains("com.example:missing"), "{text}");
 }
