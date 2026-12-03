@@ -10,7 +10,7 @@ import java.net.{InetSocketAddress, URLClassLoader}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path, Paths}
 import java.util.concurrent.{ConcurrentHashMap, Executors, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicLong, AtomicReference}
 import scala.collection.concurrent.TrieMap
 import scala.collection.mutable
 import scala.concurrent.{Await, ExecutionContext, Future, Promise}
@@ -51,6 +51,7 @@ final case class DebugSpec(
     jvmOptions: List[String] = Nil,
     mainClass: Option[String] = None,
     arguments: List[String] = Nil,
+    runtimeClasspath: List[String] = Nil,
     testRunnerClasspath: List[String] = Nil,
     testRun: Option[TestRunSpec] = None,
     scalaCompilerClasspath: List[String] = Nil,
@@ -85,14 +86,21 @@ final case class ResolveResponse(id: Long, jars: List[String] = Nil, error: Opti
 object ResolveResponse:
   given JsonValueCodec[ResolveResponse] = JsonCodecMaker.make
 
-private final case class TestRunnerEnvelope(
+private[debug] final case class TestRunnerError(code: String, message: String)
+private[debug] final case class TestRunnerResult(status: String, message: Option[String] = None)
+
+private[debug] final case class TestRunnerEnvelope(
     id: Option[Long] = None,
     method: Option[String] = None,
-    params: Option[TestRunnerEvent] = None
+    params: Option[TestRunnerEvent] = None,
+    result: Option[TestRunnerResult] = None,
+    error: Option[TestRunnerError] = None
 )
-private object TestRunnerEnvelope:
+private[debug] object TestRunnerEnvelope:
   given JsonValueCodec[TestRunnerFailure] = JsonCodecMaker.make
   given JsonValueCodec[TestRunnerEvent] = JsonCodecMaker.make
+  given JsonValueCodec[TestRunnerError] = JsonCodecMaker.make
+  given JsonValueCodec[TestRunnerResult] = JsonCodecMaker.make
   given JsonValueCodec[TestRunnerEnvelope] = JsonCodecMaker.make
 
 private[debug] final case class TestRunnerFailure(
@@ -123,7 +131,8 @@ private final case class TestRunnerRunParams(
 
 private final case class TestRunnerRequest(id: Long, method: String, params: TestRunnerRunParams)
 private object TestRunnerRequest:
-  given JsonValueCodec[TestRunnerRunParams] = JsonCodecMaker.make(CodecMakerConfig.withTransientDefault(false).withTransientEmpty(false))
+  given JsonValueCodec[TestRunnerRunParams] =
+    JsonCodecMaker.make(CodecMakerConfig.withTransientDefault(false).withTransientEmpty(false))
   given JsonValueCodec[TestRunnerRequest] = JsonCodecMaker.make(CodecMakerConfig.withTransientDefault(false))
 
 object DebugMain:
@@ -186,12 +195,21 @@ object DebugMain:
       override def trace(t: => Throwable): Unit =
         sendLine(writeToString(AdapterLogEvent("error", s"${t.getClass.getName}: ${t.getMessage}")))
 
-    val address = new DebugServer.Address()
-    val localPort = address.serverSocket.getLocalPort
-    val localUri = s"tcp://127.0.0.1:$localPort"
-    val debuggee = new ScpmDebuggee(spec, logger)
+    val activeProcess = new AtomicReference[Process]()
+    val debuggee = new ScpmDebuggee(spec, logger, p => activeProcess.set(p))
     val toolsResolver = new ScpmToolsResolver(spec, resolveDeps)
-    val server = DebugServer(debuggee, toolsResolver, logger, address, DebugConfig.default.copy(gracePeriod = 30.seconds))
+    val server = LoopbackDebugServer(debuggee, toolsResolver, logger, DebugConfig.default.copy(gracePeriod = 30.seconds))
+    val localUri = server.uri.toString
+
+    Runtime.getRuntime.addShutdownHook(new Thread(() => {
+      server.close()
+      val p = activeProcess.get()
+      if p != null && p.isAlive then
+        try
+          p.descendants().forEach(_.destroyForcibly())
+          p.destroyForcibly()
+        catch case _: Throwable => ()
+    }))
 
     val stdinThread = new Thread(
       () => {
@@ -227,6 +245,13 @@ object DebugMain:
       Await.result(running, Duration.Inf)
     finally
       server.close()
+      val p = activeProcess.get()
+      if p != null && p.isAlive then
+        try
+          p.descendants().forEach(_.destroyForcibly())
+          p.destroyForcibly()
+          p.waitFor(2, TimeUnit.SECONDS)
+        catch case _: Throwable => ()
       executor.shutdownNow()
     System.exit(0)
 
@@ -240,6 +265,17 @@ object DebugMain:
         case -1 => addr
         case colon => addr.substring(colon + 1).trim
       portPart.toIntOption.filter(p => p > 0 && p <= 65535)
+
+  private[debug] def decodeTestRunnerEnvelope(line: String): TestRunnerEnvelope =
+    readFromString[TestRunnerEnvelope](line, readerConfig)
+
+  private[debug] def terminalFailureMessage(env: TestRunnerEnvelope): Option[String] =
+    env.error match
+      case Some(err) => Some(s"${err.code}: ${err.message}")
+      case None =>
+        env.result.collect {
+          case res if res.status == "crashed" => res.message.getOrElse("test runner crashed")
+        }
 
   private[debug] def toSingleTestSummary(event: TestRunnerEvent): SingleTestSummary =
     val name = event.name.getOrElse("")
@@ -289,7 +325,7 @@ private final class ScpmToolsResolver(
   override def resolveDecoder(sv: ScalaVersion): Try[Seq[Path]] =
     resolveCached(List(s"${BuildInfo.organization}:${BuildInfo.decoderName}_3:${BuildInfo.version}"))
 
-private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debuggee:
+private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProcess: Process => Unit) extends Debuggee:
   override def name: String = spec.name
 
   override def scalaVersion: ScalaVersion =
@@ -349,11 +385,13 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debugg
     val promise = Promise[Unit]()
     val cancelled = new AtomicBoolean(false)
     val notifiedListening = new AtomicBoolean(false)
+    val runnerFailed = new AtomicReference[Option[String]](None)
     val jdwpFlag = "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0"
 
-    val cpEntries =
-      if testMode then spec.testRunnerClasspath ++ classPath.map(_.toString)
-      else classPath.map(_.toString)
+    val baseCp =
+      if spec.runtimeClasspath.nonEmpty then spec.runtimeClasspath
+      else classPath.map(_.toString).toList
+    val cpEntries = if testMode then spec.testRunnerClasspath ++ baseCp else baseCp
     val cpArg = cpEntries.mkString(File.pathSeparator)
 
     val mainAndArgs =
@@ -378,7 +416,7 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debugg
             override def future: Future[Unit] = promise.future
             override def cancel(): Unit = ()
 
-    val testRunStarted = new AtomicBoolean(false)
+    registerProcess(process)
     val stdinWriter = new BufferedWriter(new OutputStreamWriter(process.getOutputStream, UTF_8))
 
     def handleBanner(line: String): Boolean =
@@ -388,29 +426,6 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debugg
             listener.onListening(new InetSocketAddress("127.0.0.1", port))
           true
         case None => false
-
-    if testMode then
-      spec.testRun.foreach { tr =>
-        if testRunStarted.compareAndSet(false, true) then
-          val req = TestRunnerRequest(
-            id = 1L,
-            method = "run",
-            params = TestRunnerRunParams(
-              target = tr.target,
-              testClassesDirs = tr.testClassesDirs,
-              filters = tr.filters,
-              testNames = tr.testNames
-            )
-          )
-          try
-            stdinWriter.write(writeToString(req))
-            stdinWriter.newLine()
-            stdinWriter.flush()
-          catch case _: Throwable => ()
-      }
-    else
-      try stdinWriter.close()
-      catch case _: Throwable => ()
 
     val stdoutThread = new Thread(
       () => {
@@ -426,8 +441,12 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debugg
             if !handleBanner(line) then
               if testMode && line.startsWith("{") then
                 try
-                  val env = readFromString[TestRunnerEnvelope](line, DebugMain.readerConfig)
-                  if env.id.contains(1L) then
+                  val env = DebugMain.decodeTestRunnerEnvelope(line)
+                  if env.id.contains(1L) || env.error.isDefined || env.result.isDefined then
+                    DebugMain.terminalFailureMessage(env).foreach { msg =>
+                      runnerFailed.compareAndSet(None, Some(msg))
+                      listener.err(msg)
+                    }
                     try stdinWriter.close()
                     catch case _: Throwable => ()
                   else if env.method.contains("event") then
@@ -479,15 +498,51 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger) extends Debugg
     stderrThread.setDaemon(true)
     stderrThread.start()
 
+    // Write the test-runner request on a separate daemon thread after the JDWP banner readers
+    // have started so large requests exceeding OS pipe buffers never deadlock `onListening`.
+    if testMode then
+      spec.testRun.foreach { tr =>
+        val writerThread = new Thread(
+          () => {
+            val req = TestRunnerRequest(
+              id = 1L,
+              method = "run",
+              params = TestRunnerRunParams(
+                target = tr.target,
+                testClassesDirs = tr.testClassesDirs,
+                filters = tr.filters,
+                testNames = tr.testNames
+              )
+            )
+            try
+              stdinWriter.write(writeToString(req))
+              stdinWriter.newLine()
+              stdinWriter.flush()
+            catch case _: Throwable => ()
+          },
+          "scpm-debuggee-stdin"
+        )
+        writerThread.setDaemon(true)
+        writerThread.start()
+      }
+    else
+      try stdinWriter.close()
+      catch case _: Throwable => ()
+
     val waitThread = new Thread(
       () => {
         try
           val exitCode = process.waitFor()
           stdoutThread.join(2000)
           stderrThread.join(2000)
-          if exitCode != 0 && !cancelled.get() then
-            logger.warn(s"debuggee ${spec.name} exited with code $exitCode")
-          promise.trySuccess(())
+          runnerFailed.get() match
+            case Some(msg) if !cancelled.get() =>
+              promise.tryFailure(new RuntimeException(msg))
+            case _ =>
+              if exitCode != 0 && !cancelled.get() then
+                val msg = s"debuggee ${spec.name} exited with code $exitCode"
+                logger.warn(msg)
+              promise.trySuccess(())
         catch
           case e: Throwable =>
             promise.tryFailure(e)

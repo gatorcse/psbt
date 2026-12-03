@@ -116,8 +116,9 @@ impl RawModeGuard {
                 return None;
             }
             let mut raw = orig;
-            // Clear ISIG alongside ICANON | ECHO so Ctrl-C delivers 0x03 rather than SIGINT,
-            // allowing Drop to restore the original terminal state cleanly.
+            // Clear IXON so Ctrl-S cannot freeze terminal writes, and clear ISIG alongside
+            // ICANON | ECHO so Ctrl-C delivers 0x03 rather than SIGINT and Drop restores termios.
+            raw.c_iflag &= !libc::IXON;
             raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
             raw.c_cc[libc::VMIN] = 0;
             raw.c_cc[libc::VTIME] = 0;

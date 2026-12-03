@@ -153,7 +153,7 @@ fn class_main(b: &[u8]) -> Option<String> {
         }
         idx += 1;
     }
-    let access = c.u2()?;
+    let _access = c.u2()?;
     let this = c.u2()?;
     c.take(2)?;
     let interfaces = c.u2()? as usize;
@@ -175,7 +175,7 @@ fn class_main(b: &[u8]) -> Option<String> {
             has_main = true;
         }
     }
-    if !has_main || access & 0x0001 == 0 {
+    if !has_main {
         return None;
     }
     let name = utf8.get(classes.get(&this)?)?;
@@ -601,5 +601,48 @@ mod tests {
             &mut Vec::new(),
         );
         assert_eq!((report.fetched, found.get("org:b:1")), (1, Some(&fetched)), "retried next time");
+    }
+
+    #[test]
+    fn package_private_main_class_is_discovered() {
+        let mut class_bytes = Vec::new();
+        let push_u16 = |buf: &mut Vec<u8>, v: u16| buf.extend_from_slice(&v.to_be_bytes());
+        let push_utf8 = |buf: &mut Vec<u8>, s: &str| {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u16).to_be_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        };
+        class_bytes.extend_from_slice(&0xCAFE_BABEu32.to_be_bytes());
+        push_u16(&mut class_bytes, 0);
+        push_u16(&mut class_bytes, 52);
+        push_u16(&mut class_bytes, 7); // 6 constant pool entries (1..=6)
+        push_utf8(&mut class_bytes, "pkg/App");
+        class_bytes.push(7);
+        push_u16(&mut class_bytes, 1);
+        push_utf8(&mut class_bytes, "java/lang/Object");
+        class_bytes.push(7);
+        push_u16(&mut class_bytes, 3);
+        push_utf8(&mut class_bytes, "main");
+        push_utf8(&mut class_bytes, "([Ljava/lang/String;)V");
+
+        let header_end = class_bytes.len();
+        push_u16(&mut class_bytes, 0x0020); // ACC_SUPER only (package-private class)
+        push_u16(&mut class_bytes, 2); // this_class
+        push_u16(&mut class_bytes, 4); // super_class
+        push_u16(&mut class_bytes, 0); // interfaces_count
+        push_u16(&mut class_bytes, 0); // fields_count
+        push_u16(&mut class_bytes, 1); // methods_count
+        push_u16(&mut class_bytes, 0x0009); // ACC_PUBLIC | ACC_STATIC
+        push_u16(&mut class_bytes, 5); // main
+        push_u16(&mut class_bytes, 6); // ([Ljava/lang/String;)V
+        push_u16(&mut class_bytes, 0); // method attributes_count
+        push_u16(&mut class_bytes, 0); // class attributes_count
+
+        assert_eq!(class_main(&class_bytes).as_deref(), Some("pkg.App"));
+
+        // Dropping ACC_STATIC on `main` must still reject the method.
+        let method_flags_offset = header_end + 12;
+        class_bytes[method_flags_offset..method_flags_offset + 2].copy_from_slice(&0x0001u16.to_be_bytes());
+        assert_eq!(class_main(&class_bytes), None);
     }
 }

@@ -1,7 +1,12 @@
 package scpm.debug
 
+import ch.epfl.scala.debugadapter.{DebugToolsResolver, Debuggee, DebuggeeListener, JavaRuntime, Logger, LoopbackDebugServer, ScalaVersion, UnmanagedEntry}
 import ch.epfl.scala.debugadapter.testing.SingleTestResult
 import munit.FunSuite
+
+import java.io.Closeable
+import scala.concurrent.{ExecutionContext, Future, Promise}
+import scala.util.{Failure, Try}
 
 class DebugMainSuite extends FunSuite:
   test("parseJdwpPort handles host:port, bare port, and unrelated lines") {
@@ -23,6 +28,7 @@ class DebugMainSuite extends FunSuite:
       jvmOptions = List("-Xmx256m"),
       mainClass = None,
       arguments = Nil,
+      runtimeClasspath = List("/res", "/classes", "/lib.jar"),
       testRunnerClasspath = List("/runner.jar"),
       testRun = Some(TestRunSpec("app@jvm-3", List("/test-classes"), List("MySuite"), List("works"))),
       scalaCompilerClasspath = List("/compiler.jar"),
@@ -70,4 +76,48 @@ class DebugMainSuite extends FunSuite:
     skipped match
       case s: SingleTestResult.Skipped => assertEquals(s.testName, "ign")
       case other => fail(s"expected Skipped, got $other")
+  }
+
+  test("terminalFailureMessage extracts runner bad_request errors and crashed status") {
+    val badReq = DebugMain.decodeTestRunnerEnvelope("""{"id":1,"error":{"code":"bad_request","message":"unknown target"}}""")
+    assertEquals(DebugMain.terminalFailureMessage(badReq), Some("bad_request: unknown target"))
+
+    val crashed = DebugMain.decodeTestRunnerEnvelope("""{"id":1,"result":{"status":"crashed","message":"boom"}}""")
+    assertEquals(DebugMain.terminalFailureMessage(crashed), Some("boom"))
+
+    val ok = DebugMain.decodeTestRunnerEnvelope("""{"id":1,"result":{"status":"ok"}}""")
+    assertEquals(DebugMain.terminalFailureMessage(ok), None)
+  }
+
+  test("LoopbackDebugServer binds strictly to loopback") {
+    given ExecutionContext = ExecutionContext.global
+    val dummyDebuggee = new Debuggee:
+      def name = "dummy"
+      def scalaVersion = ScalaVersion("3.9.0")
+      def run(listener: DebuggeeListener) =
+        val p = Promise[Unit]()
+        new ch.epfl.scala.debugadapter.CancelableFuture[Unit]:
+          def future: Future[Unit] = p.future
+          def cancel(): Unit =
+            p.trySuccess(())
+            ()
+      def modules = Nil
+      def libraries = Nil
+      def unmanagedEntries: Seq[UnmanagedEntry] = Nil
+      def javaRuntime: Option[JavaRuntime] = None
+      def observeClassUpdates(onClassUpdate: Seq[String] => Unit): Closeable = () => ()
+    val dummyResolver = new DebugToolsResolver:
+      def resolveExpressionCompiler(sv: ScalaVersion): Try[ClassLoader] = Failure(new RuntimeException("unused"))
+      def resolveDecoder(sv: ScalaVersion): Try[Seq[java.nio.file.Path]] = Failure(new RuntimeException("unused"))
+    val dummyLogger = new Logger:
+      def debug(msg: => String): Unit = ()
+      def info(msg: => String): Unit = ()
+      def warn(msg: => String): Unit = ()
+      def error(msg: => String): Unit = ()
+      def trace(t: => Throwable): Unit = ()
+    val server = LoopbackDebugServer(dummyDebuggee, dummyResolver, dummyLogger)
+    try
+      assert(server.serverSocket.getInetAddress.isLoopbackAddress, s"expected loopback, got ${server.serverSocket.getInetAddress}")
+      assertEquals(server.uri.getHost, "127.0.0.1")
+    finally server.close()
   }

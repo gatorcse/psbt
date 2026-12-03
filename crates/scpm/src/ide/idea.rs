@@ -169,40 +169,31 @@ fn additional_javac_options(opts: &crate::compile::CompilerOptions) -> &[String]
     }
 }
 
-/// Joins javac options in IntelliJ `ParametersListUtil` quoting style (for `.idea/compiler.xml`).
+/// Joins javac options in IntelliJ `ParametersListUtil.parse` compatible quoting style (for `.idea/compiler.xml`).
 pub fn join_javac_options(opts: &[String]) -> String {
     opts.iter()
         .map(|opt| {
-            let needs_quotes = opt.is_empty() || opt.chars().any(|c| c.is_whitespace() || c == '"' || c == '\\');
+            let needs_quotes = opt.is_empty() || opt.chars().any(|c| c.is_whitespace() || c == '"');
             if !needs_quotes {
                 return opt.clone();
             }
+            // IntelliJ `ParametersListUtil.parse` only treats `\"` as an escaped quote and keeps all
+            // other backslashes literal, so trailing backslashes must sit outside the closing quote.
+            let body = opt.trim_end_matches('\\');
+            let trailing = opt.len() - body.len();
             let mut out = String::with_capacity(opt.len() + 2);
             out.push('"');
-            let mut backslashes = 0usize;
-            for ch in opt.chars() {
-                match ch {
-                    '\\' => backslashes += 1,
-                    '"' => {
-                        for _ in 0..(backslashes * 2 + 1) {
-                            out.push('\\');
-                        }
-                        out.push('"');
-                        backslashes = 0;
-                    }
-                    _ => {
-                        for _ in 0..backslashes {
-                            out.push('\\');
-                        }
-                        backslashes = 0;
-                        out.push(ch);
-                    }
+            for ch in body.chars() {
+                if ch == '"' {
+                    out.push_str("\\\"");
+                } else {
+                    out.push(ch);
                 }
             }
-            for _ in 0..(backslashes * 2) {
+            out.push('"');
+            for _ in 0..trailing {
                 out.push('\\');
             }
-            out.push('"');
             out
         })
         .collect::<Vec<_>>()
@@ -837,6 +828,8 @@ mod tests {
         assert_eq!(misc_jdk_name(None, None), None);
     }
 
+    /// Matches JetBrains `ParametersListUtil.parse(String)` where only `\"` is an escape and all
+    /// other backslashes remain literal.
     fn parse_javac_options_roundtrip(s: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut chars = s.chars().peekable();
@@ -848,33 +841,17 @@ mod tests {
             let mut token = String::new();
             let mut in_quotes = false;
             while let Some(ch) = chars.next() {
-                if !in_quotes && ch.is_whitespace() {
-                    break;
+                if ch == '\\' && chars.peek() == Some(&'"') {
+                    chars.next();
+                    token.push('"');
+                    continue;
                 }
                 if ch == '"' {
                     in_quotes = !in_quotes;
                     continue;
                 }
-                if ch == '\\' {
-                    let mut count = 1usize;
-                    while chars.peek() == Some(&'\\') {
-                        chars.next();
-                        count += 1;
-                    }
-                    if chars.peek() == Some(&'"') {
-                        for _ in 0..(count / 2) {
-                            token.push('\\');
-                        }
-                        if count % 2 == 1 {
-                            chars.next();
-                            token.push('"');
-                        }
-                    } else {
-                        for _ in 0..count {
-                            token.push('\\');
-                        }
-                    }
-                    continue;
+                if !in_quotes && ch.is_whitespace() {
+                    break;
                 }
                 token.push(ch);
             }
@@ -888,7 +865,14 @@ mod tests {
         let cases = [
             vec!["-parameters".to_string(), "-Xlint:all".to_string()],
             vec!["".to_string(), "has space".to_string(), r#"say "hi""#.to_string()],
-            vec![r"C:\path\with space\".to_string(), r#"C:\tail\"quote"#.to_string(), r"plain\slash".to_string()],
+            vec![
+                r"C:\src\".to_string(),
+                r"C:\path\with space\".to_string(),
+                r#"C:\tail\file"quote"#.to_string(),
+                r"plain\slash".to_string(),
+                r#"foo\"bar"#.to_string(),
+                r"a b\\".to_string(),
+            ],
         ];
         for opts in cases {
             let joined = join_javac_options(&opts);

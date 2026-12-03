@@ -235,7 +235,7 @@ pub fn build(
                 (&v.sources, classes_dir(&ws.root, &v.id))
             };
             let (main_classes, test_classes) = if test {
-                let suites = read_cached_discovered_tests(&ws.root, v)
+                let suites = read_cached_discovered_tests(&ws.root, tc.lock, v)
                     .into_iter()
                     .filter(|(_, classes)| !classes.is_empty())
                     .map(|(framework, classes)| TestClass { framework, classes })
@@ -297,6 +297,9 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     if java_home.is_none() {
         warnings.push("no JDK found (set JAVA_HOME); mbt.json has no javaHome".into());
     }
+    if opts.write_importer && opts.output.is_none() {
+        ensure_importer_writable(&ws.root, opts.force)?;
+    }
     let model = build(tc, &sources, java_home.as_deref())?;
     let path = opts.output.clone().unwrap_or_else(|| ws.root.join(MBT_JSON));
     let text = render(&model);
@@ -305,7 +308,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         write_if_changed(&ws.root.join(OWNER), &format!("{}\n", sha256_hex(text.as_bytes())))?;
     }
     let importer = if opts.write_importer && opts.output.is_none() {
-        write_importer_script(&ws.root, opts.force)?;
+        write_importer_script(&ws.root)?;
         Some(IMPORTER_SCRIPT.to_string())
     } else {
         None
@@ -321,11 +324,8 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     })
 }
 
-/// Atomically writes an executable `scpm.mbt.sh` importer script at `root` (with `0755` set
-/// before publishing) unless an unrecognized existing file is present without `--force`.
-fn write_importer_script(root: &Path, force: bool) -> Result<(), IdeError> {
+fn ensure_importer_writable(root: &Path, force: bool) -> Result<(), IdeError> {
     let dest = root.join(IMPORTER_SCRIPT);
-    let err = |source: std::io::Error| IdeError::Write { path: dest.clone(), source };
     if fs::symlink_metadata(&dest).is_ok() && !force {
         let existing = fs::read(&dest).map_err(|_| {
             IdeError::Other(format!(
@@ -341,6 +341,14 @@ fn write_importer_script(root: &Path, force: bool) -> Result<(), IdeError> {
             )));
         }
     }
+    Ok(())
+}
+
+/// Atomically writes an executable `scpm.mbt.sh` importer script at `root` (with `0755` set
+/// before publishing). Ownership must be checked beforehand via [`ensure_importer_writable`].
+fn write_importer_script(root: &Path) -> Result<(), IdeError> {
+    let dest = root.join(IMPORTER_SCRIPT);
+    let err = |source: std::io::Error| IdeError::Write { path: dest.clone(), source };
     let content = format!(
         "#!/usr/bin/env sh\n{IMPORTER_MARKER} Edit scpm.yaml instead.\nset -eu\nexec \"${{SCPM:-scpm}}\" ide metals --output \"$MBT_OUTPUT_FILE\"\n"
     );

@@ -1301,6 +1301,55 @@ fn debug_session_test_suite_selection_and_test_result() {
     c.shutdown();
 }
 
+fn decode_file_uri(uri: &str) -> String {
+    let raw = uri.strip_prefix("file://").unwrap_or_else(|| panic!("not a file:// URI: {uri}"));
+    let mut out = Vec::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(b) = u8::from_str_radix(hex, 16)
+        {
+            out.push(b);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8(out).unwrap_or_else(|e| panic!("non-UTF8 file URI {uri}: {e}"));
+    if cfg!(windows) {
+        let b = decoded.as_bytes();
+        if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            return decoded[1..].to_string();
+        }
+    }
+    decoded
+}
+
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn take_stdout(&mut self) -> std::process::ChildStdout {
+        self.0.as_mut().expect("child still present").stdout.take().expect("piped stdout")
+    }
+
+    fn wait(&mut self) -> std::process::ExitStatus {
+        self.0.take().expect("child still present").wait().unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[test]
 fn debug_session_attach_remote() {
     if !prerequisites() {
@@ -1324,25 +1373,27 @@ fn debug_session_attach_remote() {
         .as_array()
         .unwrap()
         .iter()
-        .map(|u| u.as_str().unwrap().strip_prefix("file://").unwrap().replace("%40", "@"))
+        .map(|u| decode_file_uri(u.as_str().unwrap()))
         .collect::<Vec<_>>()
         .join(sep);
 
     let java = scpm::worker::java().unwrap();
-    let mut jvm = StdCommand::new(&java.path)
-        .args([
-            "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0",
-            "-cp",
-            &cp,
-            "app.Main",
-            "attachTest",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut jvm = ChildGuard(Some(
+        StdCommand::new(&java.path)
+            .args([
+                "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:0",
+                "-cp",
+                &cp,
+                "app.Main",
+                "attachTest",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    ));
     let mut jdwp_port: Option<u16> = None;
-    let mut jvm_out = BufReader::new(jvm.stdout.take().unwrap());
+    let mut jvm_out = BufReader::new(jvm.take_stdout());
     let mut first_line = String::new();
     while jvm_out.read_line(&mut first_line).is_ok_and(|n| n > 0) {
         if let Some(rest) = first_line.split("Listening for transport dt_socket at address:").nth(1) {
@@ -1374,7 +1425,7 @@ fn debug_session_attach_remote() {
 
     let mut remaining = String::new();
     let _ = jvm_out.read_to_string(&mut remaining);
-    assert!(jvm.wait().unwrap().success());
+    assert!(jvm.wait().success());
     assert!(remaining.contains("HELLO, ATTACHTEST!"), "{remaining}");
 
     drop(dap);

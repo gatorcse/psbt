@@ -52,6 +52,7 @@ fn debug_adapter_deps() -> Vec<String> {
 
 pub(super) struct DebugSessionHandle {
     pub(super) id: u64,
+    pub(super) request_key: String,
     pid: u32,
     stdin: Mutex<Option<ChildStdin>>,
     stopped: AtomicBool,
@@ -88,6 +89,7 @@ struct DebugSpec {
     jvm_options: Vec<String>,
     main_class: Option<String>,
     arguments: Vec<String>,
+    runtime_classpath: Vec<String>,
     test_runner_classpath: Vec<String>,
     test_run: Option<TestRunSpec>,
     scala_compiler_classpath: Vec<String>,
@@ -395,6 +397,12 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         });
     }
 
+    let runtime_classpath = testing::runtime_classpath_unchecked(tc, v, is_test)
+        .map_err(internal)?
+        .into_iter()
+        .map(|p| java_path(&p))
+        .collect();
+
     let test_runner_classpath = if cfg.mode == "test" {
         testing::runner_classpath(tc).map_err(internal)?.iter().map(|p| java_path(p)).collect()
     } else {
@@ -427,6 +435,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         jvm_options: cfg.jvm_options.clone(),
         main_class: cfg.main_class.clone(),
         arguments: cfg.arguments.clone(),
+        runtime_classpath,
         test_runner_classpath,
         test_run,
         scala_compiler_classpath,
@@ -440,6 +449,17 @@ impl Server {
     pub(super) fn stop_debug_sessions(&self) {
         let sessions: Vec<Arc<DebugSessionHandle>> = lock(&self.debug_sessions).drain().map(|(_, s)| s).collect();
         for s in sessions {
+            s.stop();
+        }
+    }
+
+    pub(super) fn stop_debug_sessions_for_key(&self, key: &str) {
+        let matched: Vec<Arc<DebugSessionHandle>> = {
+            let mut sessions = lock(&self.debug_sessions);
+            let ids: Vec<u64> = sessions.iter().filter(|(_, s)| s.request_key == key).map(|(id, _)| *id).collect();
+            ids.into_iter().filter_map(|id| sessions.remove(&id)).collect()
+        };
+        for s in matched {
             s.stop();
         }
     }
@@ -496,9 +516,11 @@ impl Server {
         let initial_model = self.model_fresh()?;
         let initial_cfg = parse_launch_config(&initial_model, params)?;
 
-        if initial_cfg.mode != "attach" {
+        let model = if initial_cfg.mode != "attach" {
             let is_test = initial_cfg.mode == "test" || initial_cfg.target.test;
+            let mut compiled_model: Option<Arc<Model>> = None;
             let status = self.build(key, flag, &origin, "compile", |b| {
+                compiled_model = Some(b.model.clone());
                 let mut target_set = BTreeSet::new();
                 target_set.insert(initial_cfg.target.variant.clone());
                 let scope = compile::Scope { tests: is_test, runtime: true };
@@ -510,9 +532,11 @@ impl Server {
             if status != STATUS_OK {
                 return Err((INTERNAL_ERROR, "compilation failed before starting debug session".into()));
             }
-        }
+            compiled_model.ok_or_else(|| internal("build did not produce a model"))?
+        } else {
+            initial_model
+        };
 
-        let model = self.model_fresh()?;
         let cfg = parse_launch_config(&model, params)?;
         let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
         let spec = build_debug_spec(&model, &tc, &cfg)?;
@@ -549,6 +573,7 @@ impl Server {
         let exited = Arc::new(AtomicBool::new(false));
         let handle = Arc::new(DebugSessionHandle {
             id: session_id,
+            request_key: key.to_string(),
             pid,
             stdin: Mutex::new(Some(stdin)),
             stopped: AtomicBool::new(false),
@@ -631,6 +656,10 @@ impl Server {
                 }
                 if !sent_listening {
                     let _ = listen_tx.send(Err("debug adapter exited before listening".into()));
+                }
+                if !handle.stopped.load(Ordering::SeqCst) {
+                    // Ensure no orphaned child debuggee outlives an unexpected adapter exit.
+                    kill_group(handle.pid);
                 }
                 let _ = child.wait();
                 exited.store(true, Ordering::SeqCst);

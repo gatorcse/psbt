@@ -5,13 +5,14 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::compile::{CompileError, Toolchain, classes_dir};
 use crate::install::{self, ClasspathKind};
@@ -258,7 +259,8 @@ fn run_variant_tests(
         Err(e) => (TaskStatus::Crashed, Some(e.to_string())),
     };
     let cases = crate::lock(&cases).clone();
-    let report = opts.report_name.as_deref().unwrap_or("junit.xml");
+    let default_report = if opts.debug { "junit-debug.xml" } else { "junit.xml" };
+    let report = opts.report_name.as_deref().unwrap_or(default_report);
     if let Err(e) = write_junit(&tc.ws.root, v, report, &cases, status, message.as_deref()) {
         reporter.emit(Event::Log { task: task.clone(), level: "warn".into(), message: format!("JUnit report: {e}") });
     }
@@ -520,6 +522,22 @@ pub fn main_command(
 /// `discover` method (it loads the compiled test classes without running anything). Needs
 /// the variant's tests compiled.
 pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<String>)>, CompileError> {
+    match discover_tests_with_cancel(tc, v, None)? {
+        Some(suites) => Ok(suites),
+        None => unreachable!("discovery without cancel token never returns Cancelled"),
+    }
+}
+
+type DiscoveredSuites = Vec<(String, Vec<String>)>;
+
+fn discover_tests_with_cancel(
+    tc: &Toolchain,
+    v: &Variant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<DiscoveredSuites>, CompileError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Ok(None);
+    }
     let mut classpath = runner_classpath(tc)?;
     // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
     classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
@@ -539,13 +557,41 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
         aot: None,
         cancel: None,
     };
-    let runner = Worker::spawn(spec, |_| {})?;
+    let runner = Arc::new(Worker::spawn(spec, |_| {})?);
     let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };
-    let result: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let result: Result<DiscoverResult, _> = std::thread::scope(|s| {
+        let runner_ref = runner.clone();
+        s.spawn(move || {
+            loop {
+                match done_rx.recv_timeout(Duration::from_millis(25)) {
+                    Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+                            runner_ref.kill("was stopped (request cancelled)");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        let res: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
+        let _ = done_tx.send(());
+        res
+    });
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        runner.kill("was stopped (request cancelled)");
+        if let Ok(r) = Arc::try_unwrap(runner) {
+            let _ = r.wait_timeout(Some(EXIT_GRACE));
+        }
+        return Ok(None);
+    }
     if result.is_err() {
         runner.kill("did not finish test discovery in time");
     }
-    let _ = runner.wait_timeout(Some(EXIT_GRACE));
+    if let Ok(r) = Arc::try_unwrap(runner) {
+        let _ = r.wait_timeout(Some(EXIT_GRACE));
+    }
     let result = result?;
     if result.status != "ok" {
         return Err(CompileError::Setup(format!(
@@ -554,13 +600,29 @@ pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<St
             result.message.as_deref().unwrap_or("the test runner crashed")
         )));
     }
-    Ok(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect())
+    Ok(Some(result.suites.into_iter().map(|s| (s.framework, s.classes)).collect()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedTestClasses {
     fingerprint: String,
+    #[serde(default)]
+    runtime_hash: String,
     suites: Vec<(String, Vec<String>)>,
+}
+
+fn test_runtime_hash(lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
+    let mut h = Sha256::new();
+    h.update(v.jvm_options.join("\0").as_bytes());
+    if let Some(vlock) = lock.variants.get(&v.id) {
+        for entry in ClasspathKind::TestRuntime.entries(vlock) {
+            match entry {
+                ClasspathEntry::Module { module } => h.update(format!("M:{module}\n").as_bytes()),
+                ClasspathEntry::Artifact(key) => h.update(format!("A:{key}\n").as_bytes()),
+            }
+        }
+    }
+    crate::fetch::hex(&h.finalize())
 }
 
 /// Result of [`discover_tests_cached`].
@@ -572,8 +634,8 @@ pub enum DiscoveryOutcome {
 }
 
 /// Discovers test classes for `v` under the workspace build lock, reusing `.scpm/out/<id>/test-classes.json`
-/// whenever `.scpm/out/<id>/test-fingerprint` matches. Holding the workspace lock prevents caching
-/// partial suites from an overlapping compile.
+/// whenever `.scpm/out/<id>/test-fingerprint` and the test runtime classpath match. Holding the
+/// workspace lock prevents caching partial suites from an overlapping compile.
 pub fn discover_tests_cached(
     tc: &Toolchain,
     v: &Variant,
@@ -590,15 +652,19 @@ pub fn discover_tests_cached(
     let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
         return Ok(DiscoveryOutcome::Uncompiled);
     };
+    let runtime_hash = test_runtime_hash(tc.lock, v);
     let cache_path = out_dir.join("test-classes.json");
     if let Ok(bytes) = fs::read(&cache_path)
         && let Ok(cached) = serde_json::from_slice::<CachedTestClasses>(&bytes)
         && cached.fingerprint == fingerprint
+        && cached.runtime_hash == runtime_hash
     {
         return Ok(DiscoveryOutcome::Suites(fingerprint, cached.suites));
     }
-    let suites = discover_tests(tc, v)?;
-    let cached = CachedTestClasses { fingerprint: fingerprint.clone(), suites: suites.clone() };
+    let Some(suites) = discover_tests_with_cancel(tc, v, cancel)? else {
+        return Ok(DiscoveryOutcome::Cancelled);
+    };
+    let cached = CachedTestClasses { fingerprint: fingerprint.clone(), runtime_hash, suites: suites.clone() };
     if let Ok(bytes) = serde_json::to_vec(&cached)
         && let Ok(mut tmp) = tempfile::Builder::new().prefix(".test-classes.").suffix(".tmp").tempfile_in(&out_dir)
         && tmp.write_all(&bytes).is_ok()
@@ -609,8 +675,12 @@ pub fn discover_tests_cached(
 }
 
 /// Reads previously discovered test suites for `v` if `.scpm/out/<id>/test-classes.json` matches
-/// the current `.scpm/out/<id>/test-fingerprint`. Never spawns a JVM.
-pub fn read_cached_discovered_tests(root: &Path, v: &Variant) -> Vec<(String, Vec<String>)> {
+/// the current `.scpm/out/<id>/test-fingerprint` and test runtime classpath. Never spawns a JVM.
+pub fn read_cached_discovered_tests(
+    root: &Path,
+    lock: &crate::lockfile::Lockfile,
+    v: &Variant,
+) -> Vec<(String, Vec<String>)> {
     let out_dir = root.join(".scpm/out").join(&v.id);
     let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
         return Vec::new();
@@ -618,8 +688,9 @@ pub fn read_cached_discovered_tests(root: &Path, v: &Variant) -> Vec<(String, Ve
     let Ok(bytes) = fs::read(out_dir.join("test-classes.json")) else {
         return Vec::new();
     };
+    let runtime_hash = test_runtime_hash(lock, v);
     match serde_json::from_slice::<CachedTestClasses>(&bytes) {
-        Ok(cached) if cached.fingerprint == fingerprint => cached.suites,
+        Ok(cached) if cached.fingerprint == fingerprint && cached.runtime_hash == runtime_hash => cached.suites,
         _ => Vec::new(),
     }
 }

@@ -1168,6 +1168,10 @@ struct LaunchCommandJson {
     program: PathBuf,
     args: Vec<String>,
     env: std::collections::BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdin: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keep_stdin_open: Option<bool>,
 }
 
 fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: IdeLaunchArgs) -> Result<(), Failure> {
@@ -1236,7 +1240,7 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
             let launch_cwd = std::env::current_dir().map_err(|e| Failure::Command(e.to_string()))?;
             let program = PathBuf::from(cmd.get_program());
             let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-            return print_launch_command(json, &args.namespace, "main", &launch_cwd, &program, &cmd_args, &v.env);
+            return print_launch_command(json, &args.namespace, "main", &launch_cwd, &program, &cmd_args, &v.env, None);
         }
         return match testing::exec_main_with(&tc, v, args.main.as_deref(), &extra_jvm_options, &args.args) {
             Ok(0) => Ok(()),
@@ -1279,7 +1283,29 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
         cmd_args.push(joined.to_string_lossy().into_owned());
         cmd_args.push("scpm.testrunner.Main".into());
         let module_dir = ws.module(&v.module).map(|m| ws.root.join(&m.dir)).unwrap_or_else(|| ws.root.clone());
-        return print_launch_command(json, &args.namespace, "test", &module_dir, &java.path, &cmd_args, &v.env);
+        let params = crate::rpc::test_runner::RunParams {
+            target: v.id.clone(),
+            test_classes_dirs: vec![testing::test_classes_dir(&ws.root, &v.id)],
+            frameworks: Vec::new(),
+            filters: args.suites,
+            test_names: args.tests,
+        };
+        let req_line = serde_json::to_string(&serde_json::json!({
+            "id": 1,
+            "method": "run",
+            "params": params,
+        }))
+        .map_err(|e| Failure::Command(e.to_string()))?;
+        return print_launch_command(
+            json,
+            &args.namespace,
+            "test",
+            &module_dir,
+            &java.path,
+            &cmd_args,
+            &v.env,
+            Some(&req_line),
+        );
     }
 
     let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
@@ -1299,6 +1325,7 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
     if ok { Ok(()) } else { Err(Failure::Silent) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn print_launch_command(
     json: bool,
     namespace: &str,
@@ -1307,6 +1334,7 @@ fn print_launch_command(
     program: &std::path::Path,
     cmd_args: &[String],
     env: &indexmap::IndexMap<String, String>,
+    stdin: Option<&str>,
 ) -> Result<(), Failure> {
     let env: std::collections::BTreeMap<String, String> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     if json {
@@ -1318,6 +1346,8 @@ fn print_launch_command(
             program: program.to_path_buf(),
             args: cmd_args.to_vec(),
             env,
+            stdin: stdin.map(str::to_string),
+            keep_stdin_open: stdin.map(|_| true),
         })?;
         return Ok(());
     }
@@ -1330,8 +1360,23 @@ fn print_launch_command(
     }
     parts.push(shell_word(&program.display().to_string()));
     parts.extend(cmd_args.iter().map(|a| shell_word(a)));
+    let cmd_str = parts.join(" ");
+    let cwd_word = shell_word(&cwd.display().to_string());
+    let rendered = match stdin {
+        None => format!("(cd {cwd_word} && {cmd_str})"),
+        Some(req_line) => {
+            let req_word = shell_word(req_line);
+            let inner = format!(
+                "cd {cwd_word} || exit $?; d=$(mktemp -d) || exit $?; f=\"$d/in\"; mkfifo \"$f\" || exit $?; \
+                 p=; trap '[ -n \"${{p:-}}\" ] && kill \"$p\" 2>/dev/null; rm -rf \"$d\"' EXIT INT TERM; \
+                 {{ printf '%s\\n' {req_word}; exec sleep 86400; }} >\"$f\" & p=$!; \
+                 {cmd_str} <\"$f\"; s=$?; [ -n \"${{p:-}}\" ] && kill \"$p\" 2>/dev/null; wait \"$p\" 2>/dev/null; rm -rf \"$d\"; exit \"$s\""
+            );
+            format!("sh -c {}", shell_word(&inner))
+        }
+    };
     let mut out = io::stdout().lock();
-    writeln!(out, "{}", parts.join(" "))?;
+    writeln!(out, "{rendered}")?;
     out.flush()?;
     Ok(())
 }
