@@ -1,8 +1,9 @@
 //! Translates an extracted [`SbtBuild`] into clean, idiomatic `scpm-workspace.yaml` and
 //! `scpm.yaml` files that match scpm's schema and validation rules.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 
@@ -34,7 +35,6 @@ pub struct EmissionPlan {
     pub kind: &'static str,
     pub files: Vec<EmittedFile>,
     pub modules: Vec<ImportedModuleSummary>,
-    pub has_non_jvm_platforms: bool,
 }
 
 /// Resolved module representation ready for YAML emission.
@@ -167,11 +167,7 @@ fn emit_single_module(
     let name = sanitize_module_name(&raw_name, warnings);
     let explicit_name_needed = name != out_dir_name || !valid_module_name(&out_dir_name);
 
-    let (java_only, scalas) = resolve_module_scalas(&combined, &build.build_settings, warnings);
-    let has_non_jvm = platforms.iter().any(|p| *p != Platform::Jvm);
-    if has_non_jvm {
-        warn_non_jvm(&name, &platforms, warnings);
-    }
+    let (java_only, scalas) = resolve_module_scalas(&name, source_dir, &combined, &build.build_settings, warnings);
 
     let mut module = resolve_module_fields(
         &name,
@@ -206,7 +202,6 @@ fn emit_single_module(
             is_single_module: true,
         }],
         modules: vec![summary],
-        has_non_jvm_platforms: has_non_jvm,
     }
 }
 
@@ -314,7 +309,6 @@ fn emit_workspace(
 
     // Resolve each module
     let mut resolved_modules: Vec<ResolvedModule> = Vec::new();
-    let mut has_non_jvm = false;
 
     for (p, (name, explicit_name)) in projects_to_emit.iter().zip(assigned_names) {
         let mut merged = p.settings.clone();
@@ -345,7 +339,8 @@ fn emit_workspace(
             entry.compiler_plugins = plugins;
         }
 
-        let (java_only, scalas) = resolve_module_scalas(&merged, &ws_defaults, warnings);
+        let mod_source_dir = join_rel_dir(source_dir, &p.dir);
+        let (java_only, scalas) = resolve_module_scalas(&name, &mod_source_dir, &merged, &ws_defaults, warnings);
         let explicit_scala = if java_only {
             true
         } else {
@@ -356,10 +351,6 @@ fn emit_workspace(
         };
 
         let platforms = p.platforms.clone();
-        if platforms.iter().any(|pl| *pl != Platform::Jvm) {
-            has_non_jvm = true;
-            warn_non_jvm(&name, &platforms, warnings);
-        }
 
         let mut module = resolve_module_fields(
             &name,
@@ -417,20 +408,68 @@ fn emit_workspace(
         summaries.push(module_summary(m));
     }
 
-    EmissionPlan { kind: "workspace", files, modules: summaries, has_non_jvm_platforms: has_non_jvm }
+    EmissionPlan { kind: "workspace", files, modules: summaries }
 }
 
-fn warn_non_jvm(name: &str, platforms: &[Platform], warnings: &mut Vec<ImportWarning>) {
-    let non_jvm: Vec<&str> = platforms.iter().filter(|p| **p != Platform::Jvm).map(|p| p.as_str()).collect();
-    warnings.push(ImportWarning {
-        file: None,
-        line: None,
-        kind: "platform",
-        message: format!(
-            "module `{name}` targets non-JVM platform(s) [{}]; emitted in `platforms:` (Scala.js and Scala Native compilation are planned for Phase 2)",
-            non_jvm.join(", ")
-        ),
-    });
+fn join_rel_dir(base: &Path, dir: &str) -> PathBuf {
+    if dir == "." || dir.is_empty() || dir.starts_with('/') || dir.starts_with('\\') {
+        return base.to_path_buf();
+    }
+    let mut p = base.to_path_buf();
+    for seg in dir.split('/') {
+        if seg == ".." {
+            return base.to_path_buf();
+        }
+        if !seg.is_empty() && seg != "." {
+            p.push(seg);
+        }
+    }
+    p
+}
+
+#[derive(Default)]
+struct SourceLangPresence {
+    has_scala: bool,
+    has_java: bool,
+}
+
+fn scan_module_sources(module_dir: &Path) -> SourceLangPresence {
+    let mut presence = SourceLangPresence::default();
+    let src_dir = module_dir.join("src");
+    if src_dir.is_dir() {
+        scan_sources_recursive(&src_dir, &mut presence);
+    }
+    presence
+}
+
+fn scan_sources_recursive(dir: &Path, out: &mut SourceLangPresence) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            scan_sources_recursive(&path, out);
+        } else if ft.is_file() {
+            match path.extension().and_then(|e| e.to_str()) {
+                Some("scala") => out.has_scala = true,
+                Some("java") => out.has_java = true,
+                _ => {}
+            }
+        }
+        if out.has_scala && out.has_java {
+            return;
+        }
+    }
+}
+
+fn is_explicit_scala_library(dep: &ParsedDep) -> bool {
+    let is_scala_lib_name =
+        dep.name == "scala-library" || dep.name == "scala3-library" || dep.name.starts_with("scala3-library_");
+    is_scala_lib_name && (dep.org == "org.scala-lang" || dep.org.is_empty())
 }
 
 fn sanitize_module_name(raw: &str, warnings: &mut Vec<ImportWarning>) -> String {
@@ -508,12 +547,66 @@ fn resolve_scala_list(settings: &ExtractedSettings, warnings: &mut Vec<ImportWar
 }
 
 fn resolve_module_scalas(
+    module_name: &str,
+    module_dir: &Path,
     module: &ExtractedSettings,
     ws_defaults: &ExtractedSettings,
     warnings: &mut Vec<ImportWarning>,
 ) -> (bool, Vec<ScalaVersion>) {
     if module.auto_scala_library == Some(false) {
-        return (true, Vec::new());
+        let sources = scan_module_sources(module_dir);
+        let all_deps =
+            || module.dependencies.iter().chain(module.variant_overrides.values().flat_map(|v| v.dependencies.iter()));
+        let has_explicit_scala_lib = all_deps().any(is_explicit_scala_library);
+        let has_scala_cross_dep = all_deps().any(|d| d.cross != CrossKind::Java);
+        let has_compiler_plugins = !module.compiler_plugins.is_empty()
+            || module.variant_overrides.values().any(|v| !v.compiler_plugins.is_empty());
+        let has_explicit_scala_version = module.scala_version.is_some() || !module.cross_scala_versions.is_empty();
+        let has_positive_java_evidence = module.cross_paths == Some(false) || sources.has_java;
+
+        if sources.has_scala {
+            warnings.push(ImportWarning {
+                file: None,
+                line: None,
+                kind: "scala-version",
+                message: format!(
+                    "module `{module_name}` sets `autoScalaLibrary := false` but contains `.scala` sources; keeping Scala enabled instead of emitting `scala: none`"
+                ),
+            });
+        } else if has_explicit_scala_lib {
+            warnings.push(ImportWarning {
+                file: None,
+                line: None,
+                kind: "scala-version",
+                message: format!(
+                    "module `{module_name}` sets `autoScalaLibrary := false` but explicitly depends on `scala-library`/`scala3-library`; keeping Scala enabled instead of emitting `scala: none`"
+                ),
+            });
+        } else if module.cross_paths == Some(true)
+            || has_scala_cross_dep
+            || has_compiler_plugins
+            || has_explicit_scala_version
+        {
+            warnings.push(ImportWarning {
+                file: None,
+                line: None,
+                kind: "scala-version",
+                message: format!(
+                    "module `{module_name}` sets `autoScalaLibrary := false` alongside Scala settings/dependencies; keeping Scala enabled instead of emitting `scala: none`"
+                ),
+            });
+        } else if has_positive_java_evidence {
+            return (true, Vec::new());
+        } else {
+            warnings.push(ImportWarning {
+                file: None,
+                line: None,
+                kind: "scala-version",
+                message: format!(
+                    "module `{module_name}` sets `autoScalaLibrary := false` without `crossPaths := false` or Java sources; keeping Scala enabled (set `scala: none` manually if this module is Java-only)"
+                ),
+            });
+        }
     }
     let mut scalas = resolve_scala_list(module, warnings);
     if scalas.is_empty() {
@@ -570,17 +663,19 @@ fn resolve_module_fields(
     let mut runtime_dependencies = IndexMap::new();
     let mut test_dependencies = IndexMap::new();
     let mut compiler_plugins = IndexMap::new();
-    let mut seen_versions: HashMap<String, String> = HashMap::new();
+    let mut base_seen_versions: HashMap<String, String> = HashMap::new();
 
     for dep in &settings.dependencies {
         insert_dep(
             dep,
+            name,
+            &effective_platforms,
             java_only,
             &mut dependencies,
             &mut provided_dependencies,
             &mut runtime_dependencies,
             &mut test_dependencies,
-            &mut seen_versions,
+            &mut base_seen_versions,
             warnings,
         );
     }
@@ -602,6 +697,9 @@ fn resolve_module_fields(
 
     // Map variant overrides, expanding `"2"` and filtering to selectors that match this module's variants
     let mut variants: IndexMap<String, ResolvedVariant> = IndexMap::new();
+    // Scope version-conflict tracking per variant, seeded from base deps so distinct variants
+    // (e.g., `2.13` vs `3`) can independently choose different dependency versions.
+    let mut variant_seen_versions: HashMap<String, HashMap<String, String>> = HashMap::new();
 
     // CrossType.Full source directories (`shared/src/...` + per-platform `<plat>/src/...`)
     let (sources, resources, test_sources, test_resources) =
@@ -633,11 +731,13 @@ fn resolve_module_fields(
     for (raw_sel, ov) in &settings.variant_overrides {
         let expanded = expand_selector(raw_sel, &scalas);
         for sel in expanded {
-            if !selector_matches_any(&sel, &effective_platforms, &scalas) {
+            let matched_platforms = selector_matching_platforms(&sel, &effective_platforms, &scalas);
+            if matched_platforms.is_empty() {
                 continue;
             }
+            let seen = variant_seen_versions.entry(sel.clone()).or_insert_with(|| base_seen_versions.clone());
             let rv = variants.entry(sel).or_default();
-            apply_overlay_to_variant(rv, ov, java_only, &mut seen_versions, warnings);
+            apply_overlay_to_variant(rv, ov, name, &matched_platforms, java_only, seen, warnings);
         }
     }
     variants.retain(|_, v| !v.is_empty());
@@ -695,29 +795,26 @@ fn expand_selector(raw: &str, scalas: &[ScalaVersion]) -> Vec<String> {
     }
 }
 
-fn selector_matches_any(selector: &str, platforms: &[Platform], scalas: &[ScalaVersion]) -> bool {
+fn selector_matching_platforms(selector: &str, platforms: &[Platform], scalas: &[ScalaVersion]) -> Vec<Platform> {
     let Ok(parsed) = VariantSelector::parse(selector) else {
-        return false;
+        return Vec::new();
     };
+    let mut matched = Vec::new();
     for &p in platforms {
-        if scalas.is_empty() {
-            if parsed.matches(p, None) {
-                return true;
-            }
-        } else {
-            for s in scalas {
-                if parsed.matches(p, Some(s)) {
-                    return true;
-                }
-            }
+        let hits =
+            if scalas.is_empty() { parsed.matches(p, None) } else { scalas.iter().any(|s| parsed.matches(p, Some(s))) };
+        if hits {
+            matched.push(p);
         }
     }
-    false
+    matched
 }
 
 #[allow(clippy::too_many_arguments)]
 fn insert_dep(
     dep: &ParsedDep,
+    module_name: &str,
+    target_platforms: &[Platform],
     java_only: bool,
     dependencies: &mut IndexMap<String, DepEntry>,
     provided_dependencies: &mut IndexMap<String, DepEntry>,
@@ -737,6 +834,22 @@ fn insert_dep(
             ),
         });
         return;
+    }
+    if dep.cross == CrossKind::Binary && !dep.platform_cross {
+        let non_jvm: Vec<&str> = target_platforms.iter().filter(|p| **p != Platform::Jvm).map(|p| p.as_str()).collect();
+        if !non_jvm.is_empty() {
+            warnings.push(ImportWarning {
+                file: None,
+                line: Some(dep.line),
+                kind: "dependency",
+                message: format!(
+                    "skipping Scala-only `%%` dependency `{}` on module `{module_name}` targeting non-JVM platform(s) [{}]; scpm's `::` adds platform suffixes on non-JVM platforms (use `%%%` for cross-platform dependencies, move JVM-only deps to `variants.jvm`, or specify an explicit `org:name_<scalaBin>` coordinate)",
+                    dep.coord_string(),
+                    non_jvm.join(", ")
+                ),
+            });
+            return;
+        }
     }
     let coord = dep.coord_string();
     if let Err(e) = Coord::parse(&coord) {
@@ -774,9 +887,12 @@ fn insert_dep(
     target.insert(coord, entry);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_overlay_to_variant(
     rv: &mut ResolvedVariant,
     ov: &VariantOverlay,
+    module_name: &str,
+    target_platforms: &[Platform],
     java_only: bool,
     seen_versions: &mut HashMap<String, String>,
     warnings: &mut Vec<ImportWarning>,
@@ -790,6 +906,8 @@ fn apply_overlay_to_variant(
     for dep in &ov.dependencies {
         insert_dep(
             dep,
+            module_name,
+            target_platforms,
             java_only,
             &mut rv.dependencies,
             &mut rv.provided_dependencies,
@@ -868,9 +986,9 @@ fn extract_shared_catalog(
     modules: &mut [ResolvedModule],
     ws_default_scala: Option<&ScalaVersion>,
 ) -> IndexMap<String, String> {
-    let mut coord_versions: IndexMap<String, Vec<String>> = IndexMap::new();
+    let mut coord_versions: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for m in modules.iter() {
-        let mut module_coords: HashSet<(&str, &str)> = HashSet::new();
+        let mut module_coords: BTreeSet<(&str, &str)> = BTreeSet::new();
         for map in [&m.dependencies, &m.provided_dependencies, &m.runtime_dependencies, &m.test_dependencies] {
             for (k, v) in map {
                 if k.contains(':') && v.version != "workspace:*" {
@@ -924,21 +1042,24 @@ fn collect_resolvers(raw: &[ParsedResolver]) -> Vec<ParsedResolver> {
     let mut has_custom = false;
     let mut has_central = false;
     for r in raw {
-        if r.id == "central" {
+        if r.url.is_none() {
+            // Built-in Maven Central
             has_central = true;
-            if !deduped.iter().any(|x| x.id == "central") {
-                deduped.push(r.clone());
+            if !deduped.iter().any(|x| x.url.is_none()) {
+                deduped.push(ParsedResolver { id: "central".into(), url: None });
             }
         } else {
             has_custom = true;
             if !deduped.iter().any(|x| x.url == r.url) {
                 let mut item = r.clone();
-                if deduped.iter().any(|x| x.id == item.id) {
+                // Reserve `"central"` for the built-in Maven Central resolver.
+                if item.id == "central" || deduped.iter().any(|x| x.id == item.id) {
+                    let base = item.id.clone();
                     let mut n = 2;
-                    while deduped.iter().any(|x| x.id == format!("{}-{n}", item.id)) {
+                    while deduped.iter().any(|x| x.id == format!("{base}-{n}")) {
                         n += 1;
                     }
-                    item.id = format!("{}-{n}", item.id);
+                    item.id = format!("{base}-{n}");
                 }
                 deduped.push(item);
             }
