@@ -300,7 +300,11 @@ fn acquire_output_lock(canon_root: &Path) -> Result<fs::File, ImportError> {
     for b in &digest[..16] {
         let _ = write!(hex, "{b:02x}");
     }
-    let lock_path = std::env::temp_dir().join(format!("scpm-import-{hex}.lock"));
+    let lock_dir = dirs::cache_dir()
+        .map(|d| d.join("scpm").join("locks"))
+        .filter(|d| fs::create_dir_all(d).is_ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let lock_path = lock_dir.join(format!("scpm-import-{hex}.lock"));
     let mut opts = fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -375,14 +379,14 @@ fn write_staged_atomic(canon_root: &Path, rel_path: &str, bytes: &[u8]) -> Resul
             canon_root.display(),
         )));
     }
-    match fs::symlink_metadata(&dest) {
+    let existing_perms = match fs::symlink_metadata(&dest) {
         Ok(meta) if meta.file_type().is_symlink() => {
             return Err(ImportError::Usage(format!("refusing to write through symlink `{}`", dest.display())));
         }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Ok(meta) => Some(meta.permissions()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(ImportError::Io(format!("cannot inspect {}: {e}", dest.display()))),
-    }
+    };
 
     let mut tmp = tempfile::Builder::new()
         .prefix(".scpm-import-")
@@ -391,6 +395,10 @@ fn write_staged_atomic(canon_root: &Path, rel_path: &str, bytes: &[u8]) -> Resul
     tmp.write_all(bytes)
         .and_then(|()| tmp.flush())
         .map_err(|e| ImportError::Io(format!("cannot write staged file for {}: {e}", dest.display())))?;
+    if let Some(perms) = existing_perms {
+        fs::set_permissions(tmp.path(), perms)
+            .map_err(|e| ImportError::Io(format!("cannot preserve permissions for {}: {e}", dest.display())))?;
+    }
 
     // Re-verify path components and root containment immediately before renaming into place.
     let dest = ensure_no_symlink_escape(canon_root, rel_path)?;

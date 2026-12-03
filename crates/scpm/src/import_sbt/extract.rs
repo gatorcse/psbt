@@ -1380,6 +1380,14 @@ fn apply_setting_item(
                     }
                 } else {
                     out.scalac_options.clear();
+                    for (sel, ov) in &mut out.variant_overrides {
+                        if !selector_belongs_to_platform(sel, "jvm")
+                            && !selector_belongs_to_platform(sel, "js")
+                            && !selector_belongs_to_platform(sel, "native")
+                        {
+                            ov.scalac_options.clear();
+                        }
+                    }
                 }
             }
             let configured_scalas = effective_configured_scalas(out, build_scalas);
@@ -1410,6 +1418,14 @@ fn apply_setting_item(
                     }
                 } else {
                     out.javac_options.clear();
+                    for (sel, ov) in &mut out.variant_overrides {
+                        if !selector_belongs_to_platform(sel, "jvm")
+                            && !selector_belongs_to_platform(sel, "js")
+                            && !selector_belongs_to_platform(sel, "native")
+                        {
+                            ov.javac_options.clear();
+                        }
+                    }
                 }
             }
             let configured_scalas = effective_configured_scalas(out, build_scalas);

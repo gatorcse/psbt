@@ -192,7 +192,16 @@ impl Writer {
                 Op::Replaced { path, original, expected_on_undo } => {
                     let safe_to_restore = match expected_on_undo {
                         Some(written) => match fs::read(&path) {
-                            Ok(current) => current == written,
+                            Ok(current) if current == written => true,
+                            Ok(current) if current == original => false,
+                            Ok(_) => {
+                                errors.push(io_error(
+                                    "restore",
+                                    &path,
+                                    io::Error::other("modified concurrently; leaving file unchanged"),
+                                ));
+                                false
+                            }
                             Err(e) => {
                                 errors.push(io_error("read", &path, e));
                                 false
@@ -213,8 +222,7 @@ impl Writer {
                         }
                     }
                     None => {
-                        if path.exists()
-                            && let Err(e) = fs::remove_file(&path)
+                        if let Err(e) = fs::remove_file(&path)
                             && e.kind() != io::ErrorKind::NotFound
                         {
                             errors.push(io_error("remove", &path, e));

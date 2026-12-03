@@ -112,15 +112,15 @@ runs:
           echo "updated=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
-        if git diff --quiet -- scpm-lock.yaml && [[ -z "$(git ls-files --others --exclude-standard -- scpm-lock.yaml)" ]]; then
+        if git diff --quiet HEAD -- scpm-lock.yaml && [[ -z "$(git ls-files --others --exclude-standard -- scpm-lock.yaml)" ]]; then
           echo "scpm-lock.yaml is already up to date."
           echo "updated=false" >> "$GITHUB_OUTPUT"
           exit 0
         fi
         git config user.name "$GIT_USER_NAME"
         git config user.email "$GIT_USER_EMAIL"
-        git add scpm-lock.yaml
-        git commit -m "$COMMIT_MESSAGE"
+        git add -- scpm-lock.yaml
+        git commit -m "$COMMIT_MESSAGE" -- scpm-lock.yaml
         if [[ "$DO_PUSH" == "true" ]]; then
           # Push using an explicit refspec so detached HEAD checkouts still push to the target PR branch.
           if [[ -n "$TARGET_BRANCH" ]]; then

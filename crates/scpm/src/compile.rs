@@ -432,7 +432,8 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
 }
 
 fn portable_path(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+    let text = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    if cfg!(windows) { text.replace('\\', "/") } else { text.into_owned() }
 }
 
 /// Normalizes workspace-anchored paths in `scalac_options` (compiler plugins and SemanticDB
