@@ -57,6 +57,7 @@ pub(super) struct DebugSessionHandle {
     stdin: Mutex<Option<ChildStdin>>,
     stopped: AtomicBool,
     exited: Arc<AtomicBool>,
+    lifecycle: Mutex<()>,
 }
 
 impl DebugSessionHandle {
@@ -70,6 +71,7 @@ impl DebugSessionHandle {
         while !self.exited.load(Ordering::SeqCst) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
+        let _lifecycle = lock(&self.lifecycle);
         if !self.exited.load(Ordering::SeqCst) {
             kill_group(self.pid);
         }
@@ -579,6 +581,7 @@ impl Server {
             stdin: Mutex::new(Some(stdin)),
             stopped: AtomicBool::new(false),
             exited: exited.clone(),
+            lifecycle: Mutex::new(()),
         });
         {
             let mut sessions = lock(&self.debug_sessions);
@@ -658,11 +661,14 @@ impl Server {
                 if !sent_listening {
                     let _ = listen_tx.send(Err("debug adapter exited before listening".into()));
                 }
-                // Reap any surviving child debuggees before waiting/reusing the PID, even if
-                // `stop()` raced with an abrupt adapter exit.
-                kill_group(handle.pid);
-                let _ = child.wait();
-                exited.store(true, Ordering::SeqCst);
+                {
+                    // Serialize process-group signals against `child.wait()` so `stop()` cannot
+                    // signal a recycled PID after reaping.
+                    let _lifecycle = lock(&handle.lifecycle);
+                    kill_group(handle.pid);
+                    let _ = child.wait();
+                    exited.store(true, Ordering::SeqCst);
+                }
                 lock(&server.debug_sessions).remove(&handle.id);
             });
         }
