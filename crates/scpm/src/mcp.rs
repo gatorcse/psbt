@@ -311,6 +311,10 @@ impl Server {
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
             "classpath" => self.classpath(&args),
+            "add_dependency" => self.add_dependency(&args),
+            "remove_dependency" => self.remove_dependency(&args),
+            "update" => self.update_deps(&args),
+            "outdated" => self.outdated_deps(&args),
             _ => Err(tool_error(format!("unknown tool `{name}`"))),
         }
     }
@@ -564,6 +568,82 @@ impl Server {
         Ok(doc)
     }
 
+    fn add_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+        let coord = args["coord"].as_str().unwrap_or_default();
+        let spec = match args["version"].as_str().filter(|v| !v.is_empty()) {
+            Some(ver) if !coord.contains('@') => format!("{coord}@{ver}"),
+            _ => coord.to_string(),
+        };
+        let scope = match args["scope"].as_str() {
+            Some(s) => crate::deps::DepScope::from_name(s).ok_or_else(|| tool_error(format!("unknown scope `{s}`")))?,
+            None => crate::deps::DepScope::Compile,
+        };
+        let opts = crate::deps::AddOptions {
+            specs: vec![spec],
+            module: args["module"].as_str().map(str::to_string),
+            scope,
+            catalog: args["catalog"].as_str().map(str::to_string),
+            save_range: args["saveRange"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            no_lock: args["noLock"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::add(&self.start, &opts)?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn remove_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+        let coord = args["coord"].as_str().unwrap_or_default().to_string();
+        let scope = match args["scope"].as_str() {
+            Some(s) => {
+                Some(crate::deps::DepScope::from_name(s).ok_or_else(|| tool_error(format!("unknown scope `{s}`")))?)
+            }
+            None => None,
+        };
+        let opts = crate::deps::RemoveOptions {
+            coords: vec![coord],
+            module: args["module"].as_str().map(str::to_string),
+            scope,
+            prune_catalog: args["pruneCatalog"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            no_lock: args["noLock"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::remove(&self.start, &opts)?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn update_deps(&self, args: &Value) -> Result<Value, ToolError> {
+        let strings = |k: &str| -> Vec<String> {
+            args[k].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+        };
+        let opts = crate::deps::UpdateOptions {
+            selectors: strings("selectors"),
+            filters: strings("targets"),
+            latest: args["latest"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::update(&self.start, &opts)?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn outdated_deps(&self, args: &Value) -> Result<Value, ToolError> {
+        let targets: Vec<String> =
+            args["targets"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        let opts = crate::deps::OutdatedOptions {
+            filters: targets,
+            prerelease: args["prerelease"].as_bool().unwrap_or(false),
+            all: args["all"].as_bool().unwrap_or(false),
+        };
+        let mut report = crate::deps::outdated(&self.start, &opts)?;
+        let cap = max_items(args);
+        let more = report.outdated.len().saturating_sub(cap);
+        report.outdated.truncate(cap);
+        let mut doc = serde_json::to_value(report)?;
+        if more > 0 {
+            doc["moreOutdated"] = more.into();
+        }
+        Ok(doc)
+    }
+
     fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = params["uri"].as_str().unwrap_or_default();
         let internal = |e: ToolError| (INTERNAL_ERROR, e.message);
@@ -755,6 +835,44 @@ fn tools() -> Value {
         {"name": "classpath", "description": "Classpath of one variant as absolute paths.",
          "inputSchema": schema(json!({"target": {"type": "string"}, "kind": {"type": "string", "enum": ["compile", "runtime", "test-compile", "test-runtime"]}}), json!(["target"])),
          "annotations": build},
+        {"name": "add_dependency", "description": "Add a dependency to a module's scpm.yaml (preserving comments) and update scpm-lock.yaml.",
+         "inputSchema": schema(json!({
+             "coord": {"type": "string", "description": "Coordinate (`org::name`, `org::name@version`, `org:name`, `org:::name`)"},
+             "version": {"type": "string", "description": "Optional version or range (resolved to latest release if omitted)"},
+             "module": {"type": "string", "description": "Target module name (optional in single-module workspaces)"},
+             "scope": {"type": "string", "enum": ["compile", "test", "provided", "runtime", "plugin"]},
+             "catalog": {"type": "string", "description": "Write version to a catalog (`\"\"` or `\"default\"` for default catalog, else named catalog)"},
+             "saveRange": {"type": "boolean", "description": "Save a caret range (`^x.y.z`) instead of an exact version"},
+             "dryRun": {"type": "boolean", "description": "Preview edits without writing files or locking"},
+             "noLock": {"type": "boolean", "description": "Edit manifests without re-locking"}
+         }), json!(["coord"])),
+         "annotations": build},
+        {"name": "remove_dependency", "description": "Remove a dependency from a module's scpm.yaml (preserving comments) and update scpm-lock.yaml.",
+         "inputSchema": schema(json!({
+             "coord": {"type": "string", "description": "Coordinate (or workspace module name) to remove"},
+             "module": {"type": "string", "description": "Target module name (optional in single-module workspaces)"},
+             "scope": {"type": "string", "enum": ["compile", "test", "provided", "runtime", "plugin"]},
+             "pruneCatalog": {"type": "boolean", "description": "Remove unreferenced catalog entry too"},
+             "dryRun": {"type": "boolean", "description": "Preview removals without writing files or locking"},
+             "noLock": {"type": "boolean", "description": "Edit manifests without re-locking"}
+         }), json!(["coord"])),
+         "annotations": build},
+        {"name": "update", "description": "Re-resolve dependency version ranges within bounds (or bump exact/catalog specs with `latest: true`).",
+         "inputSchema": schema(json!({
+             "selectors": {"type": "array", "items": {"type": "string"}, "description": "Dependency coordinate selectors (`org::name`, `name`, `org::*`)"},
+             "targets": targets,
+             "latest": {"type": "boolean", "description": "Also bump exact and catalog specs in manifests to the latest release"},
+             "dryRun": {"type": "boolean", "description": "Preview updates without writing files or locking"}
+         }), json!([])),
+         "annotations": build},
+        {"name": "outdated", "description": "Check configured repositories for newer versions of workspace dependencies.",
+         "inputSchema": schema(json!({
+             "targets": targets,
+             "prerelease": {"type": "boolean", "description": "Include pre-release versions in `latest`"},
+             "all": {"type": "boolean", "description": "Include up-to-date dependencies too"},
+             "maxItems": max
+         }), json!([])),
+         "annotations": {"readOnlyHint": true, "idempotentHint": true, "openWorldHint": true}},
     ])
 }
 

@@ -307,6 +307,10 @@ fn hash_files(paths: Vec<&Path>) -> Vec<io::Result<String>> {
 /// Which requests use it is decided by [`ProxySettings::route`], the same matcher `scpm config
 /// explain` uses and `cs`'s `http.nonProxyHosts` is built to agree with. Redirects never go
 /// from HTTPS to plain HTTP, as in coursier.
+pub(crate) fn http_client(proxy: Option<&ProxySettings>) -> reqwest::Result<reqwest::Client> {
+    client(proxy)
+}
+
 fn client(proxy: Option<&ProxySettings>) -> reqwest::Result<reqwest::Client> {
     let routes = proxy.cloned();
     let mut builder = reqwest::Client::builder()

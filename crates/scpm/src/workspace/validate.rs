@@ -182,12 +182,22 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         (policy.minimum_release_age.is_some(), "policy.minimumReleaseAge", 3),
         (!policy.minimum_release_age_exclude.is_empty(), "policy.minimumReleaseAgeExclude", 3),
         (policy.security_bypass.is_some(), "policy.securityBypass", 3),
-        (policy.version_conflicts.is_some(), "policy.versionConflicts", 3),
     ];
     for (used, key, phase) in unsupported {
         if used {
             diags.push(ctx.in_ws(not_supported(key, &format!("`{key}`"), phase)));
         }
+    }
+    if let Some(vc) = &policy.version_conflicts
+        && !matches!(vc.as_str(), "error" | "warn" | "off")
+    {
+        diags.push(
+            ctx.in_ws(
+                Diagnostic::new(format!("unknown `policy.versionConflicts` value `{vc}`"))
+                    .at_key("policy.versionConflicts")
+                    .with_help("use `error` (default), `warn`, or `off`"),
+            ),
+        );
     }
 
     // Every preset is validated once here, whether or not a module uses it.

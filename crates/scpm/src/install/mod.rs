@@ -60,6 +60,34 @@ pub struct InstallOptions {
     /// Move a lock whose header came from an older default set to the current one (an explicit
     /// `scpm install`, not the install before `compile`, `test` or `run`); never when frozen.
     pub upgrade_systems: bool,
+    /// Re-select matching range specifiers against repositories instead of keeping previously
+    /// locked range selections (`scpm update`).
+    pub reselect: Reselect,
+}
+
+/// Which range specifiers to re-select against repositories during `install` (`scpm update`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum Reselect {
+    #[default]
+    None,
+    /// Re-select range specifiers matching `variants` (all if `None`) and `coords` (all if `None`).
+    Matching { variants: Option<BTreeSet<String>>, coords: Option<BTreeSet<String>> },
+}
+
+impl Reselect {
+    fn is_active(&self) -> bool {
+        !matches!(self, Reselect::None)
+    }
+
+    fn matches(&self, variant_id: &str, coord: &str) -> bool {
+        match self {
+            Reselect::None => false,
+            Reselect::Matching { variants, coords } => {
+                variants.as_ref().is_none_or(|vs| vs.contains(variant_id))
+                    && coords.as_ref().is_none_or(|cs| cs.contains(coord))
+            }
+        }
+    }
 }
 
 /// Which systems' files a restore downloads.
@@ -523,6 +551,44 @@ fn install_moving(
         stale.sort();
         boot_unmarked = !previous.boot.is_empty() && !previous.boot_full_context;
     }
+    // `scpm update`: mark variants with matching range dependencies (and their downstreams) stale,
+    // and collect catalog keys that must be re-selected instead of reused from the previous lock.
+    let mut reselect_catalogs: BTreeSet<String> = BTreeSet::new();
+    if !opts.frozen && opts.reselect.is_active() {
+        let mut reselect_variants: BTreeSet<String> = BTreeSet::new();
+        for v in ws.variants() {
+            for dep in versioned(v) {
+                if !matches!(dep.version, VersionSpec::Range { .. }) {
+                    continue;
+                }
+                if opts.reselect.matches(&v.id, &dep.coord.to_string()) {
+                    reselect_variants.insert(v.id.clone());
+                    if let Some(key) = catalog_key(v, dep) {
+                        reselect_catalogs.insert(key);
+                    }
+                }
+            }
+        }
+        // Any variant sharing a re-selected catalog key also needs to re-lock.
+        if !reselect_catalogs.is_empty() {
+            for v in ws.variants() {
+                if versioned(v).any(|d| catalog_key(v, d).is_some_and(|k| reselect_catalogs.contains(&k))) {
+                    reselect_variants.insert(v.id.clone());
+                }
+            }
+        }
+        // Downstream variants whose joint classpaths include a re-selected variant also re-lock.
+        for v in ws.variants() {
+            let affected = reselect_variants.contains(&v.id)
+                || ClasspathKind::ALL
+                    .iter()
+                    .any(|k| upstream_variants(graph, &v.id, *k).iter().any(|u| reselect_variants.contains(u)));
+            if affected && !stale.contains(&v.id) {
+                stale.push(v.id.clone());
+            }
+        }
+        stale.sort();
+    }
     if opts.frozen
         && let Some(n) = previous.native_mappings.filter(|n| *n != table.version)
     {
@@ -615,13 +681,15 @@ fn install_moving(
         repos: &repos,
         cache: &cache,
         previous: &previous.catalogs,
+        reselect_catalogs,
         catalogs: Mutex::new(BTreeMap::new()),
         listed: Mutex::new(HashMap::new()),
         sidecar: &sidecar,
     };
     // Ranges are never re-selected implicitly (design §5.5): seed every dependency whose spec is
     // unchanged with the version the previous lock selected, stale variants included. Only new
-    // or edited specs are selected. Catalog ranges go through the shared catalog selections.
+    // or edited specs are selected (and those explicitly re-selected by `scpm update`). Catalog
+    // ranges go through the shared catalog selections.
     let mut chosen: HashMap<(String, String), String> = HashMap::new();
     for v in ws.variants() {
         let Some(prev) = previous.variants.get(&v.id) else { continue };
@@ -630,6 +698,9 @@ fn install_moving(
             // catalog entry keeps the spec text `catalog`), and catalog ranges are shared
             // through the lock's catalog selections.
             if !matches!(dep.version, VersionSpec::Range { .. }) || catalog_key(v, dep).is_some() {
+                continue;
+            }
+            if opts.reselect.matches(&v.id, &dep.coord.to_string()) {
                 continue;
             }
             let key = specifier_key(v, dep);
@@ -723,6 +794,68 @@ fn install_moving(
     }
     if !errors.is_empty() {
         return Err(InstallError::Resolve(errors.join("\n")));
+    }
+
+    // Eviction compatibility checks (`versionScheme` + `policy.versionConflicts`, design §5.5).
+    let conflict_policy =
+        crate::version_scheme::ConflictPolicy::from_config(ws.config.policy.version_conflicts.as_deref());
+    if conflict_policy != crate::version_scheme::ConflictPolicy::Off && !requests.is_empty() && !ctx.systems.is_empty()
+    {
+        let resolved_files: HashMap<String, std::path::PathBuf> =
+            all.iter().flat_map(|req| results[*req].artifacts()).map(|a| (a.key.clone(), a.file.clone())).collect();
+        let mut graph_cache: HashMap<&ResolveRequest, crate::resolver::DependencyGraph> = HashMap::new();
+        let mut conflict_msgs: Vec<String> = Vec::new();
+        let s = sidecar.get()?;
+        let system = &ctx.systems[0];
+        for ((variant_id, _kind), req) in &requests {
+            if req.dependencies.is_empty() && req.intransitive.is_empty() {
+                continue;
+            }
+            if !graph_cache.contains_key(req) {
+                let dep_graph =
+                    s.graph(req, system, &ctx.jdk, &repos, &cache).map_err(|e| with_notice(e.into(), &repos, true))?;
+                graph_cache.insert(req, dep_graph);
+            }
+            let dep_graph = &graph_cache[req];
+            let overrides: std::collections::HashSet<String> = req
+                .forced
+                .iter()
+                .filter_map(|f| {
+                    let mut p = f.split(':');
+                    Some(format!("{}:{}", p.next()?, p.next()?))
+                })
+                .collect();
+            let conflicts = crate::version_scheme::find_conflicts(
+                variant_id,
+                req,
+                dep_graph,
+                &resolved_files,
+                &overrides,
+                &cache,
+                &repos,
+            );
+            for c in conflicts {
+                let formatted = crate::version_scheme::format_conflict(&c, ws.settings_file());
+                if !conflict_msgs.contains(&formatted) {
+                    conflict_msgs.push(formatted);
+                }
+            }
+        }
+        if !conflict_msgs.is_empty() {
+            match conflict_policy {
+                crate::version_scheme::ConflictPolicy::Error => {
+                    return Err(InstallError::Resolve(conflict_msgs.join("\n\n")));
+                }
+                crate::version_scheme::ConflictPolicy::Warn => {
+                    for msg in conflict_msgs {
+                        if !warnings.contains(&msg) {
+                            warnings.push(msg);
+                        }
+                    }
+                }
+                crate::version_scheme::ConflictPolicy::Off => {}
+            }
+        }
     }
     for (name, req) in &boot_requests {
         lock.boot.insert(name.clone(), results[req].classpath(Vec::new()));

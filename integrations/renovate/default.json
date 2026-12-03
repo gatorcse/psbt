@@ -1,0 +1,32 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Shareable Renovate preset for scpm workspaces (scpm.yaml and scpm-workspace.yaml) using JSONata custom managers with Maven datasource and Scala cross-version resolution.",
+  "customManagers": [
+    {
+      "customType": "jsonata",
+      "fileFormat": "yaml",
+      "description": "Manage dependencies, compiler plugins, BOMs, overrides, and catalogs in scpm.yaml",
+      "managerFilePatterns": [
+        "/(^|/)scpm\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "($rawScala := $type(scala) = 'array' ? scala[0] : (scala ? scala : toolchain.scala); $scalaFull := $rawScala ? $string($rawScala) : '3'; $scalaBin := $substring($scalaFull, 0, 2) = '3.' or $scalaFull = '3' ? '3' : $join($split($scalaFull, '.')[0..1], '.'); $sections := [dependencies, testDependencies, providedDependencies, runtimeDependencies, compilerPlugins, boms, overrides, catalog, $each(catalogs, function($v) { $v })]; $sections.$spread().($k := $keys($)[0]; $val := $lookup($, $k); $ver := $type($val) = 'object' ? $val.version : $val; ($type($ver) = 'string' and $contains($k, ':') and $not($contains($ver, 'workspace:')) and $not($contains($ver, 'catalog'))) ? {'depName': $contains($k, ':::') ? ($split($k, ':::')[0] & ':' & $split($k, ':::')[1] & '_' & $scalaFull) : ($contains($k, '::') ? ($split($k, '::')[0] & ':' & $split($k, '::')[1] & '_' & $scalaBin) : $k), 'currentValue': $ver} : null)[depName != null])"
+      ],
+      "datasourceTemplate": "maven",
+      "versioningTemplate": "maven"
+    },
+    {
+      "customType": "jsonata",
+      "fileFormat": "yaml",
+      "description": "Manage catalogs, BOMs, overrides, and preset dependencies in scpm-workspace.yaml",
+      "managerFilePatterns": [
+        "/(^|/)scpm-workspace\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "($scalaFull := toolchain.scala ? $string(toolchain.scala) : '3'; $scalaBin := $substring($scalaFull, 0, 2) = '3.' or $scalaFull = '3' ? '3' : $join($split($scalaFull, '.')[0..1], '.'); $presetDeps := $each(presets, function($p) { [$p.dependencies, $p.testDependencies, $p.providedDependencies, $p.runtimeDependencies, $p.compilerPlugins, $p.boms] }); $sections := [catalog, boms, overrides, $each(catalogs, function($v) { $v }), $presetDeps]; $sections.$spread().($k := $keys($)[0]; $val := $lookup($, $k); $ver := $type($val) = 'object' ? $val.version : $val; ($type($ver) = 'string' and $contains($k, ':') and $not($contains($ver, 'workspace:')) and $not($contains($ver, 'catalog'))) ? {'depName': $contains($k, ':::') ? ($split($k, ':::')[0] & ':' & $split($k, ':::')[1] & '_' & $scalaFull) : ($contains($k, '::') ? ($split($k, '::')[0] & ':' & $split($k, '::')[1] & '_' & $scalaBin) : $k), 'currentValue': $ver} : null)[depName != null])"
+      ],
+      "datasourceTemplate": "maven",
+      "versioningTemplate": "maven"
+    }
+  ]
+}

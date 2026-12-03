@@ -234,7 +234,7 @@ impl MavenVersion {
 
     /// The first three numeric components, padding with zeros: `1.2` → `[1, 2, 0]`. `None` if
     /// one does not fit a `u128`.
-    fn numeric_prefix(&self) -> Option<[u128; 3]> {
+    pub(crate) fn numeric_prefix(&self) -> Option<[u128; 3]> {
         let mut out = [0; 3];
         for (slot, item) in out.iter_mut().zip(&self.items) {
             match item {
