@@ -194,13 +194,14 @@ pub fn run_tests(
     reporter: &Arc<Reporter>,
     cancel: &CancelToken,
 ) -> bool {
-    reporter.set_stream_logs(variants.len() == 1);
-    let all_ok = Mutex::new(true);
-    let queue = Mutex::new(variants.to_vec());
     // Serialize variants when a JDWP debug agent is configured so two test JVMs never collide on
-    // the same fixed port (e.g. `--debug=5005`).
+    // the same fixed port (e.g. `--debug=5005`), and stream logs immediately so `--debug=0`
+    // prints its ephemeral JDWP port before waiting for a debugger to attach.
     let has_debug_agent =
         opts.jvm_options.iter().any(|o| o.starts_with("-agentlib:jdwp=") || o.starts_with("-Xrunjdwp:"));
+    reporter.set_stream_logs(variants.len() == 1 || has_debug_agent);
+    let all_ok = Mutex::new(true);
+    let queue = Mutex::new(variants.to_vec());
     let parallelism = if has_debug_agent {
         1
     } else {

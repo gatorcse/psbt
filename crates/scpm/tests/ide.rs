@@ -791,6 +791,10 @@ fn metals_v2_launcher_importer_and_debug_flags() {
     impl Drop for ChildGuard {
         fn drop(&mut self) {
             if let Some(mut c) = self.0.take() {
+                #[cfg(windows)]
+                {
+                    let _ = StdCommand::new("taskkill").args(["/F", "/T", "/PID", &c.id().to_string()]).status();
+                }
                 let _ = c.kill();
                 let _ = c.wait();
             }

@@ -747,8 +747,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 if cli.json {
                     print_json(&plan)?;
                 } else {
-                    let mut parts: Vec<String> =
-                        plan.env.iter().map(|(k, v)| format!("{k}={}", shell_word(v))).collect();
+                    let mut parts: Vec<String> = Vec::new();
+                    if !plan.env.is_empty() {
+                        parts.push("env".into());
+                        for (k, v) in &plan.env {
+                            parts.push(shell_word(&format!("{k}={v}")));
+                        }
+                        parts.push("--".into());
+                    }
                     parts.extend(plan.argv.iter().map(|a| shell_word(a)));
                     println!("{}", parts.join(" "));
                 }
