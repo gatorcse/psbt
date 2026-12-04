@@ -10,7 +10,7 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 - **Worktrees:** Do feature/fix work in dedicated git worktrees on branches; keep `main` clean.
 - **No unapproved writes:** Commit or push only when asked. Never merge a PR, push a `v*` tag, or publish a release without explicit user approval.
 - **Attribution:** End every GitHub PR body, review, comment, and thread reply posted on the user's behalf with a footer identifying the active agent (e.g., `🤖 Generated with Antigravity` or `🤖 Generated with [Claude Code](https://claude.com/claude-code)`).
-- **CodeRabbit (`coderabbitai[bot]`):** Fix valid findings silently — do **not** reply just to say "fixed" (replies count against CodeRabbit's 50/hr repo chat rate limit; it re-checks and resolves threads itself). Reply only to disagree/skip (with reason) or ask for clarification. Reply freely to humans and other reviewers.
+- **Review:** After pushing a PR, babysit it for changes from review bots. Address (or explain away) their findings.
 - **CI failures:** Classify before editing; rerun transient network or Maven Central HTTP 429 failures with `gh run rerun <id> --failed`.
 
 ## Tools & Processes
