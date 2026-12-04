@@ -660,6 +660,68 @@ fn committed_schemas_are_up_to_date() {
     }
 }
 
+#[test]
+fn rust_toolchain_matches_mise_toml() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mise = fs::read_to_string(root.join("mise.toml")).expect("read mise.toml");
+    let toolchain = fs::read_to_string(root.join("rust-toolchain.toml")).expect("read rust-toolchain.toml");
+
+    let quoted_after = |text: &str, marker: &str| -> Option<String> {
+        let rest = text.split_once(marker)?.1;
+        Some(rest.split_once('"')?.0.to_string())
+    };
+
+    let rust_line = mise
+        .lines()
+        .find(|line| line.starts_with("rust = { version = \""))
+        .expect("mise.toml must have a `rust = { version = \"...\"` line for release.yml");
+    let mise_version = quoted_after(rust_line, "version = \"").expect("mise.toml rust version");
+    let mut mise_components: Vec<String> = quoted_after(rust_line, "components = \"")
+        .unwrap_or_default()
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    mise_components.sort();
+    assert!(rust_line.contains("mr_boxington = true"), "mise.toml: `[tools].rust` must set `mr_boxington = true`");
+
+    let in_tools = mise
+        .lines()
+        .skip_while(|line| line.trim() != "[tools]")
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .any(|line| line.trim_start().starts_with("mr-boxington =") || line.trim_start().starts_with("mr-boxington="));
+    assert!(in_tools, "mise.toml: `[tools]` must declare `mr-boxington`");
+
+    let toolchain_channel = toolchain
+        .lines()
+        .find_map(|line| quoted_after(line.trim_start(), "channel = \""))
+        .expect("rust-toolchain.toml must declare `channel = \"...\"`");
+    let comps_block = toolchain
+        .split_once("components = [")
+        .and_then(|(_, rest)| rest.split_once(']'))
+        .map(|(inside, _)| inside)
+        .unwrap_or_default();
+    let mut toolchain_components = Vec::new();
+    let mut parts = comps_block.split('"');
+    let _ = parts.next();
+    while let Some(item) = parts.next() {
+        toolchain_components.push(item.to_string());
+        let _ = parts.next();
+    }
+    toolchain_components.sort();
+
+    assert_eq!(
+        mise_version, toolchain_channel,
+        "Rust version mismatch between mise.toml ({mise_version}) and rust-toolchain.toml ({toolchain_channel})"
+    );
+    assert_eq!(
+        mise_components, toolchain_components,
+        "Rust components mismatch between mise.toml ({mise_components:?}) and rust-toolchain.toml ({toolchain_components:?})"
+    );
+}
+
 /// Asserts `needle` occurs exactly once in `haystack`.
 fn once(haystack: &str, needle: &str) {
     assert_eq!(haystack.matches(needle).count(), 1, "expected `{needle}` exactly once in:\n{haystack}");

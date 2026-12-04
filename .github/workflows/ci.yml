@@ -17,12 +17,38 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - name: Check Rust toolchain matches mise.toml
+        run: |
+          python3 - << 'PY'
+          import pathlib, re, tomllib
+
+          mise_text = pathlib.Path("mise.toml").read_text()
+          mise = tomllib.loads(mise_text)
+          tc = tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())
+
+          rust = mise.get("tools", {}).get("rust")
+          assert isinstance(rust, dict), "mise.toml: [tools].rust must be a table"
+          mise_ver = rust.get("version")
+          tc_ver = tc.get("toolchain", {}).get("channel")
+          assert mise_ver == tc_ver, f"Rust version mismatch: mise.toml={mise_ver!r} vs rust-toolchain.toml={tc_ver!r}"
+
+          mise_comps = sorted(c.strip() for c in rust.get("components", "").split(",") if c.strip())
+          tc_comps = sorted(tc.get("toolchain", {}).get("components", []))
+          assert mise_comps == tc_comps, f"Rust components mismatch: mise.toml={mise_comps!r} vs rust-toolchain.toml={tc_comps!r}"
+
+          assert rust.get("mr_boxington") is True, "mise.toml: [tools].rust must set mr_boxington = true"
+          assert "mr-boxington" in mise.get("tools", {}), "mise.toml: [tools] must declare mr-boxington"
+
+          # release.yml parses the Rust version from mise.toml with sed.
+          m = re.search(r'^rust = \{ version = "([^"]+)"', mise_text, re.MULTILINE)
+          assert m and m.group(1) == mise_ver, "mise.toml: keep `rust = { version = \"...\"` first on the line for release.yml"
+          PY
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          install_args: rust
-      - uses: Swatinem/rust-cache@v2
+          install_args: rust mr-boxington
+      - uses: jdx/mr-boxington-action@v1
         with:
-          shared-key: lint
+          cache-key-suffix: lint
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
 
@@ -38,13 +64,12 @@ jobs:
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
-      - uses: jdx/mise-action@v2
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          install_args: rust coursier java sbt
-      - uses: Swatinem/rust-cache@v2
+          install_args: rust mr-boxington coursier java sbt
+      - uses: jdx/mr-boxington-action@v1
         with:
-          shared-key: test
-          save-if: ${{ matrix.shard == 1 }}
+          cache-key-suffix: test
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest

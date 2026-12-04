@@ -132,7 +132,7 @@ sidecar re-locks whole anyway.
 
 ## Development
 
-Tools are pinned in `mise.toml` (Rust, JDK, coursier, sbt).
+Tools are pinned in `mise.toml` (Rust with `mr-boxington`/`mbx`, JDK, coursier, sbt).
 
 ```bash
 mise install

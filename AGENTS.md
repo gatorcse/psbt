@@ -15,7 +15,7 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 
 ## Tools & Processes
 
-- **Mise:** Never run `mise trust`. Run pinned tools via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
+- **Mise:** Never run `mise trust`. Run pinned tools via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims). `mise.toml` enables project-scoped `mr-boxington` (`mbx`) for Cargo (`mr_boxington = true`); do not set `RUSTC_WRAPPER=sccache` (use `MBX_DISABLE=1` if you ever need to bypass `mbx`).
 - **Processes:** Other agents may run `scpm` daemons on this machine. Always use a private `SCPM_DAEMON_DIR`, kill only PIDs you started (never broad `pkill`), and stop any `sbt` servers you start (`sbt --server -batch` runs in the foreground, or stop with `sbt -batch shutdown`).
 - **Worker jars & linters:** After changing `worker/`, rebuild before running Rust tests (see `scpm-dev-loop`) and re-pin `worker/helpers.txt` in the same commit via `scripts/helper-list.sh` if resolver dependencies changed (see `scpm-helper-jars`). In fresh worktrees that do not modify `worker/`, run `scripts/ensure-helpers.sh` to reuse matching helper JARs instead of running a redundant `sbt` build. Run `jactionlint` before pushing `.github/` changes and `shellcheck scripts/*.sh` before pushing script changes.
 
