@@ -16,19 +16,7 @@ use super::lock::interval_contains;
 use super::{ClasspathKind, InstallError, LockContext, ZINC_VERSION, upstream_by_distance, upstream_variants};
 
 pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
-    #[derive(Serialize)]
-    struct Single<'a> {
-        os: &'a str,
-        arch: &'a str,
-        jdk: &'a str,
-    }
-    match ctx.systems.as_slice() {
-        [one] => {
-            let (os, arch) = one.split_once('-').unwrap_or((one.as_str(), ""));
-            serde_json::to_value(Single { os, arch, jdk: &ctx.jdk }).expect("context serializes")
-        }
-        systems => serde_json::json!({ "systems": systems, "jdk": ctx.jdk }),
-    }
+    serde_json::json!({ "systems": ctx.systems, "jdk": ctx.jdk })
 }
 
 /// Scala version used to drive Zinc for Java-only modules when the workspace has no Scala.
@@ -89,18 +77,11 @@ struct UpstreamInputs<'a> {
 struct DependencyInput<'a> {
     scope: Scope,
     coord: String,
-    /// The spec as written: it decides how the version is selected (a plain range reuses the
-    /// variant's selection, `catalog` the workspace's), even when the effective range is equal;
-    /// `catalog:a` and `catalog:b` may also hold the same range but have different locked
-    /// selections, so switching between them must re-lock.
-    spec: &'a str,
-    version: String,
+    version: &'a str,
     exclude: &'a [String],
     classifier: Option<&'a str>,
     kind: Option<&'a str>,
     transitive: bool,
-    /// `natives:`, left out when absent so hashes are what they were before the key existed.
-    #[serde(skip_serializing_if = "Option::is_none")]
     natives: Option<&'a BTreeMap<String, String>>,
 }
 
@@ -109,8 +90,7 @@ impl<'a> From<&'a Dependency> for DependencyInput<'a> {
         DependencyInput {
             scope: d.scope,
             coord: d.coord.to_string(),
-            spec: &d.spec,
-            version: d.version.to_string(),
+            version: &d.version,
             exclude: &d.exclude,
             classifier: d.classifier.as_deref(),
             kind: d.kind.as_deref(),
@@ -147,17 +127,9 @@ fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
     }
 }
 
-/// Each repository's id and URL, plus its `exclusiveGroups` and `alsoServes` when set (left out
-/// otherwise, so locks written before they existed stay fresh).
+/// Each repository's id, URL, `exclusiveGroups`, and `alsoServes`.
 pub(super) fn repo_inputs(repos: &[Repo]) -> Vec<serde_json::Value> {
-    repos
-        .iter()
-        .map(|r| match (r.exclusive_groups.as_slice(), r.also_serves.as_slice()) {
-            ([], []) => serde_json::json!([r.id, r.url]),
-            (exclusive, []) => serde_json::json!([r.id, r.url, exclusive]),
-            (exclusive, also) => serde_json::json!([r.id, r.url, exclusive, also]),
-        })
-        .collect()
+    repos.iter().map(|r| serde_json::json!([&r.id, &r.url, &r.exclusive_groups, &r.also_serves])).collect()
 }
 
 pub(super) fn sha256_json(doc: &serde_json::Value) -> String {
@@ -187,7 +159,9 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
                 .collect()
         })
         .collect();
-    let mut inputs = serde_json::json!({
+    let native_classifiers =
+        (v.platform == Platform::Jvm).then_some(&ws.config.lock.native_classifiers).and_then(|o| o.as_deref());
+    let inputs = serde_json::json!({
         "variant": variant_inputs(v),
         "upstream": upstream,
         "bomOwners": bom_owners,
@@ -197,15 +171,8 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
         "minimumReleaseAge": ws.config.policy.minimum_release_age,
         // Rejected as unsupported for now (so always empty), but part of the contract.
         "minimumReleaseAgeExclude": ws.config.policy.minimum_release_age_exclude,
+        "nativeClassifiers": native_classifiers,
     });
-    // The whole workspace list, in every JVM variant's hash; absent, it adds nothing, so hashes
-    // stay what they were before the key existed. Built-in mappings are never hashed: the
-    // header's `nativeMappings` versions them (design §5.4).
-    if v.platform == Platform::Jvm
-        && let Some(list) = &ws.config.lock.native_classifiers
-    {
-        inputs["nativeClassifiers"] = serde_json::to_value(list).expect("serializes");
-    }
     sha256_json(&inputs)
 }
 
@@ -221,15 +188,15 @@ pub(super) fn artifact_name(variant: &Variant, coord: &Coord) -> String {
     }
 }
 
-/// Adds a dependency at a chosen version to a request.
-pub(super) fn add_dependency(req: &mut ResolveRequest, variant: &Variant, dep: &Dependency, version: &str) {
-    let s = cs_dependency(variant, dep, version);
+/// Adds a dependency to a request.
+pub(super) fn add_dependency(req: &mut ResolveRequest, variant: &Variant, dep: &Dependency) {
+    let s = cs_dependency(variant, dep);
     if dep.transitive { req.dependencies.push(s) } else { req.intransitive.push(s) }
 }
 
-/// The coursier dependency string for a dependency at a chosen version.
-fn cs_dependency(variant: &Variant, dep: &Dependency, version: &str) -> String {
-    let mut s = format!("{}:{}:{version}", dep.coord.org, artifact_name(variant, &dep.coord));
+/// The coursier dependency string for a dependency.
+fn cs_dependency(variant: &Variant, dep: &Dependency) -> String {
+    let mut s = format!("{}:{}:{}", dep.coord.org, artifact_name(variant, &dep.coord), dep.version);
     for ex in &dep.exclude {
         s.push_str(&format!(",exclude={}", ex.replacen(':', "%", 1)));
     }
@@ -252,9 +219,6 @@ pub(super) fn scala_library(variant: &Variant) -> Option<String> {
     })
 }
 
-/// Picks the exact version to request for a dependency declared by a variant.
-pub(crate) type VersionOf<'a> = dyn FnMut(&Variant, &Dependency) -> Result<String, InstallError> + 'a;
-
 /// The joint coursier request for one classpath of a variant: its own dependencies in the
 /// classpath's scopes plus what its upstream variants contribute (design §5.4).
 pub(crate) fn classpath_request(
@@ -263,12 +227,10 @@ pub(crate) fn classpath_request(
     v: &Variant,
     kind: ClasspathKind,
     jdk: &str,
-    version_of: &mut VersionOf<'_>,
-) -> Result<ResolveRequest, InstallError> {
+) -> ResolveRequest {
     let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
     for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
-        let version = version_of(v, dep)?;
-        add_dependency(&mut req, v, dep, &version);
+        add_dependency(&mut req, v, dep);
     }
     let upstreams = upstream_variants(graph, &v.id, kind);
     // One version per BOM coordinate (coursier applies the first `--bom` it is given): the
@@ -279,15 +241,14 @@ pub(crate) fn classpath_request(
     for owner in std::iter::once(v).chain(nearest.iter().map(|id| ws.variant(id).expect("graph ids are variants"))) {
         for bom in &owner.boms {
             if bom_coords.insert(format!("{}:{}", bom.coord.org, artifact_name(owner, &bom.coord))) {
-                boms.push(bom_string(owner, bom, &version_of(owner, bom)?));
+                boms.push(bom_string(owner, bom));
             }
         }
     }
     for up_id in upstreams {
         let up = ws.variant(&up_id).expect("graph ids are variants");
         for dep in up.dependencies.iter().filter(|d| kind.upstream_scopes().contains(&d.scope)) {
-            let version = version_of(up, dep)?;
-            add_dependency(&mut req, up, dep, &version);
+            add_dependency(&mut req, up, dep);
         }
     }
     let mut forced: Vec<String> = ws
@@ -303,13 +264,13 @@ pub(crate) fn classpath_request(
     req.boms = boms;
     req.forced = forced;
     req.natives = native_specs(ws, graph, v, kind);
-    Ok(req)
+    req
 }
 
 /// Mapped modules on the host system's locked classpaths whose native jar for the host isn't
-/// there, read from the lock alone: for each variant the sidecar locked against this table
-/// (`fullContext`, and the header's `nativeMappings` equal to the table's version), each main
-/// jar whose mapping (built-in, or the manifest's override) names a classifier for the host.
+/// there, read from the lock alone: for each variant locked against this table (the header's
+/// `nativeMappings` equal to the table's version), each main jar whose mapping (built-in, or
+/// the manifest's override) names a classifier for the host.
 pub(super) fn host_native_warnings(
     ws: &Workspace,
     graph: &Graph,
@@ -321,7 +282,7 @@ pub(super) fn host_native_warnings(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (id, vlock) in lock.variants.iter().filter(|(_, l)| l.full_context) {
+    for (id, vlock) in &lock.variants {
         let Some(v) = ws.variant(id) else { continue };
         for kind in ClasspathKind::ALL {
             let specs = native_specs(ws, graph, v, kind);
@@ -368,7 +329,6 @@ pub(super) fn host_native_warnings(
 pub(super) fn hand_declared_native_notes(
     ws: &Workspace,
     stale: &[String],
-    specifiers: &BTreeMap<String, BTreeMap<String, crate::lockfile::Specifier>>,
     table: &crate::natives::Table,
 ) -> Vec<String> {
     let ws_overridden: BTreeSet<&str> =
@@ -391,12 +351,7 @@ pub(super) fn hand_declared_native_notes(
             if ws_overridden.contains(module.as_str()) || variant_overridden.contains(&module) {
                 continue;
             }
-            let Some(version) =
-                specifiers.get(id).and_then(|s| s.get(&specifier_key(v, dep))).and_then(|s| s.version.as_deref())
-            else {
-                continue;
-            };
-            if let Some(mapping) = crate::natives::covered_by(table, &module, version, classifier) {
+            if let Some(mapping) = crate::natives::covered_by(table, &module, &dep.version, classifier) {
                 let covered = mapping.iter().map(|(s, c)| format!("{s}: {c}")).collect::<Vec<_>>().join(", ");
                 let note = format!(
                     "{id}: `{module}` declares `classifier: {classifier}`, which scpm's built-in native mapping for \
@@ -558,19 +513,6 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
     ]
 }
 
-/// Install-before-run (design §5.4): installs (frozen when asked or in CI), then reads the lock
-pub(super) fn bom_string(v: &Variant, bom: &Dependency, version: &str) -> String {
-    format!("{}:{}:{version}", bom.coord.org, artifact_name(v, &bom.coord))
-}
-
-/// Everything in a variant whose version is selected and locked: dependencies, compiler plugins
-/// and BOMs.
-pub(super) fn versioned(v: &Variant) -> impl Iterator<Item = &Dependency> {
-    v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms)
-}
-
-/// The key of `dep`'s entry in its variant's lock `specifiers`: the coordinate, or
-/// `bom:<coordinate>` for a BOM, so a BOM never shares an entry with a dependency.
-pub(crate) fn specifier_key(owner: &Variant, dep: &Dependency) -> String {
-    if owner.boms.iter().any(|b| std::ptr::eq(b, dep)) { format!("bom:{}", dep.coord) } else { dep.coord.to_string() }
+pub(super) fn bom_string(v: &Variant, bom: &Dependency) -> String {
+    format!("{}:{}:{}", bom.coord.org, artifact_name(v, &bom.coord), bom.version)
 }

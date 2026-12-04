@@ -67,50 +67,69 @@ impl<'de> Deserialize<'de> for Ver {
     }
 }
 
+/// Error returned when a dependency, catalog, BOM, or override uses a version range.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("`{spec}` looks like a version range, which scpm does not support")]
+pub struct RangeRejected {
+    pub spec: String,
+}
+
+impl RangeRejected {
+    pub fn help(&self) -> &'static str {
+        "pin an exact version (e.g. `1.2.3`), or share it through `catalog:`"
+    }
+}
+
+/// Whether `s` uses version range or dynamic-version syntax (`^`, `~`, comparators, intervals,
+/// wildcards, unions, Ivy `+` revisions, or `LATEST` / `RELEASE` / `latest.*`). SemVer build
+/// metadata like `1.0.0+build.5` is not a range.
+pub fn looks_like_range(s: &str) -> bool {
+    let s = s.trim();
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "latest" | "release" | "latest.integration" | "latest.release" | "latest.stable"
+    ) || s.starts_with(['^', '~', '>', '<', '=', '!', '[', '('])
+        || s.contains(' ')
+        || s.contains('|')
+        || s.contains('*')
+        || s.contains(".x")
+        // Ivy dynamic revisions: `1.2.+`, `1.2+`, `+`.
+        || s.ends_with('+')
+}
+
 /// A parsed dependency version specification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VersionSpec {
     /// An exact version, e.g. `2.13.0`.
     Exact { version: String },
-    /// An npm-style or Maven range, e.g. `^0.14.10`, `~1.2.3`, `>=1.2 <2`, `[1.0,2.0)`.
-    /// Resolved to an exact version at lock time.
-    Range { range: String },
     /// `catalog` (default catalog; also `catalog:default`) or `catalog:<name>`.
     Catalog { catalog: Option<String> },
-    /// `workspace:*`, `workspace:^`, `workspace:~` or `workspace:<version>`: another module.
+    /// `workspace:*` (or another `workspace:` form): another module in the workspace.
     Workspace { range: String },
 }
 
 impl VersionSpec {
-    pub fn parse(s: &str) -> VersionSpec {
+    pub fn parse(s: &str) -> Result<VersionSpec, RangeRejected> {
         let s = s.trim();
         // `catalog` (bare, because a trailing `:` is not valid in a YAML value), `catalog:` and
         // `catalog:default` all mean the default catalog.
         if s == "catalog" {
-            return VersionSpec::Catalog { catalog: None };
+            return Ok(VersionSpec::Catalog { catalog: None });
         }
         if let Some(rest) = s.strip_prefix("catalog:") {
             let name = rest.trim();
             let named = !name.is_empty() && name != "default";
-            return VersionSpec::Catalog { catalog: named.then(|| name.to_string()) };
+            return Ok(VersionSpec::Catalog { catalog: named.then(|| name.to_string()) });
         }
         if let Some(rest) = s.strip_prefix("workspace:") {
             let range = if rest.trim().is_empty() { "*" } else { rest.trim() };
-            return VersionSpec::Workspace { range: range.to_string() };
+            return Ok(VersionSpec::Workspace { range: range.to_string() });
         }
-        let is_range = s.starts_with(['^', '~', '>', '<', '=', '!', '[', '('])
-            || s.contains(' ')
-            || s.contains('|')
-            || s.contains('*')
-            || s.contains(".x")
-            // Ivy dynamic revisions: `1.2.+`, `1.2+`, `+`.
-            || s.ends_with('+');
-        if is_range {
-            VersionSpec::Range { range: s.to_string() }
-        } else {
-            VersionSpec::Exact { version: s.to_string() }
+        if looks_like_range(s) {
+            return Err(RangeRejected { spec: s.to_string() });
         }
+        Ok(VersionSpec::Exact { version: s.to_string() })
     }
 }
 
@@ -118,7 +137,6 @@ impl fmt::Display for VersionSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             VersionSpec::Exact { version } => f.write_str(version),
-            VersionSpec::Range { range } => f.write_str(range),
             VersionSpec::Catalog { catalog: None } => f.write_str("catalog"),
             VersionSpec::Catalog { catalog: Some(c) } => write!(f, "catalog:{c}"),
             VersionSpec::Workspace { range } => write!(f, "workspace:{range}"),
@@ -132,20 +150,44 @@ mod tests {
 
     #[test]
     fn parses_specs() {
-        assert_eq!(VersionSpec::parse("2.13.0"), VersionSpec::Exact { version: "2.13.0".into() });
-        assert_eq!(VersionSpec::parse("33.4.0-jre"), VersionSpec::Exact { version: "33.4.0-jre".into() });
-        assert_eq!(VersionSpec::parse("^0.14.10"), VersionSpec::Range { range: "^0.14.10".into() });
-        assert_eq!(VersionSpec::parse("[1.0,2.0)"), VersionSpec::Range { range: "[1.0,2.0)".into() });
-        assert_eq!(VersionSpec::parse(">=1.2 <2"), VersionSpec::Range { range: ">=1.2 <2".into() });
-        assert_eq!(VersionSpec::parse("1.0||2.0"), VersionSpec::Range { range: "1.0||2.0".into() });
-        assert_eq!(VersionSpec::parse("1.2.+"), VersionSpec::Range { range: "1.2.+".into() });
-        assert_eq!(VersionSpec::parse("1.0.0+build.5"), VersionSpec::Exact { version: "1.0.0+build.5".into() });
-        assert_eq!(VersionSpec::parse("catalog"), VersionSpec::Catalog { catalog: None });
-        assert_eq!(VersionSpec::parse("catalog:"), VersionSpec::Catalog { catalog: None });
-        assert_eq!(VersionSpec::parse("catalog:default"), VersionSpec::Catalog { catalog: None });
-        assert_eq!(VersionSpec::parse("catalog:spark"), VersionSpec::Catalog { catalog: Some("spark".into()) });
-        assert_eq!(VersionSpec::parse("workspace:*"), VersionSpec::Workspace { range: "*".into() });
-        assert_eq!(VersionSpec::parse("workspace:"), VersionSpec::Workspace { range: "*".into() });
+        assert_eq!(VersionSpec::parse("2.13.0").unwrap(), VersionSpec::Exact { version: "2.13.0".into() });
+        assert_eq!(VersionSpec::parse("33.4.0-jre").unwrap(), VersionSpec::Exact { version: "33.4.0-jre".into() });
+        assert_eq!(
+            VersionSpec::parse("1.0.0+build.5").unwrap(),
+            VersionSpec::Exact { version: "1.0.0+build.5".into() }
+        );
+        assert_eq!(VersionSpec::parse("catalog").unwrap(), VersionSpec::Catalog { catalog: None });
+        assert_eq!(VersionSpec::parse("catalog:").unwrap(), VersionSpec::Catalog { catalog: None });
+        assert_eq!(VersionSpec::parse("catalog:default").unwrap(), VersionSpec::Catalog { catalog: None });
+        assert_eq!(
+            VersionSpec::parse("catalog:spark").unwrap(),
+            VersionSpec::Catalog { catalog: Some("spark".into()) }
+        );
+        assert_eq!(VersionSpec::parse("workspace:*").unwrap(), VersionSpec::Workspace { range: "*".into() });
+        assert_eq!(VersionSpec::parse("workspace:").unwrap(), VersionSpec::Workspace { range: "*".into() });
+    }
+
+    #[test]
+    fn rejects_ranges() {
+        for r in [
+            "^0.14.10",
+            "~1.2.3",
+            "[1.0,2.0)",
+            ">=1.2 <2",
+            "1.0||2.0",
+            "1.2.+",
+            "1.2.x",
+            "*",
+            "LATEST",
+            "RELEASE",
+            "latest.integration",
+            "latest.release",
+            "latest.stable",
+        ] {
+            let err = VersionSpec::parse(r).unwrap_err();
+            assert_eq!(err.spec, r);
+            assert!(err.to_string().contains("version range"), "{err}");
+        }
     }
 
     #[test]

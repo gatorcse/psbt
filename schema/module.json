@@ -11,7 +11,7 @@
       ]
     },
     "boms": {
-      "description": "BOMs: `org:name: <version>` (exact, a range, `catalog` or `catalog:<name>`).",
+      "description": "BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Ver"

@@ -31,9 +31,9 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 **Config and dependencies**
 - [x] The full v1 schema (design §4) is accepted. Keys for features not built yet are an error, "`<key>` is not supported yet (planned for Phase N)", whenever they would change behaviour; never silently ignored.
 - [x] Workspace + module config: catalogs (default and named), BOMs, overrides, the `workspace:*` protocol, presets with the normative resolution order (§4.4), and four dependency scopes.
-- [x] Semver ranges (§5.5) in dependencies and catalogs, resolved to exact versions at lock time.
+- [x] Exact-only versions in dependencies, catalogs, BOMs, and overrides (manifest semver ranges rejected at load time; `VersionSource` provenance tracked in resolved config, §5.5).
 - [x] Module settings: sbt/Maven source layout plus `sources`/`resources`/`testSources`/`testResources`, `scala: none` (Java-only), `compilerPlugins`, `javacOptions`, `release`, `mainClass`, `jvmOptions`, `env`. (`generators:` comes in Phase 2.)
-- [x] `scpm install` / `--frozen` and `scpm-lock.yaml` (§5.4): variant ids even for single-variant modules, four classpaths per variant, joint resolution over the workspace closure, per-variant `specifiers` and `inputsHash`, a fixed resolution context, the boot section, sha256 values.
+- [x] `scpm install` / `--frozen` and `scpm-lock.yaml` (§5.4): variant ids even for single-variant modules, four classpaths per variant, joint resolution over the workspace closure, per-variant `inputsHash`, a fixed resolution context, the boot section, sha256 values.
 - [x] Stale lock: locally `compile`/`test`/`run` install first and print what changed; with `CI=true` or `--frozen` it is an error.
 - [x] `scpm ci` = `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), as one run with one summary. With an up-to-date lock it needs only a JDK: no `cs`, no resolver.
 - [x] Resolution through the resolver sidecar (universal multi-system locking, `why` graph, and `sources` fetching); legacy `cs` CLI fallback retired (`#37`).
@@ -105,7 +105,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - `scpm version -r`: bumps propagated through `workspace:`, changelogs, append-only ledger.
 - Lanes using Maven-ordering-safe pre-release suffixes, fixed groups and epics.
 - `scpm publish -r`:
-  - rewrites `workspace:`, `catalog:` and ranges to concrete versions
+  - rewrites `workspace:` and `catalog:` to concrete versions
   - signs with PGP / Sigstore (`#54`), skipping unchanged/already-published modules automatically
   - targets Central Portal, GitHub Packages and Artifactory, with an atomic multi-module publish
 - `info.versionScheme` written to POMs automatically.

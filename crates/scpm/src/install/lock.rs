@@ -4,11 +4,69 @@ use std::path::Path;
 use crate::cache;
 use crate::fetch;
 use crate::lockfile::{ArtifactLock, Lockfile};
+use crate::machine::Machine;
 use crate::repo::{self, Repo};
 use crate::resolver::{ResolveRequest, ResolvedArtifact};
 
 use super::fetch::repos_for_url;
 use super::{InstallError, LockContext, Resolution};
+
+/// The resolver sidecar, started at the first request that needs it and used for the rest of
+/// the command (design §5.2.1, "Lifecycle"), or borrowed from a persistent [`ResolverSlot`] in
+/// `scpm bsp` / `scpm mcp` (issue #61).
+pub(super) struct LazySidecar<'a> {
+    machine: &'a Machine,
+    repos: &'a [Repo],
+    slot: Option<&'a crate::resolver::ResolverSlot>,
+    verify: bool,
+    cell: std::cell::OnceCell<crate::resolver::Sidecar>,
+}
+
+impl<'a> LazySidecar<'a> {
+    pub(super) fn new(
+        machine: &'a Machine,
+        repos: &'a [Repo],
+        slot: Option<&'a crate::resolver::ResolverSlot>,
+        verify: bool,
+    ) -> Self {
+        LazySidecar { machine, repos, slot, verify, cell: std::cell::OnceCell::new() }
+    }
+
+    fn check_proxies(&self) -> Result<(), InstallError> {
+        // A repository that needs an unusable environment proxy fails up front.
+        if let Some(p) = &self.machine.proxy {
+            for r in self.repos {
+                p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run<T>(
+        &self,
+        mut f: impl FnMut(&crate::resolver::Sidecar) -> Result<T, crate::resolver::ResolverError>,
+    ) -> Result<T, InstallError> {
+        self.check_proxies()?;
+        if let Some(slot) = self.slot {
+            return slot.run_with_verify(self.machine, self.repos, self.verify, f).map_err(InstallError::from);
+        }
+        let s = match self.cell.get() {
+            Some(s) => s,
+            None => {
+                let started = crate::resolver::Sidecar::start_with_verify(self.machine, self.repos, self.verify)?;
+                self.cell.get_or_init(|| started)
+            }
+        };
+        f(s).map_err(InstallError::from)
+    }
+
+    /// Stops the one-shot sidecar if one was started; a persistent slot stays alive.
+    pub(super) fn finish(self) {
+        if let Some(sidecar) = self.cell.into_inner() {
+            sidecar.shutdown();
+        }
+    }
+}
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NativeFindings {
@@ -118,7 +176,7 @@ pub(super) fn interval_contains(interval: &str, version: &str) -> bool {
 /// Resolves every request in one sidecar call (it runs them concurrently, each for every
 /// system of the lock). `labels` names what each request is for, in errors.
 pub(super) fn resolve_with_sidecar<'a>(
-    sidecar: &super::LazySidecar<'_>,
+    sidecar: &LazySidecar<'_>,
     requests: &[&'a ResolveRequest],
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
@@ -189,31 +247,6 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
         }
     }
     out
-}
-
-/// The note a frozen run gives about variants (and a boot section) locked without the full
-/// resolution context, which it uses as they are (design §5.4).
-pub(super) fn unmarked_note(lock: &Lockfile) -> Option<String> {
-    let unmarked: Vec<&str> =
-        lock.variants.iter().filter(|(_, v)| !v.full_context).map(|(id, _)| id.as_str()).collect();
-    let boot = !lock.boot.is_empty() && !lock.boot_full_context;
-    if unmarked.is_empty() && !boot {
-        return None;
-    }
-    let mut what = Vec::new();
-    if !unmarked.is_empty() {
-        what.push(unmarked.join(", "));
-    }
-    if boot {
-        what.push("the boot section".to_string());
-    }
-    Some(format!(
-        "{} {} locked without the full resolution context (whose OS and arch profiles follow the machine it \
-         ran on); used as locked, and a non-frozen `scpm install` re-locks {}",
-        what.join(" and "),
-        if unmarked.len() + usize::from(boot) == 1 { "was" } else { "were" },
-        if unmarked.len() + usize::from(boot) == 1 { "it" } else { "them" },
-    ))
 }
 
 /// Adds artifacts from this run's resolutions to the lock. An artifact's identity is its key and

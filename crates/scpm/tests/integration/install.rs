@@ -99,12 +99,6 @@ fn install_locks_joint_classpaths() {
     let variants: Vec<&String> = l["variants"].as_object().unwrap().keys().collect();
     assert_eq!(variants, ["core@jvm-3", "util@jvm-2.13", "util@jvm-3"]);
 
-    // The catalog range is selected once per (platform, Scala binary version).
-    let selection = &l["catalogs"]["default/org.typelevel::cats-core@jvm-3"];
-    assert_eq!(selection["range"], "^2.12.0");
-    let cats = selection["version"].as_str().unwrap();
-    assert_eq!(l["variants"]["util@jvm-3"]["specifiers"]["org.typelevel::cats-core"]["version"], cats);
-
     let core = &l["variants"]["core@jvm-3"];
     let compile = strings(&core["compileClasspath"]);
     assert_eq!(compile[0], "module:util@jvm-3", "upstream modules come first");
@@ -113,16 +107,16 @@ fn install_locks_joint_classpaths() {
         "the Scala library is forced to the variant's version"
     );
     assert!(
-        compile.contains(&format!("org.typelevel:cats-core_3:{cats}")),
+        compile.contains(&"org.typelevel:cats-core_3:2.13.0".into()),
         "joint resolution includes util's deps: {compile:?}"
     );
+    assert!(compile.contains(&"io.circe:circe-core_3:0.14.10".into()), "core's direct dep is locked: {compile:?}");
     assert!(
         !compile.iter().any(|k| k.contains("jsr305") || k.contains("checker-qual")),
         "exclusions apply: {compile:?}"
     );
     assert!(!compile.iter().any(|k| k.contains("munit")), "test deps stay out of compile");
     assert!(strings(&core["testCompileClasspath"]).iter().any(|k| k.starts_with("org.scalameta:munit_3:1.2.1")));
-    assert!(core["specifiers"]["io.circe::circe-core"]["version"].as_str().unwrap().starts_with("0.14."));
 
     for (name, first) in [
         ("scala-compiler@3.9.0", "org.scala-lang:scala3-compiler_3:3.9.0"),
@@ -130,7 +124,7 @@ fn install_locks_joint_classpaths() {
     ] {
         assert_eq!(l["boot"][name][0], first, "boot {name}");
     }
-    let artifact = &l["artifacts"][format!("org.typelevel:cats-core_3:{cats}")];
+    let artifact = &l["artifacts"]["org.typelevel:cats-core_3:2.13.0"];
     assert_eq!(artifact["repo"], "central");
     assert_eq!(artifact["sha256"].as_str().unwrap().len(), 64);
 
@@ -378,38 +372,6 @@ fn changing_repositories_rederives_repo_ids() {
             .iter()
             .any(|f| f.ends_with("repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar"))
     );
-}
-
-#[test]
-fn locked_ranges_are_not_reselected_when_a_variant_relocks() {
-    if !resolver_available() {
-        return;
-    }
-    let ws = copy_fixture("deps");
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    // Pretend the range was locked when 0.14.10 was the latest.
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    l["variants"]["core@jvm-3"]["specifiers"]["io.circe::circe-core"]["version"] = "0.14.10".into();
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    // An unrelated edit re-locks core@jvm-3, but its unchanged range keeps its version.
-    let core = ws.path().join("modules/core/scpm.yaml");
-    fs::write(&core, format!("{}  org.slf4j:slf4j-api: 2.0.17\n", fs::read_to_string(&core).unwrap())).unwrap();
-    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
-    assert_eq!(summary["relocked"], serde_json::json!(["core@jvm-3"]));
-    let l = lock(ws.path());
-    assert_eq!(l["variants"]["core@jvm-3"]["specifiers"]["io.circe::circe-core"]["version"], "0.14.10");
-    assert!(
-        strings(&l["variants"]["core@jvm-3"]["compileClasspath"]).contains(&"io.circe:circe-core_3:0.14.10".into())
-    );
-
-    // Editing the spec selects again.
-    let text = fs::read_to_string(&core).unwrap().replace("^0.14.10", "~0.14.11");
-    fs::write(&core, text).unwrap();
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    let selected = lock(ws.path())["variants"]["core@jvm-3"]["specifiers"]["io.circe::circe-core"]["version"].clone();
-    assert_ne!(selected, "0.14.10");
 }
 
 #[test]
@@ -1358,7 +1320,6 @@ fn editing_an_exact_catalog_version_relocks_to_it() {
         strings(&l["variants"]["lib@jvm"]["compileClasspath"]).contains(&"org.slf4j:slf4j-api:2.0.16".to_string()),
         "{l:#}"
     );
-    assert_eq!(l["variants"]["lib@jvm"]["specifiers"]["org.slf4j:slf4j-api"]["version"], "2.0.16");
 }
 
 #[test]
@@ -1483,7 +1444,6 @@ fn bom_versions_come_from_catalogs_and_are_locked() {
         return;
     }
     let ws = tempfile::tempdir().unwrap();
-    let bom_key = "bom:com.fasterxml.jackson:jackson-bom";
     // jackson-databind 2.17.0 depends on jackson-core 2.17.0; the BOM manages it.
     let lib = "dependencies:\n  com.fasterxml.jackson.core:jackson-databind: 2.17.0\n";
     let workspace = |bom: &str| {
@@ -1502,32 +1462,21 @@ fn bom_versions_come_from_catalogs_and_are_locked() {
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
     assert_eq!(core_of(&l), "com.fasterxml.jackson.core:jackson-core:2.18.2");
-    assert_eq!(
-        l["variants"]["lib@jvm"]["specifiers"][bom_key],
-        serde_json::json!({"spec": "catalog:json", "version": "2.18.2"})
-    );
-
-    // A catalog range is selected once, recorded with the catalog selections, and applied.
-    java_workspace(ws.path(), &workspace("~2.17.0"), lib);
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    let l = lock(ws.path());
-    let selected =
-        l["catalogs"]["json/com.fasterxml.jackson:jackson-bom@jvm-java"]["version"].as_str().unwrap().to_string();
-    assert!(selected.starts_with("2.17."), "{l:#}");
-    assert_eq!(l["variants"]["lib@jvm"]["specifiers"][bom_key]["version"], selected.as_str());
-    assert_eq!(core_of(&l), format!("com.fasterxml.jackson.core:jackson-core:{selected}"));
     scpm_no_boot(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
+
+    // Updating the catalog entry re-locks and updates the managed dependency.
+    java_workspace(ws.path(), &workspace("2.17.3"), lib);
+    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
+    assert_eq!(core_of(&lock(ws.path())), "com.fasterxml.jackson.core:jackson-core:2.17.3");
 
     // A module BOM on the same coordinate replaces the workspace one.
     java_workspace(
         ws.path(),
-        &workspace("~2.17.0"),
+        &workspace("2.17.3"),
         &format!("{lib}boms:\n  com.fasterxml.jackson:jackson-bom: 2.18.1\n"),
     );
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    let l = lock(ws.path());
-    assert_eq!(core_of(&l), "com.fasterxml.jackson.core:jackson-core:2.18.1");
-    assert!(l["catalogs"].get("json/com.fasterxml.jackson:jackson-bom@jvm-java").is_none(), "{l:#}");
+    assert_eq!(core_of(&lock(ws.path())), "com.fasterxml.jackson.core:jackson-core:2.18.1");
 }
 
 /// Writes Java-only modules `a` and `b` (b depends on a), each with the given extra config.
@@ -1572,119 +1521,6 @@ fn joint_resolution_applies_one_version_per_bom() {
 }
 
 #[test]
-fn locked_bom_ranges_are_not_reselected_when_a_variant_relocks() {
-    if !resolver_available() {
-        return;
-    }
-    let ws = tempfile::tempdir().unwrap();
-    let bom_key = "bom:com.fasterxml.jackson:jackson-bom";
-    let lib = "dependencies:\n  com.fasterxml.jackson.core:jackson-databind: 2.17.0\nboms:\n  com.fasterxml.jackson:jackson-bom: ~2.17.0\n";
-    java_workspace(ws.path(), "", lib);
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    // Pretend the range was locked when 2.17.1 was the latest.
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    l["variants"]["lib@jvm"]["specifiers"][bom_key]["version"] = "2.17.1".into();
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    // An unrelated edit re-locks lib@jvm; the unchanged BOM range keeps its version.
-    let edited = lib.replace("2.17.0\nboms", "2.17.0\n  org.slf4j:slf4j-api: 2.0.17\nboms");
-    assert_ne!(edited, lib);
-    java_workspace(ws.path(), "", &edited);
-    let summary = json_install_no_boot(ws.path(), &shared_cache(), &[]);
-    assert_eq!(summary["relocked"], serde_json::json!(["lib@jvm"]));
-    let l = lock(ws.path());
-    assert_eq!(l["variants"]["lib@jvm"]["specifiers"][bom_key]["version"], "2.17.1");
-    assert_eq!(jackson_core(&l, "lib@jvm"), "com.fasterxml.jackson.core:jackson-core:2.17.1");
-}
-
-#[test]
-fn catalog_selections_under_the_pre_sharing_key_are_honoured() {
-    if !resolver_available() {
-        return;
-    }
-    let ws = tempfile::tempdir().unwrap();
-    let write = |extra: &str| {
-        fs::write(
-            ws.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain: {scala: '3.9.0'}\ncatalog:\n  org.slf4j:slf4j-api: ~2.0.0\n",
-        )
-        .unwrap();
-        fs::create_dir_all(ws.path().join("modules/m")).unwrap();
-        fs::write(
-            ws.path().join("modules/m/scpm.yaml"),
-            format!("dependencies:\n  org.slf4j:slf4j-api: catalog\n{extra}"),
-        )
-        .unwrap();
-    };
-    write("");
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    // Rewrite the selection as a lock from before Java coordinates shared one: keyed by the
-    // variant's Scala version, at an older version within the range.
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let catalogs = l["catalogs"].as_mapping_mut().unwrap();
-    assert!(catalogs.remove("default/org.slf4j:slf4j-api@jvm-java").is_some());
-    catalogs.insert(
-        "default/org.slf4j:slf4j-api@jvm-3".into(),
-        serde_yaml_ng::from_str("{range: ~2.0.0, version: 2.0.16}").unwrap(),
-    );
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    // A no-op install rewrites the selection under the shared key instead of pruning it.
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    assert_eq!(lock(ws.path())["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"], "2.0.16");
-    scpm_no_boot(ws.path(), &shared_cache()).args(["install", "--frozen"]).assert().success();
-
-    // An unrelated edit re-locks m@jvm-3; the range keeps its version.
-    write("  org.slf4j:slf4j-simple: 2.0.16\n");
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    let l = lock(ws.path());
-    assert_eq!(l["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"], "2.0.16", "{l:#}");
-    assert!(l["catalogs"].get("default/org.slf4j:slf4j-api@jvm-3").is_none());
-    assert!(strings(&l["variants"]["m@jvm-3"]["compileClasspath"]).contains(&"org.slf4j:slf4j-api:2.0.16".to_string()));
-}
-
-#[test]
-fn conflicting_pre_sharing_selections_are_reported() {
-    if !resolver_available() {
-        return;
-    }
-    let ws = tempfile::tempdir().unwrap();
-    fs::write(
-        ws.path().join("scpm-workspace.yaml"),
-        "modules: ['modules/*']\ntoolchain: {scala: '3.9.0'}\ncatalog:\n  org.slf4j:slf4j-api: ~2.0.0\n",
-    )
-    .unwrap();
-    fs::create_dir_all(ws.path().join("modules/m")).unwrap();
-    fs::write(
-        ws.path().join("modules/m/scpm.yaml"),
-        "scala: ['3.9.0', '2.13.18']\ndependencies:\n  org.slf4j:slf4j-api: catalog\n",
-    )
-    .unwrap();
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    // A lock from before sharing: one selection per Scala version, and they disagree.
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let catalogs = l["catalogs"].as_mapping_mut().unwrap();
-    assert!(catalogs.remove("default/org.slf4j:slf4j-api@jvm-java").is_some());
-    for (binary, version) in [("3", "2.0.16"), ("2.13", "2.0.15")] {
-        catalogs.insert(
-            format!("default/org.slf4j:slf4j-api@jvm-{binary}").into(),
-            serde_yaml_ng::from_str(&format!("{{range: ~2.0.0, version: {version}}}")).unwrap(),
-        );
-    }
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    let out = scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("Java coordinates now share one selection"), "{err}");
-    assert!(err.contains("2.0.15") && err.contains("2.0.16"), "{err}");
-    let shared = lock(ws.path())["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"].clone();
-    assert!(shared == "2.0.16" || shared == "2.0.15", "{shared}");
-}
-
-#[test]
 fn a_topology_change_that_reorders_bom_owners_relocks() {
     if !resolver_available() {
         return;
@@ -1717,47 +1553,6 @@ fn a_topology_change_that_reorders_bom_owners_relocks() {
     assert_eq!(jackson_core(&lock(ws.path()), "r@jvm"), "com.fasterxml.jackson.core:jackson-core:2.17.3");
 }
 
-#[test]
-fn a_legacy_selection_conflicting_with_an_existing_shared_one_is_reported() {
-    if !resolver_available() {
-        return;
-    }
-    let ws = tempfile::tempdir().unwrap();
-    fs::write(
-        ws.path().join("scpm-workspace.yaml"),
-        "modules: ['modules/*']\ntoolchain: {scala: '3.9.0'}\ncatalog:\n  org.slf4j:slf4j-api: ~2.0.0\n",
-    )
-    .unwrap();
-    // A Java-only module owns the shared `@jvm-java` selection; a Scala module has a legacy one.
-    for (name, extra) in [("j", "scala: none\n"), ("s", "")] {
-        fs::create_dir_all(ws.path().join("modules").join(name)).unwrap();
-        fs::write(
-            ws.path().join("modules").join(name).join("scpm.yaml"),
-            format!("{extra}dependencies:\n  org.slf4j:slf4j-api: catalog\n"),
-        )
-        .unwrap();
-    }
-    scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    let catalogs = l["catalogs"].as_mapping_mut().unwrap();
-    catalogs.insert(
-        "default/org.slf4j:slf4j-api@jvm-java".into(),
-        serde_yaml_ng::from_str("{range: ~2.0.0, version: 2.0.16}").unwrap(),
-    );
-    catalogs.insert(
-        "default/org.slf4j:slf4j-api@jvm-3".into(),
-        serde_yaml_ng::from_str("{range: ~2.0.0, version: 2.0.15}").unwrap(),
-    );
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-
-    let out = scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success().get_output().clone();
-    let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("Java coordinates now share one selection"), "{err}");
-    assert!(err.contains("2.0.15") && err.contains("s@jvm-3"), "{err}");
-    assert_eq!(lock(ws.path())["catalogs"]["default/org.slf4j:slf4j-api@jvm-java"]["version"], "2.0.16");
-}
-
 /// A JDK home whose `release` file names an OS and arch; it can't run anything, which commands
 /// that only read the host system don't need.
 fn fake_jdk(dir: &Path, os: &str, arch: &str) -> PathBuf {
@@ -1776,7 +1571,7 @@ fn scpm_on(dir: &Path, cache: &Path, jdk: &Path) -> Command {
 }
 
 #[test]
-fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
+fn locks_are_version_1_and_restores_use_the_host_systems_projection() {
     if !resolver_available() {
         return;
     }
@@ -1792,15 +1587,12 @@ fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
     let cache = tempfile::tempdir().unwrap();
     scpm_no_boot(ws.path(), cache.path()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
-    let v2 = fs::read_to_string(&path).unwrap();
+    let v1 = fs::read_to_string(&path).unwrap();
     let l = lock(ws.path());
-    assert_eq!(l["lockfileVersion"], 2);
+    assert_eq!(l["lockfileVersion"], 1);
     assert_eq!(l["systems"], serde_json::json!(["linux-x86_64"]));
     assert_eq!((l.get("defaultSystems"), &l["jdk"]), (None, &serde_json::json!("25")));
-    assert_eq!(
-        (&l["nativeMappings"], &l["variants"]["lib@jvm"]["fullContext"]),
-        (&serde_json::json!(1), &serde_json::json!(true))
-    );
+    assert_eq!(l["nativeMappings"], serde_json::json!(1));
 
     // A host outside the set gets the common projection, with a note, while no entry differs
     // by system.
@@ -1814,7 +1606,7 @@ fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
 
     // With a system-specific entry, it is an error before anything is downloaded; the host's
     // own system restores it.
-    let mut edited: serde_yaml_ng::Value = serde_yaml_ng::from_str(&v2).unwrap();
+    let mut edited: serde_yaml_ng::Value = serde_yaml_ng::from_str(&v1).unwrap();
     for list in ["compileClasspath", "runtimeClasspath", "testCompileClasspath", "testRuntimeClasspath"] {
         edited["variants"]["lib@jvm"][list] =
             serde_yaml_ng::from_str("[{artifact: 'com.example:hello:1.0', systems: [linux-x86_64]}]").unwrap();
@@ -1829,26 +1621,6 @@ fn locks_are_version_2_and_restores_use_the_host_systems_projection() {
     assert_eq!(summary["fetch"]["downloaded"], 1, "{summary}");
     let classpath = scpm_on(ws.path(), empty.path(), &linux).args(["classpath", "lib", "--frozen"]).assert().success();
     assert!(String::from_utf8_lossy(&classpath.get_output().stdout).contains("hello-1.0.jar"));
-
-    // A version 1 lock converts with every hash kept: nothing re-locks on `--frozen`, and a
-    // non-frozen install re-locks the unmarked variant and upgrades to v2 with `fullContext`.
-    let mut v1: serde_yaml_ng::Value = serde_yaml_ng::from_str(&v2).unwrap();
-    let header = v1.as_mapping_mut().unwrap();
-    for key in ["systems", "defaultSystems", "nativeMappings", "jdk"] {
-        header.remove(key);
-    }
-    header.insert("lockfileVersion".into(), 1.into());
-    header.insert("resolutionContext".into(), serde_yaml_ng::from_str("{os: linux, arch: x86_64, jdk: '25'}").unwrap());
-    v1["variants"]["lib@jvm"].as_mapping_mut().unwrap().remove("fullContext");
-    fs::write(&path, serde_yaml_ng::to_string(&v1).unwrap()).unwrap();
-    scpm_on(ws.path(), cache.path(), &linux).args(["install", "--frozen"]).assert().success();
-    let summary = {
-        let out = scpm_no_boot(ws.path(), cache.path()).args(["--json", "install"]).assert().success();
-        serde_json::from_slice::<Value>(&out.get_output().stdout).unwrap()
-    };
-    assert_eq!(summary["relocked"], serde_json::json!(["lib@jvm"]), "{summary}");
-    assert_eq!(summary["lockfileWritten"], true);
-    assert_eq!(fs::read_to_string(&path).unwrap(), v2);
 }
 
 #[test]

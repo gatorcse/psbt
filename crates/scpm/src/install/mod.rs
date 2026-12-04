@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -12,36 +12,30 @@ use crate::cache;
 use crate::credentials::CoursierCredentials;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::graph::Graph;
-use crate::lockfile::{
-    Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, Specifier, VariantLock,
-};
+use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock};
 use crate::machine::Machine;
 use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{ResolveRequest, ResolvedArtifact};
-use crate::version::VersionSpec;
-use crate::workspace::{Dependency, Scope, Variant, Workspace};
+use crate::workspace::{Scope, Workspace};
 
 pub(crate) mod fetch;
 mod lock;
 mod plan;
-mod upgrade;
 
 pub use fetch::{classpath_files, fetch_items};
+pub(crate) use plan::classpath_request;
 pub use plan::{
     JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled,
     semanticdb_version, test_runner_boot, worker_boot,
 };
-pub(crate) use plan::{classpath_request, specifier_key};
-pub(crate) use upgrade::LazySidecar;
 
 use fetch::{fetch_items_of, restore_keys};
-use lock::{native_notes, record_artifacts, resolve_with_sidecar, unmarked_note};
+use lock::{LazySidecar, native_notes, record_artifacts, resolve_with_sidecar};
 use plan::{
     BootRoot, add_dependency, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots,
-    host_native_warnings, inputs_hash, semanticdb_roots, versioned,
+    host_native_warnings, inputs_hash, semanticdb_roots,
 };
-use upgrade::{Selector, catalog_key, migrate_catalog_keys};
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
 pub const ZINC_VERSION: &str = "2.1.0";
@@ -264,9 +258,9 @@ pub struct LockContext {
 /// (`defaultSystems`), so a newer binary's default never makes a lock stale; else (a new lock, a
 /// header written from a `lock.systems` that has since been removed, or `reset_systems`)
 /// scpm's current default set. A header from an older default set moves to the current one
-/// as [`Upgrade`] allows. The note says what was chosen when it isn't what the user may expect;
-/// it is worth printing only on a re-lock.
-pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, upgrade: Upgrade) -> ChosenSystems {
+/// when `may_upgrade` is true (an explicit `scpm install`). The note says what was chosen when
+/// it isn't what the user may expect; it is worth printing only on a re-lock.
+pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, may_upgrade: bool) -> ChosenSystems {
     use crate::system::{DEFAULT_SYSTEMS, DEFAULT_SYSTEMS_VERSION};
     let jdk = ws
         .config
@@ -277,17 +271,6 @@ pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, up
         .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(jdk_major))
         .unwrap_or_else(|| "25".to_string());
     let current_set = || crate::system::normalized(DEFAULT_SYSTEMS.iter().copied());
-    // A lock written without `fullContext` (by an older `cs`-based scpm): the sidecar re-locks
-    // all of it anyway.
-    let unmarked_lock = !previous.variants.is_empty()
-        && previous.variants.values().all(|v| !v.full_context)
-        && !previous.boot_full_context
-        && previous.native_mappings.is_none();
-    let may_upgrade = match upgrade {
-        Upgrade::Never => false,
-        Upgrade::WithFullRelock => unmarked_lock,
-        Upgrade::Explicit => true,
-    };
     let mut note = None;
     let mut moved = false;
     let (systems, default_systems) = match &ws.config.lock.systems {
@@ -312,18 +295,6 @@ pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, up
         },
     };
     ChosenSystems { ctx: LockContext { systems, default_systems, jdk }, note, moved }
-}
-
-/// When [`lock_context`] may move a lock from an older default system set to the current one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Upgrade {
-    /// A frozen install: never.
-    Never,
-    /// The install before `compile`, `test`, `run` and the like: only an unmarked lock,
-    /// which the sidecar re-locks whole anyway, so the move costs no second re-lock.
-    WithFullRelock,
-    /// `scpm install` (or the MCP `install` tool).
-    Explicit,
 }
 
 /// What [`lock_context`] chose, a note to give on a re-lock, and whether it moved the lock to
@@ -535,17 +506,10 @@ fn install_moving(
     let cache = cache::cache_dir();
     let mut warnings = machine.warnings.clone();
     let mut notes: Vec<String> = Vec::new();
-    let mut previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
-    let upgrade = if opts.frozen {
-        Upgrade::Never
-    } else if opts.upgrade_systems {
-        Upgrade::Explicit
-    } else {
-        Upgrade::WithFullRelock
-    };
-    let ChosenSystems { ctx, note: systems_note, moved } = lock_context(ws, &previous, opts.reset_systems, upgrade);
+    let previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
+    let ChosenSystems { ctx, note: systems_note, moved } =
+        lock_context(ws, &previous, opts.reset_systems, !opts.frozen && opts.upgrade_systems);
     *moved_set = moved.then(|| (ctx.systems.clone(), previous.systems.clone()));
-    migrate_catalog_keys(ws, &mut previous.catalogs, &mut warnings);
 
     let table = &crate::natives::BUILT_IN;
     let hashes: BTreeMap<String, String> =
@@ -555,9 +519,8 @@ fn install_moving(
         .filter(|(id, hash)| previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
         .map(|(id, _)| id.clone())
         .collect();
-    // Re-lock unmarked variants (no `fullContext`) and, with a newer mapping table than the
-    // lock's, every variant holding a module whose mapping changed since (design §5.4).
-    let mut boot_unmarked = false;
+    // With a newer mapping table than the lock's, re-lock every variant holding a module whose
+    // mapping changed since (design §5.4).
     if !opts.frozen {
         for (id, l) in &previous.variants {
             let mapping_changed = previous.native_mappings.is_some_and(|n| {
@@ -566,12 +529,11 @@ fn install_moving(
                         .iter()
                         .any(|c| c.artifact_keys().any(|k| crate::natives::touched(table, n, table.version, k)))
             });
-            if hashes.contains_key(id) && !stale.contains(id) && (!l.full_context || mapping_changed) {
+            if hashes.contains_key(id) && !stale.contains(id) && mapping_changed {
                 stale.push(id.clone());
             }
         }
         stale.sort();
-        boot_unmarked = !previous.boot.is_empty() && !previous.boot_full_context;
     }
     if opts.frozen
         && let Some(n) = previous.native_mappings.filter(|n| *n != table.version)
@@ -590,9 +552,8 @@ fn install_moving(
     };
     let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
     let boot_inputs_changed = previous.boot_inputs != boot_inputs;
-    // An unmarked boot section is re-resolved whole, whatever `bootInputs` says.
     let missing_boot: Vec<&BootRoot> =
-        boot.iter().filter(|b| boot_inputs_changed || boot_unmarked || !previous.boot.contains_key(&b.name)).collect();
+        boot.iter().filter(|b| boot_inputs_changed || !previous.boot.contains_key(&b.name)).collect();
     let removed: Vec<String> = previous.variants.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
 
     if opts.frozen && (!stale.is_empty() || !missing_boot.is_empty() || !removed.is_empty()) {
@@ -618,9 +579,6 @@ fn install_moving(
             crate::lockfile::LOCK_FILE,
             table.version
         )));
-    }
-    if opts.frozen {
-        notes.extend(unmarked_note(&previous));
     }
     // Two repositories on one origin with different credentials are a configuration error,
     // checked here before contacting any repository.
@@ -652,81 +610,29 @@ fn install_moving(
         native_mappings: previous.native_mappings,
         jdk: ctx.jdk.clone(),
         boot_inputs,
-        boot_full_context: !boot.is_empty(),
         boot: previous.boot.clone(),
-        catalogs: BTreeMap::new(),
         variants: BTreeMap::new(),
         artifacts: previous.artifacts.clone(),
     };
     lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
 
     let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref(), opts.verify);
-    let selector = Selector {
-        repos: &repos,
-        cache: &cache,
-        previous: &previous.catalogs,
-        catalogs: Mutex::new(BTreeMap::new()),
-        listed: Mutex::new(HashMap::new()),
-        sidecar: &sidecar,
-    };
-    // Ranges are never re-selected implicitly (design §5.5): seed every dependency whose spec is
-    // unchanged with the version the previous lock selected, stale variants included. Only new
-    // or edited specs are selected. Catalog ranges go through the shared catalog selections.
-    let mut chosen: HashMap<(String, String), String> = HashMap::new();
-    for v in ws.variants() {
-        let Some(prev) = previous.variants.get(&v.id) else { continue };
-        for dep in versioned(v) {
-            // Only plain ranges are seeded: exact versions need no selection (and an edited
-            // catalog entry keeps the spec text `catalog`), and catalog ranges are shared
-            // through the lock's catalog selections.
-            if !matches!(dep.version, VersionSpec::Range { .. }) || catalog_key(v, dep).is_some() {
-                continue;
-            }
-            let key = specifier_key(v, dep);
-            if let Some(Specifier { spec, version: Some(version) }) = prev.specifiers.get(&key)
-                && spec == &dep.spec
-            {
-                chosen.insert((v.id.clone(), key), version.clone());
-            }
-        }
-    }
-    let mut version_of = |owner: &Variant, dep: &Dependency| -> Result<String, InstallError> {
-        let key = (owner.id.clone(), specifier_key(owner, dep));
-        if let Some(found) = chosen.get(&key) {
-            return Ok(found.clone());
-        }
-        let version = selector.select(owner, dep)?;
-        chosen.insert(key, version.clone());
-        Ok(version)
-    };
 
     // Build every resolution request (labelled for error messages), then run them concurrently.
     let mut requests: BTreeMap<(String, ClasspathKind), ResolveRequest> = BTreeMap::new();
-    let mut specifiers: BTreeMap<String, BTreeMap<String, Specifier>> = BTreeMap::new();
     let mut plugin_requests: BTreeMap<String, ResolveRequest> = BTreeMap::new();
     let mut labels: Vec<(ResolveRequest, String)> = Vec::new();
     for id in &stale {
         let v = ws.variant(id).expect("stale ids come from the workspace");
-        let mut specs = BTreeMap::new();
-        for dep in versioned(v) {
-            let version = version_of(v, dep)?;
-            specs.entry(specifier_key(v, dep)).or_insert(Specifier { spec: dep.spec.clone(), version: Some(version) });
-        }
-        for wd in &v.workspace_dependencies {
-            specs.insert(wd.module.clone(), Specifier { spec: "workspace:*".into(), version: None });
-        }
-        specifiers.insert(id.clone(), specs);
-
         for kind in ClasspathKind::ALL {
-            let req = classpath_request(ws, graph, v, kind, &ctx.jdk, &mut version_of)?;
+            let req = classpath_request(ws, graph, v, kind, &ctx.jdk);
             labels.push((req.clone(), format!("the {} classpath of {id}", kind.name())));
             requests.insert((id.clone(), kind), req);
         }
         if !v.compiler_plugins.is_empty() {
             let mut req = ResolveRequest { jdk_version: Some(ctx.jdk.clone()), ..Default::default() };
             for p in &v.compiler_plugins {
-                let version = version_of(v, p)?;
-                add_dependency(&mut req, v, p, &version);
+                add_dependency(&mut req, v, p);
             }
             labels.push((req.clone(), format!("the compiler plugins of {id}")));
             plugin_requests.insert(id.clone(), req);
@@ -773,7 +679,7 @@ fn install_moving(
     if !errors.is_empty() {
         return Err(InstallError::Resolve(errors.join("\n")));
     }
-    for note in hand_declared_native_notes(ws, &stale, &specifiers, table) {
+    for note in hand_declared_native_notes(ws, &stale, table) {
         if !notes.contains(&note) {
             notes.push(note);
         }
@@ -783,13 +689,11 @@ fn install_moving(
     }
 
     for v in ws.variants() {
-        let entry = if let Some(specs) = specifiers.remove(&v.id) {
+        let entry = if stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
                 results[&requests[&(v.id.clone(), kind)]].classpath(upstream_variants(graph, &v.id, kind))
             };
             VariantLock {
-                full_context: true,
-                specifiers: specs,
                 inputs_hash: hashes[&v.id].clone(),
                 compile_classpath: classpath(ClasspathKind::Compile),
                 runtime_classpath: classpath(ClasspathKind::Runtime),
@@ -806,18 +710,7 @@ fn install_moving(
         lock.variants.insert(v.id.clone(), entry);
     }
 
-    // Catalog selections: keep those still referenced by some variant.
-    let mut used_catalogs = BTreeSet::new();
-    for v in ws.variants() {
-        for dep in versioned(v) {
-            if let (Some(key), VersionSpec::Range { .. }) = (catalog_key(v, dep), &dep.version) {
-                used_catalogs.insert(key);
-            }
-        }
-    }
-    lock.catalogs = previous.catalogs.clone();
-    lock.catalogs.extend(selector.catalogs.into_inner().expect("catalogs"));
-    lock.prune(&used_catalogs);
+    lock.prune();
     let resolve_ms = started.elapsed().as_millis();
 
     // Restores download only the host system's files (and those of systems asked for), and
@@ -953,7 +846,7 @@ mod tests {
 
     use super::fetch::repo_for_url;
     use super::lock::NativeFindings;
-    use super::plan::{JAVA_ONLY_SCALA, boot_roots, repo_inputs, semanticdb_version};
+    use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
     use super::*;
     use crate::fetch::{self as net_fetch};
     use crate::lockfile::ArtifactLock;
@@ -1010,40 +903,30 @@ mod tests {
     fn the_system_set_comes_from_config_then_the_header_then_the_default() {
         let (dir, ws, _) = workspace(&[("a", "{}\n")]);
         let ctx = |prev: &Lockfile, reset: bool, explicit: bool| {
-            let chosen = lock_context(&ws, prev, reset, if explicit { Upgrade::Explicit } else { Upgrade::Never });
+            let chosen = lock_context(&ws, prev, reset, explicit);
             (chosen.ctx, chosen.note)
         };
         let standard = crate::system::DEFAULT_SYSTEMS;
-        // A new lock: the standard set (default set 2).
+        // A new lock: the standard set (default set 1).
         let (c, note) = ctx(&Lockfile::default(), false, false);
-        assert_eq!((c.default_systems, note), (Some(2), None));
+        assert_eq!((c.default_systems, note), (Some(1), None));
         assert_eq!(c.systems, standard);
         // A header from a default set governs, even another version's (a newer binary's).
-        let newer = header(&["macos-aarch64", "linux-x86_64"], Some(3));
+        let newer = header(&["macos-aarch64", "linux-x86_64"], Some(2));
         let (c, _) = ctx(&newer, false, true);
         assert_eq!(c.systems, ["linux-x86_64", "macos-aarch64"], "sorted");
-        assert_eq!(c.default_systems, Some(3));
+        assert_eq!(c.default_systems, Some(2));
         // An older default set's header stays as it is, unless an explicit install upgrades it,
         // which says so.
-        let old = header(&["linux-x86_64"], Some(1));
+        let old = header(&["linux-x86_64"], Some(0));
         let (c, note) = ctx(&old, false, false);
-        assert_eq!((c.systems, c.default_systems, note), (vec!["linux-x86_64".to_string()], Some(1), None));
+        assert_eq!((c.systems, c.default_systems, note), (vec!["linux-x86_64".to_string()], Some(0), None));
         let (c, note) = ctx(&old, false, true);
         assert_eq!(
             (&c.systems, c.default_systems),
-            (&standard.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(2))
+            (&standard.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(1))
         );
-        assert!(note.unwrap().starts_with("moved the lock from default system set 1 (linux-x86_64) to set 2 ("));
-        // The install before another command moves only an unmarked lock, which the sidecar
-        // re-locks whole anyway; a lock already marked stays.
-        let mut unmarked = old.clone();
-        unmarked.variants.insert("a@jvm".into(), VariantLock::default());
-        let chosen = lock_context(&ws, &unmarked, false, Upgrade::WithFullRelock);
-        assert!(chosen.moved && chosen.ctx.systems == standard, "{chosen:?}");
-        assert!(!lock_context(&ws, &unmarked, false, Upgrade::Never).moved);
-        let mut marked = unmarked.clone();
-        marked.variants.get_mut("a@jvm").unwrap().full_context = true;
-        assert!(!lock_context(&ws, &marked, false, Upgrade::WithFullRelock).moved);
+        assert!(note.unwrap().starts_with("moved the lock from default system set 0 (linux-x86_64) to set 1 ("));
         // `--reset-systems`, and a header written from a since-removed `lock.systems`: the default.
         assert_eq!(ctx(&newer, true, false).0.systems, standard);
         assert_eq!(ctx(&header(&["macos-aarch64"], None), false, false).0.systems, standard);
@@ -1054,7 +937,7 @@ mod tests {
         )
         .unwrap();
         let ws = crate::workspace::load(dir.path()).unwrap();
-        let ChosenSystems { ctx, note, .. } = lock_context(&ws, &newer, false, Upgrade::Explicit);
+        let ChosenSystems { ctx, note, .. } = lock_context(&ws, &newer, false, true);
         assert_eq!(note, None);
         assert_eq!(
             ctx,
@@ -1227,8 +1110,8 @@ mod tests {
         );
     }
 
-    /// An up-to-date lock with several systems (written by the sidecar: `fullContext`) resolves
-    /// nothing, so no resolver is asked and the install only restores, frozen or not.
+    /// An up-to-date lock with several systems resolves nothing, so no resolver is asked and
+    /// the install only restores, frozen or not.
     #[test]
     fn an_up_to_date_lock_with_several_systems_only_restores() {
         let (dir, _, _) = workspace(&[("a", "scala: none\n")]);
@@ -1240,7 +1123,7 @@ mod tests {
         let ws = crate::workspace::load(dir.path()).unwrap();
         let graph = Graph::build(&ws).unwrap();
         let (repos, _) = repositories(&ws).unwrap();
-        let ctx = lock_context(&ws, &Lockfile::default(), false, Upgrade::Never).ctx;
+        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
         assert_eq!(ctx.systems.len(), 2);
         let mut lock = header(&["linux-x86_64", "macos-aarch64"], None);
         lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
@@ -1248,15 +1131,10 @@ mod tests {
         for b in &boot {
             lock.boot.insert(b.name.clone(), Classpath::default());
         }
-        lock.boot_full_context = true;
         let v = ws.variant("a@jvm").unwrap();
         lock.variants.insert(
             v.id.clone(),
-            VariantLock {
-                inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx),
-                full_context: true,
-                ..Default::default()
-            },
+            VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
         );
         lock.write(dir.path()).unwrap();
         let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
@@ -1273,7 +1151,7 @@ mod tests {
     fn a_refused_restore_writes_no_lock() {
         let (dir, ws2, graph) = workspace(&[("a", "scala: none\n")]);
         let (repos, _) = repositories(&ws2).unwrap();
-        let ctx = lock_context(&ws2, &Lockfile::default(), false, Upgrade::Never).ctx;
+        let ctx = lock_context(&ws2, &Lockfile::default(), false, false).ctx;
         // An up-to-date lock whose header differs from what this install writes (no
         // `defaultSystems`), with a system-specific boot entry for another system.
         let mut lock = header(&["linux-x86_64"], None);
@@ -1289,15 +1167,10 @@ mod tests {
             }]),
         );
         lock.artifacts.insert("g:n:1".into(), ArtifactLock { repo: "central".into(), sha256: "0".into(), size: 1 });
-        lock.boot_full_context = true;
         let v = ws2.variant("a@jvm").unwrap();
         lock.variants.insert(
             v.id.clone(),
-            VariantLock {
-                inputs_hash: inputs_hash(&ws2, &graph, v, &repos, &ctx),
-                full_context: true,
-                ..Default::default()
-            },
+            VariantLock { inputs_hash: inputs_hash(&ws2, &graph, v, &repos, &ctx), ..Default::default() },
         );
         lock.write(dir.path()).unwrap();
         let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
@@ -1310,24 +1183,6 @@ mod tests {
             before,
             "not rewritten"
         );
-    }
-
-    #[test]
-    fn frozen_runs_note_unmarked_variants() {
-        let mut lock = header(&["linux-x86_64"], Some(1));
-        lock.variants.insert("a@jvm-3".into(), VariantLock::default());
-        lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        lock.variants.insert("b@jvm-3".into(), VariantLock { full_context: true, ..Default::default() });
-        let note = unmarked_note(&lock).unwrap();
-        assert!(
-            note.starts_with("a@jvm-3 and the boot section were locked without the full resolution context"),
-            "{note}"
-        );
-        lock.boot_full_context = true;
-        let note = unmarked_note(&lock).unwrap();
-        assert!(note.starts_with("a@jvm-3 was locked") && note.ends_with("re-locks it"), "{note}");
-        lock.variants.get_mut("a@jvm-3").unwrap().full_context = true;
-        assert_eq!(unmarked_note(&lock), None);
     }
 
     #[test]
@@ -1409,11 +1264,6 @@ mod tests {
         assert_ne!(base, boot_inputs_hash(&grouped, &ctx));
         assert_ne!(base, boot_inputs_hash(&also, &ctx));
         assert_ne!(boot_inputs_hash(&grouped, &ctx), boot_inputs_hash(&also, &ctx));
-        assert_eq!(
-            repo_inputs(&central),
-            [serde_json::json!(["central", repo::CENTRAL_URL])],
-            "the shape locks without group routing were hashed with"
-        );
     }
 
     /// Loads a workspace of `modules/<name>/scpm.yaml` files on Scala 3.9.0.
@@ -1433,7 +1283,7 @@ mod tests {
 
     fn hash_of(modules: &[(&str, &str)], id: &str) -> String {
         let (_dir, ws, graph) = workspace(modules);
-        let ctx = lock_context(&ws, &Lockfile::default(), false, Upgrade::Never).ctx;
+        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
         inputs_hash(&ws, &graph, ws.variant(id).unwrap(), &[], &ctx)
     }
 
@@ -1454,14 +1304,13 @@ mod tests {
     }
 
     #[test]
-    fn the_spec_as_written_is_hashed() {
-        // The same effective range, selected through the catalog instead of the variant.
-        let plain = "dependencies:\n  g:x: ^1.0\n";
+    fn moving_an_exact_version_to_a_catalog_keeps_inputs_hash() {
+        let inline = "dependencies:\n  g:x: '1.0'\n";
         let via_catalog = "dependencies:\n  g:x: catalog\n";
-        let (dir, _, _) = workspace(&[("a", plain)]);
+        let (dir, _, _) = workspace(&[("a", inline)]);
         std::fs::write(
             dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\ncatalog:\n  g:x: ^1.0\n",
+            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\ncatalog:\n  g:x: '1.0'\n",
         )
         .unwrap();
         let hash = |manifest: &str| {
@@ -1473,10 +1322,10 @@ mod tests {
                 &graph,
                 ws.variant("a@jvm-3").unwrap(),
                 &[],
-                &lock_context(&ws, &Lockfile::default(), false, Upgrade::Never).ctx,
+                &lock_context(&ws, &Lockfile::default(), false, false).ctx,
             )
         };
-        assert_ne!(hash(plain), hash(via_catalog));
+        assert_eq!(hash(inline), hash(via_catalog));
     }
 
     #[test]
@@ -1957,10 +1806,8 @@ mod tests {
         assert_eq!(lock.artifacts["g:x:1"].repo, "central");
     }
 
-    /// A v1 lock converts with every hash kept (design §5.4): these are the values Phase 1's
-    /// code computed for this workspace with its default resolution context.
     #[test]
-    fn single_system_hashes_equal_version_1s() {
+    fn inputs_hashes_are_deterministic_and_sensitive_to_context() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("scpm-workspace.yaml"),
@@ -1970,25 +1817,18 @@ mod tests {
         std::fs::create_dir_all(dir.path().join("modules/a")).unwrap();
         std::fs::write(
             dir.path().join("modules/a/scpm.yaml"),
-            "dependencies:\n  org.typelevel::cats-core: 2.13.0\n  g:x: ^1.0\n",
+            "dependencies:\n  org.typelevel::cats-core: 2.13.0\n  g:x: '1.0'\n",
         )
         .unwrap();
         let ws = crate::workspace::load(dir.path()).unwrap();
         let graph = Graph::build(&ws).unwrap();
         let repos = vec![Repo { id: "central".into(), url: repo::CENTRAL_URL.into(), ..Default::default() }];
-        // Default set 1: a single system hashes as v1's context did.
         let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "21".into() };
-        assert_eq!((ctx.systems.as_slice(), ctx.jdk.as_str()), (&["linux-x86_64".to_string()][..], "21"));
-        assert_eq!(
-            inputs_hash(&ws, &graph, ws.variant("a@jvm-3").unwrap(), &repos, &ctx),
-            "sha256:aac1e06bcd0f976d7ff803e015880b4b3de8765f9da6c27ca246e81394c1ecd3"
-        );
-        assert_eq!(
-            boot_inputs_hash(&repos, &ctx),
-            "sha256:af971f6bd121ad25ba9a2705973f9a3719646fa531bacbeff61581ea668b953d"
-        );
-        // Another system set is another context.
+        let v = ws.variant("a@jvm-3").unwrap();
+        let h1 = inputs_hash(&ws, &graph, v, &repos, &ctx);
+        assert_eq!(h1, inputs_hash(&ws, &graph, v, &repos, &ctx));
         let two = LockContext { systems: vec!["linux-x86_64".into(), "macos-aarch64".into()], ..ctx.clone() };
+        assert_ne!(inputs_hash(&ws, &graph, v, &repos, &two), h1);
         assert_ne!(boot_inputs_hash(&repos, &two), boot_inputs_hash(&repos, &ctx));
     }
 
@@ -2018,22 +1858,17 @@ mod tests {
     fn frozen_install_does_not_take_or_block_on_install_lock() {
         let (dir, ws, graph) = workspace(&[("a", "scala: none\n")]);
         let (repos, _) = repositories(&ws).unwrap();
-        let ctx = lock_context(&ws, &Lockfile::default(), false, Upgrade::Never).ctx;
+        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
         let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
         let mut lock = header(&sys, ctx.default_systems);
         lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
         for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
             lock.boot.insert(b.name, Classpath::default());
         }
-        lock.boot_full_context = true;
         let v = ws.variant("a@jvm").unwrap();
         lock.variants.insert(
             v.id.clone(),
-            VariantLock {
-                inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx),
-                full_context: true,
-                ..Default::default()
-            },
+            VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
         );
         lock.write(dir.path()).unwrap();
 
@@ -2056,7 +1891,7 @@ mod tests {
     fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() {
         let (dir, ws_old, graph_old) = workspace(&[("a", "scala: none\n"), ("b", "scala: none\n")]);
         let (repos, _) = repositories(&ws_old).unwrap();
-        let ctx = lock_context(&ws_old, &Lockfile::default(), false, Upgrade::Never).ctx;
+        let ctx = lock_context(&ws_old, &Lockfile::default(), false, false).ctx;
         let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
         let mut lock = header(&sys, ctx.default_systems);
         lock.native_mappings = Some(crate::natives::BUILT_IN.version);
@@ -2064,16 +1899,11 @@ mod tests {
         for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
             lock.boot.insert(b.name, Classpath::default());
         }
-        lock.boot_full_context = true;
         for id in ["a@jvm", "b@jvm"] {
             let v = ws_old.variant(id).unwrap();
             lock.variants.insert(
                 id.into(),
-                VariantLock {
-                    inputs_hash: inputs_hash(&ws_old, &graph_old, v, &repos, &ctx),
-                    full_context: true,
-                    ..Default::default()
-                },
+                VariantLock { inputs_hash: inputs_hash(&ws_old, &graph_old, v, &repos, &ctx), ..Default::default() },
             );
         }
         lock.write(dir.path()).unwrap();
@@ -2089,9 +1919,7 @@ mod tests {
         lock.variants.insert(
             "b@jvm".into(),
             VariantLock {
-                specifiers: [("a".into(), Specifier { spec: "workspace:*".into(), version: None })].into(),
                 inputs_hash: new_hash.clone(),
-                full_context: true,
                 compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
                 runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
                 test_compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
@@ -2120,6 +1948,9 @@ mod tests {
         assert!(summary.relocked.is_empty(), "reloaded workspace already matches the lock: {summary:?}");
         let final_lock = Lockfile::read(dir.path()).unwrap().unwrap();
         assert_eq!(final_lock.variants["b@jvm"].inputs_hash, new_hash);
-        assert!(final_lock.variants["b@jvm"].specifiers.contains_key("a"));
+        assert_eq!(
+            final_lock.variants["b@jvm"].compile_classpath,
+            Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }])
+        );
     }
 }

@@ -12,9 +12,8 @@ use serde::Serialize;
 
 use crate::cache;
 use crate::graph::Graph;
-use crate::install::{ClasspathKind, InstallError, classpath_request, specifier_key, upstream_variants};
+use crate::install::{ClasspathKind, InstallError, classpath_request, upstream_variants};
 use crate::lockfile::{ClasspathEntry, Lockfile};
-use crate::version::VersionSpec;
 use crate::workspace::{Dependency, Variant, Workspace};
 
 /// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
@@ -205,20 +204,7 @@ pub fn why_with_resolver(
         if found.is_empty() {
             continue;
         }
-        // The variant's widest request, at the versions the lock selected.
-        let mut locked_version = |owner: &Variant, dep: &Dependency| -> Result<String, InstallError> {
-            let locked = lock
-                .variants
-                .get(&owner.id)
-                .and_then(|l| l.specifiers.get(&specifier_key(owner, dep)))
-                .and_then(|s| s.version.clone());
-            match (locked, &dep.version) {
-                (Some(v), _) => Ok(v),
-                (None, VersionSpec::Exact { version }) => Ok(version.clone()),
-                (None, _) => Err(InstallError::Stale(vec![owner.id.clone()])),
-            }
-        };
-        let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, &lock.jdk, &mut locked_version)?;
+        let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, &lock.jdk);
         let modules: BTreeSet<String> =
             found.iter().map(|k| k.split(':').take(2).collect::<Vec<_>>().join(":")).collect();
         let mut owners = vec![id.clone()];
@@ -250,7 +236,7 @@ pub fn why_with_resolver(
                 let mut evictions: Vec<Eviction> = Vec::new();
                 if let Some(resolved) = version_of(&chain[0]) {
                     for owner in &owners {
-                        if let Some(requested) = root_requested_version(ws, lock, id, owner, &root_mod)
+                        if let Some(requested) = root_requested_version(ws, id, owner, &root_mod)
                             && !requested.is_empty()
                             && requested != resolved
                         {
@@ -324,8 +310,8 @@ fn declared_by(ws: &Workspace, id: &str, owners: &[String], root: &str) -> Strin
 }
 
 /// The requested version of a direct dependency `root` (`org:name`) declared by `owner` on `id`'s
-/// test runtime classpath, from `lock`'s specifiers or the exact manifest version.
-fn root_requested_version(ws: &Workspace, lock: &Lockfile, id: &str, owner: &str, root: &str) -> Option<String> {
+/// test runtime classpath.
+fn root_requested_version(ws: &Workspace, id: &str, owner: &str, root: &str) -> Option<String> {
     let scopes = if owner == id {
         ClasspathKind::TestRuntime.own_scopes()
     } else {
@@ -336,14 +322,7 @@ fn root_requested_version(ws: &Workspace, lock: &Lockfile, id: &str, owner: &str
         .dependencies
         .iter()
         .find(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)?;
-    lock.variants
-        .get(&ov.id)
-        .and_then(|l| l.specifiers.get(&specifier_key(ov, dep)))
-        .and_then(|s| s.version.clone())
-        .or_else(|| match &dep.version {
-            VersionSpec::Exact { version } => Some(version.clone()),
-            _ => None,
-        })
+    Some(dep.version.clone())
 }
 
 /// `org:name` of a key or coordinate (`org:name:version…`).

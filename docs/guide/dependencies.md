@@ -48,13 +48,11 @@ Declaring the same dependency coordinate in two scopes (for example `dependencie
 
 ## Version specifiers
 
-Prefer exact versions (pinned once in `scpm-lock.yaml`, or shared via `catalog:`):
+`scpm` requires **exact** versions (ranges such as `^`, `~`, `>=`, `[1.0,2.0)`, `1.2.+`, `1.2.x`, and `*` are rejected at load time). Share versions across modules via `catalog:` or `boms:`:
 
 - **Exact**: `'3.9.0'`, `'1.2.1'`, `'4.1.115.Final'`
-- **Catalog references**: `catalog:`, `catalog:<name>`
+- **Catalog references**: `catalog`, `'catalog:'`, `catalog:<name>`
 - **Workspace links**: `workspace:*`
-
-*(Version range syntax such as `^`, `~`, `[1.0,2.0)`, and `1.2.+` is also accepted by the current parser and resolved at lock time, though range semantics may change before `v0.1.0`.)*
 
 ::: tip Quote Dot-Separated Versions in YAML
 YAML parsers read unquoted `2.10` as the floating-point number `2.1`. Always quote versions like `'2.10'` or `'2.10.0'`—`scpm` rejects unquoted YAML floats with a helpful error rather than silently corrupting them.
@@ -118,4 +116,4 @@ overrides:
   com.google.guava:guava: 33.3.1-jre
 ```
 
-Overrides must specify **exact** versions (ranges are rejected).
+Overrides must specify **exact** versions.
