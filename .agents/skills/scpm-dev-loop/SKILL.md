@@ -9,7 +9,7 @@ description: >-
 
 # scpm Dev Loop
 
-Tools are pinned in `mise.toml` (Rust with `rustfmt` and `clippy`, Java 25, `coursier`, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`). Run them via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
+Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier`, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`). Run them via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
 
 ## Commands
 - **Pre-push checks:**
@@ -42,11 +42,14 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt` and `clippy`, Java 25, `cou
 - Changed resolver dependencies in `worker/`? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
 
 ## Cross-Worktree Rust Caching (`mr-boxington` / `mbx`)
-- `mr-boxington` (`mbx`) is evaluated as an opt-in user-global tool (`mise use --global --tool-option mr_boxington=true rust mr-boxington`):
+- `mr-boxington` (`mbx`) is configured project-scoped in `mise.toml` (`rust = { ..., mr_boxington = true }` and a pinned `mr-boxington` version):
+  - With `mise >= 2026.9.2` (enforced via `min_version` in `mise.toml`), `mise exec -- cargo ...` and plain `cargo` in an activated `mise` shell or shims automatically route through `mbx` (no manual `mbx setup` or `RUSTC_WRAPPER` needed).
   - Uses APFS reflinks on macOS for cross-worktree `target/` reuse with automatic LRU garbage collection and a cross-worktree build permit pool (no persistent daemon).
-  - Preserves Rust incremental compilation (unlike `sccache` — do not stack `RUSTC_WRAPPER=sccache` with `mbx` so incremental builds stay enabled).
+  - Preserves Rust incremental compilation — do **not** set `RUSTC_WRAPPER=sccache` alongside `mbx` so incremental builds stay enabled.
   - Compatible with `scpm`'s `checkout_ancestors` binary/checkout lookup and `.gitignore` (`/target` ignores symlinks).
-  - Intentionally kept user-global rather than pinned in repo `mise.toml` so CI (`jdx/mise-action` with `install_args: rust` + `Swatinem/rust-cache`) and sandboxed environments stay unaffected.
+  - Set `MBX_DISABLE=1` to bypass `mbx`; for a truly uncached diagnostic build, also point `CARGO_TARGET_DIR` at a fresh directory (e.g. `CARGO_TARGET_DIR=/tmp/scpm-uncached MBX_DISABLE=1 cargo ...`) so Cargo does not reuse previously restored artifacts in `target/`.
+  - CI (`.github/workflows/ci.yml`) installs `mr-boxington` via `jdx/mise-action` and caches via `jdx/mr-boxington-action`.
+  - In sandboxed environments, if `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- ...` fails with `Operation not permitted` writing mise trust state, set `MISE_STATE_DIR=/tmp/mise-state` (still never run `mise trust`).
 
 ## JSON Schemas
 After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
