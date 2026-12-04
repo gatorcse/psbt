@@ -406,9 +406,9 @@ fn sources_jars_come_through_the_sidecar() {
 }
 
 /// The resolver sidecar is the default, and a new lock gets the standard system set (default set
-/// 2). A lock whose header came from default set 1 keeps it through the install before other
-/// commands and through a frozen one, until an explicit `scpm install` moves it, once, with a
-/// note (design §5.2.1, "As implemented (M2)").
+/// 1). A lock whose header came from an older default set (version 0) keeps it through the install
+/// before other commands and through a frozen one, until an explicit `scpm install` moves it, once,
+/// with a note (design §5.2.1, "As implemented (M2)").
 #[test]
 fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
     if stage().is_none() {

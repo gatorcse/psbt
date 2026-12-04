@@ -1394,7 +1394,20 @@ fn scpm_version_pin_is_not_supported_yet() {
 
 #[test]
 fn version_ranges_are_rejected_at_load_time() {
-    for r in ["'^0.14.10'", "'~1.2.3'", "'>=1.2 <2'", "'[1.0,2.0)'", "1.2.+", "1.2.x", "'*'"] {
+    for r in [
+        "'^0.14.10'",
+        "'~1.2.3'",
+        "'>=1.2 <2'",
+        "'[1.0,2.0)'",
+        "1.2.+",
+        "1.2.x",
+        "'*'",
+        "LATEST",
+        "RELEASE",
+        "latest.release",
+        "latest.integration",
+        "latest.stable",
+    ] {
         let dir = workspace(&[
             ("scpm-workspace.yaml", WS),
             ("modules/a/scpm.yaml", &format!("dependencies:\n  org.foo:bar: {r}\n")),

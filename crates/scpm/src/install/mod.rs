@@ -258,8 +258,8 @@ pub struct LockContext {
 /// (`defaultSystems`), so a newer binary's default never makes a lock stale; else (a new lock, a
 /// header written from a `lock.systems` that has since been removed, or `reset_systems`)
 /// scpm's current default set. A header from an older default set moves to the current one
-/// as [`Upgrade`] allows. The note says what was chosen when it isn't what the user may expect;
-/// it is worth printing only on a re-lock.
+/// when `may_upgrade` is true (an explicit `scpm install`). The note says what was chosen when
+/// it isn't what the user may expect; it is worth printing only on a re-lock.
 pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, may_upgrade: bool) -> ChosenSystems {
     use crate::system::{DEFAULT_SYSTEMS, DEFAULT_SYSTEMS_VERSION};
     let jdk = ws

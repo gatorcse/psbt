@@ -77,7 +77,7 @@ Other relevant prior art:
 | Mental model | Build tool | Package manager + workspace orchestrator (pnpm) that compiles |
 | Config | One root file + templates | Workspace file + per-module manifests (pnpm) |
 | Lockfile | None found **[unverified]**; user-level resolve cache | Committed `scpm-lock.yaml` with sha256, toolchain pinned too |
-| Version ranges, catalogs, `workspace:` protocol | Not like pnpm | First-class |
+| Catalogs, `workspace:` protocol | Not like pnpm | First-class |
 | CI fast path | Native CLI → JVM daemon | **No JVM at all** on no-op/cache-hit paths (lockfile restore, remote cache, annotations all in Rust) |
 | Remote cache | Explicit `pull`/`push` | Transparent inside `scpm pipeline` |
 | Release management | — | changes / version / lanes / ledger, MiMa-checked bumps |
@@ -272,7 +272,7 @@ ide: { metals: true }            # regenerate .metals/mbt.json on every `scpm in
 catalog:                         # default catalog → referenced as `catalog`
   scala: 3.9.0                   # the key is the field's natural key: `scala` here, the coordinate for deps
   org.typelevel::cats-core: 2.13.0
-  org.typelevel::cats-effect: ^3.6.0
+  org.typelevel::cats-effect: 3.6.0
   org.scalameta::munit: 1.2.1
   com.fasterxml.jackson:jackson-bom: 2.20.1       # BOMs are catalog entries too (see `boms`)
 
@@ -283,10 +283,10 @@ catalogs:
   spark:
     org.apache.spark::spark-sql: 3.5.1
   aws:
-    software.amazon.awssdk:bom: ^2.31.0
+    software.amazon.awssdk:bom: 2.31.0
 
 boms:                            # applied to every module (Maven BOM import semantics via coursier)
-  com.fasterxml.jackson:jackson-bom: catalog      # coord → spec, like dependencies: exact, range,
+  com.fasterxml.jackson:jackson-bom: catalog      # coord → version: exact, `catalog`, or `catalog:<name>`
   software.amazon.awssdk:bom: catalog:aws         #   `catalog` or `catalog:<name>` (looked up by the
   io.netty:netty-bom: 4.1.115.Final               #   BOM's coordinate); the lock pins the version
 
@@ -336,7 +336,7 @@ platforms: [jvm, js]             # variants = platforms × scala versions → co
 
 dependencies:
   org.typelevel::cats-core: catalog
-  io.circe::circe-core: ^0.14.10             # range: resolved at lock time, see §5.5
+  io.circe::circe-core: 0.14.10              # exact version; see §5.5
   util: workspace:*                          # another module in this workspace
   com.acme:auth-client: 3.2.1                # plain Java artifact (single colon)
 
@@ -383,7 +383,7 @@ Notes:
 
 - **Dependency syntax** keeps the Scala convention (`::` cross-version, `:::` full version, `:` plain Java). Keys are coordinates and values are version specs, so Renovate and agents can edit a single line. Bare names (`util:`) refer to workspace modules.
 - **Scopes**: `dependencies`, `providedDependencies` (compile-only), `runtimeDependencies`, `testDependencies`. Four is deliberately small; no Ivy configurations.
-- **Catalog references** look up the field's natural key: for a dependency, its coordinate (`catalog` → default catalog, `catalog:spark` → the `spark` catalog). The default catalog is written as a bare `catalog` (also accepted: `catalog:default`, or a quoted `'catalog:'`) because a trailing `:` is not valid in a YAML value (pnpm can use `catalog:` only because package.json is JSON). For `scala`, the natural key is `scala`. A catalog entry may itself be a range (`^3.6.0`); it is resolved once per (platform, Scala binary version) for the whole workspace (§5.4). A variant that needs a different version uses a `variants` override:
+- **Catalog references** look up the field's natural key: for a dependency, its coordinate (`catalog` → default catalog, `catalog:spark` → the `spark` catalog). The default catalog is written as a bare `catalog` (also accepted: `catalog:default`, or a quoted `'catalog:'`) because a trailing `:` is not valid in a YAML value (pnpm can use `catalog:` only because package.json is JSON). For `scala`, the natural key is `scala`. Catalog entries must be exact versions (§5.5). A variant that needs a different version uses a `variants` override:
   ```yaml
   variants:
     '2.13':
@@ -840,22 +840,13 @@ boot:                            # everything needed before a JVM starts; lists 
     scalafmt@3.10.1: [org.scalameta:scalafmt-cli_2.13:3.10.1, …]
     scalafix@0.14.4: [ch.epfl.scala:scalafix-cli_2.13.18:0.14.4, …]
 
-catalogs:                        # selections for catalog *ranges*, one per (platform, Scala binary version; `java` for Java coordinates)
-  default/org.typelevel::cats-effect@jvm-3: { range: ^3.6.0, version: 3.6.3 }
-
 variants:                        # keyed by variant id, even for single-variant modules
   core@jvm-3:
-    specifiers:                  # each direct dependency as written, and the version scpm selected
-      bom:com.fasterxml.jackson:jackson-bom: { spec: catalog, version: 2.20.1 }   # BOMs too
-      org.typelevel::cats-core: { spec: catalog, version: 2.13.0 }
-      io.circe::circe-core:     { spec: ^0.14.10, version: 0.14.14 }
-      org.scalameta::munit:     { spec: catalog, version: 1.2.1 }
-      util:                     { spec: 'workspace:*' }
     inputsHash: sha256:…
     compileClasspath:            # ordered
       - { module: util@jvm-3 }
       - org.typelevel:cats-core_3:2.13.0
-      - io.circe:circe-core_3:0.14.14
+      - io.circe:circe-core_3:0.14.10
       - …
     runtimeClasspath: [ … ]
     testCompileClasspath: [ … ]
@@ -1057,7 +1048,7 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - A corrupt or merge-conflicted lock is re-locked from scratch (with a warning); with `--frozen` (and so in CI) it is an error suggesting to resolve the conflict, or to re-create the lock locally with a non-frozen `scpm install` and commit it.
 - `scpm compile|test|run` — locally, a stale lock is installed first (aube-style install-before-run) and scpm prints what changed. With `CI=true` or `--frozen`, a stale lock is an error.
 - `scpm ci` — `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), on a foreground worker; from Phase 3, `scpm install --frozen` then `scpm pipeline`.
-- `scpm update [selector]` — re-resolve within the declared ranges.
+- `scpm update [selector]` — update exact versions in manifests/catalogs (defaulting to binary-compatible bumps per `versionScheme`) and re-lock.
 - `scpm outdated` — list newer versions.
 - `scpm why <coord>` — explain why a coordinate is on the classpath. It asks coursier: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and asks the resolver sidecar for its `graph` on the system explained (§5.2.1; `cs resolve --what-depends-on org:name` under `SCPM_RESOLVER=cs`), printing each chain from a direct dependency (and which variant declared it). If the artifact is on the classpath but coursier reports no chain, it says so.
 - `scpm dedupe` — collapse duplicate versions.
@@ -1078,7 +1069,7 @@ Transitive Maven ranges inside third-party POMs continue to be resolved by Cours
 ### 5.6 Supply-chain policy (cheap wins borrowed from pnpm 11 / aube)
 
 - **sha256 in the lock**, verified on every fetch. Central reliably serves `.sha1` and `.md5` but not always `.sha256`, so we compute sha256 at lock time.
-- **`minimumReleaseAge`.** Refuse to lock a version published less than N ago: ranges skip young versions, and a young transitive version is an error (§5.5). Use the POM's `Last-Modified` header (one HEAD request, only for *new* versions at lock time), the Central search API timestamp, or Artifactory's `createdAt` (§5.7). Overrides for security fixes are below.
+- **`minimumReleaseAge`.** Refuse to lock a version published less than N ago: `scpm update` skips young candidates, and resolving a young direct or transitive version fails with an error naming the dependency path (§5.5). Use the POM's `Last-Modified` header (one HEAD request, only for *new* versions at lock time), the Central search API timestamp, or Artifactory's `createdAt` (§5.7). Overrides for security fixes are below.
 - **`trustPolicy: no-downgrade`** for PGP or Sigstore signatures (later).
 - **Vulnerability audit.** `scpm audit` checks every locked artifact in one `POST https://api.osv.dev/v1/querybatch`. OSV covers Maven, including GHSA data. OSV's Maven package names are `groupId:artifactId`, so Scala artifacts are queried with the suffixed artifactId, e.g. `org.typelevel:cats-core_3`.
 
@@ -1182,13 +1173,13 @@ The manifest format already helps: every dependency is one `coord: version` line
    - Publish a small GitHub Action that runs on bot branches: `scpm install` (regenerates the lock), then `scpm audit`, then pushes a commit. This sidesteps `postUpgradeTasks`, so it works with the free hosted Renovate app.
 2. **Phase 3: Dependency Submission** from the lockfile, for Dependabot alerts and the dependency graph.
 3. **Phase 4: first-party `scpm upgrade` + `scpm-upgrade` GitHub Action.**
-   - Built on `scpm outdated --json`, which already knows the lock, catalogs, ranges, `versionScheme`, release-age policy and advisories.
+   - Built on `scpm outdated --json`, which already knows the lock, catalogs, `versionScheme`, release-age policy and advisories.
    - **Groups updates by catalog entry.** One catalog bump updates every module that uses it in one PR.
    - **Applies Scalafix migrations**, reusing scala-steward's public migration list.
    - **Labels PRs by semver risk**, using `versionScheme` and MiMa against the old version.
    - **Security fixes skip the cooldown:** the bot runs `scpm audit --fix`, so the exemption entry appears in the PR diff (§5.6).
    - **Opens PRs** with release notes and changelog links.
-   - Because it runs inside the tool, it handles the lock, ranges and policy natively. No external bot can.
+   - Because it runs inside the tool, it handles the lock, provenance, and policy natively. No external bot can.
 4. **Any time: upstream a scala-steward `BuildToolAlg` for scpm.** It's cheap and reaches teams who already run steward.
 
 ### 5.9 Machine-local settings
@@ -1829,5 +1820,5 @@ No longer needed — we chose exact versions only in manifests (§5.5), keeping 
 | Writing to the coursier cache from Rust corrupts it. | The Phase 1 fetcher ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache (locks, `.part` files). |
 | Daemons accumulate memory (bleep's experience). | Idle timeout, heap governor, `scpm daemon top`, and one daemon per worker JDK rather than per workspace. |
 | Zinc portable analysis has edge cases (Zinc 2.1 just fixed several). | Fall back to a full compile on analysis mismatch, and report it as an event so it's visible. |
-| Ranges confuse users coming from Maven/sbt. | Exact versions by default; ranges opt-in per dependency. |
+| Ranges confuse users coming from Maven/sbt. | Exact versions only in manifests; bounded upgrades live in `scpm outdated`/`scpm update`. |
 | Comment-preserving YAML round-trip editing is weak in Rust; it affects `scpm add` and the MCP edit tools. | Edit by span: parse with positions, splice the minimal text change into the original, re-parse to check. Refuse with a diff rather than reformat the file. |

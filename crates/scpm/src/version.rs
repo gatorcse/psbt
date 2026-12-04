@@ -80,11 +80,15 @@ impl RangeRejected {
     }
 }
 
-/// Whether `s` uses version range syntax (`^`, `~`, comparators, intervals, wildcards, unions,
-/// or Ivy `+` revisions). SemVer build metadata like `1.0.0+build.5` is not a range.
+/// Whether `s` uses version range or dynamic-version syntax (`^`, `~`, comparators, intervals,
+/// wildcards, unions, Ivy `+` revisions, or `LATEST` / `RELEASE` / `latest.*`). SemVer build
+/// metadata like `1.0.0+build.5` is not a range.
 pub fn looks_like_range(s: &str) -> bool {
     let s = s.trim();
-    s.starts_with(['^', '~', '>', '<', '=', '!', '[', '('])
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "latest" | "release" | "latest.integration" | "latest.release" | "latest.stable"
+    ) || s.starts_with(['^', '~', '>', '<', '=', '!', '[', '('])
         || s.contains(' ')
         || s.contains('|')
         || s.contains('*')
@@ -165,7 +169,21 @@ mod tests {
 
     #[test]
     fn rejects_ranges() {
-        for r in ["^0.14.10", "~1.2.3", "[1.0,2.0)", ">=1.2 <2", "1.0||2.0", "1.2.+", "1.2.x", "*"] {
+        for r in [
+            "^0.14.10",
+            "~1.2.3",
+            "[1.0,2.0)",
+            ">=1.2 <2",
+            "1.0||2.0",
+            "1.2.+",
+            "1.2.x",
+            "*",
+            "LATEST",
+            "RELEASE",
+            "latest.integration",
+            "latest.release",
+            "latest.stable",
+        ] {
             let err = VersionSpec::parse(r).unwrap_err();
             assert_eq!(err.spec, r);
             assert!(err.to_string().contains("version range"), "{err}");
