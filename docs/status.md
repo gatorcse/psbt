@@ -18,7 +18,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 
 ### Dependency Locking & Restore
 - Default JVM resolver sidecar wrapping Coursier `2.1.27`
-- Universal `scpm-lock.yaml` (`lockfileVersion: 2`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
+- Universal `scpm-lock.yaml` (`lockfileVersion: 1`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
 - Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) with hints when hand-declared classifiers are covered, plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
 - Exclusive repository `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current

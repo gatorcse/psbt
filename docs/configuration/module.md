@@ -25,7 +25,7 @@ variants:
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `$schema` | string | — | — |
-| `boms` | map&lt;string, string \| integer&gt; | — | BOMs: `org:name: <version>` (exact, a range, `catalog` or `catalog:<name>`). |
+| `boms` | map&lt;string, string \| integer&gt; | — | BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`). |
 | `compilerPlugins` | map&lt;string, Ver \| DepDetails&gt; | — | Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`. |
 | `dependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
 | `env` | map&lt;string, string&gt; | — | Environment variables for forked `run` and `test` JVMs. |

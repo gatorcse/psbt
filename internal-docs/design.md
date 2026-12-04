@@ -23,7 +23,7 @@
 | Daemon? | **Yes locally** (one shared per-user daemon per `(scpm version, worker JDK)`, idle-timeout, serves every workspace and worktree). **In CI, the same worker runs in the foreground for the life of the job** with a JDK 25 AOT cache. Zinc cannot be made fast enough cold: JIT warmup is 3.4–5× (*measured*). |
 | Dependencies | **Coursier owns resolution and the cache.** A resolver sidecar on the coursier API (JSON lines over stdio, shipped as a JVM jar; native-image optional later, §5.2.1) and universal locking across standard OS/arch systems (§5.4) are complete; the legacy `cs` CLI fallback was retired in `#37`. Never reimplement Maven resolution in Rust. |
 | Lockfile | **Yes**, our own (`scpm-lock.yaml`), because nothing in the Scala ecosystem has one. Restoring from the lock needs no resolver, only intransitive downloads with sha256 verification, so the Rust CLI does it itself from Phase 1, writing a coursier-compatible cache layout. |
-| Semver ranges | Allowed **only in manifests, only for direct deps, resolved at lock time**. Published POMs never contain ranges. `^`/`~` are translated with Scala's early-semver rules and the dependency's `info.versionScheme`. |
+| Semver ranges | **Exact versions only** in manifests, catalogs, and BOMs (ranges are rejected at load time). `scpm config` preserves a `source` provenance chain (`inline`, `catalog`) with each step's `declared` string; bounded compatible upgrades belong in future `scpm outdated`/`update` commands. |
 | Agents | **`scpm mcp`** is a first-class front-end from Phase 1. It is a thin layer over `--json` and the event stream, owns a foreground worker in Phase 1 and uses the shared daemon from Phase 2, and is token-frugal by default (§9.3). |
 | Reporting | Everything is an **event stream** (NDJSON). Reporters (tty, GitHub, JUnit, JSON, SARIF, MCP) are consumers. The plugin API is mostly “subscribe to events / contribute facts”. |
 | IDE | Write **`.metals/mbt.json`** for Metals v2's fast path (Scala 2.12, 2.13 and 3; full speed needs Scala 3.3.8+ or 3.8.4+). Serve a **narrow, well-implemented BSP**. For IntelliJ, add `scpm idea` (generated `.idea` XML) early and a native ExternalSystem plugin in Phase 5, so we're not stuck with IntelliJ's weaker BSP experience (§10). |
@@ -1062,32 +1062,18 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - `scpm why <coord>` — explain why a coordinate is on the classpath. It asks coursier: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and asks the resolver sidecar for its `graph` on the system explained (§5.2.1; `cs resolve --what-depends-on org:name` under `SCPM_RESOLVER=cs`), printing each chain from a direct dependency (and which variant declared it). If the artifact is on the classpath but coursier reports no chain, it says so.
 - `scpm dedupe` — collapse duplicate versions.
 
-### 5.5 Version ranges without breaking the ecosystem
+### 5.5 Exact versions only (no manifest semver ranges)
 
-The risk is that ranges in **published** POMs are bad for Maven consumers: they make builds non-reproducible, and Maven's handling of pre-releases and nearest-wins is surprising. So the rules are:
+Manifests, catalogs, BOMs, compiler plugins, and overrides require **exact** versions (`workspace:*` is allowed for sibling workspace modules, and `catalog`/`catalog:<name>` for catalog lookups). Version ranges (`^`, `~`, comparators, Maven intervals, wildcards, unions, and Ivy `+` revisions) are rejected at config load time.
 
-1. **Manifest syntax:**
-   - exact: `1.2.3`, the default; `scpm add` writes exact versions unless `--save-range` is given
-   - `^1.2.3`, `~1.2.3`, `>=1.2 <2`, `1.2.x`; bounds must be versions, and unions (`||`) are not supported
-   - `catalog`/`catalog:<name>`, `workspace:*` (publishing always writes concrete versions, so there is no `workspace:^` or `workspace:~`)
-2. **Bounds use Scala's early-semver rules**, or the dependency's `info.versionScheme` when it declares one:
-   - `^1.2.3` → `>=1.2.3 <2.0.0`
-   - `^0.14.10` → `>=0.14.10 <0.15.0`
-   - `~1.2.3` → `>=1.2.3 <1.3.0`
-3. **scpm selects the version itself and hands coursier an exact one.** For each range it:
-   1. lists the available versions (coursier's version listing, or `maven-metadata.xml` per repository);
-   2. drops pre-releases (and dynver `+<hash>` builds) unless the spec names one;
-   3. honours qualifier flavours: if a bound carries a non-pre-release qualifier (`^33.0.0-android`), only versions with the same qualifier match; otherwise plain versions win over qualified ones (`42.2.29` over `42.2.29.jre7`);
-   4. drops versions younger than `minimumReleaseAge` (§5.6);
-   5. keeps those within the bounds and picks the highest.
+Why exact versions instead of npm/Cargo-style ranges:
+1. The JVM has a flat classpath with Maven/Coursier upward reconciliation, not multi-version constraint solving; ranges in manifests only delayed picking an exact version until lock time without solving across the graph.
+2. Maven Central does not enforce SemVer, mixes qualifier flavours (`-jre`, `-android`, `.Final`), and hides `info.versionScheme` inside POMs.
+3. Exact versions keep manifests transparent, make version bumps explicit in manifest diffs, and avoid `scpm publish` lower-bound vs. locked-version ambiguity.
+4. `scpm config` records a `source` provenance chain (`inline`, `catalog`, …) with each step's `declared` literal alongside the resolved `version`, while keeping provenance out of `inputsHash` and `scpm-lock.yaml` so refactoring inline versions into a catalog never invalidates the lock.
+5. Bounded, compatibility-aware updates (`early-semver` / `info.versionScheme`) belong in `scpm outdated` and `scpm update`, which rewrite exact versions in manifests/catalogs and re-lock.
 
-   Ranges are **not** passed to coursier as Maven intervals: in Maven ordering `2.0.0-RC1 < 2.0.0`, so `[1.2.3,2.0.0)` would admit `2.0.0` pre-releases (MNG-3092). A catalog range is selected once per (platform, Scala binary version) for the whole workspace (§5.4); a Java coordinate (`org:name`) once per platform, shared by every Scala version.
-4. **Only direct dependencies and BOMs get ranges.** Transitive versions follow coursier's normal reconciliation. Ranges *inside* third-party POMs are honoured, because coursier does, and then pinned by the lock. A transitive version that violates `minimumReleaseAge` is an error naming the dependency path; fix it with an `overrides` pin or an exclusion.
-5. **Ranges are resolved at lock time and never re-resolved implicitly.** A spec whose text is unchanged keeps its locked version even when its variant re-locks for another reason; only new or edited specs are selected (and `scpm update`).
-6. **Publishing rewrites every spec to a concrete version.** The default is the **locked** version, which is what was actually tested, so Maven consumers see an ordinary POM. Option: publish the range's lower bound instead.
-7. **Conflict policy:** after resolution, check every eviction against the evicted library's `info.versionScheme` (early-semver, pvp, semver-spec, strict, always), as sbt does. Fail with a readable diff that suggests an override.
-
-Prior art: Gradle (dynamic versions + `gradle.lockfile`) is the only mainstream JVM tool with both ranges and locking. Bazel's `rules_jvm_external` locks via coursier's JSON report.
+Transitive Maven ranges inside third-party POMs continue to be resolved by Coursier and pinned by `scpm-lock.yaml`. After resolution, future conflict policy checks every eviction against the evicted library's `info.versionScheme` (`early-semver`, `pvp`, `semver-spec`, `strict`, `always`), as sbt does.
 
 ### 5.6 Supply-chain policy (cheap wins borrowed from pnpm 11 / aube)
 
@@ -1751,7 +1737,7 @@ Copied from pnpm 11.11+ with JVM-specific checks added:
 - **Lanes**: a module on a lane releases pre-releases alongside stable modules. The format must sort correctly under **Maven/coursier version ordering**: `1.4.0-RC1`, `1.4.0-M2`, not pnpm's `-rc.1` **[verify coursier ordering of the chosen format]**. `scpm lane main -F mod` graduates a module back to stable.
 - **Fixed groups** and **epics**, as pnpm defines them.
 - **`scpm publish -r`**:
-  - rewrites `workspace:`, `catalog:` and ranges to concrete versions;
+  - rewrites `workspace:` and `catalog:` to concrete versions;
   - signs with PGP (Central requires it), optionally adding Sigstore;
   - publishes to the Central Portal Publisher API (bundle upload, then poll status), GitHub Packages or Artifactory.
   - It may embed `scala/scala-publish`.
@@ -1791,7 +1777,7 @@ See §5.1. It does resolution, BOMs, overrides, cache, mirrors, credentials and 
 Optional fast paths for latest-version and checksum lookups, plus better auth UX (§5.7). There's also GitHub Dependency Submission and the Checks API (§9.2).
 
 **Can we allow npm-style ranges without breaking the ecosystem?**
-Yes, if ranges stay in our manifests and lockfile and never reach published POMs (§5.5).
+No longer needed — we chose exact versions only in manifests (§5.5), keeping compatible upgrade bounds in `scpm outdated`/`scpm update` instead.
 
 ---
 
@@ -1839,7 +1825,7 @@ Yes, if ranges stay in our manifests and lockfile and never reach published POMs
 | Risk | Mitigation |
 |---|---|
 | Scope: this is pnpm + sbt + changesets + turbo. | Strict phasing (see [roadmap](roadmap.md)): each phase must be useful on its own. Phase 1 alone (lockfile, catalogs, fast compile, GitHub annotations) is already better than the status quo. |
-| bleep closes the gap first. | Differentiate on the package-manager half (lock, ranges, catalogs, releases); consider collaborating. |
+| bleep closes the gap first. | Differentiate on the package-manager half (lock, catalogs, provenance, releases); consider collaborating. |
 | Writing to the coursier cache from Rust corrupts it. | The Phase 1 fetcher ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache (locks, `.part` files). |
 | Daemons accumulate memory (bleep's experience). | Idle timeout, heap governor, `scpm daemon top`, and one daemon per worker JDK rather than per workspace. |
 | Zinc portable analysis has edge cases (Zinc 2.1 just fixed several). | Fall back to a full compile on analysis mismatch, and report it as an event so it's visible. |

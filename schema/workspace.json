@@ -11,7 +11,7 @@
       ]
     },
     "boms": {
-      "description": "BOMs applied to every module: `org:name: <version>`, where the version may be exact, a\nrange, `catalog` or `catalog:<name>` (looked up by the BOM's coordinate).",
+      "description": "BOMs applied to every module: `org:name: <version>`, where the version is exact,\n`catalog`, or `catalog:<name>` (looked up by the BOM's coordinate).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/Ver"
@@ -280,7 +280,7 @@
           ]
         },
         "boms": {
-          "description": "BOMs: `org:name: <version>` (exact, a range, `catalog` or `catalog:<name>`).",
+          "description": "BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`).",
           "type": "object",
           "additionalProperties": {
             "$ref": "#/$defs/Ver"

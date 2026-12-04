@@ -230,7 +230,6 @@ fn one_lock_holds_every_systems_classpath() {
     assert_eq!(l["nativeMappings"], 1);
     assert!(l.get("defaultSystems").is_none());
     let a = &l["variants"]["a@jvm"];
-    assert_eq!(a["fullContext"], true);
     assert_eq!(
         entries(&a["runtimeClasspath"]),
         // Coursier's order (roots first), natives next to their module; a Windows profile's
@@ -338,36 +337,6 @@ fn mapping_table_changes_relock_only_affected_variants() {
     assert!(summary["notes"].to_string().contains("mapping table 7, this scpm has 1"), "{summary}");
 }
 
-#[test]
-fn relocks_only_unmarked_variants() {
-    if stage().is_none() {
-        return;
-    }
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  jdk: 25\n");
-    let cache = tempfile::tempdir().unwrap();
-    json_install(ws.path(), cache.path());
-    // Strip `fullContext` and `nativeMappings` to simulate a pre-sidecar lock: both re-lock.
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    l.as_mapping_mut().unwrap().remove("nativeMappings");
-    l.as_mapping_mut().unwrap().remove("bootFullContext");
-    for v in l["variants"].as_mapping_mut().unwrap().values_mut() {
-        v.as_mapping_mut().unwrap().remove("fullContext");
-    }
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-    let summary = json_install(ws.path(), cache.path());
-    assert_eq!(summary["relocked"], serde_json::json!(["a@jvm", "b@jvm"]), "{summary}");
-    // Unmark `a` after both were marked: only `a` re-locks.
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    l["variants"]["a@jvm"].as_mapping_mut().unwrap().remove("fullContext");
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-    let summary = json_install(ws.path(), cache.path());
-    assert_eq!(summary["relocked"], serde_json::json!(["a@jvm"]), "{summary}");
-    assert_eq!(lock(ws.path())["variants"]["a@jvm"]["fullContext"], true);
-}
-
 /// `why` explains any system's classpath from the sidecar's `graph` (design §5.2.1): the
 /// Windows-only dependency is explained on Windows and absent elsewhere.
 #[test]
@@ -464,67 +433,30 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
         serde_json::from_slice(&out).unwrap()
     };
     let summary = install(&[]);
-    assert_eq!(header(), (standard.clone(), Some(2)), "{summary}");
-    assert_eq!(lock(ws.path())["variants"]["b@jvm"]["fullContext"], true, "written by the sidecar");
+    assert_eq!(header(), (standard.clone(), Some(1)), "{summary}");
 
-    // A lock from default set 1, as an M1 binary wrote it.
+    // A lock from an older default system set (version 0).
     let path = ws.path().join("scpm-lock.yaml");
     let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     l["systems"] = serde_yaml_ng::to_value(["linux-x86_64"]).unwrap();
-    l["defaultSystems"] = 1.into();
+    l["defaultSystems"] = 0.into();
     fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-    let one = (vec!["linux-x86_64".to_string()], Some(1));
+    let zero = (vec!["linux-x86_64".to_string()], Some(0));
     // The install before another command re-locks for the header's set, and keeps it.
     default().args(["classpath", "b"]).assert().success();
-    assert_eq!(header(), one);
+    assert_eq!(header(), zero);
     // So does a frozen install.
     let summary = install(&["--frozen"]);
-    assert_eq!(header(), one, "{summary}");
+    assert_eq!(header(), zero, "{summary}");
     // An explicit install moves it to the standard set, and says so, once.
     let summary = install(&[]);
-    assert_eq!(header(), (standard, Some(2)), "{summary}");
+    assert_eq!(header(), (standard, Some(1)), "{summary}");
     assert_eq!(summary["relocked"], serde_json::json!(["b@jvm"]), "{summary}");
     let notes = summary["notes"].to_string();
-    assert!(notes.contains("moved the lock from default system set 1 (linux-x86_64) to set 2"), "{summary}");
+    assert!(notes.contains("moved the lock from default system set 0 (linux-x86_64) to set 1"), "{summary}");
     let summary = install(&[]);
     assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
     assert!(!summary["notes"].to_string().contains("moved the lock"), "{summary}");
-}
-
-/// An unmarked default-set-1 lock (written without `fullContext` by a pre-sidecar binary) is
-/// re-locked whole anyway, so the first install that does it, even the one before another
-/// command, also moves it to the standard set, with a warning: one re-lock, not two.
-#[test]
-fn an_unmarked_default_set_1_lock_moves_to_the_standard_set_in_one_relock() {
-    if stage().is_none() {
-        return;
-    }
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  jdk: 25\n");
-    fs::remove_dir_all(ws.path().join("modules/a")).unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    json_install(ws.path(), cache.path());
-    let path = ws.path().join("scpm-lock.yaml");
-    let mut l: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    l["systems"] = serde_yaml_ng::to_value(["linux-x86_64"]).unwrap();
-    l["defaultSystems"] = 1.into();
-    l.as_mapping_mut().unwrap().remove("nativeMappings");
-    l.as_mapping_mut().unwrap().remove("bootFullContext");
-    l["variants"]["b@jvm"].as_mapping_mut().unwrap().remove("fullContext");
-    fs::write(&path, serde_yaml_ng::to_string(&l).unwrap()).unwrap();
-    // The install before `classpath`: one re-lock, for the standard set.
-    let out = scpm(ws.path(), cache.path()).args(["classpath", "b"]).assert().success();
-    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("warning: moved the lock from default system set 1 (linux-x86_64) to set 2"), "{err}");
-    let l = lock(ws.path());
-    assert_eq!(l["defaultSystems"].as_u64(), Some(2));
-    assert_eq!(l["systems"].as_array().unwrap().len(), scpm::system::DEFAULT_SYSTEMS.len());
-    assert_eq!(l["variants"]["b@jvm"]["fullContext"], true);
-    // Nothing is left for an explicit install to do.
-    let out = scpm(ws.path(), cache.path()).args(["--json", "install"]).assert().success();
-    let summary: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
-    assert_eq!(summary["relocked"], serde_json::json!([]), "{summary}");
 }
 
 /// The sidecar starts with a cleared environment (design §5.2.1): JVM option variables and

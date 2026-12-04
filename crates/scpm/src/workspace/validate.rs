@@ -86,10 +86,13 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         if let Err(e) = Coord::parse(key) {
             diags.push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key(format!("overrides.{key}"))));
         }
-        if !matches!(VersionSpec::parse(version.as_str()), VersionSpec::Exact { .. }) {
-            diags.push(
+        match VersionSpec::parse(version.as_str()) {
+            Ok(VersionSpec::Exact { .. }) => {}
+            Ok(_) => diags.push(
                 ctx.in_ws(Diagnostic::new("overrides must be exact versions").at_key(format!("overrides.{key}"))),
-            );
+            ),
+            Err(e) => diags
+                .push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key(format!("overrides.{key}")).with_help(e.help()))),
         }
     }
     if config.catalogs.contains_key("default") {
@@ -109,11 +112,10 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
             {
                 diags.push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key(at.clone())));
             }
-            if matches!(
-                VersionSpec::parse(version.as_str()),
-                VersionSpec::Catalog { .. } | VersionSpec::Workspace { .. }
-            ) {
-                diags.push(ctx.in_ws(Diagnostic::new("catalog entries must be versions or ranges").at_key(at)));
+            match VersionSpec::parse(version.as_str()) {
+                Ok(VersionSpec::Exact { .. }) => {}
+                Ok(_) => diags.push(ctx.in_ws(Diagnostic::new("catalog entries must be exact versions").at_key(at))),
+                Err(e) => diags.push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key(at).with_help(e.help()))),
             }
         }
     }

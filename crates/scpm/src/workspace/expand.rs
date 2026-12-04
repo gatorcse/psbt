@@ -17,7 +17,7 @@ use super::validate::{
     unknown_preset,
 };
 use super::{
-    Ctx, Dependency, Module, ScalaVersion, Scope, Variant, WorkspaceDependency, from_value, parse_file,
+    Ctx, Dependency, Module, ScalaVersion, Scope, Variant, VersionSource, WorkspaceDependency, from_value, parse_file,
     source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
 
@@ -298,8 +298,11 @@ pub(super) fn resolve_scala_versions(ctx: &Ctx, specs: &[Ver]) -> Result<Vec<Opt
     }
     let mut out: Vec<Option<ScalaVersion>> = Vec::new();
     for spec in specs {
-        let VersionSpec::Exact { version } = resolve_catalog(ctx, "scala", spec)? else {
-            return Err(Diagnostic::new(format!("Scala version `{spec}` must be an exact version, not a range")));
+        let version = match resolve_catalog(ctx, "scala", spec)? {
+            (VersionSpec::Exact { version }, _) => version,
+            _ => {
+                return Err(Diagnostic::new(format!("Scala version `{spec}` must be an exact version")));
+            }
         };
         let sv = ScalaVersion::parse(&version).map_err(Diagnostic::new)?;
         if out.iter().flatten().any(|s| s.binary == sv.binary) {
@@ -310,10 +313,12 @@ pub(super) fn resolve_scala_versions(ctx: &Ctx, specs: &[Ver]) -> Result<Vec<Opt
     Ok(out)
 }
 
-/// Resolves `catalog:`/`catalog:<name>` for `key`; other specs pass through.
-fn resolve_catalog(ctx: &Ctx, key: &str, spec: &Ver) -> Result<VersionSpec, Diagnostic> {
-    let parsed = VersionSpec::parse(spec.as_str());
-    let VersionSpec::Catalog { catalog } = &parsed else { return Ok(parsed) };
+/// Resolves `catalog:`/`catalog:<name>` for `key` and returns its provenance chain; other specs
+/// pass through with their inline declaration step.
+fn resolve_catalog(ctx: &Ctx, key: &str, spec: &Ver) -> Result<(VersionSpec, Vec<VersionSource>), Diagnostic> {
+    let mut source = vec![VersionSource::Inline { declared: spec.as_str().to_string() }];
+    let parsed = VersionSpec::parse(spec.as_str()).map_err(|e| Diagnostic::new(e.to_string()).with_help(e.help()))?;
+    let VersionSpec::Catalog { catalog } = &parsed else { return Ok((parsed, source)) };
     let table = match catalog {
         None => Some(&ctx.config.catalog),
         Some(name) => ctx.config.catalogs.get(name),
@@ -326,8 +331,14 @@ fn resolve_catalog(ctx: &Ctx, key: &str, spec: &Ver) -> Result<VersionSpec, Diag
                 if known.is_empty() { "(none)".into() } else { known.join(", ") }
             )));
     };
+    let name = catalog.as_deref().unwrap_or("default").to_string();
     match table.get(key) {
-        Some(v) => Ok(VersionSpec::parse(v.as_str())),
+        Some(v) => {
+            let resolved =
+                VersionSpec::parse(v.as_str()).map_err(|e| Diagnostic::new(e.to_string()).with_help(e.help()))?;
+            source.push(VersionSource::Catalog { name, declared: v.as_str().to_string() });
+            Ok((resolved, source))
+        }
         None => {
             let label =
                 catalog.as_deref().map(|c| format!("catalog `{c}`")).unwrap_or_else(|| "the default catalog".into());
@@ -359,7 +370,7 @@ fn build_variant(
     let mut dependencies = Vec::new();
     let mut workspace_dependencies = Vec::new();
     // Each external coordinate's first declaration (key path) and its effective version.
-    let mut declared: std::collections::HashMap<String, (String, VersionSpec)> = std::collections::HashMap::new();
+    let mut declared: std::collections::HashMap<String, (String, String)> = std::collections::HashMap::new();
     let scoped = [
         (Scope::Compile, &cfg.dependencies),
         (Scope::Provided, &cfg.provided_dependencies),
@@ -375,7 +386,7 @@ fn build_variant(
                     _ if key == name => diags.push(
                         Diagnostic::new(format!("module `{name}` cannot depend on itself")).in_file(file).at_key(at),
                     ),
-                    VersionSpec::Workspace { range } if range == "*" => match spec {
+                    Ok(VersionSpec::Workspace { range }) if range == "*" => match spec {
                         DepSpec::Detailed(d)
                             if !d.exclude.is_empty()
                                 || d.classifier.is_some()
@@ -393,7 +404,7 @@ fn build_variant(
                         }
                         _ => workspace_dependencies.push(WorkspaceDependency { scope, module: key.clone() }),
                     },
-                    VersionSpec::Workspace { range } => diags.push(
+                    Ok(VersionSpec::Workspace { range }) => diags.push(
                         Diagnostic::new(format!("`workspace:{range}` is not supported; use `workspace:*`"))
                             .in_file(file)
                             .at_key(at),
@@ -562,10 +573,16 @@ fn external_dependency(
         ))
         .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"));
     }
-    let version = resolve_catalog(ctx, key, spec.version())?;
-    if let VersionSpec::Workspace { .. } = version {
-        return Err(Diagnostic::new("`workspace:` is only for workspace modules (keys without `:`)"));
-    }
+    let (resolved, source) = resolve_catalog(ctx, key, spec.version())?;
+    let version = match resolved {
+        VersionSpec::Exact { version } => version,
+        VersionSpec::Workspace { .. } => {
+            return Err(Diagnostic::new("`workspace:` is only for workspace modules (keys without `:`)"));
+        }
+        VersionSpec::Catalog { .. } => {
+            return Err(Diagnostic::new("catalog entries must be exact versions"));
+        }
+    };
     let (exclude, classifier, kind, transitive, natives) = match spec {
         DepSpec::Version(_) => (Vec::new(), None, None, true, None),
         DepSpec::Detailed(d) => {
@@ -580,17 +597,7 @@ fn external_dependency(
     if let Some(n) = &natives {
         check_natives(n).map_err(|d| Diagnostic { message: format!("natives: {}", d.message), ..d })?;
     }
-    Ok(Dependency {
-        scope,
-        coord,
-        spec: spec.version().0.clone(),
-        version,
-        exclude,
-        classifier,
-        kind,
-        transitive,
-        natives,
-    })
+    Ok(Dependency { scope, coord, version, source, exclude, classifier, kind, transitive, natives })
 }
 
 /// A native mapping (`natives:`, `lock.nativeClassifiers`): known systems, and classifiers that
@@ -613,15 +620,21 @@ pub(super) fn check_natives(natives: &std::collections::BTreeMap<String, String>
 /// A BOM entry (`org:name: <spec>`): its version resolves through catalogs like a dependency's.
 pub(super) fn bom_dependency(ctx: &Ctx, key: &str, spec: &Ver) -> Result<Dependency, Diagnostic> {
     let coord = Coord::parse(key).map_err(|e| Diagnostic::new(e.to_string()))?;
-    let version = resolve_catalog(ctx, key, spec)?;
-    if let VersionSpec::Workspace { .. } = version {
-        return Err(Diagnostic::new("a BOM's version cannot be `workspace:`"));
-    }
+    let (resolved, source) = resolve_catalog(ctx, key, spec)?;
+    let version = match resolved {
+        VersionSpec::Exact { version } => version,
+        VersionSpec::Workspace { .. } => {
+            return Err(Diagnostic::new("a BOM's version cannot be `workspace:`"));
+        }
+        VersionSpec::Catalog { .. } => {
+            return Err(Diagnostic::new("catalog entries must be exact versions"));
+        }
+    };
     Ok(Dependency {
         scope: Scope::Compile,
         coord,
-        spec: spec.0.clone(),
         version,
+        source,
         exclude: Vec::new(),
         classifier: None,
         kind: None,

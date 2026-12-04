@@ -25,9 +25,8 @@ pub const KNOWN: &[KnownSystem] = &[
     KnownSystem { name: "windows-x86_64", os_name: "Windows 11", os_arch: "amd64", path_separator: ";" },
 ];
 
-/// The version of scpm's default system set: version 2, the standard set, since M2 of the
-/// resolver sidecar (design §5.4, "Systems").
-pub const DEFAULT_SYSTEMS_VERSION: u32 = 2;
+/// The version of scpm's default system set (design §5.4, "Systems").
+pub const DEFAULT_SYSTEMS_VERSION: u32 = 1;
 
 /// scpm's default system set (version [`DEFAULT_SYSTEMS_VERSION`]), the standard set, sorted.
 pub const DEFAULT_SYSTEMS: &[&str] =

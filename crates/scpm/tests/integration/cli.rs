@@ -146,9 +146,16 @@ fn config_applies_presets_catalogs_and_variant_overrides() {
     assert_eq!(core["scalacOptions"], serde_json::json!(["-deprecation", "-feature", "-Werror", "-Xsource:3"]));
     let deps = core["dependencies"].as_array().unwrap();
     let find = |coord: &str| deps.iter().find(|d| d["coord"] == coord).unwrap_or_else(|| panic!("{coord} missing"));
-    assert_eq!(find("org.typelevel::cats-core")["version"], serde_json::json!({"kind": "exact", "version": "2.12.0"}));
-    assert_eq!(find("org.typelevel::cats-core")["spec"], "catalog:scala213");
-    assert_eq!(find("io.circe::circe-core")["version"], serde_json::json!({"kind": "range", "range": "^0.14.10"}));
+    assert_eq!(find("org.typelevel::cats-core")["version"], "2.12.0");
+    assert_eq!(
+        find("org.typelevel::cats-core")["source"],
+        serde_json::json!([
+            {"kind": "inline", "declared": "catalog:scala213"},
+            {"kind": "catalog", "name": "scala213", "declared": "2.12.0"}
+        ])
+    );
+    assert_eq!(find("io.circe::circe-core")["version"], "0.14.10");
+    assert_eq!(find("io.circe::circe-core")["source"], serde_json::json!([{"kind": "inline", "declared": "0.14.10"}]));
     assert_eq!(find("com.google.guava:guava")["exclude"], serde_json::json!(["com.google.code.findbugs:jsr305"]));
     assert_eq!(find("org.scalameta::munit")["scope"], "test");
     assert_eq!(core["workspaceDependencies"], serde_json::json!([{"scope": "compile", "module": "util"}]));
@@ -1386,15 +1393,37 @@ fn scpm_version_pin_is_not_supported_yet() {
 }
 
 #[test]
-fn ivy_dynamic_revisions_are_ranges() {
+fn version_ranges_are_rejected_at_load_time() {
+    for r in ["'^0.14.10'", "'~1.2.3'", "'>=1.2 <2'", "'[1.0,2.0)'", "1.2.+", "1.2.x", "'*'"] {
+        let dir = workspace(&[
+            ("scpm-workspace.yaml", WS),
+            ("modules/a/scpm.yaml", &format!("dependencies:\n  org.foo:bar: {r}\n")),
+        ]);
+        let err = config_error(dir.path(), &["ls"]);
+        assert!(err.contains("version range"), "{r}: {err}");
+    }
+
+    let dir = workspace(&[
+        (
+            "scpm-workspace.yaml",
+            &format!(
+                "{WS}catalog:\n  org.foo:cat: '^1.0'\nboms:\n  org.foo:bom: '~2.0'\noverrides:\n  org.foo:ov: '>=1.0'\n"
+            ),
+        ),
+        ("modules/a/scpm.yaml", "dependencies:\n  org.foo:baz: 1.0.0+build.5\n"),
+    ]);
+    let err = config_error(dir.path(), &["ls"]);
+    once(&err, "scpm-workspace.yaml: catalog.org.foo:cat: `^1.0` looks like a version range");
+    once(&err, "scpm-workspace.yaml: boms.org.foo:bom: `~2.0` looks like a version range");
+    once(&err, "scpm-workspace.yaml: overrides.org.foo:ov: `>=1.0` looks like a version range");
+
+    // SemVer build metadata (`+` not at the end) is accepted as an exact version.
     let dir = workspace(&[
         ("scpm-workspace.yaml", WS),
-        ("modules/a/scpm.yaml", "dependencies: {'org.foo:bar': 1.2.+, 'org.foo:baz': 1.2.3}\n"),
+        ("modules/a/scpm.yaml", "dependencies:\n  org.foo:baz: 1.0.0+build.5\n"),
     ]);
     let v = json(dir.path(), &["config", "a"]);
-    let deps = &v[0]["dependencies"];
-    assert_eq!(deps[0]["version"], serde_json::json!({"kind": "range", "range": "1.2.+"}));
-    assert_eq!(deps[1]["version"], serde_json::json!({"kind": "exact", "version": "1.2.3"}));
+    assert_eq!(v[0]["dependencies"][0]["version"], "1.0.0+build.5");
 }
 
 #[test]
@@ -1560,24 +1589,31 @@ fn config_explain_shows_machine_settings_and_ignored_sources() {
 #[test]
 fn bom_versions_resolve_through_catalogs() {
     let ws = format!(
-        "{WS}catalog:\n  a:bom: '1.0'\ncatalogs:\n  x:\n    b:bom: ^2.0\nboms:\n  a:bom: catalog\n  b:bom: catalog:x\n"
+        "{WS}catalog:\n  a:bom: '1.0'\ncatalogs:\n  x:\n    b:bom: '2.0'\nboms:\n  a:bom: catalog\n  b:bom: catalog:x\n"
     );
     let dir =
         workspace(&[("scpm-workspace.yaml", &ws), ("modules/m/scpm.yaml", "boms:\n  a:bom: '1.5'\n  c:bom: '3'\n")]);
     let boms = &json(dir.path(), &["config", "m"])[0]["boms"];
     // Workspace BOMs first; the module's `a:bom` replaces the workspace one in place.
-    let got: Vec<(String, String, Value)> = boms
+    let got: Vec<(String, Value, Value)> = boms
         .as_array()
         .unwrap()
         .iter()
-        .map(|b| (b["coord"].as_str().unwrap().into(), b["spec"].as_str().unwrap().into(), b["version"].clone()))
+        .map(|b| (b["coord"].as_str().unwrap().into(), b["version"].clone(), b["source"].clone()))
         .collect();
     assert_eq!(
         got,
         vec![
-            ("a:bom".into(), "1.5".into(), serde_json::json!({"kind": "exact", "version": "1.5"})),
-            ("b:bom".into(), "catalog:x".into(), serde_json::json!({"kind": "range", "range": "^2.0"})),
-            ("c:bom".into(), "3".into(), serde_json::json!({"kind": "exact", "version": "3"})),
+            ("a:bom".into(), serde_json::json!("1.5"), serde_json::json!([{"kind": "inline", "declared": "1.5"}])),
+            (
+                "b:bom".into(),
+                serde_json::json!("2.0"),
+                serde_json::json!([
+                    {"kind": "inline", "declared": "catalog:x"},
+                    {"kind": "catalog", "name": "x", "declared": "2.0"}
+                ])
+            ),
+            ("c:bom".into(), serde_json::json!("3"), serde_json::json!([{"kind": "inline", "declared": "3"}])),
         ]
     );
 }
@@ -1845,7 +1881,7 @@ fn doctor_reports_workspace_outside_and_warnings() {
         ("modules/app/scpm.yaml", "{}\n"),
         (
             "scpm-lock.yaml",
-            "lockfileVersion: 2\nsystems: [linux-x86_64]\ndefaultSystems: 2\njdk: '25'\nvariants: {}\nboot: {}\n",
+            "lockfileVersion: 1\nsystems: [linux-x86_64]\ndefaultSystems: 1\njdk: '25'\nvariants: {}\nboot: {}\n",
         ),
     ]);
     let report = doctor_json(healthy.path(), true);

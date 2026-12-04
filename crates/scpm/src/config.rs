@@ -90,8 +90,8 @@ pub struct WorkspaceFile {
     /// Named catalogs, referenced as `catalog:<name>`.
     #[serde(default)]
     pub catalogs: IndexMap<String, IndexMap<String, Ver>>,
-    /// BOMs applied to every module: `org:name: <version>`, where the version may be exact, a
-    /// range, `catalog` or `catalog:<name>` (looked up by the BOM's coordinate).
+    /// BOMs applied to every module: `org:name: <version>`, where the version is exact,
+    /// `catalog`, or `catalog:<name>` (looked up by the BOM's coordinate).
     #[serde(default, deserialize_with = "boms")]
     pub boms: IndexMap<String, Ver>,
     /// Forced versions applied workspace-wide.
@@ -396,7 +396,7 @@ pub struct ModuleFile {
     /// Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub compiler_plugins: IndexMap<String, DepSpec>,
-    /// BOMs: `org:name: <version>` (exact, a range, `catalog` or `catalog:<name>`).
+    /// BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`).
     #[serde(default, deserialize_with = "boms", skip_serializing_if = "IndexMap::is_empty")]
     pub boms: IndexMap<String, Ver>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -27,7 +27,6 @@ use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_
 use crate::merge::{has_replace_tags, parse_with_visible_tags, strip_replace_tags, unknown_tags};
 use crate::platform::Platform;
 use crate::selector::full_version_parts;
-use crate::version::VersionSpec;
 use crate::yaml_blocks::{Blocks, parses_to, subset, subset_or_odd};
 
 /// A loaded, fully resolved workspace.
@@ -85,7 +84,7 @@ pub struct Variant {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compiler_plugins: Vec<Dependency>,
     /// BOMs, workspace ones first; a module BOM replaces a workspace BOM with the same key.
-    /// Their versions resolve like dependencies' (catalogs, ranges); they are never added to a
+    /// Their versions resolve through catalogs like dependencies'; they are never added to a
     /// classpath themselves.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub boms: Vec<Dependency>,
@@ -165,16 +164,26 @@ impl Scope {
     }
 }
 
+/// One step in the provenance chain for a dependency's resolved version.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum VersionSource {
+    /// Declared directly on the module/variant (or workspace BOM).
+    Inline { declared: String },
+    /// Resolved from a workspace catalog (`default` or a named catalog).
+    Catalog { name: String, declared: String },
+}
+
 /// An external (Maven) dependency.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Dependency {
     pub scope: Scope,
     pub coord: Coord,
-    /// As written, e.g. `catalog:`.
-    pub spec: String,
-    /// After catalog lookup: an exact version or a range.
-    pub version: VersionSpec,
+    /// Exact resolved version.
+    pub version: String,
+    /// Provenance chain from manifest declaration to concrete version.
+    pub source: Vec<VersionSource>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

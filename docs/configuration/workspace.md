@@ -32,7 +32,7 @@ ide:
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `$schema` | string | — | — |
-| `boms` | map&lt;string, string \| integer&gt; | `{}` | BOMs applied to every module: `org:name: <version>`, where the version may be exact, a range, `catalog` or `catalog:<name>` (looked up by the BOM's coordinate). |
+| `boms` | map&lt;string, string \| integer&gt; | `{}` | BOMs applied to every module: `org:name: <version>`, where the version is exact, `catalog`, or `catalog:<name>` (looked up by the BOM's coordinate). |
 | `catalog` | map&lt;string, string \| integer&gt; | `{}` | The default catalog, referenced as `catalog:`. |
 | `catalogs` | map&lt;string, map&lt;string, string \| integer&gt;&gt; | `{}` | Named catalogs, referenced as `catalog:<name>`. |
 | `ide` | WorkspaceIde | — | IDE project files that a non-frozen `scpm install` keeps up to date (design §10). |

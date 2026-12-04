@@ -1,6 +1,6 @@
 # Lockfile & Multi-System Installs
 
-`scpm-lock.yaml` (`lockfileVersion: 2`) pins the exact dependency graph, SHA-256 digests, and compiler boot jars for your entire workspace across operating systems and CPU architectures.
+`scpm-lock.yaml` (`lockfileVersion: 1`) pins the exact dependency graph, SHA-256 digests, and compiler boot jars for your entire workspace across operating systems and CPU architectures.
 
 ## How resolution and restore are split
 

@@ -8,11 +8,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 pub const LOCK_FILE: &str = "scpm-lock.yaml";
-pub const LOCKFILE_VERSION: u32 = 2;
-
-fn is_false(b: &bool) -> bool {
-    !*b
-}
+pub const LOCKFILE_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -32,37 +28,18 @@ pub struct Lockfile {
     /// changes every boot entry is re-resolved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot_inputs: Option<String>,
-    /// The boot section was resolved with the full resolution context (OS, arch and JDK of every
-    /// system), which only the resolver sidecar applies. One flag for every boot entry.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub boot_full_context: bool,
     /// Closures needed before a JVM starts: compiler, bridge, worker, tools.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub boot: BTreeMap<String, Classpath>,
-    /// Selections for catalog ranges, keyed `<catalog>/<key>@<platform>-<scala binary>`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub catalogs: BTreeMap<String, CatalogSelection>,
     #[serde(default)]
     pub variants: BTreeMap<String, VariantLock>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, ArtifactLock>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CatalogSelection {
-    pub range: String,
-    pub version: String,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VariantLock {
-    /// Resolved with the full resolution context (OS, arch and JDK of every system): written
-    /// only by the resolver sidecar (design §5.4).
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub full_context: bool,
-    pub specifiers: BTreeMap<String, Specifier>,
     pub inputs_hash: String,
     pub compile_classpath: Classpath,
     pub runtime_classpath: Classpath,
@@ -93,14 +70,6 @@ impl VariantLock {
             &mut self.compiler_plugins,
         ]
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Specifier {
-    pub spec: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version: Option<String>,
 }
 
 /// An artifact key, or a reference to an upstream workspace variant.
@@ -303,7 +272,7 @@ pub enum LockError {
     Parse(String),
     #[error("{LOCK_FILE} contains merge conflict markers (line {0})")]
     Conflict(usize),
-    #[error("{LOCK_FILE} has lockfileVersion {0}; this scpm understands versions 1 and {LOCKFILE_VERSION}")]
+    #[error("{LOCK_FILE} has lockfileVersion {0}; this scpm understands version {LOCKFILE_VERSION}")]
     Version(u32),
     #[error("cannot write {}: {source}", .path.display())]
     Write { path: std::path::PathBuf, source: std::io::Error },
@@ -316,100 +285,8 @@ impl LockError {
     }
 }
 
-/// Phase 1's format (version 1): one `resolutionContext` instead of `systems` and `jdk`, and
-/// plain classpath lists. Read only, to convert (design §5.4, "Converting a v1 lock").
-mod v1 {
-    use super::*;
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct Lockfile {
-        #[allow(dead_code)]
-        pub lockfile_version: u32,
-        pub resolution_context: ResolutionContext,
-        #[serde(default)]
-        pub boot_inputs: Option<String>,
-        #[serde(default)]
-        pub boot: BTreeMap<String, Vec<String>>,
-        #[serde(default)]
-        pub catalogs: BTreeMap<String, CatalogSelection>,
-        #[serde(default)]
-        pub variants: BTreeMap<String, VariantLock>,
-        #[serde(default)]
-        pub artifacts: BTreeMap<String, ArtifactLock>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    pub struct ResolutionContext {
-        pub os: String,
-        pub arch: String,
-        pub jdk: String,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct VariantLock {
-        pub specifiers: BTreeMap<String, Specifier>,
-        pub inputs_hash: String,
-        pub compile_classpath: Vec<ClasspathEntry>,
-        pub runtime_classpath: Vec<ClasspathEntry>,
-        pub test_compile_classpath: Vec<ClasspathEntry>,
-        pub test_runtime_classpath: Vec<ClasspathEntry>,
-        #[serde(default)]
-        pub compiler_plugins: Vec<String>,
-    }
-
-    /// Phase 1's default resolution context, which converts to `defaultSystems: 1`.
-    const DEFAULT: (&str, &str) = ("linux", "x86_64");
-
-    impl Lockfile {
-        /// `systems: [<os>-<arch>]` and `jdk`, plus `defaultSystems: 1` for Phase 1's default
-        /// context. Every `inputsHash` is kept: a single-system set hashes as v1's context did.
-        /// No variant (and not the boot section) carries `fullContext`.
-        pub fn convert(self) -> super::Lockfile {
-            let ctx = self.resolution_context;
-            let artifacts = |list: Vec<String>| Classpath::plain(list.into_iter().map(ClasspathEntry::Artifact));
-            // Phase 1 took any spelling (`amd64`, `Darwin`); the system is the canonical name.
-            // Only canonical spellings (`linux`/`x86_64`) hash as before, so others re-lock once.
-            let system =
-                crate::system::from_os_arch(&ctx.os, &ctx.arch).unwrap_or_else(|| format!("{}-{}", ctx.os, ctx.arch));
-            super::Lockfile {
-                lockfile_version: LOCKFILE_VERSION,
-                // Phase 1's default context was default set version 1.
-                default_systems: (system == format!("{}-{}", DEFAULT.0, DEFAULT.1)).then_some(1),
-                systems: vec![system],
-                native_mappings: None,
-                jdk: ctx.jdk,
-                boot_inputs: self.boot_inputs,
-                boot_full_context: false,
-                boot: self.boot.into_iter().map(|(k, v)| (k, artifacts(v))).collect(),
-                catalogs: self.catalogs,
-                variants: self
-                    .variants
-                    .into_iter()
-                    .map(|(id, v)| {
-                        let lock = super::VariantLock {
-                            full_context: false,
-                            specifiers: v.specifiers,
-                            inputs_hash: v.inputs_hash,
-                            compile_classpath: Classpath::plain(v.compile_classpath),
-                            runtime_classpath: Classpath::plain(v.runtime_classpath),
-                            test_compile_classpath: Classpath::plain(v.test_compile_classpath),
-                            test_runtime_classpath: Classpath::plain(v.test_runtime_classpath),
-                            compiler_plugins: artifacts(v.compiler_plugins),
-                        };
-                        (id, lock)
-                    })
-                    .collect(),
-                artifacts: self.artifacts,
-            }
-        }
-    }
-}
-
 impl Lockfile {
-    /// Reads the lockfile at `root`, or `None` if there is none. A version 1 lock is converted.
+    /// Reads the lockfile at `root`, or `None` if there is none.
     pub fn read(root: &Path) -> Result<Option<Lockfile>, LockError> {
         let path = root.join(LOCK_FILE);
         let text = match fs::read_to_string(&path) {
@@ -439,7 +316,6 @@ impl Lockfile {
         };
         let parse_err = |e: serde_yaml_ng::Error| LockError::Parse(e.to_string());
         match version {
-            1 => Ok(serde_yaml_ng::from_str::<v1::Lockfile>(text).map_err(parse_err)?.convert()),
             LOCKFILE_VERSION => {
                 let lock: Lockfile = serde_yaml_ng::from_str(text).map_err(parse_err)?;
                 if lock.lockfile_version != LOCKFILE_VERSION {
@@ -502,11 +378,10 @@ impl Lockfile {
         lock
     }
 
-    /// Drops artifacts and catalog selections that nothing references any more.
-    pub fn prune(&mut self, used_catalog_keys: &BTreeSet<String>) {
+    /// Drops artifacts that nothing references any more.
+    pub fn prune(&mut self) {
         let used: BTreeSet<String> = self.referenced_artifacts().into_iter().map(str::to_string).collect();
         self.artifacts.retain(|k, _| used.contains(k));
-        self.catalogs.retain(|k, _| used_catalog_keys.contains(k));
     }
 }
 
@@ -529,7 +404,6 @@ mod tests {
         lock.variants.insert(
             "core@jvm-3".into(),
             VariantLock {
-                specifiers: [("util".to_string(), Specifier { spec: "workspace:*".into(), version: None })].into(),
                 inputs_hash: "sha256:abc".into(),
                 compile_classpath: Classpath::plain([
                     ClasspathEntry::Module { module: "util@jvm-3".into() },
@@ -544,7 +418,7 @@ mod tests {
         );
         let yaml = lock.to_yaml();
         assert!(yaml.contains("- module: util@jvm-3"), "{yaml}");
-        assert!(!yaml.contains("fullContext") && !yaml.contains("compilerPlugins"), "{yaml}");
+        assert!(!yaml.contains("compilerPlugins"), "{yaml}");
         let back = Lockfile::parse(&yaml).unwrap();
         assert_eq!(back, lock);
         assert_eq!(
@@ -557,17 +431,14 @@ mod tests {
     /// systems}` for the others, and `bySystem` replacing a whole classpath.
     #[test]
     fn system_specific_entries_and_projections() {
-        let yaml = "lockfileVersion: 2
+        let yaml = "lockfileVersion: 1
 systems: [linux-aarch64, linux-x86_64, macos-aarch64]
 nativeMappings: 1
 jdk: '25'
-bootFullContext: true
 boot:
   b: [g:common:1, {artifact: 'g:n:1:linux-x86_64', systems: [linux-x86_64]}]
 variants:
   server@jvm-3:
-    fullContext: true
-    specifiers: {}
     inputsHash: sha256:x
     compileClasspath:
       - module: util@jvm-3
@@ -583,7 +454,6 @@ variants:
     testRuntimeClasspath: []
 ";
         let lock = Lockfile::parse(yaml).unwrap();
-        assert!(lock.boot_full_context && lock.variants["server@jvm-3"].full_context);
         assert!(lock.has_system_specific_entries());
         let v = &lock.variants["server@jvm-3"];
         let keys = |l: Vec<ClasspathEntry>| -> Vec<String> {
@@ -632,54 +502,10 @@ variants:
     }
 
     #[test]
-    fn version_1_locks_are_converted_keeping_their_hashes() {
-        let v1 = "lockfileVersion: 1
-resolutionContext: {os: linux, arch: x86_64, jdk: '21'}
-bootInputs: sha256:boot
-boot:
-  scala-compiler@3.9.0: [g:c:1]
-variants:
-  a@jvm-3:
-    specifiers: {}
-    inputsHash: sha256:h
-    compileClasspath: [{module: b@jvm-3}, g:x:1]
-    runtimeClasspath: [g:x:1]
-    testCompileClasspath: [g:x:1]
-    testRuntimeClasspath: [g:x:1]
-    compilerPlugins: [g:p:1]
-artifacts:
-  g:x:1: {repo: central, sha256: '00', size: 1}
-";
-        let lock = Lockfile::parse(v1).unwrap();
-        assert_eq!(lock.lockfile_version, 2);
-        assert_eq!(lock.systems, ["linux-x86_64"]);
-        assert_eq!(lock.default_systems, Some(1), "Phase 1's default context");
-        assert_eq!((lock.jdk.as_str(), lock.boot_inputs.as_deref()), ("21", Some("sha256:boot")));
-        let a = &lock.variants["a@jvm-3"];
-        assert_eq!(a.inputs_hash, "sha256:h");
-        assert!(!a.full_context && !lock.boot_full_context && lock.native_mappings.is_none());
-        assert_eq!(
-            a.compile_classpath,
-            Classpath::plain([
-                ClasspathEntry::Module { module: "b@jvm-3".into() },
-                ClasspathEntry::Artifact("g:x:1".into())
-            ])
-        );
-        assert_eq!(a.compiler_plugins, Classpath::plain([ClasspathEntry::Artifact("g:p:1".into())]));
-        let other = Lockfile::parse(&v1.replace("os: linux, arch: x86_64", "os: macos, arch: aarch64")).unwrap();
-        assert_eq!((other.systems.as_slice(), other.default_systems), (&["macos-aarch64".to_string()][..], None));
-        // Other spellings convert to the canonical system; Linux on amd64 was Phase 1's default.
-        let amd64 = Lockfile::parse(&v1.replace("os: linux, arch: x86_64", "os: Linux, arch: amd64")).unwrap();
-        assert_eq!((amd64.systems.as_slice(), amd64.default_systems), (&["linux-x86_64".to_string()][..], Some(1)));
-        let mac = Lockfile::parse(&v1.replace("os: linux, arch: x86_64", "os: Darwin, arch: arm64")).unwrap();
-        assert_eq!(mac.systems, ["macos-aarch64"]);
-    }
-
-    #[test]
     fn conflicts_and_garbage_are_corrupt() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(LOCK_FILE);
-        fs::write(&path, "lockfileVersion: 2\n<<<<<<< HEAD\nvariants: {}\n=======\nvariants: {}\n>>>>>>> main\n")
+        fs::write(&path, "lockfileVersion: 1\n<<<<<<< HEAD\nvariants: {}\n=======\nvariants: {}\n>>>>>>> main\n")
             .unwrap();
         let err = Lockfile::read(dir.path()).unwrap_err();
         assert!(matches!(err, LockError::Conflict(2)) && err.is_corrupt(), "{err}");
@@ -688,14 +514,11 @@ artifacts:
         fs::write(&path, "lockfileVersion: 99\nsystems: [linux-x86_64]\njdk: '25'\n").unwrap();
         assert!(!Lockfile::read(dir.path()).unwrap_err().is_corrupt());
         // A newer format with fields this version doesn't know is a version error, not corruption.
-        fs::write(&path, "lockfileVersion: 3\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
-        let err = Lockfile::read(dir.path()).unwrap_err();
-        assert!(matches!(err, LockError::Version(3)) && !err.is_corrupt(), "{err}");
-        // An unknown field in a v2 (or v1) lock is still corruption.
         fs::write(&path, "lockfileVersion: 2\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
-        assert!(Lockfile::read(dir.path()).unwrap_err().is_corrupt());
-        fs::write(&path, "lockfileVersion: 1\nresolutionContext: {os: linux, arch: x86_64, jdk: '25'}\nnewField: {}\n")
-            .unwrap();
+        let err = Lockfile::read(dir.path()).unwrap_err();
+        assert!(matches!(err, LockError::Version(2)) && !err.is_corrupt(), "{err}");
+        // An unknown field in a v1 lock is still corruption.
+        fs::write(&path, "lockfileVersion: 1\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
         assert!(Lockfile::read(dir.path()).unwrap_err().is_corrupt());
     }
 
