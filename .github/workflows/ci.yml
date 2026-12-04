@@ -38,8 +38,8 @@ jobs:
 
           assert rust.get("mr_boxington") is True, "mise.toml: [tools].rust must set mr_boxington = true"
           mbx = mise.get("tools", {}).get("mr-boxington")
-          assert isinstance(mbx, str) and mbx and mbx != "latest", (
-              f"mise.toml: [tools].mr-boxington must be pinned to an explicit version (got {mbx!r})"
+          assert isinstance(mbx, str) and re.fullmatch(r"\d+\.\d+\.\d+", mbx), (
+              f"mise.toml: [tools].mr-boxington must be pinned to an exact x.y.z version (got {mbx!r})"
           )
 
           # release.yml parses the Rust version from mise.toml with sed.

@@ -700,9 +700,10 @@ fn rust_toolchain_matches_mise_toml() {
             (k.trim() == "mr-boxington").then(|| v.trim().trim_matches('"').to_string())
         })
         .expect("mise.toml: `[tools]` must declare `mr-boxington`");
+    let mbx_parts: Vec<&str> = mbx_version.split('.').collect();
     assert!(
-        !mbx_version.is_empty() && mbx_version != "latest",
-        "mise.toml: `[tools].mr-boxington` must be pinned to an explicit version (got `{mbx_version}`)"
+        mbx_parts.len() == 3 && mbx_parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "mise.toml: `[tools].mr-boxington` must be pinned to an exact x.y.z version (got `{mbx_version}`)"
     );
 
     let toolchain_channel = toolchain
