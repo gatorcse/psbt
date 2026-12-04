@@ -822,7 +822,7 @@ In CI, the `setup-scpm` action caches it, keyed by the lockfile hash and the run
 Design goals, taking lessons from pnpm 12's experimental v13 lockfile format: few merge conflicts, one entry per artifact, sorted, stable.
 
 ```yaml
-lockfileVersion: 2               # Phase 1 wrote version 1, with a single `resolutionContext` instead of `systems` + `jdk`; scpm converts it
+lockfileVersion: 1
 systems: [linux-aarch64, linux-x86_64, macos-aarch64, macos-x86_64, windows-x86_64]   # see "Systems" (also defaultSystems and nativeMappings)
 jdk: 25
 bootInputs: sha256:…             # repositories + systems + jdk; a change re-resolves every boot entry
@@ -873,8 +873,7 @@ Each variant locks four ordered classpaths:
 
 - **Workspace modules** (`workspace:*`) appear as references (`{ module: util@jvm-3 }`), not artifacts: every upstream variant in the transitive closure, in dependency order, before the external artifacts, which follow coursier's order. A direct `workspace:*` reference lands on the lists its declaring scope feeds (table above), so one under `testDependencies` is on the test lists only. From there the closure follows each upstream module's `dependencies` on every list and its `runtimeDependencies` on the runtime lists, never its provided or test dependencies.
 - **Resolution is joint over the variant's transitive workspace closure.** A variant's external dependencies are resolved in one coursier call together with those of every upstream variant, so if A depends on B, A's classpaths hold one version of each library for both A's and B's code.
-- **Catalog ranges are resolved once per (platform, Scala binary version) for the whole workspace**, so every variant that uses that catalog entry on that platform and Scala binary version gets the same version. The selection lives in the lock's top-level `catalogs` section, keyed `<catalog>/<key>@<platform>-<scala binary>`. Re-locking a stale variant reuses an existing selection whose range is unchanged; only `scpm update` re-selects, and it then re-locks every variant that uses the entry.
-- **`specifiers`** records each direct dependency's spec as written and the version scpm selected for it (§5.5), before coursier's reconciliation, like pnpm's importers. `workspace:*` entries have no version. BOMs (the workspace's and the module's) are recorded too, keyed `bom:<coordinate>` so they never collide with a dependency on the same coordinate. A joint resolution applies one version per BOM coordinate: the variant's own, else the nearest upstream variant's (§5.4). A Java-only module skips workspace BOMs written `org::name`; its own are errors.
+- **Exact versions only, no `catalogs` or `specifiers` lock tables.** Because manifests, catalogs, and BOMs hold exact versions (§5.5), there are no range selections to pin across re-locks and moving an exact version into a catalog does not alter `inputsHash`. A joint resolution applies one version per BOM coordinate: the variant's own, else the nearest upstream variant's. A Java-only module skips workspace BOMs written `org::name`; its own are errors.
 - **`inputsHash`** is a sha256 over every effective input that affects the variant's resolution, after presets and `variants` (§4.4): platform and full Scala version, dependencies of every scope (catalog references replaced by their entries), `compilerPlugins`, BOMs, overrides, repositories (ids, URLs and `groups`), the system set, `lock.jdk`, the configured native overrides (`natives:`, `lock.nativeClassifiers`; built-in mappings are versioned in the header instead, "Systems", below) and `policy.minimumReleaseAge` / `minimumReleaseAgeExclude`, plus what joint resolution consumes from each upstream variant in its workspace closure: its compile and runtime dependencies, BOMs and Scala version. An upstream variant's test or provided dependencies and compiler plugins don't affect downstream variants, so editing them re-locks only that variant.
 - A variant with `compilerPlugins` also has an ordered `compilerPlugins` list.
 
@@ -934,30 +933,29 @@ dependencies:
 - **The system set.**
   - When `lock.systems` is unset and the header carries `defaultSystems: <set version>`, **the header governs** (default; user may revisit).
   - The binary's default set applies only to a new lock, to `scpm install --reset-systems`, and to a header without `defaultSystems`: one written from an explicit `lock.systems` that has since been removed falls back to the current default.
-  - A header from an older default set moves to the current one at an explicit `scpm install`, or when the sidecar re-locks a lock `cs` wrote alone (§5.2.1, "As implemented (M2)"); never frozen. Under `SCPM_RESOLVER=cs` the current default is set 1.
-- **`nativeMappings: <table version>`** in the header (N) is compared with the binary's table (M). The non-frozen rows apply to sidecar runs only: `cs` skips the table comparison, re-locks no variant because of mappings, and keeps the header.
+  - A header from an older default set moves to the current one at an explicit `scpm install`; never frozen.
+- **`nativeMappings: <table version>`** in the header (N) is compared with the binary's table (M).
 
   | Run | N vs M | What happens |
   |---|---|---|
   | Frozen | any difference | Never stale because of mappings. The lock is used as it is, with a note: "lock uses mapping table N, this scpm has M" |
   | Non-frozen | M > N | Re-lock, in this same run, every **affected** variant: one whose locked classpaths have a module at a version inside a **touched range** of a change in (N, M] (entries and tombstones alike). A change to the Netty 4.2 entry doesn't re-lock 4.1 users; narrowing an entry from 1–3 to 2–3 does re-lock 1.x users, so they lose the old mapping. **Whenever the install writes the lock at all**, the header becomes M: every affected variant was re-locked in the same run, so all variants match M. An install that writes nothing leaves the header alone, so jar-only projects see no churn |
-  | Non-frozen | M < N | Never downgrade. An install that would re-lock anything (a manifest edit, a variant without `fullContext`, …) stops with "lock uses mapping table N; upgrade scpm". One with nothing to re-lock only restores |
+  | Non-frozen | M < N | Never downgrade. An install that would re-lock anything stops with "lock uses mapping table N; upgrade scpm". One with nothing to re-lock only restores |
 
-  So every variant marked `fullContext` matches the header's table; unmarked variants have no mappings, and the next sidecar run re-locks them. A mapping for a module that first arrives in a re-lock is applied by that re-lock. A lock without `nativeMappings` holds no sidecar-written variants (below), so the first sidecar re-lock sets it.
-- **`inputsHash`** covers the system set and `lock.jdk`, and the configured overrides (`natives:`, `lock.nativeClassifiers`), which live in the manifest like any other dependency setting. Absent overrides hash as they did before the keys existed. The **whole** workspace-level `lock.nativeClassifiers` list is in every JVM variant's hash, not just the entries that apply to it, so any edit to it re-locks every JVM variant. Nothing in it depends on the lock or on the binary's table, so it can be computed before resolving.
+  A mapping for a module that first arrives in a re-lock is applied by that re-lock. A lock without `nativeMappings` gets it on the next re-lock.
+- **`inputsHash`** covers the system set and `lock.jdk`, and the configured overrides (`natives:`, `lock.nativeClassifiers`), which live in the manifest like any other dependency setting. The **whole** workspace-level `lock.nativeClassifiers` list is in every JVM variant's hash, not just the entries that apply to it, so any edit to it re-locks every JVM variant. Nothing in it depends on the lock or on the binary's table, so it can be computed before resolving.
 - **`bootInputs`** covers the repositories, the system set and the JDK. No mappings apply to boot closures.
 
 **Lock format.** An entry that is on every system stays a plain string. Only an entry that isn't carries `systems`:
 
 ```yaml
-lockfileVersion: 2
+lockfileVersion: 1
 systems: [linux-aarch64, linux-x86_64, macos-aarch64, macos-x86_64, windows-x86_64]
-defaultSystems: 2                    # the header came from scpm's default set, version 2
+defaultSystems: 1                    # the header came from scpm's default set, version 1
 nativeMappings: 7                    # the built-in mapping table this lock was written with
 jdk: 25
 variants:
   server@jvm-3:
-    fullContext: true                # written only by the sidecar (§5.2.1)
     runtimeClasspath:
       - org.typelevel:cats-core_3:2.13.0
       - io.netty:netty-transport-native-epoll:4.1.115.Final
