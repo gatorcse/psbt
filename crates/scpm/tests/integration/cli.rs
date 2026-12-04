@@ -671,10 +671,16 @@ fn rust_toolchain_matches_mise_toml() {
         Some(rest.split_once('"')?.0.to_string())
     };
 
-    let rust_line = mise
-        .lines()
+    let tools_start =
+        mise.lines().position(|line| line.trim() == "[tools]").expect("mise.toml must have a `[tools]` table");
+    let tools_lines: Vec<&str> =
+        mise.lines().skip(tools_start + 1).take_while(|line| !line.trim_start().starts_with('[')).collect();
+
+    let rust_line = tools_lines
+        .iter()
+        .copied()
         .find(|line| line.starts_with("rust = { version = \""))
-        .expect("mise.toml must have a `rust = { version = \"...\"` line for release.yml");
+        .expect("mise.toml: `[tools]` must have a `rust = { version = \"...\"` line for release.yml");
     let mise_version = quoted_after(rust_line, "version = \"").expect("mise.toml rust version");
     let mut mise_components: Vec<String> = quoted_after(rust_line, "components = \"")
         .unwrap_or_default()
@@ -686,13 +692,18 @@ fn rust_toolchain_matches_mise_toml() {
     mise_components.sort();
     assert!(rust_line.contains("mr_boxington = true"), "mise.toml: `[tools].rust` must set `mr_boxington = true`");
 
-    let in_tools = mise
-        .lines()
-        .skip_while(|line| line.trim() != "[tools]")
-        .skip(1)
-        .take_while(|line| !line.trim_start().starts_with('['))
-        .any(|line| line.trim_start().starts_with("mr-boxington =") || line.trim_start().starts_with("mr-boxington="));
-    assert!(in_tools, "mise.toml: `[tools]` must declare `mr-boxington`");
+    let mbx_version = tools_lines
+        .iter()
+        .copied()
+        .find_map(|line| {
+            let (k, v) = line.split_once('=')?;
+            (k.trim() == "mr-boxington").then(|| v.trim().trim_matches('"').to_string())
+        })
+        .expect("mise.toml: `[tools]` must declare `mr-boxington`");
+    assert!(
+        !mbx_version.is_empty() && mbx_version != "latest",
+        "mise.toml: `[tools].mr-boxington` must be pinned to an explicit version (got `{mbx_version}`)"
+    );
 
     let toolchain_channel = toolchain
         .lines()

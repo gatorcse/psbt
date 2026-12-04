@@ -132,7 +132,7 @@ sidecar re-locks whole anyway.
 
 ## Development
 
-Tools are pinned in `mise.toml` (Rust with `mr-boxington`/`mbx`, JDK, coursier, sbt).
+Tools are pinned in `mise.toml` (Rust with `mr-boxington`/`mbx`, JDK, coursier, sbt; requires `mise >= 2026.9.2`). Run the commands below via `mise exec --` (or in an activated `mise` shell / shims) so the pinned toolchain and project-scoped `mbx` wrapper are active.
 
 ```bash
 mise install

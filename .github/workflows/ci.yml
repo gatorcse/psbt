@@ -37,7 +37,10 @@ jobs:
           assert mise_comps == tc_comps, f"Rust components mismatch: mise.toml={mise_comps!r} vs rust-toolchain.toml={tc_comps!r}"
 
           assert rust.get("mr_boxington") is True, "mise.toml: [tools].rust must set mr_boxington = true"
-          assert "mr-boxington" in mise.get("tools", {}), "mise.toml: [tools] must declare mr-boxington"
+          mbx = mise.get("tools", {}).get("mr-boxington")
+          assert isinstance(mbx, str) and mbx and mbx != "latest", (
+              f"mise.toml: [tools].mr-boxington must be pinned to an explicit version (got {mbx!r})"
+          )
 
           # release.yml parses the Rust version from mise.toml with sed.
           m = re.search(r'^rust = \{ version = "([^"]+)"', mise_text, re.MULTILINE)
@@ -46,7 +49,7 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: rust mr-boxington
-      - uses: jdx/mr-boxington-action@v1
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: lint
       - run: cargo fmt --check
@@ -67,7 +70,7 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: rust mr-boxington coursier java sbt
-      - uses: jdx/mr-boxington-action@v1
+      - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: test
       - uses: taiki-e/install-action@v2
