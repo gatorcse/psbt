@@ -10,9 +10,7 @@ use std::path::{Path, PathBuf};
 use assert_cmd::Command;
 use serde_json::Value;
 
-mod fixture_lock;
-mod shared_daemon;
-mod support;
+use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// The resolver sidecar and a JDK, which lock the fixtures and fetch sources jars.
 fn resolver_available() -> bool {
@@ -26,7 +24,7 @@ fn resolver_available() -> bool {
 }
 
 fn shared_cache() -> PathBuf {
-    Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache")
+    test_cache::coursier_cache()
 }
 
 fn copy_fixture(name: &str) -> tempfile::TempDir {

@@ -2,8 +2,6 @@
 //! jars built in this checkout (`sbt resolver/stage` in worker/) and a JDK; they are skipped with
 //! a message otherwise.
 
-mod support;
-
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,7 +9,8 @@ use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
 use serde_json::Value;
-use support::{Server, skip};
+
+use crate::support::{Server, skip};
 
 fn stage() -> Option<PathBuf> {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");
@@ -555,11 +554,12 @@ fn a_hostile_environment_does_not_reach_the_sidecar() {
     assert_eq!(lock(ws.path())["artifacts"]["org.fix:app:1.0"]["repo"], "local");
 }
 
-/// The helper list: the resolver's jars restored from `helperMirror`, each checked against its
-/// sha256, into the cache, without credentials; and `SCPM_RESOLVER_CLASSPATH` with its notice.
-// `SCPM_TEST_HELPER_LIST` is read in debug builds only, and only on Unix does `HOME` move the
-// user cache directory the test isolates.
-#[cfg(all(debug_assertions, unix))]
+/// The resolver's third-party Maven dependencies: restored into the Coursier cache through
+/// configured repositories/mirrors/credentials, checked against their sha256, reused across
+/// repository paths in the Coursier cache, repaired on `scpm install --verify`, and overridden
+/// by `SCPM_RESOLVER_CLASSPATH` with its notice.
+// `SCPM_TEST_HELPER_LIST` is read in debug builds only.
+#[cfg(debug_assertions)]
 #[test]
 fn the_resolvers_jars_come_from_the_pinned_list() {
     let Some(stage) = stage() else { return };
@@ -569,67 +569,89 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
         .filter(|l| !l.is_empty())
         .map(str::to_string)
         .collect();
-    // Assets are named by their sha256.
+    let built_in = scpm::helpers::HelperList::parse(scpm::helpers::HELPER_LIST).unwrap();
+    // Map each third-party staged jar (all except scpm-resolver itself) to its Maven coordinate.
     let mut files = HashMap::new();
-    let mut list = String::from("release none\n[resolver]\n");
-    for n in &names {
-        let bytes = fs::read(stage.join(n)).unwrap();
+    let mut list = String::new();
+    let mut dep_paths = Vec::new();
+    for dep in &built_in.deps {
+        let mpath = scpm::cache::maven_path(&dep.coord).unwrap();
+        let jar_name = mpath.rsplit('/').next().unwrap();
+        let bytes = fs::read(stage.join(jar_name)).unwrap();
         let sha = scpm::fetch::hex(&sha2_digest(&bytes));
-        list.push_str(&format!("{sha} {} {n}\n", bytes.len()));
-        files.insert(format!("/jars/{sha}.jar"), bytes);
+        list.push_str(&format!("{sha} {} {}\n", bytes.len(), dep.coord));
+        files.insert(format!("/maven/{mpath}"), bytes);
+        dep_paths.push(mpath);
     }
     let jars = Server::maven(files.clone(), None);
     let fixture = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &fixture, "  jdk: 25\n");
-    fs::write(ws.path().join("list.txt"), &list).unwrap();
-    // Credentials that match the mirror's origin, from the user config and from coursier's own
-    // file: neither may be sent there.
-    let origin = jars.url("/");
-    let user_config = |mirror: &str| {
-        format!("helperMirror: {mirror}\ncredentials:\n  - {{url: '{origin}', user: alice, password: s3cret}}\n")
-    };
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/jars/"))).unwrap();
-    let coursier_credentials = ws.path().join("credentials.properties");
+    // Workspace uses `central`, redirected via user-config `mirrors:` to our local Maven server.
     fs::write(
-        &coursier_credentials,
-        "m.host=127.0.0.1\nm.username=bob\nm.password=hunter2\nm.auto=true\nm.https-only=false\n",
+        ws.path().join("scpm-workspace.yaml"),
+        "modules: ['modules/*']\nrepositories:\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
     )
     .unwrap();
-    // A private cache home for `<cache>/scpm/helpers`.
-    let home = tempfile::tempdir().unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let in_home = |cmd: &mut Command, home: &Path| {
-        cmd.env("HOME", home)
-            .env("XDG_CACHE_HOME", home.join(".cache"))
-            .env("COURSIER_CREDENTIALS", &coursier_credentials)
-            .env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt"));
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:app: '1.0'\n").unwrap();
+    // Also mirror central for the fixture's own artifacts? No, use a second repository for the fixture
+    // and mirror `central` for the resolver's third-party Maven deps!
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "modules: ['modules/*']\nrepositories:\n  - {{id: fix, url: '{}', exclusiveGroups: [org.fix]}}\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
+            fixture.url("/maven")
+        ),
+    )
+    .unwrap();
+    fs::write(ws.path().join("list.txt"), &list).unwrap();
+    let origin = jars.url("/");
+    let user_config = |mirror: &str| {
+        format!(
+            "mirrors:\n  - {{url: '{mirror}', mirrorOf: [central], allowInsecureCredentials: true}}\n\
+             credentials:\n  - {{url: '{origin}', user: alice, password: s3cret}}\n"
+        )
     };
+    fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
+
+    let cache = tempfile::tempdir().unwrap();
+    let run_install = |cmd: &mut Command| {
+        cmd.env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt")).env("SCPM_TEST_SKIP_BOOT", "1");
+    };
+
+    // 1. Fetches all 19 third-party jars from the configured Maven mirror with credentials.
     let mut cmd = scpm(ws.path(), cache.path());
-    in_home(&mut cmd, home.path());
+    run_install(&mut cmd);
     cmd.arg("install").assert().success();
     let reqs = jars.requests.lock().unwrap().clone();
-    assert_eq!(reqs.iter().filter(|r| r.method == "GET").count(), names.len(), "{reqs:?}");
-    assert!(reqs.iter().all(|r| r.authorization.is_none()), "no credentials on the resolver's jars: {reqs:?}");
-    let resolver_cache = walk(home.path());
+    assert_eq!(reqs.iter().filter(|r| r.method == "GET").count(), dep_paths.len(), "{reqs:?}");
     assert!(
-        resolver_cache
-            .iter()
-            .filter(|p| p.parent().is_some_and(|d| d.ends_with(Path::new("scpm").join("helpers"))))
-            .count()
-            >= names.len()
+        reqs.iter().all(|r| r.authorization.as_deref().is_some_and(|a| a.starts_with("Basic "))),
+        "configured mirror credentials apply via standard repo pipeline: {reqs:?}"
+    );
+    let cached_files = walk(cache.path());
+    for mpath in &dep_paths {
+        assert!(cached_files.iter().any(|p| p.ends_with(mpath)), "missing {mpath} in Coursier cache");
+    }
+
+    // 2. Reuses already-cached jars in the Coursier cache even when the mirror URL changes (zero HTTP hits).
+    let unused_mirror = Server::maven(HashMap::new(), None);
+    fs::write(ws.path().join(".user-config.yaml"), user_config(&unused_mirror.url("/other/"))).unwrap();
+    fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
+    let mut cmd = scpm(ws.path(), cache.path());
+    run_install(&mut cmd);
+    cmd.arg("install").assert().success();
+    assert_eq!(
+        unused_mirror.requests.lock().unwrap().len(),
+        0,
+        "pre-cached resolver deps must be reused with zero HTTP hits"
     );
 
-    // On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
+    // 3. On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
     // `(len, mtime)` preserved) BEFORE starting the resolver sidecar.
-    let victim = resolver_cache
-        .iter()
-        .find(|p| {
-            p.parent().is_some_and(|d| d.ends_with(Path::new("scpm").join("helpers")))
-                && p.extension().is_some_and(|e| e == "jar")
-        })
-        .expect("cached resolver jar")
-        .clone();
+    fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
+    let first_mpath = &dep_paths[0];
+    let victim = cached_files.iter().find(|p| p.ends_with(first_mpath)).expect("cached resolver dep").clone();
     let orig_bytes = fs::read(&victim).unwrap();
     let orig_mtime = fs::metadata(&victim).unwrap().modified().unwrap();
     let mut corrupt = orig_bytes.clone();
@@ -638,33 +660,56 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
     fs::OpenOptions::new().write(true).open(&victim).unwrap().set_modified(orig_mtime).unwrap();
     fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
     let mut cmd = scpm(ws.path(), cache.path());
-    in_home(&mut cmd, home.path());
+    run_install(&mut cmd);
     cmd.args(["install", "--verify"]).assert().success();
     assert_eq!(fs::read(&victim).unwrap(), orig_bytes, "--verify repairs corrupted resolver jar before startup");
     let reqs_after = jars.requests.lock().unwrap().clone();
     assert_eq!(
         reqs_after.iter().filter(|r| r.method == "GET").count(),
-        names.len() + 1,
+        dep_paths.len() + 1,
         "only the corrupted resolver jar should be fetched again: {reqs_after:?}"
     );
 
-    // A served jar that doesn't match its pin is refused.
+    // 3b. Primary repo 404 -> fallback repo 200 on a cold cache records the fallback's dest
+    // path so the resolver sidecar starts cleanly on the first invocation.
+    let missing_primary = Server::maven(HashMap::new(), None);
+    let fallback_ws = tempfile::tempdir().unwrap();
+    fs::write(
+        fallback_ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "modules: ['modules/*']\nrepositories:\n  - {{id: fix, url: '{}', exclusiveGroups: [org.fix]}}\n  - {{id: empty, url: '{}'}}\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
+            fixture.url("/maven"),
+            missing_primary.url("/maven")
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(fallback_ws.path().join("modules/b")).unwrap();
+    fs::write(fallback_ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:app: '1.0'\n")
+        .unwrap();
+    fs::write(fallback_ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
+    let fallback_cache = tempfile::tempdir().unwrap();
+    let mut cmd = scpm(fallback_ws.path(), fallback_cache.path());
+    run_install(&mut cmd);
+    cmd.arg("install").assert().success();
+    assert!(!missing_primary.requests.lock().unwrap().is_empty(), "primary repo should be tried before fallback");
+
+    // 4. A served jar that doesn't match its pin is refused.
     let mut tampered = files;
     let (first, bytes) = tampered.iter_mut().next().unwrap();
     bytes.reverse();
-    let first = first.clone();
+    let first_suffix = first.trim_start_matches("/maven/").to_string();
     let tampered = Server::maven(tampered, None);
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&tampered.url("/jars/"))).unwrap();
+    fs::write(ws.path().join(".user-config.yaml"), user_config(&tampered.url("/maven/"))).unwrap();
     fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
-    let fresh = tempfile::tempdir().unwrap();
-    let mut cmd = scpm(ws.path(), cache.path());
-    in_home(&mut cmd, fresh.path());
+    let fresh_cache = tempfile::tempdir().unwrap();
+    let mut cmd = scpm(ws.path(), fresh_cache.path());
+    run_install(&mut cmd);
     let out = cmd.arg("install").assert().failure();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("sha256") || err.contains("checksum") || err.contains(&first[6..20]), "{err}");
-    assert!(!walk(fresh.path()).iter().any(|p| p.ends_with(&first[6..])), "a mismatching jar is never kept");
+    assert!(err.contains("sha256") || err.contains("checksum"), "{err}");
+    assert!(!walk(fresh_cache.path()).iter().any(|p| p.ends_with(&first_suffix)), "a mismatching jar is never kept");
 
-    // SCPM_RESOLVER_CLASSPATH replaces the pins, with a notice.
+    // 5. SCPM_RESOLVER_CLASSPATH replaces the pins, with a notice.
     let cp = std::env::join_paths(names.iter().map(|n| stage.join(n))).unwrap();
     let out = scpm(ws.path(), cache.path()).env("SCPM_RESOLVER_CLASSPATH", cp).arg("install").assert().success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
@@ -840,7 +885,7 @@ fn leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
     assert!(aot_files(disabled_dir.path()).is_empty());
 }
 
-#[cfg(all(debug_assertions, unix))]
+#[cfg(debug_assertions)]
 fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
     use sha2::Digest;
     sha2::Sha256::digest(bytes).to_vec()

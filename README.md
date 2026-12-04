@@ -31,16 +31,18 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
   the set, or extends it, e.g. with `windows-aarch64`). `scpm why [--system S]` explains any
   system's classpath from the sidecar's dependency graph, and the IDE commands and BSP fetch
-  sources jars through it, so nothing needs the coursier CLI; `tests/install.rs` runs on the
+  sources jars through it, so nothing needs the coursier CLI; `tests/integration/install.rs` runs on the
   sidecar (and verifies Coursier cache interoperability against `cs`).
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
   Actions annotations plus a step summary (automatic under `GITHUB_ACTIONS`), or `--json`.
-  A release binary downloads the worker from its GitHub release; a build from a checkout uses
-  the checkout's own, so build it first: `cd worker && sbt "package; resolver/stage"` (the
-  resolver sidecar too), or set `SCPM_WORKER_JAR` and `SCPM_RESOLVER_CLASSPATH` (both are
-  needed to lock and compile a new project).
+  A release binary embeds `scpm`'s own 3 helper JARs (`compile-worker`, `test-runner`,
+  `resolver`) and fetches the resolver's third-party Maven dependencies from configured Maven
+  repositories/mirrors into the Coursier cache; a build from a checkout uses the checkout's own,
+  so build it first: `cd worker && sbt "package; resolver/stage"` (the resolver sidecar too), or
+  set `SCPM_WORKER_JAR` and `SCPM_RESOLVER_CLASSPATH` (both are needed to lock and compile a new
+  project).
 - **M4:** `scpm test [targets] [--suite GLOB] [-t NAME]` runs each variant's tests in a forked
   JVM (sbt test-interface: munit, ScalaTest, weaver, ZIO Test, utest, specs2, JUnit), with
   a timeout, JUnit XML in `.scpm/out/<id>/test-reports/`, failures as GitHub annotations
@@ -91,9 +93,12 @@ mkdir -p ~/.local/bin
 tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/bin/
 ```
 
-A release binary downloads its JVM helper jars from the same release on first use, checked
-against the sha256 it has built in. It needs only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a
-`java` on `PATH` inside one). [internal-docs/releasing.md](internal-docs/releasing.md) describes how a release is made.
+A release binary embeds its own 3 JVM helper JARs directly in the binary (materialized into
+`<cache>/scpm/helpers/<sha256>.jar` on first use) and fetches the resolver's third-party Maven
+dependencies from your configured Maven repositories/mirrors into the Coursier cache. It needs
+only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a `java` on
+`PATH` inside one). [internal-docs/releasing.md](internal-docs/releasing.md) describes how a
+release is made.
 
 ## Try it from a checkout
 

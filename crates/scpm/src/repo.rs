@@ -226,6 +226,11 @@ impl Auth {
 }
 
 impl Repo {
+    /// Maven Central (`id: "central"`).
+    pub fn central() -> Repo {
+        Repo { id: "central".into(), url: CENTRAL_URL.into(), ..Default::default() }
+    }
+
     /// Whether this repository restricts which groups it serves (`exclusiveGroups` or `alsoServes`).
     pub fn is_scoped(&self) -> bool {
         !self.exclusive_groups.is_empty() || !self.also_serves.is_empty()
@@ -309,9 +314,7 @@ pub fn repositories(config: &[Repository]) -> Result<Vec<Repo>, RepoError> {
     config
         .iter()
         .map(|r| match r {
-            Repository::Named(name) if name == "central" => {
-                Ok(Repo { id: "central".into(), url: CENTRAL_URL.into(), ..Default::default() })
-            }
+            Repository::Named(name) if name == "central" => Ok(Repo::central()),
             Repository::Named(name) => Err(RepoError::Config(format!(
                 "unknown repository `{name}`; the only built-in name is `central`, others need `{{id, url}}`"
             ))),

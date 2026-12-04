@@ -15,15 +15,22 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt` and `clippy`, Java 25, `cou
 - **Pre-push checks:**
   - `cargo fmt --check`
   - `cargo clippy --all-targets -- -D warnings`
-  - `cargo nextest run --no-fail-fast` (matches CI; each test runs in its own process)
+  - `cargo nextest run --no-fail-fast` (matches CI; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `ide::`, `install::`, `resolver::` in the `jvm` test-group at `max-threads = 4` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism)
   - `cargo test --doc` (or `cargo test --no-fail-fast` if nextest is unavailable)
   - Add `cargo clippy --release --all-targets -- -D warnings` when touching `#[cfg(...)]` or `debug_assertions`.
-- **Silent nextest check:** If `cargo nextest run` suppresses output or you need explicit per-test pass counts observed directly, verify with `cargo test --test <name> -- --nocapture` (or `--lib`).
+- **Running a single integration suite:** All integration tests live in the single consolidated `integration` binary (`crates/scpm/tests/integration/main.rs`), e.g. `cargo nextest run -E 'test(/^compile::/)'` or `cargo test --test integration compile:: -- --nocapture`.
+- **Silent nextest check:** If `cargo nextest run` suppresses output or you need explicit per-test pass counts observed directly, verify with `cargo test --test integration -- --nocapture` (or `--lib`).
 - **Workflows & scripts:** Run `jactionlint` (checks `.github/workflows` from anywhere in the repo) and `shellcheck scripts/*.sh` before pushing changes to them.
 - **Timing claims:** Measure startup / cold vs. warm timings with `hyperfine`, not a single `time` invocation.
 
+## Shared Test Cache (`SCPM_TEST_CACHE_DIR`)
+- Integration tests share `<user-cache-dir>/scpm/test-cache` (`coursier-cache/` and `fixture-locks/`) across worktrees so new worktrees reuse downloaded Maven artifacts and seeded `scpm-lock.yaml` files instead of hitting Maven Central or paying cold resolver startups.
+- Set `SCPM_TEST_CACHE_DIR` to override the shared root; if the user cache directory is unavailable or read-only (such as inside a restricted sandbox), tests automatically fall back to `CARGO_TARGET_TMPDIR`. Tests that specifically verify cold/no-sources behavior still use isolated per-test tempdirs.
+
 ## JVM Helpers (`worker/`)
-- Rust integration tests run this checkout's own helper jars. After any change under `worker/`, or after switching to a branch that changed `worker/`, rebuild from the repository root before running Rust tests:
+- Rust integration tests run this checkout's own helper jars. In a fresh worktree that does not modify `worker/`, run `scripts/ensure-helpers.sh` instead of rebuilding from scratch: when `worker/` is clean it reuses dereferenced helper JARs from the shared dev-helpers cache (`SCPM_DEV_HELPERS_CACHE`, defaulting to `<user-cache-dir>/scpm/dev-helpers`) or a matching clean sibling worktree (using APFS reflinks on macOS), and falls back to `sbt --server -batch "package; resolver/stage"` when needed.
+  - Pass `--rebuild` to force a fresh local `sbt` build, or `--print-env` (e.g. `eval "$(scripts/ensure-helpers.sh --print-env)"`) to export `SCPM_WORKER_JAR`, `SCPM_TEST_RUNNER_JAR`, and `SCPM_RESOLVER_CLASSPATH` directly.
+- After any change under `worker/`, or after switching to a branch that changed `worker/`, rebuild from the repository root before running Rust tests:
   ```bash
   MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- sh -c 'cd worker && sbt --server -batch "package; resolver/stage"'
   ```
@@ -31,11 +38,18 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt` and `clippy`, Java 25, `cou
 - **sbt 2 quirks:**
   - Pass multiple commands as one quoted string (`sbt -batch package testFull` fails with `"Expected whitespace character"`).
   - `test` runs `testQuick`; use `testFull` or `resolver/testFull`.
-  - Prefer `sbt --server -batch "…"` (runs in foreground and leaves no daemon). Plain `sbt -batch` starts a background server that outlives the command and ignores updated environment variables; stop one with `sbt -batch shutdown`. Pass values as task arguments (`sbt --server -batch "helperList v0.2.0"`).
-- Changed a helper jar? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
+  - Prefer `sbt --server -batch "…"` (runs in foreground and leaves no daemon). Plain `sbt -batch` starts a background server that outlives the command and ignores updated environment variables; stop one with `sbt -batch shutdown`.
+- Changed resolver dependencies in `worker/`? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
+
+## Cross-Worktree Rust Caching (`mr-boxington` / `mbx`)
+- `mr-boxington` (`mbx`) is evaluated as an opt-in user-global tool (`mise use --global --tool-option mr_boxington=true rust mr-boxington`):
+  - Uses APFS reflinks on macOS for cross-worktree `target/` reuse with automatic LRU garbage collection and a cross-worktree build permit pool (no persistent daemon).
+  - Preserves Rust incremental compilation (unlike `sccache` — do not stack `RUSTC_WRAPPER=sccache` with `mbx` so incremental builds stay enabled).
+  - Compatible with `scpm`'s `checkout_ancestors` binary/checkout lookup and `.gitignore` (`/target` ignores symlinks).
+  - Intentionally kept user-global rather than pinned in repo `mise.toml` so CI (`jdx/mise-action` with `install_args: rust` + `Swatinem/rust-cache`) and sandboxed environments stay unaffected.
 
 ## JSON Schemas
-After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas or `committed_schemas_are_up_to_date` in `crates/scpm/tests/cli.rs` will fail:
+After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
 
 ```bash
 for k in workspace module single-module user-config; do

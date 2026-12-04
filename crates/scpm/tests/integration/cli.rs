@@ -8,7 +8,7 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use serde_json::Value;
 
-mod support;
+use crate::{support, test_cache};
 
 fn resolver_available() -> bool {
     let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
@@ -27,11 +27,7 @@ fn fixture(name: &str) -> PathBuf {
 fn scpm(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     // Never the developer's own machine settings: an empty user config.
-    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-user-config.yaml");
-    // Rewritten if anything else ever left content there; writing "" over "" is harmless.
-    if !std::fs::metadata(&config).is_ok_and(|m| m.len() == 0) {
-        std::fs::write(&config, "").unwrap();
-    }
+    let config = test_cache::empty_user_config();
     cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config);
     cmd
 }

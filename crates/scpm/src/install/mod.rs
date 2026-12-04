@@ -22,7 +22,7 @@ use crate::resolver::{ResolveRequest, ResolvedArtifact};
 use crate::version::VersionSpec;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
 
-mod fetch;
+pub(crate) mod fetch;
 mod lock;
 mod plan;
 mod upgrade;
@@ -630,7 +630,7 @@ fn install_moving(
     // Re-hash cached helper jars before starting the resolver sidecar or writing the lockfile,
     // so `--verify` catches/repairs tampered resolver jars before they are executed.
     if opts.verify {
-        let helper_report = crate::helpers::verify_cached(machine).map_err(|e| match e {
+        let helper_report = crate::helpers::verify_cached(Some(&repos), machine).map_err(|e| match e {
             crate::helpers::HelperError::Fetch(f) => with_notice(InstallError::Fetch(f), &repos, false),
             crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
         })?;
@@ -660,7 +660,7 @@ fn install_moving(
     };
     lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
 
-    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref());
+    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref(), opts.verify);
     let selector = Selector {
         repos: &repos,
         cache: &cache,

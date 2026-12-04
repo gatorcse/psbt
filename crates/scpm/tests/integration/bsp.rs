@@ -12,9 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-mod fixture_lock;
-mod shared_daemon;
-mod support;
+use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// Which compile daemon a test's server uses.
 #[derive(Clone, Copy)]
@@ -54,7 +52,7 @@ fn locked_workspace(fixture: &str) -> tempfile::TempDir {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(fixture);
     let dir = tempfile::tempdir().unwrap();
     copy_dir(&src, dir.path());
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache");
+    let cache = test_cache::coursier_cache();
     fixture_lock::seed_lock(fixture, &src, dir.path(), &cache);
     dir
 }
@@ -122,7 +120,7 @@ impl Client {
         let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
         cmd.arg("bsp")
             .current_dir(&root)
-            .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+            .env("COURSIER_CACHE", test_cache::coursier_cache())
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS")
             .stdin(Stdio::piped())
@@ -932,7 +930,7 @@ fn semanticdb_for_metals() {
     let out = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
         .args(["--json", "compile", "app", "util@jvm-2.13"])
         .current_dir(ws.path())
-        .env("COURSIER_CACHE", Path::new(env!("CARGO_TARGET_TMPDIR")).join("coursier-cache"))
+        .env("COURSIER_CACHE", test_cache::coursier_cache())
         .env("SCPM_WORKER_JAR", scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).unwrap())
         .env("SCPM_NO_DAEMON", "1")
         .env_remove("CI")

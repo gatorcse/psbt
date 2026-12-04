@@ -28,6 +28,7 @@ pub(crate) struct LazySidecar<'a> {
     machine: &'a crate::machine::Machine,
     repos: &'a [Repo],
     slot: Option<&'a crate::resolver::ResolverSlot>,
+    verify: bool,
     cell: std::cell::OnceCell<crate::resolver::Sidecar>,
 }
 
@@ -36,8 +37,9 @@ impl<'a> LazySidecar<'a> {
         machine: &'a crate::machine::Machine,
         repos: &'a [Repo],
         slot: Option<&'a crate::resolver::ResolverSlot>,
+        verify: bool,
     ) -> Self {
-        LazySidecar { machine, repos, slot, cell: std::cell::OnceCell::new() }
+        LazySidecar { machine, repos, slot, verify, cell: std::cell::OnceCell::new() }
     }
 
     fn check_proxies(&self) -> Result<(), InstallError> {
@@ -56,12 +58,12 @@ impl<'a> LazySidecar<'a> {
     ) -> Result<T, InstallError> {
         self.check_proxies()?;
         if let Some(slot) = self.slot {
-            return slot.run(self.machine, f).map_err(InstallError::from);
+            return slot.run_with_verify(self.machine, self.repos, self.verify, f).map_err(InstallError::from);
         }
         let s = match self.cell.get() {
             Some(s) => s,
             None => {
-                let started = crate::resolver::Sidecar::start(self.machine)?;
+                let started = crate::resolver::Sidecar::start_with_verify(self.machine, self.repos, self.verify)?;
                 self.cell.get_or_init(|| started)
             }
         };

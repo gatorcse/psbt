@@ -226,12 +226,12 @@ pub fn why_with_resolver(
         let mut unexplained: Vec<String> = Vec::new();
         ran_sidecar = true;
         let dependency_graph = match resolver {
-            Some(slot) => slot.run(machine, |s| s.graph(&req, system, &lock.jdk, &repos, &cache)),
+            Some(slot) => slot.run(machine, &repos, |s| s.graph(&req, system, &lock.jdk, &repos, &cache)),
             None => {
                 let s = match sidecar.get() {
                     Some(s) => s,
                     None => {
-                        let started = crate::resolver::Sidecar::start(machine)?;
+                        let started = crate::resolver::Sidecar::start(machine, &repos)?;
                         sidecar.get_or_init(|| started)
                     }
                 };

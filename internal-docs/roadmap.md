@@ -93,7 +93,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - Test sharding across matrix jobs, balanced by recorded duration; flaky retry reporting.
 - GitHub extras: Checks API reporter for more annotations than the workflow-command cap, SARIF output, Dependency Submission.
 - `scpm audit` (OSV querybatch), `minimumReleaseAge` with exact-version, expiring CVE exemptions, and `scpm audit --fix`.
-- Resolver sidecar (design §5.2.1): its jars published cleanly to Maven Central (`#60`, replacing temporary GitHub Release bootstrap); native-image optional later behind the same JSON protocol.
+- Resolver sidecar (design §5.2.1): own helper JARs embedded in release binaries (`#97`, replacing GitHub Release asset downloads) and third-party dependencies fetched via Maven repositories; optional Maven Central publishing (`#60`) or native-image later behind the same JSON protocol.
 - Universal lock (design §5.4, "Systems"): already default since M2; built-in native mappings and classifier cleanups (`#63`).
 - Self-bootstrap: the workspace's `scpm:` version pin makes any `scpm` binary re-exec the pinned version.
 

@@ -3,26 +3,23 @@ name: scpm-helper-jars
 description: >-
   Use whenever a change touches worker/ (compile-worker, test-runner, resolver sidecar),
   worker/helpers.txt, worker/build.sbt, scripts/helper-list.sh, scripts/prepare-release.sh,
-  .github/workflows/release.yml, or helper download code (crates/scpm/src/helpers.rs), and before
-  pushing any commit that changes a helper jar. Covers pin regeneration, reproducibility, and the
-  release flow.
+  .github/workflows/release.yml, crates/scpm/build.rs, or helper code (crates/scpm/src/helpers.rs),
+  and before pushing any commit that changes resolver dependencies. Covers pin regeneration,
+  embedded helper JARs, and the release flow.
 ---
 
 # Helper Jars and Their Pins
 
-`worker/helpers.txt` pins every helper jar (`compile-worker`, `test-runner`, `resolver`, and their runtime closures) by `sha256` and byte size. Release binaries download these exact `<sha256>.jar` assets, and CI's "Build the JVM helpers" step rebuilds the jars from scratch whenever `worker/` changes and fails on any mismatch.
+`scpm`'s own 3 helper JARs (`scpm-compile-worker.jar`, `scpm-test-runner.jar`, `scpm-resolver.jar`) are built by `sbt embedHelpers` in `worker/` and embedded into release binaries at build time (`SCPM_EMBED_HELPERS_DIR`). At runtime, release binaries materialize them atomically into `<cache>/scpm/helpers/<sha256>.jar` (zero network).
+
+`worker/helpers.txt` pins ONLY the `resolver` sidecar's third-party Maven dependencies (`<sha256> <size> <group>:<artifact>:<version>[:<classifier>][@<ext>]`). Release binaries fetch missing resolver dependencies into the shared Coursier cache through `scpm`'s configured Maven repositories, `mirrors:`, credentials, and proxy pipeline.
 
 ## Re-pinning After `worker/` Changes
-- Any change to sources or dependencies under `worker/` changes the produced jar(s). Re-pin `worker/helpers.txt` in the **same commit** using `scripts/helper-list.sh`, preserving the release tag named in the file:
+- Whenever `worker/deps/resolver.txt` or `worker/build.sbt` changes the resolver's third-party dependency closure, re-pin `worker/helpers.txt` in the **same commit** using `scripts/helper-list.sh`:
   ```bash
-  scripts/helper-list.sh "$(sed -n 's/^release //p' worker/helpers.txt)"
+  scripts/helper-list.sh
   ```
-- **Never** pin from a local `sbt helperList`, from `package` output, or from `worker/target/`. Incremental Zinc compiles or sbt 2's disk cache can pickle `.tasty` / class files differently from a clean build of identical source code. `scripts/helper-list.sh` copies `worker/` into a clean temp directory with an isolated, empty sbt cache (`Global / localCacheDirectory`), matching CI byte for byte.
-- **Dereferencing symlinks:** sbt 2 outputs jars as symlinks into its CAS cache. Always dereference symlinks before caching or copying (CI's `worker-jars-v2` cache step relies on this).
-
-## Debugging CI Pin Mismatches
-1. Re-run `scripts/helper-list.sh` first and commit any updated `worker/helpers.txt`.
-2. Only if a clean local build still differs from CI, run the release workflow manually on your branch (`gh workflow run release.yml --ref <branch>`) and download its `mismatched-helper-jars` artifact to inspect the diff (`ci.yml` does not upload mismatched jars).
+- **Dereferencing symlinks:** sbt 2 outputs jars in `worker/target/out/jvm` as symlinks into its CAS cache. Always dereference symlinks before caching or copying (CI's `worker-jars-v2` cache step relies on this). `sbt embedHelpers` copies regular files into `worker/target/embed-helpers/`.
 
 ## Release Flow (`internal-docs/releasing.md`)
 - Run `scripts/prepare-release.sh X.Y.Z` on a clean checkout of `main`, commit on a branch, open a PR, and merge once CI is green.

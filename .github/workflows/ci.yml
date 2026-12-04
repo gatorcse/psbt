@@ -48,15 +48,15 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      # The tests' shared coursier cache (CARGO_TARGET_TMPDIR/coursier-cache), kept between
-      # runs so release artifacts are downloaded once, not on every run and shard.
+      # The tests' shared cache (~/.cache/scpm/test-cache: coursier-cache and fixture-locks),
+      # kept between runs so release artifacts are downloaded once and fixture locks are reused.
       - uses: actions/cache@v4
         with:
-          path: target/tmp/coursier-cache
-          key: coursier-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**') }}
+          path: ~/.cache/scpm/test-cache
+          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm/src/lockfile.rs', 'crates/scpm/src/natives.rs', 'crates/scpm/src/system.rs', 'worker/helpers.txt', 'worker/deps/**') }}
           restore-keys: |
-            coursier-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
-            coursier-${{ runner.os }}-${{ runner.arch }}-
+            test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
+            test-cache-v2-${{ runner.os }}-${{ runner.arch }}-
       # The worker jars depend only on worker/'s sources, so a cache hit lets the shards skip
       # sbt. The hash leaves out build output: the cache's post step hashes again after the
       # build, and must get the same key.
@@ -71,16 +71,14 @@ jobs:
         # sbt 2 leaves the jars as symlinks into its own cache, which the cache step would save
         # as dangling links: replace them with the files they point to.
         # `resolver/stage` copies the resolver sidecar's closure into target/out/jvm, where the
-        # scpm binary of this checkout finds it (tests/resolver.rs, which fail in CI without it);
+        # scpm binary of this checkout finds it (tests/integration/resolver.rs, which fail in CI without it);
         # `resolver/testFull` runs all of its own tests (sbt 2's `test` is `testQuick`), which
-        # need no network. `helperList` rewrites helpers.txt (keeping the release it names),
-        # which must not change: its pins are what a release build of this commit downloads,
-        # and the release workflow uploads these very jars (see internal-docs/releasing.md).
+        # need no network. `helperList` rewrites helpers.txt with the resolver's third-party Maven
+        # dependencies, which must match worker/build.sbt / worker/deps/resolver.txt.
         run: |
-          release=$(sed -n 's/^release //p' helpers.txt)
-          sbt -batch "package; resolver/stage; resolver/testFull; helperList $release"
+          sbt --server -batch "package; resolver/stage; resolver/testFull; helperList"
           if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::helpers.txt doesn't match a clean build of worker/: run scripts/helper-list.sh $release (or apply the diff above) and commit the result"
+            echo "::error file=worker/helpers.txt::helpers.txt doesn't match worker/build.sbt / worker/deps/resolver.txt: run scripts/helper-list.sh (or apply the diff above) and commit the result"
             exit 1
           fi
           test -f target/out/jvm/resolver-stage/classpath.txt

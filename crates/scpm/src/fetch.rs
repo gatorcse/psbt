@@ -75,6 +75,9 @@ pub struct FetchReport {
     /// (an unset credential variable) while another repository had the file.
     #[serde(skip)]
     pub warnings: Vec<String>,
+    /// Winning destination path per [`FetchItem::key`] (both already-present and fetched items).
+    #[serde(skip)]
+    pub paths: BTreeMap<String, PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +211,9 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
             }
         }
         report.present = checked_present.len();
+        for item in checked_present {
+            report.paths.insert(item.key, item.dest);
+        }
     } else {
         report.verified = present.len();
         let before_stamps: Vec<Option<FileStamp>> = present
@@ -219,6 +225,7 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
             if hash.as_deref().is_ok_and(|h| h == item.sha256) {
                 write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
                 report.present += 1;
+                report.paths.insert(item.key, item.dest);
             } else {
                 let record_verdict = take_verdict_flag(&item.dest) || item.cache_verdict;
                 missing.push((item, true, record_verdict));
@@ -264,7 +271,8 @@ pub fn fetch_all(items: Vec<FetchItem>, opts: FetchOptions) -> Result<FetchRepor
     let (results, attempted) = runtime.block_on(download_all(&client, downloads, opts.verify, proxy));
     for (r, repair) in results {
         match r {
-            Ok(Fetched { downloaded, rehashed, warnings }) => {
+            Ok(Fetched { downloaded, rehashed, warnings, key, dest }) => {
+                report.paths.insert(key, dest);
                 for w in warnings {
                     if !report.warnings.contains(&w) {
                         report.warnings.push(w);
@@ -474,6 +482,8 @@ struct Fetched {
     rehashed: bool,
     /// Worth a warning though the file is present (see [`fetch_with_fallbacks`]).
     warnings: Vec<String>,
+    key: String,
+    dest: PathBuf,
 }
 
 /// Makes `item` present. `replace` downloads even if a file of the right size is present (it
@@ -505,7 +515,13 @@ async fn fetch_one(
             !verify && !replace && record_verdict && read_verdict(&item.dest, &meta).is_some_and(|h| h == item.sha256);
         if verdict_ok || !(replace || verify || item.verify_cached || record_verdict) {
             release(lock, &lock_path);
-            return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
+            return Ok(Fetched {
+                downloaded: None,
+                rehashed,
+                warnings: Vec::new(),
+                key: item.key.clone(),
+                dest: item.dest.clone(),
+            });
         }
         // A queued repair was already counted as verified; a new file wasn't.
         rehashed = !replace;
@@ -517,7 +533,13 @@ async fn fetch_one(
                 write_verdict_if_unchanged(&item.dest, before.as_ref(), &item.sha256);
             }
             release(lock, &lock_path);
-            return Ok(Fetched { downloaded: None, rehashed, warnings: Vec::new() });
+            return Ok(Fetched {
+                downloaded: None,
+                rehashed,
+                warnings: Vec::new(),
+                key: item.key.clone(),
+                dest: item.dest.clone(),
+            });
         }
         remove_verdict(&item.dest);
     }
@@ -546,7 +568,13 @@ async fn fetch_one(
                     }
                 }
                 release(lock, &lock_path);
-                return renamed.map(|()| Fetched { downloaded: Some(bytes), rehashed, warnings: Vec::new() });
+                return renamed.map(|()| Fetched {
+                    downloaded: Some(bytes),
+                    rehashed,
+                    warnings: Vec::new(),
+                    key: item.key.clone(),
+                    dest: item.dest.clone(),
+                });
             }
             Err(e) if retryable(&e) => last_error = Some(e),
             Err(e) => {
@@ -771,13 +799,13 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 }
 
 /// `<dir>/.<name>.part` (coursier's `CachePath.temporaryFile`).
-fn part_path(dest: &Path) -> PathBuf {
+pub(crate) fn part_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!(".{name}.part"))
 }
 
 /// `<dir>/<name>.lock` (coursier's `CachePath.lockFile`).
-fn lock_path(dest: &Path) -> PathBuf {
+pub(crate) fn lock_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!("{name}.lock"))
 }
@@ -809,7 +837,7 @@ struct Sha256Verdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     path: PathBuf,
     len: u64,
     modified_secs: i64,
@@ -827,7 +855,7 @@ fn system_time_parts(t: SystemTime) -> Option<(i64, u32)> {
     }
 }
 
-fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     file_stamp_from_meta(path, &meta)
 }
@@ -889,7 +917,7 @@ fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
     }
 }
 
-fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
+pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     use std::io::Write;
     let vpath = verdict_path(path);
     let dir = vpath.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -922,7 +950,7 @@ fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let _ = tmp.persist(&vpath);
 }
 
-fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
+pub(crate) fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
     if let Some(stamp) = before
         && file_stamp(path).as_ref() == Some(stamp)
     {
@@ -960,7 +988,7 @@ pub(crate) fn verify_cached_sha256_with(
 
 /// Takes the per-file lock, waiting (polling, like coursier's retries) while another process
 /// holds it.
-fn acquire(lock_path: &Path, key: &str) -> Result<File, FetchError> {
+pub(crate) fn acquire(lock_path: &Path, key: &str) -> Result<File, FetchError> {
     let started = Instant::now();
     loop {
         let file = OpenOptions::new()
@@ -1005,7 +1033,7 @@ fn is_current(_file: &File, path: &Path) -> bool {
     path.exists()
 }
 
-fn release(lock: File, lock_path: &Path) {
+pub(crate) fn release(lock: File, lock_path: &Path) {
     // Coursier deletes the lock file after use; do the same, then drop (unlock) the handle.
     let _ = fs::remove_file(lock_path);
     drop(lock);

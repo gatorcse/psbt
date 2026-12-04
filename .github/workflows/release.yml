@@ -1,9 +1,8 @@
-# Builds a release from a `v*` tag: scpm's JVM helper jars (rebuilt and checked against the
-# pins in worker/helpers.txt), the scpm binary for each supported system, SHA256SUMS and build
-# provenance attestations, all attached to a DRAFT GitHub release. Publishing the draft is a
-# person's decision, made on GitHub. Until then the helper jars answer 404, and no binary that
-# downloads them has been distributed (design §5.2.1, "Release order"). internal-docs/releasing.md has
-# the steps.
+# Builds a release from a `v*` tag: scpm's own 3 JVM helper jars (embedded into the binaries at
+# build time via SCPM_EMBED_HELPERS_DIR), verification that worker/helpers.txt matches the
+# resolver's third-party Maven dependencies, the scpm binary for each supported system, SHA256SUMS,
+# and build provenance attestations, all attached to a DRAFT GitHub release. Publishing the draft
+# is a person's decision, made on GitHub. internal-docs/releasing.md has the steps.
 #
 # On a pull request that changes this workflow or the release scripts, or when run by hand, it
 # does everything except create the release: only a pushed tag does that.
@@ -49,39 +48,28 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
           [ "$VERSION" = "v$version" ] || fail "the tag $VERSION doesn't match Cargo.toml's version $version"
-          release=$(sed -n 's/^release //p' worker/helpers.txt)
-          [ "$release" = "$VERSION" ] ||
-            fail "worker/helpers.txt names the release '$release', not $VERSION: run scripts/prepare-release.sh"
           git merge-base --is-ancestor "$GITHUB_SHA" origin/main || fail "$VERSION is not on main"
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: java sbt
-      # The jars must come out byte for byte as pinned: the release uploads these, and the
-      # binaries embed the committed list. A fresh runner makes this a clean build, as
-      # scripts/helper-list.sh does locally.
-      - name: Rebuild the helper jars and check them against the pins
+      - name: Build embeddable helper jars and verify resolver dependency pins
         working-directory: worker
         run: |
-          release=$(sed -n 's/^release //p' helpers.txt)
-          sbt -batch "helperList $release; helperAssets"
+          sbt --server -batch "helperList; embedHelpers"
           if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::the rebuilt helper jars don't match helpers.txt: run scripts/helper-list.sh $release (or apply the diff above) and commit the result"
+            echo "::error file=worker/helpers.txt::worker/helpers.txt does not match worker/build.sbt / worker/deps/resolver.txt: run scripts/helper-list.sh (or apply the diff above) and commit the result"
             exit 1
           fi
-          cp helpers.txt target/helper-assets/
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: helper-assets
-          path: worker/target/helper-assets/
+          name: embed-helpers
+          path: worker/target/embed-helpers/
           if-no-files-found: error
-      # Jars that don't match their pins, to compare with a local build.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
-          name: mismatched-helper-jars
-          path: |
-            worker/target/helper-assets/
-            worker/helpers.txt
+          name: mismatched-helper-deps
+          path: worker/helpers.txt
 
   build:
     needs: helpers
@@ -121,7 +109,13 @@ jobs:
           fi
           rustup toolchain install "$rust" --profile minimal --target "$TARGET"
           echo "RUSTUP_TOOLCHAIN=$rust" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: embed-helpers
+          path: ${{ runner.temp }}/embed-helpers
       - name: Build
+        env:
+          SCPM_EMBED_HELPERS_DIR: ${{ runner.temp }}/embed-helpers
         run: |
           cargo build --release --locked --target "$TARGET"
           bin="target/$TARGET/release/scpm"
@@ -137,14 +131,10 @@ jobs:
           mkdir -p dist
           tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md LICENSE-MIT LICENSE-APACHE
       # A new project, locked by the resolver sidecar (the default), then built, tested and run by the binary
-      # as installed (outside the checkout, so it can't find the checkout's own jars). Every
-      # helper jar it pins must come from a server laid out like a `helperMirror`
-      # (<sha256>.jar), as the release's assets will be.
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: matrix.smoke
-        with:
-          name: helper-assets
-          path: ${{ runner.temp }}/mirror
+      # as installed (outside the checkout, so it can't find the checkout's own jars). The 3 own
+      # helper jars must be extracted from the embedded bytes (zero network), and the resolver's
+      # third-party Maven dependencies must be fetched via a local Maven-layout mirror (`mirrors:`
+      # in config.yaml) and reused from the Coursier cache.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         if: matrix.smoke
         with:
@@ -155,11 +145,84 @@ jobs:
         run: |
           set -x
           tmp="$RUNNER_TEMP/smoke"
-          mkdir -p "$tmp/bin"
+          mkdir -p "$tmp/bin" "$tmp/mirror" "$tmp/home/.cache" "$tmp/coursier-cache"
           tar -xzf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "$tmp/bin"
-          python3 -m http.server 8765 --bind 127.0.0.1 --directory "$RUNNER_TEMP/mirror" 2> "$tmp/mirror.log" &
+          # Pre-populate a local Maven-layout mirror with the 19 pinned third-party resolver JARs
+          # from worker/helpers.txt; forward any other project/boot Maven requests to Central.
+          python3 - "$GITHUB_WORKSPACE/worker/helpers.txt" "$tmp/mirror" << 'PY'
+          import hashlib, pathlib, sys, urllib.request
+
+          helpers_file = pathlib.Path(sys.argv[1])
+          mirror_dir = pathlib.Path(sys.argv[2])
+          for raw in helpers_file.read_text().splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#"):
+                  continue
+              sha, size_s, coord = line.split()
+              coords, _, ext = coord.partition("@")
+              ext = ext or "jar"
+              parts = coords.split(":")
+              group, artifact, version = parts[0], parts[1], parts[2]
+              cls = f"-{parts[3]}" if len(parts) > 3 else ""
+              rel = f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}{cls}.{ext}"
+              dest = mirror_dir / rel
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              data = urllib.request.urlopen(f"https://repo1.maven.org/maven2/{rel}").read()
+              assert len(data) == int(size_s), (coord, len(data), size_s)
+              assert hashlib.sha256(data).hexdigest() == sha, coord
+              dest.write_bytes(data)
+          PY
+          python3 - "$tmp/mirror" "$tmp/mirror.log" "$tmp/reject-resolver" << 'PY' &
+          import http.server, pathlib, sys
+
+          mirror_dir = pathlib.Path(sys.argv[1]).resolve()
+          log_file = open(sys.argv[2], "w", buffering=1)
+          reject_flag = pathlib.Path(sys.argv[3])
+
+          class Handler(http.server.SimpleHTTPRequestHandler):
+              def __init__(self, *args, **kwargs):
+                  super().__init__(*args, directory=str(mirror_dir), **kwargs)
+              def do_GET(self):
+                  rel = self.path.lstrip("/")
+                  target = (mirror_dir / rel).resolve()
+                  if rel and target.is_file() and mirror_dir in target.parents:
+                      log_file.write(f"LOCAL_HIT {rel}\n")
+                      if reject_flag.exists():
+                          self.send_error(500, f"unexpected resolver GET during cache reuse: {rel}")
+                          return
+                      return super().do_GET()
+                  self.send_response(302)
+                  self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
+                  self.end_headers()
+              def do_HEAD(self):
+                  rel = self.path.lstrip("/")
+                  target = (mirror_dir / rel).resolve()
+                  if rel and target.is_file() and mirror_dir in target.parents:
+                      log_file.write(f"LOCAL_HIT {rel}\n")
+                      if reject_flag.exists():
+                          self.send_error(500, f"unexpected resolver HEAD during cache reuse: {rel}")
+                          return
+                      return super().do_HEAD()
+                  self.send_response(302)
+                  self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
+                  self.end_headers()
+
+          http.server.ThreadingHTTPServer(("127.0.0.1", 8765), Handler).serve_forever()
+          PY
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          sleep 1
+
+          export HOME="$tmp/home"
+          export XDG_CACHE_HOME="$tmp/home/.cache"
+          export COURSIER_CACHE="$tmp/coursier-cache"
           export SCPM_CONFIG="$tmp/config.yaml"
-          echo "helperMirror: http://127.0.0.1:8765/" > "$SCPM_CONFIG"
+          cat > "$SCPM_CONFIG" << 'EOF'
+          mirrors:
+            - url: http://127.0.0.1:8765/
+              mirrorOf: [central]
+          EOF
+
           scpm="$tmp/bin/scpm"
           "$scpm" --version
           cd "$tmp"
@@ -172,15 +235,30 @@ jobs:
           "$scpm" why munit | grep -q 'org.scalameta:munit'
           "$scpm" run | tee run.out
           grep -q 'Hello' run.out
-          # Every pinned jar was downloaded from the mirror (and checked against its sha256).
+
+          # Verify all 3 own helper JARs were materialized locally and all 19 resolver deps
+          # were served by the local Maven-layout mirror into COURSIER_CACHE.
+          helpers_cache="$XDG_CACHE_HOME/scpm/helpers"
+          if [ "$(uname -s)" = Darwin ]; then
+            helpers_cache="$HOME/Library/Caches/scpm/helpers"
+          fi
+          [ "$(find "$helpers_cache" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')" -eq 3 ]
           cat "$tmp/mirror.log"
-          pinned=$(grep -oE '^[0-9a-f]{64}' "$RUNNER_TEMP/mirror/helpers.txt" | sort -u)
-          fetched=$(grep -oE '"GET /[0-9a-f]{64}\.jar HTTP/1\.[01]" 200' "$tmp/mirror.log" | grep -oE '[0-9a-f]{64}' | sort -u)
-          if [ "$pinned" != "$fetched" ]; then
-            echo "::error::the mirror served a different set of jars than helpers.txt pins"
-            diff <(echo "$pinned") <(echo "$fetched")
+          expected=$(cd "$tmp/mirror" && find . -type f -name '*.jar' | sed 's|^\./||' | sort)
+          fetched=$(grep '^LOCAL_HIT ' "$tmp/mirror.log" | sed 's/^LOCAL_HIT //' | sort -u)
+          if [ "$expected" != "$fetched" ]; then
+            echo "::error::the local Maven mirror served a different set of resolver deps than worker/helpers.txt"
+            diff <(echo "$expected") <(echo "$fetched")
             exit 1
           fi
+
+          # Verify pre-warmed Coursier cache reuse: keep the local mirror configured (rejecting any
+          # resolver JAR request) and re-lock without re-downloading the 19 resolver deps.
+          : > "$tmp/mirror.log"
+          touch "$tmp/reject-resolver"
+          rm -f scpm-lock.yaml
+          CI=false "$scpm" install
+          [ ! -s "$tmp/mirror.log" ]
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: scpm-${{ matrix.target }}
@@ -199,6 +277,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
+          pattern: scpm-*
           path: dist
           merge-multiple: true
       - name: Checksums
