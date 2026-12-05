@@ -77,8 +77,28 @@ object ScpmImportExportPlugin extends AutoPlugin {
     val rootUnit = structure.units(structure.root)
     val rootBase = canonicalPath(new File(structure.root))
 
+    val rootPath = Paths.get(rootBase).normalize()
+
     val keysByLabel: Map[String, AttributeKey[Any]] =
       structure.settings.map(s => s.key.key.label -> s.key.key.asInstanceOf[AttributeKey[Any]]).toMap
+
+    val ForbiddenTaskDeps: Set[String] = Set(
+      "compile",
+      "compileIncremental",
+      "compileAnalysis",
+      "update",
+      "updateClassifiers",
+      "updateSbtClassifiers",
+      "fullClasspath",
+      "dependencyClasspath",
+      "externalDependencyClasspath",
+      "managedClasspath",
+      "internalDependencyClasspath",
+      "products",
+      "exportedProducts",
+      "packageBin",
+      "package"
+    )
 
     def safeRunTask[T](s: State, task: TaskKey[T], warnings: scala.collection.mutable.ListBuffer[String], desc: String): Option[T] =
       try {
@@ -107,23 +127,64 @@ object ScpmImportExportPlugin extends AutoPlugin {
         else {
           val f = new File(raw)
           val abs = if (f.isAbsolute) canonicalPath(f) else canonicalPath(new File(rootBase, raw))
-          if (abs.startsWith(rootBase)) {
-            val rel = if (abs == rootBase) "." else abs.stripPrefix(rootBase).stripPrefix(File.separator)
-            Some((rel.replace('\\', '/'), fp.startLine))
+          val absPath = Paths.get(abs).normalize()
+          if (absPath.startsWith(rootPath)) {
+            val rel = if (absPath == rootPath) "." else rootPath.relativize(absPath).toString.replace('\\', '/')
+            Some((rel, fp.startLine))
           } else None
         }
       case _ => None
     }
 
+    def scopeMatchesProject(sc: Scope, ref: ProjectRef): Boolean = sc.project match {
+      case Select(p: ProjectRef) => p.project == ref.project && p.build == ref.build
+      case Select(_: BuildRef) | This | Zero => true
+      case _ => false
+    }
+
     def hasUserSetting(ref: ProjectRef, label: String): Boolean =
       structure.settings.exists { s =>
-        s.key.key.label == label &&
-        isUserFile(s.pos).isDefined &&
-        (s.key.scope.project match {
-          case Select(p: ProjectRef) => p.project == ref.project && p.build == ref.build
-          case Select(_: BuildRef) | This | Zero => true
-          case _ => false
-        })
+        s.key.key.label == label && isUserFile(s.pos).isDefined && scopeMatchesProject(s.key.scope, ref)
+      }
+
+    def unsafeTaskDependency(ref: ProjectRef, configName: String, label: String): Option[String] = {
+      val userSettings = structure.settings.filter(s => isUserFile(s.pos).isDefined && scopeMatchesProject(s.key.scope, ref))
+      val queue = scala.collection.mutable.Queue.empty[Def.ScopedKey[_]]
+      val visited = scala.collection.mutable.HashSet.empty[String]
+      userSettings.foreach { s =>
+        val cfgMatch = s.key.scope.config.toOption.forall(c => c.name.equalsIgnoreCase(configName))
+        if (s.key.key.label == label && cfgMatch) {
+          s.dependencies.foreach(queue.enqueue(_))
+        }
+      }
+      var found: Option[String] = None
+      while (queue.nonEmpty && found.isEmpty) {
+        val dep = queue.dequeue()
+        val depLabel = dep.key.label
+        if (ForbiddenTaskDeps.contains(depLabel)) {
+          found = Some(depLabel)
+        } else if (visited.add(depLabel)) {
+          userSettings.filter(_.key.key.label == depLabel).foreach(_.dependencies.foreach(queue.enqueue(_)))
+        }
+      }
+      found
+    }
+
+    def guardedRunTask[T](
+        s: State,
+        ref: ProjectRef,
+        configName: String,
+        label: String,
+        task: TaskKey[T],
+        warnings: scala.collection.mutable.ListBuffer[String],
+        desc: String
+    ): Option[T] =
+      unsafeTaskDependency(ref, configName, label) match {
+        case Some(blocker) =>
+          warnings += s"skipped evaluating $desc because a build setting depends on `$blocker` (which would trigger resolution or compilation)"
+          None
+        case None =>
+          safeRunTask(s, task, warnings, desc)
       }
 
     def formatScope(sc: Scope): String = {
@@ -147,8 +208,8 @@ object ScpmImportExportPlugin extends AutoPlugin {
 
     val localProjects = structure.units.toSeq.flatMap { case (uri, unit) =>
       if (uri.getScheme == "file") {
-        val unitBase = canonicalPath(new File(uri))
-        if (unitBase.startsWith(rootBase)) {
+        val unitPath = Paths.get(canonicalPath(new File(uri))).normalize()
+        if (unitPath.startsWith(rootPath)) {
           unit.defined.values.toSeq.map(p => (uri, p))
         } else Nil
       } else Nil
@@ -193,13 +254,13 @@ object ScpmImportExportPlugin extends AutoPlugin {
       val tFork = extracted.getOpt(ref / Test / Keys.fork).getOrElse(false)
 
       val mainCls = if (hasUserSetting(ref, "mainClass")) {
-        safeRunTask(state, ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
+        guardedRunTask(state, ref, "Compile", "mainClass", ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
       } else None
 
-      val compileJavaOpts = safeRunTask(state, ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
-      val testJavaOpts = safeRunTask(state, ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
-      val compileEnv = safeRunTask(state, ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
-      val testEnv = safeRunTask(state, ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
+      val compileJavaOpts = guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
+      val testJavaOpts = guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
+      val compileEnv = guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
+      val testEnv = guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
       val projResolvers = extracted.getOpt(ref / Keys.resolvers).getOrElse(Nil).map(encodeResolver)
       val projOverrides = extracted.getOpt(ref / Keys.dependencyOverrides).getOrElse(Nil).map(encodeDep)
 
@@ -241,10 +302,10 @@ object ScpmImportExportPlugin extends AutoPlugin {
         val tRes = snapExt.getOpt(ref / Test / Keys.unmanagedResourceDirectories).getOrElse(Nil).map(canonicalPath)
 
         val noPluginState = snapExt.appendWithoutSession(Seq(ref / Keys.autoCompilerPlugins := false), snapState)
-        val cScalac = safeRunTask(noPluginState, ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
-        val tScalac = safeRunTask(noPluginState, ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
-        val cJavac = safeRunTask(snapState, ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)
-        val tJavac = safeRunTask(snapState, ref / Test / Keys.javacOptions, warnings, s"${proj.id} / Test / javacOptions").getOrElse(Nil)
+        val cScalac = guardedRunTask(noPluginState, ref, "Compile", "scalacOptions", ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
+        val tScalac = guardedRunTask(noPluginState, ref, "Test", "scalacOptions", ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
+        val cJavac = guardedRunTask(snapState, ref, "Compile", "javacOptions", ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)
+        val tJavac = guardedRunTask(snapState, ref, "Test", "javacOptions", ref / Test / Keys.javacOptions, warnings, s"${proj.id} / Test / javacOptions").getOrElse(Nil)
 
         JObj(
           "scalaVersion" -> svOpt.map(JStr).getOrElse(JNull),
@@ -515,8 +576,28 @@ object ScpmImportExportPlugin extends AutoPlugin:
     val rootUnit = structure.units(structure.root)
     val rootBase = canonicalPath(new File(structure.root))
 
+    val rootPath = Paths.get(rootBase).normalize()
+
     val keysByLabel: Map[String, AttributeKey[Any]] =
       structure.settings.map(s => s.key.key.label -> s.key.key.asInstanceOf[AttributeKey[Any]]).toMap
+
+    val ForbiddenTaskDeps: Set[String] = Set(
+      "compile",
+      "compileIncremental",
+      "compileAnalysis",
+      "update",
+      "updateClassifiers",
+      "updateSbtClassifiers",
+      "fullClasspath",
+      "dependencyClasspath",
+      "externalDependencyClasspath",
+      "managedClasspath",
+      "internalDependencyClasspath",
+      "products",
+      "exportedProducts",
+      "packageBin",
+      "package"
+    )
 
     def safeRunTask[T](s: State, task: TaskKey[T], warnings: scala.collection.mutable.ListBuffer[String], desc: String): Option[T] =
       try Some(Project.extract(s).runTask(task, s)._2)
@@ -544,22 +625,57 @@ object ScpmImportExportPlugin extends AutoPlugin:
         else
           val f = new File(raw)
           val abs = if f.isAbsolute then canonicalPath(f) else canonicalPath(new File(rootBase, raw))
-          if abs.startsWith(rootBase) then
-            val rel = if abs == rootBase then "." else abs.stripPrefix(rootBase).stripPrefix(File.separator)
-            Some((rel.replace('\\', '/'), fp.startLine))
+          val absPath = Paths.get(abs).normalize()
+          if absPath.startsWith(rootPath) then
+            val rel = if absPath == rootPath then "." else rootPath.relativize(absPath).toString.replace('\\', '/')
+            Some((rel, fp.startLine))
           else None
       case _ => None
 
+    def scopeMatchesProject(sc: Scope, ref: ProjectRef): Boolean = sc.project match
+      case Select(p: ProjectRef) => p.project == ref.project && p.build == ref.build
+      case Select(_: BuildRef) | This | Zero => true
+      case _ => false
+
     def hasUserSetting(ref: ProjectRef, label: String): Boolean =
       structure.settings.exists { s =>
-        s.key.key.label == label &&
-        isUserFile(s.pos).isDefined &&
-        (s.key.scope.project match
-          case Select(p: ProjectRef) => p.project == ref.project && p.build == ref.build
-          case Select(_: BuildRef) | This | Zero => true
-          case _ => false
-        )
+        s.key.key.label == label && isUserFile(s.pos).isDefined && scopeMatchesProject(s.key.scope, ref)
       }
+
+    def unsafeTaskDependency(ref: ProjectRef, configName: String, label: String): Option[String] =
+      val userSettings = structure.settings.filter(s => isUserFile(s.pos).isDefined && scopeMatchesProject(s.key.scope, ref))
+      val queue = scala.collection.mutable.Queue.empty[Def.ScopedKey[?]]
+      val visited = scala.collection.mutable.HashSet.empty[String]
+      userSettings.foreach { s =>
+        val cfgMatch = s.key.scope.config.toOption.forall(c => c.name.equalsIgnoreCase(configName))
+        if s.key.key.label == label && cfgMatch then
+          s.dependencies.foreach(queue.enqueue)
+      }
+      var found: Option[String] = None
+      while queue.nonEmpty && found.isEmpty do
+        val dep = queue.dequeue()
+        val depLabel = dep.key.label
+        if ForbiddenTaskDeps.contains(depLabel) then
+          found = Some(depLabel)
+        else if visited.add(depLabel) then
+          userSettings.filter(_.key.key.label == depLabel).foreach(_.dependencies.foreach(queue.enqueue))
+      found
+
+    def guardedRunTask[T](
+        s: State,
+        ref: ProjectRef,
+        configName: String,
+        label: String,
+        task: TaskKey[T],
+        warnings: scala.collection.mutable.ListBuffer[String],
+        desc: String
+    ): Option[T] =
+      unsafeTaskDependency(ref, configName, label) match
+        case Some(blocker) =>
+          warnings += s"skipped evaluating $desc because a build setting depends on `$blocker` (which would trigger resolution or compilation)"
+          None
+        case None =>
+          safeRunTask(s, task, warnings, desc)
 
     def formatScope(sc: Scope): String =
       val proj = sc.project match
@@ -580,8 +696,8 @@ object ScpmImportExportPlugin extends AutoPlugin:
 
     val localProjects = structure.units.toSeq.flatMap { (uri, unit) =>
       if uri.getScheme == "file" then
-        val unitBase = canonicalPath(new File(uri))
-        if unitBase.startsWith(rootBase) then unit.defined.values.toSeq.map(p => (uri, p))
+        val unitPath = Paths.get(canonicalPath(new File(uri))).normalize()
+        if unitPath.startsWith(rootPath) then unit.defined.values.toSeq.map(p => (uri, p))
         else Nil
       else Nil
     }.sortBy { (uri, p) => (if uri == structure.root && p.id == rootUnit.root then 0 else 1, p.base.getPath, p.id) }
@@ -626,13 +742,13 @@ object ScpmImportExportPlugin extends AutoPlugin:
 
       val mainCls =
         if hasUserSetting(ref, "mainClass") then
-          safeRunTask(state, ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
+          guardedRunTask(state, ref, "Compile", "mainClass", ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
         else None
 
-      val compileJavaOpts = safeRunTask(state, ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
-      val testJavaOpts = safeRunTask(state, ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
-      val compileEnv = safeRunTask(state, ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
-      val testEnv = safeRunTask(state, ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
+      val compileJavaOpts = guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
+      val testJavaOpts = guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
+      val compileEnv = guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
+      val testEnv = guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
       val projResolvers = extracted.getOpt(ref / Keys.resolvers).getOrElse(Nil).map(encodeResolver)
       val projOverrides = extracted.getOpt(ref / Keys.dependencyOverrides).getOrElse(Nil).map(encodeDep)
 
@@ -669,10 +785,10 @@ object ScpmImportExportPlugin extends AutoPlugin:
         val tRes = snapExt.getOpt(ref / Test / Keys.unmanagedResourceDirectories).getOrElse(Nil).map(canonicalPath)
 
         val noPluginState = snapExt.appendWithoutSession(Seq(ref / Keys.autoCompilerPlugins := false), snapState)
-        val cScalac = safeRunTask(noPluginState, ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
-        val tScalac = safeRunTask(noPluginState, ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
-        val cJavac = safeRunTask(snapState, ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)
-        val tJavac = safeRunTask(snapState, ref / Test / Keys.javacOptions, warnings, s"${proj.id} / Test / javacOptions").getOrElse(Nil)
+        val cScalac = guardedRunTask(noPluginState, ref, "Compile", "scalacOptions", ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
+        val tScalac = guardedRunTask(noPluginState, ref, "Test", "scalacOptions", ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
+        val cJavac = guardedRunTask(snapState, ref, "Compile", "javacOptions", ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)
+        val tJavac = guardedRunTask(snapState, ref, "Test", "javacOptions", ref / Test / Keys.javacOptions, warnings, s"${proj.id} / Test / javacOptions").getOrElse(Nil)
 
         JObj(
           "scalaVersion" -> svOpt.map(JStr.apply).getOrElse(JNull),

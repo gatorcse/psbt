@@ -2,7 +2,7 @@
 
 Import an existing sbt project (sbt 1.x or sbt 2.x) into `scpm-workspace.yaml` and per-module `scpm.yaml` files.
 
-`scpm import sbt` runs `sbt` once with a temporary in-memory `AutoPlugin` injected via `--addPluginSbtFile` (without modifying your `build.sbt` or `project/` files), extracts the evaluated build graph—including per-`crossScalaVersions` snapshots, dependencies/scopes, `scalacOptions`, `javacOptions`, compiler plugins, repositories, enabled plugins, and user-authored custom settings/tasks—and validates the generated workspace with `scpm`'s own loader before returning.
+`scpm import sbt` runs `sbt` once with a temporary in-memory `AutoPlugin` injected via `--addPluginSbtFile` (without modifying your `build.sbt` or `project/` files), extracts the evaluated build graph—including per-`crossScalaVersions` snapshots, dependencies/scopes, `scalacOptions`, `javacOptions`, compiler plugins, repositories, enabled plugins, and user-authored custom settings/tasks—and validates written files with `scpm`'s own workspace loader and graph builder (rolling back on error), while `--dry-run` validates YAML syntax/schema without writing to disk.
 
 ## Examples
 

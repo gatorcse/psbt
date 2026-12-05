@@ -68,14 +68,18 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
             warnings.push(ImportWarning { scope: proj.id.clone(), message: w.clone(), help: None });
         }
 
-        let rel_dir = relative_dir(&export_root, root, Path::new(&proj.base)).unwrap_or_else(|| {
+        let Some(rel_dir) = relative_dir(&export_root, root, Path::new(&proj.base)) else {
             warnings.push(ImportWarning {
                 scope: proj.id.clone(),
-                message: format!("project base directory `{}` is outside workspace root", proj.base),
+                message: format!(
+                    "skipped sbt project `{}` because its base directory `{}` is outside workspace root",
+                    proj.id, proj.base
+                ),
                 help: None,
             });
-            proj.id.clone()
-        });
+            skipped_projects.insert(proj.id.clone(), "outside workspace root".to_string());
+            continue;
+        };
 
         let has_js = proj.auto_plugins.iter().any(|p| is_scala_js_plugin(p));
         let has_native = proj.auto_plugins.iter().any(|p| is_scala_native_plugin(p));
@@ -96,6 +100,22 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
         if is_empty_aggregate(root, &rel_dir, proj) {
             skipped_aggregates.push(proj.id.clone());
             skipped_projects.insert(proj.id.clone(), "empty aggregate project".to_string());
+            continue;
+        }
+
+        let java_only = !proj.cross_paths && !proj.auto_scala_library;
+        if !java_only && !has_any_supported_scala(proj) {
+            let declared: Vec<String> = declared_scala_versions(proj);
+            warnings.push(ImportWarning {
+                scope: proj.id.clone(),
+                message: format!(
+                    "skipped sbt project `{}`: no supported Scala version (found {}; scpm supports Scala 2.12, 2.13, and 3)",
+                    proj.id,
+                    if declared.is_empty() { "none".to_string() } else { declared.join(", ") }
+                ),
+                help: None,
+            });
+            skipped_projects.insert(proj.id.clone(), "unsupported Scala version".to_string());
             continue;
         }
 
@@ -473,6 +493,28 @@ struct NormalizedSnapshot {
     test_sources: Option<Vec<String>>,
     test_resources: Option<Vec<String>>,
     had_semanticdb: bool,
+}
+
+fn declared_scala_versions(proj: &SbtProjectExport) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for v in proj
+        .snapshots
+        .iter()
+        .filter_map(|s| s.scala_version.as_deref())
+        .chain(proj.cross_scala_versions.iter().map(String::as_str))
+        .chain(proj.scala_version.as_deref())
+    {
+        if !v.trim().is_empty() && seen.insert(v.to_string()) {
+            out.push(v.to_string());
+        }
+    }
+    out
+}
+
+fn has_any_supported_scala(proj: &SbtProjectExport) -> bool {
+    let declared = declared_scala_versions(proj);
+    declared.iter().any(|v| ScalaVersion::parse(v).is_ok())
 }
 
 fn is_empty_aggregate(root: &Path, rel_dir: &str, proj: &SbtProjectExport) -> bool {
@@ -1034,14 +1076,14 @@ fn format_coord(
             (":::", name.to_string())
         }
         "for3Use2_13" => {
-            if scala.is_some_and(|s| s.binary == "3") {
+            if scala.is_some_and(|s| s.binary == "3") || (scala.is_none() && allow_cross) {
                 (":", format!("{name}_2.13"))
             } else {
                 ("::", name.to_string())
             }
         }
         "for2_13Use3" => {
-            if scala.is_some_and(|s| s.binary == "2.13") {
+            if scala.is_some_and(|s| s.binary == "2.13") || (scala.is_none() && allow_cross) {
                 (":", format!("{name}_3"))
             } else {
                 ("::", name.to_string())
@@ -1680,7 +1722,22 @@ fn collect_repositories(export: &SbtBuildExport, warnings: &mut Vec<ImportWarnin
         if r.kind == "maven"
             && let Some(url) = &r.url
         {
-            let norm = normalize_repo_url(url);
+            let trimmed = url.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+                if warned_non_maven.insert((r.kind.clone(), r.name.clone())) {
+                    warnings.push(ImportWarning {
+                        scope: "repositories".into(),
+                        message: format!(
+                            "skipped Maven resolver `{}` (`{trimmed}`): scpm supports only HTTP/HTTPS repositories",
+                            r.name
+                        ),
+                        help: None,
+                    });
+                }
+                continue;
+            }
+            let norm = normalize_repo_url(trimmed);
             if is_central_url(&norm) || !seen_urls.insert(norm.clone()) {
                 continue;
             }

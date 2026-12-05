@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
@@ -136,7 +136,18 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         let ws = plan.workspace.as_ref().expect("workspace has workspace plan");
         files.push((WORKSPACE_FILE.to_string(), render::render_workspace_yaml(ws)));
         for m in &plan.modules {
-            let rel_file = if m.dir == "." { MODULE_FILE.to_string() } else { format!("{}/{MODULE_FILE}", m.dir) };
+            let rel_file = if m.dir == "." {
+                MODULE_FILE.to_string()
+            } else {
+                let p = Path::new(&m.dir);
+                if p.is_absolute() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
+                    return Err(ImportError::Usage(format!(
+                        "module `{}` has invalid relative directory `{}`",
+                        m.name, m.dir
+                    )));
+                }
+                format!("{}/{MODULE_FILE}", m.dir)
+            };
             files.push((rel_file, render::render_module_yaml(&m.file)));
         }
     }
@@ -159,6 +170,7 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         .map(|m| ImportedModuleReport { name: m.name.clone(), dir: m.dir.clone(), variants: m.variant_ids.clone() })
         .collect();
 
+    let gitignore = plan_gitignore(&root)?;
     if opts.dry_run {
         validate_dry_run(&files, plan.single_module)?;
         let mut created = Vec::new();
@@ -169,6 +181,11 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
             } else {
                 created.push(rel.clone());
             }
+        }
+        match gitignore {
+            GitignoreAction::Create => created.push(".gitignore".into()),
+            GitignoreAction::Append(_) => updated.push(".gitignore".into()),
+            GitignoreAction::Noop => {}
         }
         return Ok(ImportReport {
             kind,
@@ -187,9 +204,14 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
     let mut w = Writer::default();
     let write_res = (|| -> Result<(), ImportError> {
         for (rel, content) in &files {
-            w.write_or_replace(&root.join(rel), content)?;
+            let target = root.join(rel);
+            if opts.force {
+                w.write_or_replace(&target, content)?;
+            } else {
+                w.write(&target, content)?;
+            }
         }
-        ensure_gitignore(&root, &mut w)?;
+        apply_gitignore(&root, gitignore, &mut w)?;
 
         let ws = workspace::load(&root).map_err(ImportError::Invalid)?;
         Graph::build(&ws).map_err(ImportError::Invalid)?;
@@ -237,20 +259,35 @@ fn validate_dry_run(files: &[(String, String)], single_module: bool) -> Result<(
     Ok(())
 }
 
-fn ensure_gitignore(root: &Path, w: &mut Writer) -> Result<(), ImportError> {
+enum GitignoreAction {
+    Create,
+    Append(Vec<u8>),
+    Noop,
+}
+
+fn plan_gitignore(root: &Path) -> Result<GitignoreAction, ImportError> {
     let path = root.join(".gitignore");
     match fs::read(&path) {
         Ok(bytes) => {
             let text = String::from_utf8_lossy(&bytes);
             let ignored = text.lines().map(str::trim).any(|l| matches!(l, ".scpm" | ".scpm/" | "/.scpm" | "/.scpm/"));
-            if !ignored {
-                let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-                w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())?;
-            }
-            Ok(())
+            if ignored { Ok(GitignoreAction::Noop) } else { Ok(GitignoreAction::Append(bytes)) }
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(w.write(&path, ".scpm/\n")?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GitignoreAction::Create),
         Err(e) => Err(ImportError::Io(format!("cannot read {}: {e}", path.display()))),
+    }
+}
+
+fn apply_gitignore(root: &Path, action: GitignoreAction, w: &mut Writer) -> Result<(), ImportError> {
+    let path = root.join(".gitignore");
+    match action {
+        GitignoreAction::Create => Ok(w.write(&path, ".scpm/\n")?),
+        GitignoreAction::Append(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
+            Ok(w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())?)
+        }
+        GitignoreAction::Noop => Ok(()),
     }
 }
 

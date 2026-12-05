@@ -209,10 +209,26 @@ pub fn load_export_file(path: &Path) -> Result<SbtBuildExport, ImportError> {
         .map_err(|e| ImportError::Usage(format!("invalid sbt export JSON in {}: {e}", path.display())))
 }
 
+/// Resolves an explicit path containing a directory separator against the process's initial
+/// working directory so changing the child process's `current_dir` doesn't break `--sbt ./sbt`.
+fn resolve_executable(bin: Option<&Path>) -> Result<PathBuf, ImportError> {
+    let Some(p) = bin else {
+        return Ok(PathBuf::from("sbt"));
+    };
+    let s = p.as_os_str().to_string_lossy();
+    if p.is_relative() && (s.contains('/') || s.contains('\\')) {
+        let cwd = std::env::current_dir()
+            .map_err(|e| ImportError::Io(format!("cannot determine current working directory: {e}")))?;
+        Ok(cwd.join(p))
+    } else {
+        Ok(p.to_path_buf())
+    }
+}
+
 /// Runs `sbt` once with our temporarily injected AutoPlugin to dump the evaluated build graph.
 pub fn run_sbt_export(dir: &Path, sbt_bin: Option<&Path>) -> Result<(SbtBuildExport, String), ImportError> {
     verify_sbt_project(dir)?;
-    let sbt = sbt_bin.map(PathBuf::from).unwrap_or_else(|| PathBuf::from("sbt"));
+    let sbt = resolve_executable(sbt_bin)?;
     let major = detect_sbt_major(dir, &sbt)?;
 
     let temp = tempfile::tempdir().map_err(|e| ImportError::Io(format!("cannot create temporary directory: {e}")))?;

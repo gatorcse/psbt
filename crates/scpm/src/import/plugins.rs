@@ -481,7 +481,14 @@ pub fn collect_custom_setting_warnings(
             ImportWarning {
                 scope: projs.join(", "),
                 message: format!("unsupported custom sbt {kind} `{}` ({}) was not imported", k.key, locs.join(", ")),
-                help: Some("move custom build tasks to `mise.toml` or inspect how it affects compilation".to_string()),
+                help: Some(
+                    if k.is_task {
+                        "move custom build tasks to `mise.toml` or inspect how it affects compilation"
+                    } else {
+                        "port the custom setting to `scpm.yaml` or inspect how it affects compilation"
+                    }
+                    .to_string(),
+                ),
             }
         })
         .collect()

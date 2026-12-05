@@ -60,11 +60,16 @@ impl Writer {
         io::Write::write_all(&mut f, content.as_bytes()).map_err(|e| io_error("write", path, e))
     }
 
-    /// Writes a new file, or replaces an existing one while recording its previous content for
-    /// [`Self::undo`]. Returns `true` when an existing file was replaced.
+    /// Writes a new file, or replaces an existing regular file while recording its previous
+    /// content for [`Self::undo`]. Returns `true` when an existing file was replaced. Symlinks
+    /// are rejected so replacing a workspace path never follows a link outside the workspace.
     pub fn write_or_replace(&mut self, path: &Path, content: &str) -> Result<bool, WriteError> {
-        match fs::read(path) {
-            Ok(original) => {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                Err(WriteError(format!("{} is a symbolic link; refusing to overwrite", path.display())))
+            }
+            Ok(_) => {
+                let original = fs::read(path).map_err(|e| io_error("read", path, e))?;
                 self.ops.push(Op::Replaced(path.to_path_buf(), original));
                 fs::write(path, content.as_bytes()).map_err(|e| io_error("write", path, e))?;
                 Ok(true)
@@ -73,7 +78,7 @@ impl Writer {
                 self.write(path, content)?;
                 Ok(false)
             }
-            Err(e) => Err(io_error("read", path, e)),
+            Err(e) => Err(io_error("stat", path, e)),
         }
     }
 
@@ -212,5 +217,19 @@ mod tests {
         w.undo();
         assert_eq!(fs::read_to_string(&existing).unwrap(), "original\n");
         assert!(!fresh.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_or_replace_refuses_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.txt");
+        let link = tmp.path().join("link.txt");
+        fs::write(&outside, "secret\n").unwrap();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let mut w = Writer::default();
+        assert!(w.write_or_replace(&link, "clobbered\n").is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
     }
 }

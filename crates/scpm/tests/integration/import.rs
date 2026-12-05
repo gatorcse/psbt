@@ -499,7 +499,9 @@ fn cli_ergonomics_dry_run_force_no_catalog_and_errors() {
         .clone();
     let dry_val: Value = serde_json::from_slice(&dry).unwrap();
     assert_eq!(dry_val["dryRun"], true);
+    assert_eq!(dry_val["created"], serde_json::json!(["scpm.yaml", ".gitignore"]));
     assert!(!root.join("scpm.yaml").exists());
+    assert!(!root.join(".gitignore").exists());
 
     // Existing scpm.yaml refuses without --force (exit 2), then overwrites with --force.
     fs::write(root.join("scpm.yaml"), "name: old\nscala: 3.9.0\n").unwrap();
@@ -547,6 +549,10 @@ lazy val core = (project in file("core"))
     crossScalaVersions := Seq("2.13.18", "3.9.0"),
     scalacOptions ++= Seq("-encoding", "UTF-8", "-deprecation"),
     scalacOptions ++= (if (scalaBinaryVersion.value == "2.13") Seq("-Xsource:3") else Seq("-Wunused:all")),
+    Test / scalacOptions ++= {
+      val _ = (Test / fullClasspath).value
+      Seq("-nowarn")
+    },
     libraryDependencies += "org.typelevel" %% "cats-core" % "2.13.0",
     libraryDependencies += "org.scalameta" %% "munit" % "1.2.1" % Test,
     customCheck := { println("custom") }
@@ -601,6 +607,9 @@ lazy val app = (project in file("app"))
     assert!(
         report["warnings"].as_array().unwrap().iter().any(|w| w["message"].as_str().unwrap().contains("customCheck"))
     );
+    assert!(
+        report["warnings"].as_array().unwrap().iter().any(|w| w["message"].as_str().unwrap().contains("fullClasspath"))
+    );
 
     let cfg_out = scpm(&root).args(["--json", "config"]).assert().success().get_output().stdout.clone();
     let variants: Vec<Value> = serde_json::from_slice(&cfg_out).unwrap();
@@ -618,4 +627,87 @@ lazy val app = (project in file("app"))
         app["workspaceDependencies"].as_array().unwrap().iter().map(|d| d["module"].as_str().unwrap()).collect();
     assert!(ws_deps.contains(&"core"));
     assert!(ws_deps.contains(&"java-util"));
+}
+
+#[test]
+fn skips_out_of_root_unsupported_scala_file_repos_and_encodes_cross_overrides() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("good/src/main/scala")).unwrap();
+    fs::write(root.join("good/src/main/scala/Good.scala"), "object Good\n").unwrap();
+
+    let export = SbtBuildExport {
+        sbt_version: "1.10.7".into(),
+        root_base: root.display().to_string(),
+        root_project_id: "root".into(),
+        build_resolvers: vec![SbtResolver {
+            kind: "maven".into(),
+            name: "local-dir".into(),
+            url: Some("file:///tmp/local-m2".into()),
+        }],
+        build_dependency_overrides: vec![base_dep("com.lihaoyi", "ujson", "4.0.0", "for3Use2_13")],
+        projects: vec![
+            SbtProjectExport {
+                id: "good".into(),
+                name: "good".into(),
+                base: root.join("good").display().to_string(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                custom_settings: vec![SbtCustomSetting {
+                    key: "mySetting".into(),
+                    scope: "good".into(),
+                    file: "build.sbt".into(),
+                    line: 10,
+                    is_task: false,
+                }],
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                ..Default::default()
+            },
+            SbtProjectExport {
+                id: "legacy211".into(),
+                name: "legacy211".into(),
+                base: root.join("legacy211").display().to_string(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("2.11.12".into()),
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.11.12".into()), ..Default::default() }],
+                ..Default::default()
+            },
+            SbtProjectExport {
+                id: "../outside".into(),
+                name: "outside".into(),
+                base: "/tmp/somewhere-else".into(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let export_path = write_export(&root, &export);
+    let out = scpm(&root)
+        .args(["--json", "import", "sbt", "--from-export"])
+        .arg(&export_path)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["modules"].as_array().unwrap().len(), 1);
+    assert_eq!(report["modules"][0]["name"], "good");
+
+    let ws_yaml = fs::read_to_string(root.join("scpm-workspace.yaml")).unwrap();
+    assert!(!ws_yaml.contains("file:///tmp/local-m2"));
+    assert!(ws_yaml.contains("com.lihaoyi:ujson_2.13: 4.0.0"));
+
+    let warnings = serde_json::to_string(&report["warnings"]).unwrap();
+    assert!(warnings.contains("outside workspace root"));
+    assert!(warnings.contains("no supported Scala version"));
+    assert!(warnings.contains("HTTP/HTTPS"));
+    assert!(warnings.contains("port the custom setting to `scpm.yaml`"));
 }

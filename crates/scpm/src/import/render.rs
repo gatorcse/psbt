@@ -371,13 +371,7 @@ fn needs_quoting(s: &str) -> bool {
     ) {
         return true;
     }
-    if s.contains(": ")
-        || s.ends_with(':')
-        || s.contains(" #")
-        || s.contains('\n')
-        || s.contains('\r')
-        || s.contains('\t')
-    {
+    if s.contains(": ") || s.ends_with(':') || s.contains(" #") || s.chars().any(|c| c.is_control()) {
         return true;
     }
     if s.chars().any(|c| matches!(c, '[' | ']' | '{' | '}' | ',' | '"' | '\'' | '\\')) {
@@ -402,6 +396,8 @@ mod tests {
         assert_eq!(yaml_ver(&Ver("17".into())), "17");
         assert_eq!(yaml_ver(&Ver("3.9.0".into())), "3.9.0");
         assert_eq!(yaml_ver(&Ver("1.0".into())), "'1.0'");
+        let esc = yaml_scalar("a\x1bb");
+        assert_eq!(serde_yaml_ng::from_str::<String>(&esc).unwrap(), "a\x1bb");
     }
 
     #[test]
