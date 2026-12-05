@@ -549,14 +549,26 @@ fn hash_workspace_option_paths(
             }
         }
     }
-    let mut take_list = false;
+    enum TakeNext {
+        List,
+        System,
+    }
+    let mut take_next: Option<TakeNext> = None;
     for opt in javac_options {
-        if take_list {
-            if !opt.is_empty() {
-                entries.extend(std::env::split_paths(opt));
+        match take_next.take() {
+            Some(TakeNext::List) => {
+                if !opt.is_empty() {
+                    entries.extend(std::env::split_paths(opt));
+                }
+                continue;
             }
-            take_list = false;
-            continue;
+            Some(TakeNext::System) => {
+                if !opt.is_empty() && opt != "none" {
+                    entries.push(PathBuf::from(opt));
+                }
+                continue;
+            }
+            None => {}
         }
         if matches!(
             opt.as_str(),
@@ -574,7 +586,17 @@ fn hash_workspace_option_paths(
                 | "-endorseddirs"
                 | "-extdirs"
         ) {
-            take_list = true;
+            take_next = Some(TakeNext::List);
+            continue;
+        }
+        if opt == "--system" {
+            take_next = Some(TakeNext::System);
+            continue;
+        }
+        if let Some(val) = opt.strip_prefix("--system=") {
+            if !val.is_empty() && val != "none" {
+                entries.push(PathBuf::from(val));
+            }
             continue;
         }
         for flag in [
@@ -595,6 +617,43 @@ fn hash_workspace_option_paths(
     }
     for entry in entries {
         let resolved = if entry.is_absolute() { entry } else { root.join(entry) };
+        if resolved.file_name() == Some(std::ffi::OsStr::new("*"))
+            && let Some(dir) = resolved.parent()
+        {
+            if !dir.starts_with(root) {
+                continue;
+            }
+            let rel = portable_path(root, &resolved);
+            match fs::read_dir(dir) {
+                Ok(rd) => {
+                    let mut jars = Vec::new();
+                    for item in rd {
+                        let item = item.map_err(|e| CompileError::Setup(format!("{}: {e}", dir.display())))?;
+                        let path = item.path();
+                        if path.is_file()
+                            && path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("jar"))
+                        {
+                            jars.push(path);
+                        }
+                    }
+                    jars.sort();
+                    h.update(format!("optglob {rel} {}\n", jars.len()));
+                    for jar in jars {
+                        let len = fs::metadata(&jar)
+                            .map_err(|e| CompileError::Setup(format!("{}: {e}", jar.display())))?
+                            .len();
+                        let digest = fetch::sha256_file(&jar)
+                            .map_err(|e| CompileError::Setup(format!("{}: {e}", jar.display())))?;
+                        h.update(format!("optglobfile {} {len} {digest}\n", portable_path(root, &jar)));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    h.update(format!("optglobmissing {rel}\n"));
+                }
+                Err(e) => return Err(CompileError::Setup(format!("{}: {e}", dir.display()))),
+            }
+            continue;
+        }
         if !resolved.starts_with(root) {
             continue;
         }
@@ -1412,5 +1471,45 @@ mod tests {
         fs::write(&proc_b, b"proc-v2").unwrap();
         let h_b3 = hash_for(&root_b, &plugin_b, &proc_b);
         assert_ne!(h_a1, h_b3, "changing workspace-local processor jar content must change the hash");
+    }
+
+    #[test]
+    fn workspace_javac_wildcards_and_system_images_invalidate_hash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("lib")).unwrap();
+        fs::create_dir_all(root.join("jdk/release_dir")).unwrap();
+        fs::write(root.join("lib/a.jar"), b"jar-a-v1").unwrap();
+        fs::write(root.join("lib/notes.txt"), b"ignored").unwrap();
+        fs::write(root.join("jdk/release"), b"JAVA_VERSION=25\n").unwrap();
+
+        let hash_opts = |javac: Vec<String>| -> String {
+            let mut h = Sha256::new();
+            hash_workspace_option_paths(&mut h, root, &[], &javac).unwrap();
+            fetch::hex(&h.finalize())
+        };
+
+        let cp_opts = || vec!["-cp".to_string(), format!("{}/lib/*", root.display())];
+        let h1 = hash_opts(cp_opts());
+        // Non-jar file changes in lib/ do not affect `lib/*`.
+        fs::write(root.join("lib/notes.txt"), b"changed").unwrap();
+        assert_eq!(hash_opts(cp_opts()), h1);
+        // Modifying, adding, or removing a jar changes the hash.
+        fs::write(root.join("lib/a.jar"), b"jar-a-v2").unwrap();
+        let h2 = hash_opts(cp_opts());
+        assert_ne!(h1, h2);
+        fs::write(root.join("lib/b.JAR"), b"jar-b").unwrap();
+        let h3 = hash_opts(cp_opts());
+        assert_ne!(h2, h3);
+        fs::remove_file(root.join("lib/b.JAR")).unwrap();
+        assert_eq!(hash_opts(cp_opts()), h2);
+
+        // `--system <dir>` and `--system=<dir>` hash the workspace-local JDK image contents.
+        let sys_space = vec!["--system".to_string(), root.join("jdk").display().to_string()];
+        let sys_eq = vec![format!("--system={}", root.join("jdk").display())];
+        let s1 = hash_opts(sys_space.clone());
+        assert_eq!(hash_opts(sys_eq.clone()), s1);
+        fs::write(root.join("jdk/release"), b"JAVA_VERSION=25.0.1\n").unwrap();
+        assert_ne!(hash_opts(sys_space), s1);
     }
 }

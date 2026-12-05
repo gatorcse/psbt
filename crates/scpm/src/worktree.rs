@@ -165,7 +165,9 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, WorktreeError> 
         match seed_from_best_source(&new_wt, &commit, &current_wt, &rel_ws, &existing, explicit_from.as_deref()) {
             Ok(seed) => seed,
             Err(err) => {
-                if let Some(rollback_err) = rollback_worktree(&start_canon, &new_wt, opts.new_branch.as_deref()) {
+                if let Some(rollback_err) =
+                    rollback_worktree(&start_canon, &new_wt, &commit, opts.new_branch.as_deref())
+                {
                     return Err(WorktreeError::Command(format!(
                         "{err} (also failed to roll back worktree {}: {rollback_err})",
                         new_wt.display()
@@ -203,14 +205,32 @@ fn seed_from_best_source(
     }
 }
 
-fn rollback_worktree(repo_dir: &Path, new_wt: &Path, created_branch: Option<&str>) -> Option<String> {
+fn rollback_worktree(
+    repo_dir: &Path,
+    new_wt: &Path,
+    initial_commit: &str,
+    created_branch: Option<&str>,
+) -> Option<String> {
+    let head = match git_output(new_wt, &["rev-parse", "HEAD"]) {
+        Ok(h) => h.trim().to_string(),
+        Err(e) => return Some(format!("could not verify worktree HEAD before rollback: {e}")),
+    };
+    let status = match git_output(new_wt, &["status", "--porcelain", "--untracked-files=all"]) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("could not verify worktree status before rollback: {e}")),
+    };
+    if head != initial_commit || !status.trim().is_empty() {
+        return Some("worktree was modified concurrently and was left in place".into());
+    }
     let args: Vec<std::ffi::OsString> =
-        vec!["worktree".into(), "remove".into(), "--force".into(), "--".into(), new_wt.as_os_str().to_os_string()];
+        vec!["worktree".into(), "remove".into(), "--".into(), new_wt.as_os_str().to_os_string()];
     if let Err(e) = run_git(repo_dir, &args) {
         return Some(e.to_string());
     }
     if let Some(branch) = created_branch {
-        let branch_args: Vec<std::ffi::OsString> = vec!["branch".into(), "-D".into(), "--".into(), branch.into()];
+        let ref_name = format!("refs/heads/{branch}");
+        let branch_args: Vec<std::ffi::OsString> =
+            vec!["update-ref".into(), "-d".into(), ref_name.into(), initial_commit.into()];
         let _ = run_git(repo_dir, &branch_args);
     }
     None
@@ -548,14 +568,21 @@ pub fn seed_out_dir(src_out: &Path, dst_out: &Path) -> Result<(SeedMode, usize),
         .map_err(|e| WorktreeError::Command(format!("cannot create staging directory in {}: {e}", parent.display())))?;
 
     let mut stats = CloneStats::default();
-    clone_tree(src_out, staging.path(), &mut stats)?;
+    if let Err(e) = clone_tree(src_out, staging.path(), &mut stats) {
+        drop(staging);
+        let _ = fs::remove_dir(parent);
+        return Err(e);
+    }
     if stats.files == 0 {
+        drop(staging);
+        let _ = fs::remove_dir(parent);
         return Ok((SeedMode::None, 0));
     }
 
     let staging_path = staging.keep();
     if let Err(e) = fs::rename(&staging_path, dst_out) {
         let _ = fs::remove_dir_all(&staging_path);
+        let _ = fs::remove_dir(parent);
         return Err(WorktreeError::Command(format!("cannot publish seeded outputs to {}: {e}", dst_out.display())));
     }
 
@@ -909,9 +936,8 @@ bare
         assert!(seed_out_dir(&src_out, &dst_out).is_err());
         assert!(!dst_out.exists(), "failed seed must not create .scpm/out");
         let leftover = |parent: &Path| -> Vec<PathBuf> {
-            fs::read_dir(parent)
-                .unwrap()
-                .flatten()
+            let Ok(rd) = fs::read_dir(parent) else { return Vec::new() };
+            rd.flatten()
                 .map(|e| e.path())
                 .filter(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(".out-seed-")))
                 .collect()

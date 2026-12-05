@@ -453,8 +453,9 @@ fn worktree_prune_supports_dry_run_and_cleans_stale_metadata_and_daemon() {
 
 #[test]
 fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::process::Stdio;
+    use std::time::{Duration, Instant};
 
     if !has_git() {
         return;
@@ -492,6 +493,12 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
         .spawn()
         .unwrap();
 
+    let mut stdout = child.stdout.take().unwrap();
+    let stdout_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let stderr_thread = std::thread::spawn(move || {
@@ -508,8 +515,11 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
     });
 
     // Synchronize directly on the child's lock-wait message before checking `.scpm/out` is absent.
-    rx.recv_timeout(std::time::Duration::from_secs(15))
-        .expect("scpm worktree add did not emit workspace lock-wait message in time");
+    if rx.recv_timeout(Duration::from_secs(15)).is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("scpm worktree add did not emit workspace lock-wait message in time");
+    }
     assert!(
         !wt_next.join(".scpm").join("out").exists(),
         "worktree add must not publish .scpm/out while the source workspace lock is held"
@@ -519,12 +529,24 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
     fs::write(mod_out.join("after.class"), b"after").unwrap();
     drop(lock_guard);
 
-    let out = child.wait_with_output().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("scpm worktree add timed out after 120s");
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout_bytes = stdout_thread.join().unwrap();
     let stderr_text = stderr_thread.join().unwrap();
     assert!(
-        out.status.success(),
+        status.success(),
         "worktree add failed:\nstdout: {}\nstderr: {stderr_text}",
-        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&stdout_bytes),
     );
     assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("before.class")).unwrap(), b"before");
     assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("after.class")).unwrap(), b"after");
@@ -539,39 +561,25 @@ fn worktree_add_rolls_back_worktree_when_seeding_fails() {
     let base = tempfile::tempdir().unwrap();
     let wt_main = base.path().join("main");
     let wt_bad = base.path().join("bad-seed");
-    fs::create_dir_all(&wt_main).unwrap();
-    fs::write(wt_main.join(".gitignore"), ".scpm/\n").unwrap();
+    fs::create_dir_all(wt_main.join(".scpm/out")).unwrap();
+    // Track `.scpm/out/occupied.txt` in git so `git worktree add` materializes a non-empty
+    // `.scpm/out` in `wt_bad`, causing `seed_out_dir`'s directory rename to fail portably on
+    // every OS and user privilege level.
+    fs::write(wt_main.join(".scpm/out/occupied.txt"), b"tracked").unwrap();
     fs::write(wt_main.join("README.md"), "v1\n").unwrap();
     init_git_repo(&wt_main);
 
-    // Create a file at `wt_main/.scpm/out` (non-directory) or unreadable dir inside `.scpm/out` so
-    // `choose_seed_source` selects `wt_main` and `seed_out_dir` fails mid-clone.
-    #[cfg(unix)]
-    if unsafe { libc::geteuid() } != 0 {
-        use std::os::unix::fs::PermissionsExt;
+    let out = scpm_plain(&wt_main, daemon.path())
+        .args(["worktree", "add"])
+        .arg(&wt_bad)
+        .args(["-b", "rollback-branch"])
+        .output()
+        .unwrap();
 
-        let blocked = wt_main.join(".scpm/out/mod@jvm-3/blocked");
-        fs::create_dir_all(&blocked).unwrap();
-        fs::write(wt_main.join(".scpm/out/mod@jvm-3/ok.class"), b"ok").unwrap();
-        fs::write(blocked.join("secret.class"), b"secret").unwrap();
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
-
-        let out = scpm_plain(&wt_main, daemon.path())
-            .args(["worktree", "add"])
-            .arg(&wt_bad)
-            .args(["-b", "rollback-branch"])
-            .output()
-            .unwrap();
-        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700));
-
-        assert!(!out.status.success(), "seeding failure must fail worktree add");
-        assert!(!wt_bad.exists(), "failed worktree add must roll back {}", wt_bad.display());
-        let wt_list = git(&wt_main, &["worktree", "list", "--porcelain"]);
-        assert!(
-            !wt_list.contains("rollback-branch"),
-            "git worktree list should not keep rolled-back branch: {wt_list}"
-        );
-        let branches = git(&wt_main, &["branch", "--list", "rollback-branch"]);
-        assert!(branches.trim().is_empty(), "created branch should be cleaned up on rollback: {branches}");
-    }
+    assert!(!out.status.success(), "seeding failure must fail worktree add");
+    assert!(!wt_bad.exists(), "failed worktree add must roll back {}", wt_bad.display());
+    let wt_list = git(&wt_main, &["worktree", "list", "--porcelain"]);
+    assert!(!wt_list.contains("rollback-branch"), "git worktree list should not keep rolled-back branch: {wt_list}");
+    let branches = git(&wt_main, &["branch", "--list", "rollback-branch"]);
+    assert!(branches.trim().is_empty(), "created branch should be cleaned up on rollback: {branches}");
 }
