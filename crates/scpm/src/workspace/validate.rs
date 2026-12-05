@@ -184,7 +184,6 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         (policy.minimum_release_age.is_some(), "policy.minimumReleaseAge", 3),
         (!policy.minimum_release_age_exclude.is_empty(), "policy.minimumReleaseAgeExclude", 3),
         (policy.security_bypass.is_some(), "policy.securityBypass", 3),
-        (policy.version_conflicts.is_some(), "policy.versionConflicts", 3),
     ];
     for (used, key, phase) in unsupported {
         if used {

@@ -248,6 +248,155 @@ pub enum Command {
         #[command(subcommand)]
         action: WorktreeAction,
     },
+    /// Add dependencies to a module (and optionally a workspace catalog) and update the lockfile.
+    Add {
+        /// Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name).
+        #[arg(required = true, value_name = "DEP")]
+        dependencies: Vec<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Add the exact version to a workspace catalog (`--catalog` for default, `--catalog=NAME` for named) and reference it.
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "default", value_name = "NAME")]
+        catalog: Option<String>,
+        /// Target a `variants.<selector>` block instead of the module's top-level scope.
+        #[arg(long, value_name = "SELECTOR")]
+        variant: Option<String>,
+        /// Edit manifests and validate config without re-locking or downloading artifacts.
+        #[arg(long)]
+        no_install: bool,
+        /// Show planned manifest edits without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove dependencies from module manifests and update the lockfile.
+    Remove {
+        /// Coordinates (`org::name`, `org:name`) or workspace module names to remove.
+        #[arg(required = true, value_name = "DEP")]
+        dependencies: Vec<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
+        /// Remove only from `variants.<selector>`.
+        #[arg(long, value_name = "SELECTOR")]
+        variant: Option<String>,
+        /// Also remove workspace catalog entries no longer referenced by any module or preset.
+        #[arg(long)]
+        prune_catalog: bool,
+        /// Edit manifests and validate config without re-locking or downloading artifacts.
+        #[arg(long)]
+        no_install: bool,
+        /// Show planned manifest edits without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update exact dependency versions within `versionScheme` compatibility bounds and re-lock.
+    Update {
+        /// Specific coordinates to update (`org::name` or pinned `org::name:version`); default: all.
+        #[arg(value_name = "DEP")]
+        dependencies: Vec<String>,
+        /// Allow breaking/major updates beyond `versionScheme` compatibility bounds.
+        #[arg(long)]
+        latest: bool,
+        /// Include pre-release candidate versions (`-RC`, `-M`, `-alpha`, `-beta`).
+        #[arg(long)]
+        pre: bool,
+        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        #[arg(long, value_enum, value_name = "SCHEME")]
+        scheme: Option<VersionSchemeArg>,
+        /// Edit manifests without re-locking or downloading artifacts.
+        #[arg(long)]
+        no_install: bool,
+        /// Show planned updates without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Check configured dependencies for newer compatible and latest versions.
+    Outdated {
+        /// Specific coordinates to check; default: all dependencies in selected modules.
+        #[arg(value_name = "DEP")]
+        dependencies: Vec<String>,
+        /// Include pre-release candidate versions.
+        #[arg(long)]
+        pre: bool,
+        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        #[arg(long, value_enum, value_name = "SCHEME")]
+        scheme: Option<VersionSchemeArg>,
+    },
+    /// Collapse divergent dependency versions across workspace declarations and evicted dependencies.
+    Dedupe {
+        /// Specific coordinates to deduplicate; default: all.
+        #[arg(value_name = "DEP")]
+        dependencies: Vec<String>,
+        /// Unify even across versions that violate `versionScheme` compatibility.
+        #[arg(long)]
+        force: bool,
+        /// Report divergent versions without modifying files (exits 1 if duplicates exist).
+        #[arg(long)]
+        check: bool,
+        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        #[arg(long, value_enum, value_name = "SCHEME")]
+        scheme: Option<VersionSchemeArg>,
+        /// Edit manifests without re-locking or downloading artifacts.
+        #[arg(long)]
+        no_install: bool,
+        /// Show planned changes without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, Default, clap::Args)]
+#[group(multiple = false)]
+pub struct ScopeArgs {
+    /// Target `testDependencies`.
+    #[arg(long)]
+    pub test: bool,
+    /// Target `providedDependencies`.
+    #[arg(long)]
+    pub provided: bool,
+    /// Target `runtimeDependencies`.
+    #[arg(long)]
+    pub runtime: bool,
+    /// Target `compilerPlugins`.
+    #[arg(long)]
+    pub plugin: bool,
+}
+
+impl ScopeArgs {
+    fn into_scope(self) -> Option<crate::deps::DepScope> {
+        use crate::deps::DepScope;
+        if self.test {
+            Some(DepScope::Test)
+        } else if self.provided {
+            Some(DepScope::Provided)
+        } else if self.runtime {
+            Some(DepScope::Runtime)
+        } else if self.plugin {
+            Some(DepScope::Plugin)
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum VersionSchemeArg {
+    EarlySemver,
+    SemverSpec,
+    Pvp,
+    Strict,
+    Always,
+}
+
+impl From<VersionSchemeArg> for crate::config::VersionScheme {
+    fn from(v: VersionSchemeArg) -> Self {
+        match v {
+            VersionSchemeArg::EarlySemver => Self::EarlySemver,
+            VersionSchemeArg::SemverSpec => Self::SemverSpec,
+            VersionSchemeArg::Pvp => Self::Pvp,
+            VersionSchemeArg::Strict => Self::Strict,
+            VersionSchemeArg::Always => Self::Always,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -579,6 +728,17 @@ impl From<crate::worktree::WorktreeError> for Failure {
         match e {
             crate::worktree::WorktreeError::Usage(m) => Failure::Usage(m),
             crate::worktree::WorktreeError::Command(m) => Failure::Command(m),
+        }
+    }
+}
+
+impl From<crate::deps::DepsError> for Failure {
+    fn from(e: crate::deps::DepsError) -> Self {
+        match e {
+            crate::deps::DepsError::Usage(m) => Failure::Usage(m),
+            crate::deps::DepsError::Config(d) => Failure::Config(d),
+            crate::deps::DepsError::Install(ie) => Failure::from(ie),
+            crate::deps::DepsError::Command(m) => Failure::Command(m),
         }
     }
 }
@@ -1294,6 +1454,89 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 Ok(())
             }
         },
+        Command::Add { dependencies, scope, catalog, variant, no_install, dry_run } => {
+            let opts = crate::deps::AddOptions {
+                dependencies,
+                filter: cli.filter,
+                scope: scope.into_scope(),
+                catalog,
+                variant,
+                no_install,
+                dry_run,
+            };
+            let report = crate::deps::add(&start, &opts, None)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_add(&report)?;
+            }
+            Ok(())
+        }
+        Command::Remove { dependencies, scope, variant, prune_catalog, no_install, dry_run } => {
+            let opts = crate::deps::RemoveOptions {
+                dependencies,
+                filter: cli.filter,
+                scope: scope.into_scope(),
+                variant,
+                prune_catalog,
+                no_install,
+                dry_run,
+            };
+            let report = crate::deps::remove(&start, &opts, None)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_remove(&report)?;
+            }
+            Ok(())
+        }
+        Command::Update { dependencies, latest, pre, scheme, no_install, dry_run } => {
+            let opts = crate::deps::UpdateOptions {
+                dependencies,
+                filter: cli.filter,
+                latest,
+                pre,
+                scheme: scheme.map(Into::into),
+                no_install,
+                dry_run,
+            };
+            let report = crate::deps::update(&start, &opts, None)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_update(&report)?;
+            }
+            Ok(())
+        }
+        Command::Outdated { dependencies, pre, scheme } => {
+            let opts =
+                crate::deps::OutdatedOptions { dependencies, filter: cli.filter, pre, scheme: scheme.map(Into::into) };
+            let report = crate::deps::outdated(&start, &opts, None)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_outdated(&report)?;
+            }
+            Ok(())
+        }
+        Command::Dedupe { dependencies, force, check, scheme, no_install, dry_run } => {
+            let opts = crate::deps::DedupeOptions {
+                dependencies,
+                filter: cli.filter,
+                force,
+                check,
+                scheme: scheme.map(Into::into),
+                no_install,
+                dry_run,
+            };
+            let report = crate::deps::dedupe(&start, &opts, None)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_dedupe(&report)?;
+            }
+            if report.ok { Ok(()) } else { Err(Failure::Silent) }
+        }
     }
 }
 
@@ -1966,6 +2209,136 @@ fn print_import(report: &crate::import::ImportReport) -> io::Result<()> {
         writeln!(out, "\nNext:\n  scpm {c}install\n  scpm {c}compile\n  scpm {c}test")?;
     }
     out.flush()
+}
+
+fn print_add(report: &crate::deps::AddReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    let prefix = if report.dry_run { "Dry run: would add" } else { "Added" };
+    for c in &report.changes {
+        let ver = c.resolved_version.as_deref().map_or(String::new(), |v| format!(" ({v})"));
+        writeln!(out, "{prefix} {} = {}{ver} in {} ({})", c.coord, c.spec, c.file, c.scope)?;
+    }
+    if let Some(s) = &report.install {
+        print_deps_install_line(&mut out, s)?;
+    }
+    out.flush()
+}
+
+fn print_remove(report: &crate::deps::RemoveReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    let prefix = if report.dry_run { "Dry run: would remove" } else { "Removed" };
+    for c in &report.changes {
+        writeln!(out, "{prefix} {} from {} ({})", c.coord, c.file, c.scope)?;
+    }
+    if let Some(s) = &report.install {
+        print_deps_install_line(&mut out, s)?;
+    }
+    out.flush()
+}
+
+fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    if report.changes.is_empty() {
+        writeln!(out, "All selected dependencies are up to date")?;
+        return out.flush();
+    }
+    let prefix = if report.dry_run { "Dry run: would update" } else { "Updated" };
+    for c in &report.changes {
+        writeln!(
+            out,
+            "{prefix} {} {} → {} in {} ({}, {})",
+            c.coord,
+            c.from,
+            c.to,
+            c.file,
+            c.source,
+            crate::version_scheme::scheme_name(c.version_scheme)
+        )?;
+    }
+    if let Some(s) = &report.install {
+        print_deps_install_line(&mut out, s)?;
+    }
+    out.flush()
+}
+
+fn print_outdated(report: &crate::deps::OutdatedReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    if report.outdated.is_empty() {
+        writeln!(out, "All {} checked dependencies are up to date", report.checked)?;
+        return out.flush();
+    }
+    let w_coord = report.outdated.iter().map(|e| e.coord.len()).max().unwrap_or(10).max(10);
+    let w_cur = report.outdated.iter().map(|e| e.current.len()).max().unwrap_or(7).max(7);
+    let w_compat =
+        report.outdated.iter().map(|e| e.compatible.as_deref().unwrap_or("-").len()).max().unwrap_or(10).max(10);
+    let w_latest = report.outdated.iter().map(|e| e.latest.as_deref().unwrap_or("-").len()).max().unwrap_or(6).max(6);
+    writeln!(
+        out,
+        "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:12}  SOURCE",
+        "DEPENDENCY", "CURRENT", "COMPATIBLE", "LATEST", "SCHEME"
+    )?;
+    for e in &report.outdated {
+        writeln!(
+            out,
+            "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:12}  {} ({})",
+            e.coord,
+            e.current,
+            e.compatible.as_deref().unwrap_or("-"),
+            e.latest.as_deref().unwrap_or("-"),
+            crate::version_scheme::scheme_name(e.version_scheme),
+            e.source,
+            e.scope
+        )?;
+    }
+    out.flush()
+}
+
+fn print_dedupe(report: &crate::deps::DedupeReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    if report.changes.is_empty() && report.conflicts.is_empty() {
+        writeln!(out, "No duplicate or divergent dependency versions found")?;
+        return out.flush();
+    }
+    let prefix = if report.dry_run { "Would unify" } else { "Unified" };
+    for c in &report.changes {
+        writeln!(out, "{prefix} {} {} → {} in {} ({})", c.coord, c.from, c.to, c.file, c.source)?;
+    }
+    for c in &report.conflicts {
+        writeln!(out, "conflict: {}", c.message)?;
+    }
+    if let Some(s) = &report.install {
+        print_deps_install_line(&mut out, s)?;
+    }
+    out.flush()
+}
+
+fn print_deps_install_line(out: &mut impl Write, s: &InstallSummary) -> io::Result<()> {
+    if !s.relocked.is_empty() || s.fetch.downloaded > 0 {
+        writeln!(
+            out,
+            "Locked {} variant{}, downloaded {} artifact{}",
+            s.relocked.len(),
+            if s.relocked.len() == 1 { "" } else { "s" },
+            s.fetch.downloaded,
+            if s.fetch.downloaded == 1 { "" } else { "s" }
+        )?;
+    }
+    Ok(())
 }
 
 fn print_json<T: Serialize + ?Sized>(value: &T) -> io::Result<()> {

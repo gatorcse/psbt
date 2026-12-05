@@ -21,7 +21,7 @@ Point your MCP-capable editor or agent harness at `scpm mcp` inside your workspa
 
 Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`.
 
-## Tools (9 available)
+## Tools (13 available)
 
 | Tool | Inputs | Behavior |
 |---|---|---|
@@ -34,6 +34,10 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `install` | `frozen?: boolean` | Installs/restores dependencies and returns `InstallSummary` |
 | `why` | `artifact: string` (required), `targets?: string[]` | Explains why an artifact is on the host classpath |
 | `classpath` | `target: string` (required), `kind?: compile\|runtime\|test-compile\|test-runtime` | Returns resolved classpath entries |
+| `add_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `catalog?: string`, `variant?: string`, `noInstall?: boolean`, `dryRun?: boolean` | Adds dependencies to module manifests/catalogs (comment-preserving, rollback-safe) and re-locks |
+| `remove_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `variant?: string`, `pruneCatalog?: boolean`, `noInstall?: boolean`, `dryRun?: boolean` | Removes dependencies from module manifests (optionally pruning unused catalog entries) and re-locks |
+| `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions within `versionScheme` bounds and re-locks |
+| `outdated` | `dependencies?: string[]`, `targets?: string[]`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always` | Lists outdated dependencies with compatible (`versionScheme`) and latest versions |
 
 ## Resources (2 available)
 
@@ -43,5 +47,5 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `scpm://run/latest` | `application/x-ndjson` | Raw NDJSON event log from `.scpm/runs/latest.ndjson` |
 
 ::: info Not Yet Implemented in MCP
-MCP write tools (`add_dependency`, `remove_dependency`, `update`, `outdated`) and MCP `prompts/*` are planned for Phase 2 and are not implemented yet.
+MCP `prompts/*` are planned for a future release and are not implemented yet.
 :::

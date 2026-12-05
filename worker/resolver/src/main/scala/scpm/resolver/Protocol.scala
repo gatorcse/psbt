@@ -162,11 +162,23 @@ final case class Entry(
     systems: Option[List[String]] = None
 )
 
+/** A version eviction observed during resolution, with the library's `info.versionScheme`. */
+final case class EvictionInfo(
+    module: String,
+    from: Option[String] = None,
+    requested: String,
+    selected: String,
+    versionScheme: Option[String] = None,
+    compatible: Boolean = true,
+    forced: Boolean = false
+)
+
 /** One request's result: `classpath` merged over its systems, or `bySystem` when the merge
   * found a cycle, or `error`. */
 final case class RequestResult(
     classpath: Option[List[Entry]] = None,
     bySystem: Option[Map[String, List[Entry]]] = None,
+    evictions: Option[List[EvictionInfo]] = None,
     error: Option[ErrorBody] = None
 )
 
@@ -191,8 +203,8 @@ final case class GraphParams(
 object GraphParams:
   given JsonValueCodec[GraphParams] = JsonCodecMaker.make
 
-/** A module (`org:name`) at the version the resolution selected. */
-final case class GraphNode(module: String, version: String)
+/** A module (`org:name`) at the version the resolution selected, plus POM `info.versionScheme`. */
+final case class GraphNode(module: String, version: String, versionScheme: Option[String] = None)
 
 /** `from` depends on `to`, asking for `requested` (the selected version is `to`'s node's).
   * Dependencies an exclusion cut aren't edges. */

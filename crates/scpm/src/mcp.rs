@@ -326,6 +326,10 @@ impl Server {
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
             "classpath" => self.classpath(&args),
+            "add_dependency" => self.add_dependency(&args),
+            "remove_dependency" => self.remove_dependency(&args),
+            "update" => self.update(&args),
+            "outdated" => self.outdated(&args),
             _ => Err(tool_error(format!("unknown tool `{name}`"))),
         }
     }
@@ -586,6 +590,61 @@ impl Server {
         Ok(doc)
     }
 
+    fn add_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+        let opts = crate::deps::AddOptions {
+            dependencies: string_array(args, "dependencies"),
+            filter: string_array(args, "targets"),
+            scope: parse_mcp_scope(args["scope"].as_str())?,
+            catalog: args["catalog"].as_str().map(str::to_string),
+            variant: args["variant"].as_str().map(str::to_string),
+            no_install: args["noInstall"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::add(&self.start, &opts, Some(self.resolver.clone()))?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn remove_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+        let opts = crate::deps::RemoveOptions {
+            dependencies: string_array(args, "dependencies"),
+            filter: string_array(args, "targets"),
+            scope: parse_mcp_scope(args["scope"].as_str())?,
+            variant: args["variant"].as_str().map(str::to_string),
+            prune_catalog: args["pruneCatalog"].as_bool().unwrap_or(false),
+            no_install: args["noInstall"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::remove(&self.start, &opts, Some(self.resolver.clone()))?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn update(&self, args: &Value) -> Result<Value, ToolError> {
+        let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
+        let opts = crate::deps::UpdateOptions {
+            dependencies: string_array(args, "dependencies"),
+            filter: string_array(args, "targets"),
+            latest: args["latest"].as_bool().unwrap_or(false),
+            pre: args["pre"].as_bool().unwrap_or(false),
+            scheme,
+            no_install: args["noInstall"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+        };
+        let report = crate::deps::update(&self.start, &opts, Some(self.resolver.clone()))?;
+        Ok(serde_json::to_value(report)?)
+    }
+
+    fn outdated(&self, args: &Value) -> Result<Value, ToolError> {
+        let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
+        let opts = crate::deps::OutdatedOptions {
+            dependencies: string_array(args, "dependencies"),
+            filter: string_array(args, "targets"),
+            pre: args["pre"].as_bool().unwrap_or(false),
+            scheme,
+        };
+        let report = crate::deps::outdated(&self.start, &opts, Some(self.resolver.clone()))?;
+        Ok(serde_json::to_value(report)?)
+    }
+
     fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = params["uri"].as_str().unwrap_or_default();
         let internal = |e: ToolError| (INTERNAL_ERROR, e.message);
@@ -604,6 +663,23 @@ impl Server {
 
 fn is_tool_call(msg: &Value) -> bool {
     msg.get("id").is_some() && msg["method"] == "tools/call"
+}
+
+fn string_array(args: &Value, key: &str) -> Vec<String> {
+    args[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
+}
+
+fn parse_mcp_scope(s: Option<&str>) -> Result<Option<crate::deps::DepScope>, ToolError> {
+    use crate::deps::DepScope;
+    match s {
+        None => Ok(None),
+        Some("compile") => Ok(Some(DepScope::Compile)),
+        Some("provided") => Ok(Some(DepScope::Provided)),
+        Some("runtime") => Ok(Some(DepScope::Runtime)),
+        Some("test") => Ok(Some(DepScope::Test)),
+        Some("plugin") => Ok(Some(DepScope::Plugin)),
+        Some(other) => Err(tool_error(format!("unknown scope `{other}`"))),
+    }
 }
 
 fn max_items(args: &Value) -> usize {
@@ -777,6 +853,47 @@ fn tools() -> Value {
         {"name": "classpath", "description": "Classpath of one variant as absolute paths.",
          "inputSchema": schema(json!({"target": {"type": "string"}, "kind": {"type": "string", "enum": ["compile", "runtime", "test-compile", "test-runtime"]}}), json!(["target"])),
          "annotations": build},
+        {"name": "add_dependency", "description": "Add dependencies to module manifests (and optionally a workspace catalog) and update the lockfile.",
+         "inputSchema": schema(json!({
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name)"},
+             "targets": targets,
+             "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Target dependency scope (default: compile)"},
+             "catalog": {"type": "string", "description": "Add exact version to this catalog (`default` or named) and reference it from the module"},
+             "variant": {"type": "string", "description": "Target `variants.<selector>` instead of top-level scope"},
+             "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
+             "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
+         }), json!(["dependencies"])),
+         "annotations": build},
+        {"name": "remove_dependency", "description": "Remove dependencies from module manifests and update the lockfile.",
+         "inputSchema": schema(json!({
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates (`org::name`, `org:name`) or workspace module names to remove"},
+             "targets": targets,
+             "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Restrict removal to one scope"},
+             "variant": {"type": "string", "description": "Remove only from `variants.<selector>`"},
+             "pruneCatalog": {"type": "boolean", "description": "Also remove unused workspace catalog entries"},
+             "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
+             "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
+         }), json!(["dependencies"])),
+         "annotations": build},
+        {"name": "update", "description": "Update exact dependency versions within versionScheme compatibility bounds and re-lock.",
+         "inputSchema": schema(json!({
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to update (`org::name` or `org::name:version`); default: all"},
+             "targets": targets,
+             "latest": {"type": "boolean", "description": "Allow breaking/major updates beyond versionScheme bounds"},
+             "pre": {"type": "boolean", "description": "Include pre-release candidate versions"},
+             "scheme": {"type": "string", "enum": ["early-semver", "semver-spec", "pvp", "strict", "always"]},
+             "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
+             "dryRun": {"type": "boolean", "description": "Preview updates without modifying files"}
+         }), json!([])),
+         "annotations": build},
+        {"name": "outdated", "description": "Check dependencies for newer compatible and latest versions.",
+         "inputSchema": schema(json!({
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to check; default: all"},
+             "targets": targets,
+             "pre": {"type": "boolean", "description": "Include pre-release candidate versions"},
+             "scheme": {"type": "string", "enum": ["early-semver", "semver-spec", "pvp", "strict", "always"]}
+         }), json!([])),
+         "annotations": read_only},
     ])
 }
 

@@ -576,10 +576,14 @@
           ]
         },
         "versionConflicts": {
-          "description": "`error` (default) or `warn`: evictions that violate the evicted library's versionScheme.",
-          "type": [
-            "string",
-            "null"
+          "description": "`error` (default), `warn`, or `off`: evictions that violate the evicted library's `info.versionScheme`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionConflictPolicy"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },
@@ -764,6 +768,26 @@
       "type": [
         "string",
         "integer"
+      ]
+    },
+    "VersionConflictPolicy": {
+      "description": "How `scpm` handles evictions that violate an artifact's `info.versionScheme`.",
+      "oneOf": [
+        {
+          "description": "Fail the lock or update when an eviction violates `info.versionScheme` (default).",
+          "type": "string",
+          "const": "error"
+        },
+        {
+          "description": "Emit a warning and continue locking.",
+          "type": "string",
+          "const": "warn"
+        },
+        {
+          "description": "Ignore `info.versionScheme` eviction conflicts.",
+          "type": "string",
+          "const": "off"
+        }
       ]
     },
     "VersionScheme": {

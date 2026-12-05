@@ -109,7 +109,7 @@ All `policy.*` keys are accepted by the JSON Schema but currently fail validatio
 | `minimumReleaseAge` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> Refuse to lock versions younger than this, e.g. `1d`, `12h`. |
 | `minimumReleaseAgeExclude` | ReleaseAgeExclude[] | — | <Badge type="warning" text="Planned (Phase 3)" /> — |
 | `securityBypass` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `advisory-fixed` (default) or `off`. |
-| `versionConflicts` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `error` (default) or `warn`: evictions that violate the evicted library's versionScheme. |
+| `versionConflicts` | VersionConflictPolicy | — | `error` (default), `warn`, or `off`: evictions that violate the evicted library's `info.versionScheme`. |
 <!-- END:SCHEMA:workspace-policy -->
 
 ## `versioning` <Badge type="warning" text="Planned (Phase 4)" />

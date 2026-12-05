@@ -1,0 +1,40 @@
+# `scpm add`
+
+Add external Maven/Scala dependencies or workspace module links (`workspace:*`) to module manifests—and optionally a workspace catalog—preserving comments and formatting, then update `scpm-lock.yaml` with `versionScheme` conflict checks. If validation or resolution fails, all edits are rolled back automatically.
+
+## Examples
+
+```bash
+scpm add org.typelevel::cats-core:2.13.0
+scpm add org.scalameta::munit:1.2.1 --test -F core
+scpm add org.typelevel::cats-effect --catalog
+scpm add util -F app
+```
+
+## Reference
+
+<!-- BEGIN:CLI:add -->
+```text
+Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
+
+Usage: scpm add [OPTIONS] <DEP>...
+
+Arguments:
+  <DEP>...  Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name)
+
+Options:
+  -C, --dir <DIR>           Run as if started in this directory
+      --test                Target `testDependencies`
+      --json                Machine-readable JSON output (including errors)
+      --provided            Target `providedDependencies`
+      --no-daemon           Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --runtime             Target `runtimeDependencies`
+  -F, --filter <SELECTOR>   Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --plugin              Target `compilerPlugins`
+      --catalog[=<NAME>]    Add the exact version to a workspace catalog (`--catalog` for default, `--catalog=NAME` for named) and reference it
+      --variant <SELECTOR>  Target a `variants.<selector>` block instead of the module's top-level scope
+      --no-install          Edit manifests and validate config without re-locking or downloading artifacts
+      --dry-run             Show planned manifest edits without writing any files
+  -h, --help                Print help
+```
+<!-- END:CLI:add -->

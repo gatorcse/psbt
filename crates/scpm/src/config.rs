@@ -305,9 +305,22 @@ pub struct Policy {
     /// `advisory-fixed` (default) or `off`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_bypass: Option<String>,
-    /// `error` (default) or `warn`: evictions that violate the evicted library's versionScheme.
+    /// `error` (default), `warn`, or `off`: evictions that violate the evicted library's `info.versionScheme`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub version_conflicts: Option<String>,
+    pub version_conflicts: Option<VersionConflictPolicy>,
+}
+
+/// How `scpm` handles evictions that violate an artifact's `info.versionScheme`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum VersionConflictPolicy {
+    /// Fail the lock or update when an eviction violates `info.versionScheme` (default).
+    #[default]
+    Error,
+    /// Emit a warning and continue locking.
+    Warn,
+    /// Ignore `info.versionScheme` eviction conflicts.
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]

@@ -1,0 +1,36 @@
+# `scpm dedupe`
+
+Collapse divergent dependency versions across workspace declarations and evicted direct dependencies to a single unified exact version (respecting `versionScheme` compatibility unless `--force` is passed), then re-lock.
+
+## Examples
+
+```bash
+scpm dedupe
+scpm dedupe --check
+scpm dedupe org.typelevel::cats-core --dry-run
+```
+
+## Reference
+
+<!-- BEGIN:CLI:dedupe -->
+```text
+Collapse divergent dependency versions across workspace declarations and evicted dependencies
+
+Usage: scpm dedupe [OPTIONS] [DEP]...
+
+Arguments:
+  [DEP]...  Specific coordinates to deduplicate; default: all
+
+Options:
+  -C, --dir <DIR>          Run as if started in this directory
+      --force              Unify even across versions that violate `versionScheme` compatibility
+      --check              Report divergent versions without modifying files (exits 1 if duplicates exist)
+      --json               Machine-readable JSON output (including errors)
+      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --scheme <SCHEME>    Compatibility scheme when a dependency's POM omits `info.versionScheme` [possible values: early-semver, semver-spec, pvp, strict, always]
+  -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --no-install         Edit manifests without re-locking or downloading artifacts
+      --dry-run            Show planned changes without writing any files
+  -h, --help               Print help
+```
+<!-- END:CLI:dedupe -->

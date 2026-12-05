@@ -28,7 +28,6 @@ const PLANNED_KEYS = {
     'policy.minimumReleaseAge': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.minimumReleaseAgeExclude': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.securityBypass': { type: 'warning', label: 'Planned (Phase 3)' },
-    'policy.versionConflicts': { type: 'warning', label: 'Planned (Phase 3)' },
   },
   module: {
     generatedSources: { type: 'danger', label: 'Superseded (#51)' },
@@ -251,6 +250,11 @@ const CLI_PAGES = [
   { file: 'cli/idea.md', marker: 'CLI:idea', calls: [['idea']] },
   { file: 'cli/doctor.md', marker: 'CLI:doctor', calls: [['doctor']] },
   { file: 'cli/worktree.md', marker: 'CLI:worktree', calls: [['worktree'], ['worktree', 'add'], ['worktree', 'prune']] },
+  { file: 'cli/add.md', marker: 'CLI:add', calls: [['add']] },
+  { file: 'cli/remove.md', marker: 'CLI:remove', calls: [['remove']] },
+  { file: 'cli/update.md', marker: 'CLI:update', calls: [['update']] },
+  { file: 'cli/outdated.md', marker: 'CLI:outdated', calls: [['outdated']] },
+  { file: 'cli/dedupe.md', marker: 'CLI:dedupe', calls: [['dedupe']] },
 ]
 
 function renderCliSections(bin) {

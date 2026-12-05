@@ -205,10 +205,11 @@ transitive}`; a native mapping `{module, versions? (a Maven interval), natives: 
 version applies); `boms` and `forced` are `org:name:version`. A mapped native jar the
 repository answers 404 or 403 for is left out, not an error.
 
-Result: `{results: [...]}`, one per request in order: `{classpath: [entry]}`, merged over the
+Result: `{results: [...]}`, one per request in order: `{classpath: [entry], evictions?}`, merged over the
 request's systems (an entry not on every system lists its `systems`, sorted), or `{bySystem:
-{<system>: [entry]}}` when the per-system orders have a cycle, or `{error}`. An entry is `{group,
-artifact, version, classifier?, extension, url, file, repository}`.
+{<system>: [entry]}, evictions?}` when the per-system orders have a cycle, or `{error}`. An entry is `{group,
+artifact, version, classifier?, extension, url, file, repository}`. When evictions occurred, `evictions`
+contains `[{module, from?, requested, selected, versionScheme?, compatible, forced}]`.
 
 Error codes besides the envelope's: `not_found` (`module`, `version`, `tried: [{repository, url,
 status}]`), `no_artifact` (`root`), `unauthorized` (`repository`, `url`, `status`), `transport`
@@ -225,8 +226,8 @@ fails the request.
 
 Params: `repositories`, `cache`, `ttl`, `refresh`, `offline`, and `request`: one `resolve` request
 (`{label, systems, jdk, roots, boms, forced}`) with exactly one system. Resolves metadata only:
-no artifact is downloaded. Result: `{roots: ["org:name"], nodes: [{module, version}], edges:
-[{from, to, requested}]}`: every module at its selected version, and every dependency the
+no artifact is downloaded. Result: `{roots: ["org:name"], nodes: [{module, version, versionScheme?}], edges:
+[{from, to, requested}]}`: every module at its selected version (with POM `info.versionScheme` when present), and every dependency the
 resolution kept, with the version its POM asked for (so `requested` ≠ `to`'s version is an
 eviction). Dependencies an exclusion cut aren't edges. A failure is the envelope's `error`
 (with `resolve`'s codes), not a per-request entry as in `resolve`'s results; more than one

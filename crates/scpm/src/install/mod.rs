@@ -661,13 +661,60 @@ fn install_moving(
     }
     .map_err(|e| with_notice(e, &repos, true))?;
 
-    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].artifacts()), &repos)?;
+    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].0.artifacts()), &repos)?;
+    // `versionScheme` eviction conflict check on variant resolutions (not internal boot closures).
+    let conflict_policy = ws.config.policy.version_conflicts.unwrap_or_default();
+    if conflict_policy != crate::config::VersionConflictPolicy::Off {
+        let mut conflicts = Vec::new();
+        let mut seen_conflicts = BTreeSet::new();
+        let variant_reqs = requests
+            .iter()
+            .map(|((id, kind), req)| (format!("{id} ({})", kind.name()), req))
+            .chain(plugin_requests.iter().map(|(id, req)| (format!("{id} (compilerPlugins)"), req)));
+        for (label, req) in variant_reqs {
+            for ev in &results[req].1 {
+                if ev.forced || ev.compatible {
+                    continue;
+                }
+                let scheme = ev.version_scheme.as_deref().unwrap_or("unknown");
+                let from = ev.from.as_deref().unwrap_or("direct dependency");
+                let msg = format!(
+                    "{label}: `{}` eviction violates `info.versionScheme: {scheme}` ({from} requested `{}`, selected `{}`)",
+                    ev.module, ev.requested, ev.selected
+                );
+                if seen_conflicts.insert(msg.clone()) {
+                    conflicts.push((ev.module.clone(), ev.selected.clone(), msg));
+                }
+            }
+        }
+        if !conflicts.is_empty() {
+            match conflict_policy {
+                crate::config::VersionConflictPolicy::Error => {
+                    let lines: Vec<String> = conflicts.iter().map(|(_, _, m)| m.clone()).collect();
+                    let (sample_mod, sample_ver, _) = &conflicts[0];
+                    return Err(InstallError::Resolve(format!(
+                        "versionScheme conflicts detected:\n  {}\n  help: add `{sample_mod}: {sample_ver}` to `overrides:` in {}, update the conflicting dependency, or set `policy.versionConflicts: warn`",
+                        lines.join("\n  "),
+                        ws.settings_file()
+                    )));
+                }
+                crate::config::VersionConflictPolicy::Warn => {
+                    for (_, _, m) in conflicts {
+                        if !warnings.contains(&m) {
+                            warnings.push(m);
+                        }
+                    }
+                }
+                crate::config::VersionConflictPolicy::Off => {}
+            }
+        }
+    }
     // Systems a mapped module got no native jar on (design §5.4): unmapped ones are a note, a
     // built-in mapping's missing jar a warning, a user-written mapping's an error (before the
     // lock is written).
     let mut errors: Vec<String> = Vec::new();
     for req in requests.values() {
-        let found = native_notes(req, &results[req], &ctx.systems);
+        let found = native_notes(req, &results[req].0, &ctx.systems);
         for (into, items) in [(&mut notes, found.notes), (&mut warnings, found.warnings), (&mut errors, found.errors)] {
             for item in items {
                 if !into.contains(&item) {
@@ -685,13 +732,13 @@ fn install_moving(
         }
     }
     for (name, req) in &boot_requests {
-        lock.boot.insert(name.clone(), results[req].classpath(Vec::new()));
+        lock.boot.insert(name.clone(), results[req].0.classpath(Vec::new()));
     }
 
     for v in ws.variants() {
         let entry = if stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
-                results[&requests[&(v.id.clone(), kind)]].classpath(upstream_variants(graph, &v.id, kind))
+                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_variants(graph, &v.id, kind))
             };
             VariantLock {
                 inputs_hash: hashes[&v.id].clone(),
@@ -701,7 +748,7 @@ fn install_moving(
                 test_runtime_classpath: classpath(ClasspathKind::TestRuntime),
                 compiler_plugins: plugin_requests
                     .get(&v.id)
-                    .map(|r| results[r].classpath(Vec::new()))
+                    .map(|r| results[r].0.classpath(Vec::new()))
                     .unwrap_or_default(),
             }
         } else {

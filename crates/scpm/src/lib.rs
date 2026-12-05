@@ -16,6 +16,7 @@ pub mod convert;
 pub mod coord;
 pub mod credentials;
 pub mod daemon;
+pub mod deps;
 pub mod diag;
 pub mod doctor;
 pub mod explain;
@@ -44,11 +45,13 @@ pub mod semver;
 pub mod system;
 pub mod testing;
 pub mod version;
+pub mod version_scheme;
 pub mod why;
 pub mod worker;
 pub mod workspace;
 pub mod worktree;
 pub mod yaml_blocks;
+pub mod yaml_edit;
 
 /// Locks a mutex, recovering its guard if a panicking thread poisoned it.
 pub(crate) fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
