@@ -68,4 +68,18 @@ In a single-module project (or a workspace with one module and one variant), `<t
 scpm run -- arg1 arg2
 ```
 
-JVM flags (`jvmOptions:`) and environment variables (`env:`) configured on the module or variant apply to both `scpm run` and `scpm test`.
+JVM flags (`jvmOptions:`) and environment variables (`env:`) configured on the module or variant apply to `scpm run`, `scpm test`, and `scpm console`.
+
+## Interactive REPL (`scpm console`)
+
+`scpm console` compiles a JVM Scala variant (and its upstream workspace dependencies), shuts down any foreground compile worker handle, and launches an interactive Scala REPL (`dotty.tools.repl.Main` for Scala 3, `scala.tools.nsc.MainGenericRunner` for Scala 2) in **your current working directory** with the variant's `scalacOptions`, compiler plugins, and release target:
+
+```bash
+scpm console                      # single-module project
+scpm console app                  # multi-module workspace
+scpm console util@jvm-2.13        # specific cross-built variant
+scpm console app --tests          # include test classes, test resources, and testDependencies
+scpm console app -- -color:never  # pass extra arguments to the Scala REPL
+```
+
+Java-only variants (`scala: none`) cannot start a Scala REPL.

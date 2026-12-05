@@ -1848,6 +1848,163 @@ fn daemon_top_reports_empty_and_running_daemon_snapshots() {
     assert_eq!(bad.status.code(), Some(2));
 }
 
+#[test]
+fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let home = tempfile::tempdir().unwrap();
+    let home_opt = format!("-Duser.home={}", home.path().display());
+
+    // Single-line expression on stdin: JLine 4's DumbTerminal buffers piped lines aggressively.
+    let out = scpm(ws.path())
+        .args(["console", "app", "--jvm-opt", &home_opt])
+        .write_stdin("javalib.Shout.shout(util.Greeting.hello(List(\"repl\"))) + \" \" + util.Greeting.version\n")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stdout.contains("HELLO, REPL! scala 3"), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(!stderr.contains("Use --enable-native-access=ALL-UNNAMED"), "stderr:\n{stderr}");
+
+    // `--frozen` works once the lock is up to date.
+    let frozen_out = scpm(ws.path())
+        .args(["console", "app", "--frozen", "--jvm-opt", &home_opt])
+        .write_stdin("util.Greeting.version\n")
+        .output()
+        .unwrap();
+    assert!(frozen_out.status.success(), "{}", String::from_utf8_lossy(&frozen_out.stderr));
+    assert!(String::from_utf8_lossy(&frozen_out.stdout).contains("scala 3"));
+
+    // A compile error in an upstream module aborts before launching the REPL.
+    fs::write(
+        ws.path().join("modules/util/src/main/scala-3/util/Broken.scala"),
+        "package util\n\nval broken: Int = \"nope\"\n",
+    )
+    .unwrap();
+    let broken_out =
+        scpm(ws.path()).args(["console", "app", "--jvm-opt", &home_opt]).write_stdin("1 + 1\n").output().unwrap();
+    assert_eq!(broken_out.status.code(), Some(1));
+    assert!(!String::from_utf8_lossy(&broken_out.stdout).contains("Welcome to Scala"));
+}
+
+#[test]
+fn console_runs_scala_2_13_repl() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let home = tempfile::tempdir().unwrap();
+    let home_opt = format!("-Duser.home={}", home.path().display());
+
+    let out = scpm(ws.path())
+        .args(["console", "util@jvm-2.13", "--jvm-opt", &home_opt])
+        .write_stdin("util.Greeting.hello(List(\"s2\")) + \" \" + util.Greeting.version\n:quit\n")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Hello, s2! scala 2.13"), "stdout:\n{stdout}");
+}
+
+#[test]
+fn console_tests_flag_includes_test_classpath_and_handles_modules_without_tests() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let home = tempfile::tempdir().unwrap();
+    let home_opt = format!("-Duser.home={}", home.path().display());
+
+    let out = scpm(ws.path())
+        .args(["console", "app", "--tests", "--jvm-opt", &home_opt])
+        .write_stdin("classOf[munit.FunSuite].getName + \"|\" + new app.MainSuite().getClass.getName\n")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("munit.FunSuite|app.MainSuite"), "stdout:\n{stdout}");
+
+    // `util@jvm-3` has no test sources (so `test-classes` does not exist), yet `--tests` succeeds.
+    let no_tests_out = scpm(ws.path())
+        .args(["console", "util@jvm-3", "--tests", "--jvm-opt", &home_opt])
+        .write_stdin("util.Greeting.version\n")
+        .output()
+        .unwrap();
+    assert!(
+        no_tests_out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&no_tests_out.stdout),
+        String::from_utf8_lossy(&no_tests_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&no_tests_out.stdout).contains("scala 3"));
+}
+
+#[test]
+fn console_single_module_omits_target_inherits_cwd_and_loads_provided_and_runtime_deps() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src/main/scala/solo")).unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        concat!(
+            "name: solo\n",
+            "scala: '3.9.0'\n",
+            "providedDependencies:\n",
+            "  org.slf4j:slf4j-api: 2.0.17\n",
+            "runtimeDependencies:\n",
+            "  org.typelevel::cats-core: 2.13.0\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/main/scala/solo/Info.scala"),
+        "package solo\nobject Info:\n  def marker: String = \"solo-ok\"\n",
+    )
+    .unwrap();
+
+    let caller_dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let home_opt = format!("-Duser.home={}", home.path().display());
+
+    let out = scpm(ws.path())
+        .current_dir(caller_dir.path())
+        .args(["console", "--jvm-opt", &home_opt])
+        .write_stdin(
+            "solo.Info.marker + \"|\" + classOf[org.slf4j.Logger].getName + \"|\" + cats.Eval.now(42).value + \"|\" + new java.io.File(\".\").getCanonicalPath\n",
+        )
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let expected_cwd = caller_dir.path().canonicalize().unwrap();
+    assert!(stdout.contains(&format!("solo-ok|org.slf4j.Logger|42|{}", expected_cwd.display())), "stdout:\n{stdout}");
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

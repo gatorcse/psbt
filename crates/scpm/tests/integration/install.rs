@@ -120,6 +120,7 @@ fn install_locks_joint_classpaths() {
 
     for (name, first) in [
         ("scala-compiler@3.9.0", "org.scala-lang:scala3-compiler_3:3.9.0"),
+        ("scala-repl@3.9.0", "org.scala-lang:scala3-repl_3:3.9.0"),
         ("compiler-bridge@2.13.18+zinc-2.1.0", "org.scala-sbt:compiler-bridge_2.13:2.1.0"),
     ] {
         assert_eq!(l["boot"][name][0], first, "boot {name}");
@@ -1186,8 +1187,8 @@ fn boot_entries_follow_their_inputs() {
     let text = fs::read_to_string(&wsfile).unwrap();
     fs::write(&wsfile, format!("{text}lock:\n  jdk: 21\n")).unwrap();
     let summary = json_install(ws.path(), &shared_cache(), &[]);
-    // Two compilers and two bridges, plus the worker and test-runner closures.
-    assert_eq!(summary["bootRelocked"].as_array().unwrap().len(), 6, "{summary}");
+    // Two compilers, two bridges, one Scala 3.8+ REPL, plus the worker and test-runner closures.
+    assert_eq!(summary["bootRelocked"].as_array().unwrap().len(), 7, "{summary}");
     let l = lock(ws.path());
     assert_ne!(l["bootInputs"], before);
     assert_eq!(strings(&l["boot"]["scala-compiler@3.9.0"]), full);

@@ -73,7 +73,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
   - Stage 2 (only if needed): typed out-of-process JSON-RPC provider protocol if richer generators (`smithy4s`, `twirl`) need structured config/diagnostics.
 - `scpm worktree add|prune` with copy-on-write seeding of outputs and analysis.
 - Cross-building to Scala.js and Scala Native: `js` and `native` platforms, linking in the worker.
-- `scpm console [target]`: interactive Scala REPL on a variant's compile/runtime classpath. (Formatting and linting are delegated to `mise` + native `scalafmt` / external `scalafix` consuming `scpm` SemanticDB and JSON metadata.)
+- [x] `scpm console [target]` (`#47`): interactive Scala REPL on a variant's compile/runtime classpath (with `--tests` for test classpath). (Formatting and linting are delegated to `mise` + native `scalafmt` / external `scalafix` consuming `scpm` SemanticDB and JSON metadata.)
 - Dependency maintenance:
   - `scpm add|remove|update|outdated|dedupe`
   - `versionScheme` conflict checks
