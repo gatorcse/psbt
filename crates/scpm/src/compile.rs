@@ -351,7 +351,9 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         h.update(format!("up {up}\n"));
     }
     let hashed_scalac = portable_scalac_options(&ws.root, &scalac_options);
-    h.update(format!("scalac {hashed_scalac:?}\njavac {javac_options:?}\n"));
+    let hashed_javac = portable_javac_options(&ws.root, &javac_options);
+    h.update(format!("scalac {hashed_scalac:?}\njavac {hashed_javac:?}\n"));
+    hash_workspace_option_paths(&mut h, &ws.root, &scalac_options, &javac_options)?;
     let fingerprint = fetch::hex(&h.finalize());
 
     // The Scala library goes to the worker separately (after hashing, so a library change
@@ -449,6 +451,188 @@ fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Normalizes workspace paths in javac options (`-cp`/`-classpath`/`--class-path`,
+/// `-sourcepath`/`--source-path`, `-processorpath`/`--processor-path`, `-p`/`--module-path`,
+/// `--processor-module-path`, `--upgrade-module-path`, `-endorseddirs`, `-extdirs`, `-d`, `-s`,
+/// `-h`, `--system`, including `--flag=value` forms) for portable compile fingerprinting.
+fn portable_javac_options(root: &Path, options: &[String]) -> Vec<String> {
+    enum NextKind {
+        PathList,
+        SinglePath,
+    }
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let normalize_list = |cp: &str| -> String {
+        if cp.is_empty() {
+            return String::new();
+        }
+        let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
+        entries.join(sep)
+    };
+    let mut out = Vec::with_capacity(options.len());
+    let mut next: Option<NextKind> = None;
+    for opt in options {
+        if let Some(kind) = next.take() {
+            out.push(match kind {
+                NextKind::PathList => normalize_list(opt),
+                NextKind::SinglePath => portable_path(root, Path::new(opt)),
+            });
+            continue;
+        }
+        if matches!(
+            opt.as_str(),
+            "-cp"
+                | "-classpath"
+                | "--class-path"
+                | "-sourcepath"
+                | "--source-path"
+                | "-processorpath"
+                | "--processor-path"
+                | "-p"
+                | "--module-path"
+                | "--processor-module-path"
+                | "--upgrade-module-path"
+                | "-endorseddirs"
+                | "-extdirs"
+        ) {
+            out.push(opt.clone());
+            next = Some(NextKind::PathList);
+            continue;
+        }
+        if matches!(opt.as_str(), "-d" | "-s" | "-h" | "--system") {
+            out.push(opt.clone());
+            next = Some(NextKind::SinglePath);
+            continue;
+        }
+        let mut handled_eq = false;
+        for flag in [
+            "--class-path=",
+            "--source-path=",
+            "--processor-path=",
+            "--module-path=",
+            "--processor-module-path=",
+            "--upgrade-module-path=",
+        ] {
+            if let Some(val) = opt.strip_prefix(flag) {
+                out.push(format!("{flag}{}", normalize_list(val)));
+                handled_eq = true;
+                break;
+            }
+        }
+        if handled_eq {
+            continue;
+        }
+        if let Some(val) = opt.strip_prefix("--system=") {
+            out.push(format!("--system={}", portable_path(root, Path::new(val))));
+            continue;
+        }
+        out.push(opt.clone());
+    }
+    out
+}
+
+/// Hashes workspace-local plugin (`-Xplugin:`) and javac classpath/processor/source-path entries
+/// by file or directory contents so modifying a workspace-local plugin or annotation processor
+/// invalidates seeded fingerprints even when its workspace-relative path stays identical.
+fn hash_workspace_option_paths(
+    h: &mut Sha256,
+    root: &Path,
+    scalac_options: &[String],
+    javac_options: &[String],
+) -> Result<(), CompileError> {
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for opt in scalac_options {
+        if let Some(plugins) = opt.strip_prefix("-Xplugin:") {
+            for cp in plugins.split(',').filter(|s| !s.is_empty()) {
+                entries.extend(std::env::split_paths(cp));
+            }
+        }
+    }
+    let mut take_list = false;
+    for opt in javac_options {
+        if take_list {
+            if !opt.is_empty() {
+                entries.extend(std::env::split_paths(opt));
+            }
+            take_list = false;
+            continue;
+        }
+        if matches!(
+            opt.as_str(),
+            "-cp"
+                | "-classpath"
+                | "--class-path"
+                | "-sourcepath"
+                | "--source-path"
+                | "-processorpath"
+                | "--processor-path"
+                | "-p"
+                | "--module-path"
+                | "--processor-module-path"
+                | "--upgrade-module-path"
+                | "-endorseddirs"
+                | "-extdirs"
+        ) {
+            take_list = true;
+            continue;
+        }
+        for flag in [
+            "--class-path=",
+            "--source-path=",
+            "--processor-path=",
+            "--module-path=",
+            "--processor-module-path=",
+            "--upgrade-module-path=",
+        ] {
+            if let Some(val) = opt.strip_prefix(flag)
+                && !val.is_empty()
+            {
+                entries.extend(std::env::split_paths(val));
+                break;
+            }
+        }
+    }
+    for entry in entries {
+        let resolved = if entry.is_absolute() { entry } else { root.join(entry) };
+        if !resolved.starts_with(root) {
+            continue;
+        }
+        let rel = portable_path(root, &resolved);
+        match fs::metadata(&resolved) {
+            Ok(meta) if meta.is_file() => {
+                let digest = fetch::sha256_file(&resolved)
+                    .map_err(|e| CompileError::Setup(format!("{}: {e}", resolved.display())))?;
+                h.update(format!("optfile {rel} {} {digest}\n", meta.len()));
+            }
+            Ok(meta) if meta.is_dir() => {
+                let mut files = Vec::new();
+                for walk in ignore::WalkBuilder::new(&resolved).standard_filters(false).hidden(false).build() {
+                    let walk = walk.map_err(|e| CompileError::Setup(format!("{}: {e}", resolved.display())))?;
+                    if walk.path().is_file() {
+                        files.push(walk.into_path());
+                    }
+                }
+                files.sort();
+                h.update(format!("optdir {rel} {}\n", files.len()));
+                for file in files {
+                    let len =
+                        fs::metadata(&file).map_err(|e| CompileError::Setup(format!("{}: {e}", file.display())))?.len();
+                    let digest = fetch::sha256_file(&file)
+                        .map_err(|e| CompileError::Setup(format!("{}: {e}", file.display())))?;
+                    h.update(format!("optdirfile {} {len} {digest}\n", portable_path(root, &file)));
+                }
+            }
+            Ok(_) => {
+                h.update(format!("optother {rel}\n"));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                h.update(format!("optmissing {rel}\n"));
+            }
+            Err(e) => return Err(CompileError::Setup(format!("{}: {e}", resolved.display()))),
+        }
+    }
+    Ok(())
 }
 
 /// `-Xplugin:` paths relative to the workspace root, made absolute: the compiler would
@@ -1034,7 +1218,8 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     if fs::write(&tmp, serde_json::to_vec(&diagnostics).unwrap_or_default()).is_ok() {
         let _ = fs::rename(&tmp, &diagnostics_file);
     }
-    end(status, elapsed, result.message, Some(result.compiled_sources));
+    let compiled_sources = (status == TaskStatus::Ok).then_some(result.compiled_sources);
+    end(status, elapsed, result.message, compiled_sources);
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))
 }
 
@@ -1158,5 +1343,74 @@ mod tests {
                 "-P:semanticdb:targetroot:${WS}/.scpm/out/app@jvm-2.13/classes",
             ]
         );
+    }
+
+    #[test]
+    fn portable_javac_options_and_workspace_plugin_hashes_detect_content_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("wt-a");
+        let root_b = tmp.path().join("wt-b");
+        fs::create_dir_all(root_a.join("tools")).unwrap();
+        fs::create_dir_all(root_b.join("tools")).unwrap();
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let j_a = vec![
+            "-processorpath".to_string(),
+            format!("{}/tools/proc.jar{sep}/cache/ext.jar", root_a.display()),
+            format!("--processor-path={}/tools/p2.jar", root_a.display()),
+            "-s".to_string(),
+            format!("{}/gen", root_a.display()),
+            "-parameters".to_string(),
+        ];
+        let j_b = vec![
+            "-processorpath".to_string(),
+            format!("{}/tools/proc.jar{sep}/cache/ext.jar", root_b.display()),
+            format!("--processor-path={}/tools/p2.jar", root_b.display()),
+            "-s".to_string(),
+            format!("{}/gen", root_b.display()),
+            "-parameters".to_string(),
+        ];
+        assert_eq!(portable_javac_options(&root_a, &j_a), portable_javac_options(&root_b, &j_b));
+        assert_eq!(
+            portable_javac_options(&root_a, &j_a),
+            vec![
+                "-processorpath",
+                "${WS}/tools/proc.jar:/cache/ext.jar".replace(':', sep).as_str(),
+                "--processor-path=${WS}/tools/p2.jar",
+                "-s",
+                "${WS}/gen",
+                "-parameters",
+            ]
+        );
+
+        let plugin_a = root_a.join("tools/plugin.jar");
+        let plugin_b = root_b.join("tools/plugin.jar");
+        let proc_a = root_a.join("tools/proc.jar");
+        let proc_b = root_b.join("tools/proc.jar");
+        fs::write(&plugin_a, b"plugin-v1").unwrap();
+        fs::write(&plugin_b, b"plugin-v1").unwrap();
+        fs::write(&proc_a, b"proc-v1").unwrap();
+        fs::write(&proc_b, b"proc-v1").unwrap();
+
+        let hash_for = |root: &Path, plugin: &Path, proc_jar: &Path| -> String {
+            let mut h = Sha256::new();
+            let scalac = vec![format!("-Xplugin:{}", plugin.display())];
+            let javac = vec!["-processorpath".to_string(), proc_jar.display().to_string()];
+            hash_workspace_option_paths(&mut h, root, &scalac, &javac).unwrap();
+            fetch::hex(&h.finalize())
+        };
+
+        let h_a1 = hash_for(&root_a, &plugin_a, &proc_a);
+        let h_b1 = hash_for(&root_b, &plugin_b, &proc_b);
+        assert_eq!(h_a1, h_b1, "identical workspace-local plugin/processor jars must produce identical hashes");
+
+        fs::write(&plugin_b, b"plugin-v2").unwrap();
+        let h_b2 = hash_for(&root_b, &plugin_b, &proc_b);
+        assert_ne!(h_a1, h_b2, "changing workspace-local plugin content must change the hash");
+
+        fs::write(&plugin_b, b"plugin-v1").unwrap();
+        fs::write(&proc_b, b"proc-v2").unwrap();
+        let h_b3 = hash_for(&root_b, &plugin_b, &proc_b);
+        assert_ne!(h_a1, h_b3, "changing workspace-local processor jar content must change the hash");
     }
 }

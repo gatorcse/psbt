@@ -85,6 +85,8 @@ pub struct PruneReport {
     pub metadata_removed: Vec<String>,
     pub daemon_workspaces_removed: Vec<String>,
     pub live_worktrees: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,23 +162,58 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, WorktreeError> 
     let seed = if opts.no_seed {
         SeedReport { mode: SeedMode::None, source: None, files: 0 }
     } else {
-        let source = choose_seed_source(&new_wt, &commit, &current_wt, &rel_ws, &existing, explicit_from.as_deref());
-        match source {
-            Some((source_wt, src_out)) => {
-                let source_ws_root = src_out.parent().and_then(Path::parent).unwrap_or(&source_wt);
-                let _source_lock = crate::compile::workspace_lock(source_ws_root)
-                    .map_err(|e| WorktreeError::Command(format!("locking source workspace: {e}")))?;
-                let dst_out = out_dir_for(&new_wt, &rel_ws);
-                let (mode, files) = seed_out_dir(&src_out, &dst_out)?;
-                SeedReport { mode, source: (files > 0).then_some(source_wt), files }
+        match seed_from_best_source(&new_wt, &commit, &current_wt, &rel_ws, &existing, explicit_from.as_deref()) {
+            Ok(seed) => seed,
+            Err(err) => {
+                if let Some(rollback_err) = rollback_worktree(&start_canon, &new_wt, opts.new_branch.as_deref()) {
+                    return Err(WorktreeError::Command(format!(
+                        "{err} (also failed to roll back worktree {}: {rollback_err})",
+                        new_wt.display()
+                    )));
+                }
+                return Err(err);
             }
-            None => SeedReport { mode: SeedMode::None, source: None, files: 0 },
         }
     };
 
     record_metadata(&common_dir, &new_wt, &seed);
 
     Ok(AddReport { worktree: new_wt, branch, commit, seed })
+}
+
+fn seed_from_best_source(
+    new_wt: &Path,
+    commit: &str,
+    current_wt: &Path,
+    rel_ws: &Path,
+    existing: &[GitWorktree],
+    explicit_from: Option<&Path>,
+) -> Result<SeedReport, WorktreeError> {
+    let source = choose_seed_source(new_wt, commit, current_wt, rel_ws, existing, explicit_from);
+    match source {
+        Some((source_wt, src_out)) => {
+            let source_ws_root = src_out.parent().and_then(Path::parent).unwrap_or(&source_wt);
+            let _source_lock = crate::compile::workspace_lock(source_ws_root)
+                .map_err(|e| WorktreeError::Command(format!("locking source workspace: {e}")))?;
+            let dst_out = out_dir_for(new_wt, rel_ws);
+            let (mode, files) = seed_out_dir(&src_out, &dst_out)?;
+            Ok(SeedReport { mode, source: (files > 0).then_some(source_wt), files })
+        }
+        None => Ok(SeedReport { mode: SeedMode::None, source: None, files: 0 }),
+    }
+}
+
+fn rollback_worktree(repo_dir: &Path, new_wt: &Path, created_branch: Option<&str>) -> Option<String> {
+    let args: Vec<std::ffi::OsString> =
+        vec!["worktree".into(), "remove".into(), "--force".into(), "--".into(), new_wt.as_os_str().to_os_string()];
+    if let Err(e) = run_git(repo_dir, &args) {
+        return Some(e.to_string());
+    }
+    if let Some(branch) = created_branch {
+        let branch_args: Vec<std::ffi::OsString> = vec!["branch".into(), "-D".into(), "--".into(), branch.into()];
+        let _ = run_git(repo_dir, &branch_args);
+    }
+    None
 }
 
 /// Runs `git worktree prune` and cleans stale scpm worktree metadata and daemon workspace
@@ -209,9 +246,16 @@ pub fn prune(start: &Path, opts: PruneOptions) -> Result<PruneReport, WorktreeEr
     let live_set: BTreeSet<PathBuf> = live_worktrees.iter().cloned().collect();
 
     let metadata_removed = prune_metadata(&common_dir, &live_set, opts.dry_run);
-    let daemon_workspaces_removed = crate::daemon::prune_workspaces(opts.dry_run);
+    let daemon_prune = crate::daemon::prune_workspaces(opts.dry_run);
 
-    Ok(PruneReport { dry_run: opts.dry_run, git_pruned, metadata_removed, daemon_workspaces_removed, live_worktrees })
+    Ok(PruneReport {
+        dry_run: opts.dry_run,
+        git_pruned,
+        metadata_removed,
+        daemon_workspaces_removed: daemon_prune.removed,
+        live_worktrees,
+        warnings: daemon_prune.warnings,
+    })
 }
 
 /// Renders a human-readable summary of `scpm worktree add`.
@@ -551,7 +595,7 @@ fn clone_tree(src: &Path, dst: &Path, stats: &mut CloneStats) -> Result<(), Work
         } else if ft.is_symlink() {
             let target = fs::read_link(&src_path)
                 .map_err(|e| WorktreeError::Command(format!("reading symlink {}: {e}", src_path.display())))?;
-            create_symlink(&target, &dst_path)
+            create_symlink(&target, src, &dst_path)
                 .map_err(|e| WorktreeError::Command(format!("creating symlink {}: {e}", dst_path.display())))?;
             stats.files += 1;
         }
@@ -662,13 +706,15 @@ fn copy_preserving_metadata(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
+fn create_symlink(target: &Path, _src_parent: &Path, dst: &Path) -> io::Result<()> {
     std::os::unix::fs::symlink(target, dst)
 }
 
 #[cfg(not(unix))]
-fn create_symlink(target: &Path, dst: &Path) -> io::Result<()> {
-    if target.is_dir() {
+fn create_symlink(target: &Path, src_parent: &Path, dst: &Path) -> io::Result<()> {
+    // Resolve relative targets against the source symlink's parent rather than process cwd.
+    let resolved = if target.is_absolute() { target.to_path_buf() } else { src_parent.join(target) };
+    if resolved.is_dir() {
         std::os::windows::fs::symlink_dir(target, dst)
     } else {
         std::os::windows::fs::symlink_file(target, dst)

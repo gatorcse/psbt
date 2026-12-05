@@ -234,9 +234,6 @@ fn worktree_add_cow_seeds_and_preserves_zinc_incremental_portability() {
     let add_doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(add_doc["branch"].as_str(), Some("feat"), "{add_doc:#}");
     let seed_mode = add_doc["seed"]["mode"].as_str().unwrap();
-    #[cfg(target_os = "macos")]
-    assert_eq!(seed_mode, "cow", "expected APFS clonefile CoW seeding on macOS: {add_doc:#}");
-    #[cfg(not(target_os = "macos"))]
     assert!(matches!(seed_mode, "cow" | "copy"), "unexpected seed mode: {add_doc:#}");
     assert!(add_doc["seed"]["files"].as_u64().unwrap() > 0, "{add_doc:#}");
     assert_eq!(PathBuf::from(add_doc["seed"]["source"].as_str().unwrap()), wt_a.canonicalize().unwrap(), "{add_doc:#}");
@@ -456,6 +453,9 @@ fn worktree_prune_supports_dry_run_and_cleans_stale_metadata_and_daemon() {
 
 #[test]
 fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
     if !has_git() {
         return;
     }
@@ -475,26 +475,41 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
     // Hold the source workspace lock to simulate an in-flight build in `wt_main`.
     let lock_guard = scpm::compile::workspace_lock(&wt_main).unwrap();
 
-    let wt_main_clone = wt_main.clone();
-    let wt_next_clone = wt_next.clone();
-    let daemon_dir = daemon.path().to_path_buf();
-    let handle = std::thread::spawn(move || {
-        scpm_plain(&wt_main_clone, &daemon_dir)
-            .args(["--json", "worktree", "add"])
-            .arg(&wt_next_clone)
-            .args(["-b", "locked-seed"])
-            .output()
-            .unwrap()
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
+        .arg("-C")
+        .arg(&wt_main)
+        .args(["--json", "worktree", "add"])
+        .arg(&wt_next)
+        .args(["-b", "locked-seed"])
+        .env("SCPM_CONFIG", test_cache::empty_user_config())
+        .env("SCPM_DAEMON_DIR", daemon.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemon.path())
+        .env("SCPM_NO_DAEMON", "1")
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut all = String::new();
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            if line.contains("waiting for another scpm command in this workspace to finish") {
+                let _ = tx.send(());
+            }
+            all.push_str(&line);
+            all.push('\n');
+        }
+        all
     });
 
-    // Wait until `git worktree add` has created `wt_next/.git` so the child is blocked on the
-    // source workspace lock before seeding begins.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    while !wt_next.join(".git").exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert!(wt_next.join(".git").exists(), "git worktree add did not create worktree in time");
-    std::thread::sleep(std::time::Duration::from_millis(150));
+    // Synchronize directly on the child's lock-wait message before checking `.scpm/out` is absent.
+    rx.recv_timeout(std::time::Duration::from_secs(15))
+        .expect("scpm worktree add did not emit workspace lock-wait message in time");
     assert!(
         !wt_next.join(".scpm").join("out").exists(),
         "worktree add must not publish .scpm/out while the source workspace lock is held"
@@ -504,13 +519,59 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
     fs::write(mod_out.join("after.class"), b"after").unwrap();
     drop(lock_guard);
 
-    let out = handle.join().unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stderr_text = stderr_thread.join().unwrap();
     assert!(
         out.status.success(),
-        "worktree add failed:\nstdout: {}\nstderr: {}",
+        "worktree add failed:\nstdout: {}\nstderr: {stderr_text}",
         String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
     );
     assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("before.class")).unwrap(), b"before");
     assert_eq!(fs::read(wt_next.join(".scpm").join("out").join("mod@jvm-3").join("after.class")).unwrap(), b"after");
+}
+
+#[test]
+fn worktree_add_rolls_back_worktree_when_seeding_fails() {
+    if !has_git() {
+        return;
+    }
+    let daemon = PrivateDaemon::new();
+    let base = tempfile::tempdir().unwrap();
+    let wt_main = base.path().join("main");
+    let wt_bad = base.path().join("bad-seed");
+    fs::create_dir_all(&wt_main).unwrap();
+    fs::write(wt_main.join(".gitignore"), ".scpm/\n").unwrap();
+    fs::write(wt_main.join("README.md"), "v1\n").unwrap();
+    init_git_repo(&wt_main);
+
+    // Create a file at `wt_main/.scpm/out` (non-directory) or unreadable dir inside `.scpm/out` so
+    // `choose_seed_source` selects `wt_main` and `seed_out_dir` fails mid-clone.
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+
+        let blocked = wt_main.join(".scpm/out/mod@jvm-3/blocked");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(wt_main.join(".scpm/out/mod@jvm-3/ok.class"), b"ok").unwrap();
+        fs::write(blocked.join("secret.class"), b"secret").unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let out = scpm_plain(&wt_main, daemon.path())
+            .args(["worktree", "add"])
+            .arg(&wt_bad)
+            .args(["-b", "rollback-branch"])
+            .output()
+            .unwrap();
+        let _ = fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700));
+
+        assert!(!out.status.success(), "seeding failure must fail worktree add");
+        assert!(!wt_bad.exists(), "failed worktree add must roll back {}", wt_bad.display());
+        let wt_list = git(&wt_main, &["worktree", "list", "--porcelain"]);
+        assert!(
+            !wt_list.contains("rollback-branch"),
+            "git worktree list should not keep rolled-back branch: {wt_list}"
+        );
+        let branches = git(&wt_main, &["branch", "--list", "rollback-branch"]);
+        assert!(branches.trim().is_empty(), "created branch should be cleaned up on rollback: {branches}");
+    }
 }

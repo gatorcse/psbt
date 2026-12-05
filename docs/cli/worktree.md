@@ -1,6 +1,6 @@
 # `scpm worktree`
 
-Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs and portable Zinc analysis so the first compile in a new worktree is incremental.
+Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs and portable Zinc analysis so the first compile in a new worktree can run incrementally when a sibling worktree has reusable outputs.
 
 ## Examples
 

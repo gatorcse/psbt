@@ -1193,6 +1193,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             }
             WorktreeAction::Prune { dry_run } => {
                 let report = crate::worktree::prune(&start, crate::worktree::PruneOptions { dry_run })?;
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
                 if cli.json {
                     print_json(&report)?;
                 } else {
