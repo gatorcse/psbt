@@ -65,6 +65,7 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'scpm test', link: '/cli/test' },
       { text: 'scpm ci', link: '/cli/ci' },
       { text: 'scpm run', link: '/cli/run' },
+      { text: 'scpm console', link: '/cli/console' },
       { text: 'scpm daemon', link: '/cli/daemon' },
       { text: 'scpm mcp', link: '/cli/mcp' },
       { text: 'scpm bsp', link: '/cli/bsp' },
@@ -74,6 +75,7 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'scpm ide', link: '/cli/ide' },
       { text: 'scpm idea', link: '/cli/idea' },
       { text: 'scpm doctor', link: '/cli/doctor' },
+      { text: 'scpm worktree', link: '/cli/worktree' },
     ],
   },
 ]

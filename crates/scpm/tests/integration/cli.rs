@@ -517,6 +517,49 @@ fn run_target_must_also_pass_the_global_filter() {
 }
 
 #[test]
+fn console_target_validation_and_filter_errors() {
+    // Omitting target in a multi-module workspace explains what to name.
+    scpm(&fixture("basic"))
+        .arg("console")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("name the one to start a console for"));
+
+    // Ambiguous cross-built module lists matching variants.
+    scpm(&fixture("basic"))
+        .args(["console", "util"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`util` matches 2 variants; name one: util@jvm-2.13, util@jvm-3"));
+
+    // Global --filter excludes the target.
+    scpm(&fixture("basic"))
+        .args(["-F", "javalib", "console", "util"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`util` is excluded by --filter"));
+    scpm(&fixture("basic"))
+        .args(["-F", "!core", "console", "core"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("`core` is excluded by --filter"));
+
+    // Java-only modules (`scala: none`) have no Scala REPL (and emit usage JSON with --json).
+    scpm(&fixture("basic"))
+        .args(["console", "javalib"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("is a Java-only variant (`scala: none`) and has no Scala REPL"));
+
+    let out = scpm(&fixture("basic")).args(["--json", "console", "javalib"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false);
+    assert_eq!(doc["error"]["kind"], "usage");
+    assert!(doc["error"]["message"].as_str().unwrap().contains("scala: none"));
+}
+
+#[test]
 fn single_module_project_without_workspace_file() {
     let dir = workspace(&[("scpm.yaml", "name: solo\nscala: '2.13.18'\n")]);
     assert_eq!(stdout(dir.path(), &["ls"]), "solo@jvm-2.13  .\n");

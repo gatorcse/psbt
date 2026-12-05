@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cli;
 pub mod compile;
 pub mod config;
+pub mod console;
 pub mod convert;
 pub mod coord;
 pub mod credentials;
@@ -46,6 +47,7 @@ pub mod version;
 pub mod why;
 pub mod worker;
 pub mod workspace;
+pub mod worktree;
 pub mod yaml_blocks;
 
 /// Locks a mutex, recovering its guard if a panicking thread poisoned it.

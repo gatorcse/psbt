@@ -98,17 +98,48 @@ pub fn test_classes_dir(root: &Path, id: &str) -> PathBuf {
     root.join(".scpm/out").join(id).join("test-classes")
 }
 
-/// The runtime classpath of a variant as files: its own outputs and resources, upstream
-/// modules' outputs and resources, then locked jars. Missing outputs or jars are errors
-/// (missing resource directories are just skipped).
-pub fn runtime_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<PathBuf>, CompileError> {
-    let (cp, required) = runtime_entries(tc, v, test)?;
+/// Existing resource directories under `root`, in declared order.
+pub(crate) fn existing_resource_dirs(root: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter().map(|r| root.join(r)).filter(|p| p.is_dir()).collect()
+}
+
+/// Appends one locked [`ClasspathEntry`] (classes dir + existing upstream resources, or artifact
+/// path) to `cp` and records its required-to-exist path index in `required`.
+pub(crate) fn push_classpath_entry(
+    tc: &Toolchain,
+    entry: &ClasspathEntry,
+    cp: &mut Vec<PathBuf>,
+    required: &mut Vec<usize>,
+) {
+    required.push(cp.len());
+    match entry {
+        ClasspathEntry::Module { module } => {
+            cp.push(classes_dir(&tc.ws.root, module));
+            if let Some(up) = tc.ws.variant(module) {
+                cp.extend(existing_resource_dirs(&tc.ws.root, &up.resources));
+            }
+        }
+        ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
+    }
+}
+
+/// Checks that every required classpath entry index in `cp` exists on disk.
+pub(crate) fn verify_required_paths(cp: &[PathBuf], required: &[usize]) -> Result<(), CompileError> {
     if let Some(missing) = required.iter().map(|&i| &cp[i]).find(|p| !p.exists()) {
         return Err(CompileError::Setup(format!(
             "{} is missing; run `scpm install` / `scpm compile`",
             missing.display()
         )));
     }
+    Ok(())
+}
+
+/// The runtime classpath of a variant as files: its own outputs and resources, upstream
+/// modules' outputs and resources, then locked jars. Missing outputs or jars are errors
+/// (missing resource directories are just skipped).
+pub fn runtime_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<PathBuf>, CompileError> {
+    let (cp, required) = runtime_entries(tc, v, test)?;
+    verify_required_paths(&cp, &required)?;
     Ok(cp)
 }
 
@@ -122,30 +153,19 @@ pub fn runtime_classpath_unchecked(tc: &Toolchain, v: &Variant, test: bool) -> R
 fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathBuf>, Vec<usize>), CompileError> {
     let ws = tc.ws;
     let kind = if test { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
-    let resources =
-        |dirs: &[PathBuf]| -> Vec<PathBuf> { dirs.iter().map(|r| ws.root.join(r)).filter(|p| p.is_dir()).collect() };
     let mut required = Vec::new();
     let mut cp = Vec::new();
     if test {
         required.push(cp.len());
         cp.push(test_classes_dir(&ws.root, &v.id));
-        cp.extend(resources(&v.test_resources));
+        cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
     }
     required.push(cp.len());
     cp.push(classes_dir(&ws.root, &v.id));
-    cp.extend(resources(&v.resources));
+    cp.extend(existing_resource_dirs(&ws.root, &v.resources));
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| install::InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {
-        required.push(cp.len());
-        match entry {
-            ClasspathEntry::Module { module } => {
-                cp.push(classes_dir(&ws.root, module));
-                if let Some(up) = ws.variant(module) {
-                    cp.extend(resources(&up.resources));
-                }
-            }
-            ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
-        }
+        push_classpath_entry(tc, entry, &mut cp, &mut required);
     }
     Ok((cp, required))
 }
@@ -263,7 +283,13 @@ fn run_variant_tests(
     if let Err(e) = write_junit(&tc.ws.root, v, report, &cases, status, message.as_deref()) {
         reporter.emit(Event::Log { task: task.clone(), level: "warn".into(), message: format!("JUnit report: {e}") });
     }
-    reporter.emit(Event::TaskEnd { task, status, duration_ms: started.elapsed().as_millis() as u64, message });
+    reporter.emit(Event::TaskEnd {
+        task,
+        status,
+        duration_ms: started.elapsed().as_millis() as u64,
+        message,
+        compiled_sources: None,
+    });
     status == TaskStatus::Ok
 }
 

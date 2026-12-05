@@ -240,6 +240,7 @@ const CLI_PAGES = [
   { file: 'cli/test.md', marker: 'CLI:test', calls: [['test']] },
   { file: 'cli/ci.md', marker: 'CLI:ci', calls: [['ci']] },
   { file: 'cli/run.md', marker: 'CLI:run', calls: [['run']] },
+  { file: 'cli/console.md', marker: 'CLI:console', calls: [['console']] },
   { file: 'cli/daemon.md', marker: 'CLI:daemon', calls: [['daemon'], ['daemon', 'ls'], ['daemon', 'top'], ['daemon', 'stop'], ['daemon', 'logs']] },
   { file: 'cli/mcp.md', marker: 'CLI:mcp', calls: [['mcp']] },
   { file: 'cli/bsp.md', marker: 'CLI:bsp', calls: [['bsp']] },
@@ -249,6 +250,7 @@ const CLI_PAGES = [
   { file: 'cli/ide.md', marker: 'CLI:ide', calls: [['ide'], ['ide', 'metals'], ['ide', 'idea'], ['ide', 'launch']] },
   { file: 'cli/idea.md', marker: 'CLI:idea', calls: [['idea']] },
   { file: 'cli/doctor.md', marker: 'CLI:doctor', calls: [['doctor']] },
+  { file: 'cli/worktree.md', marker: 'CLI:worktree', calls: [['worktree'], ['worktree', 'add'], ['worktree', 'prune']] },
 ]
 
 function renderCliSections(bin) {

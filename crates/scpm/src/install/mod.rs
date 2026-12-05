@@ -26,8 +26,8 @@ mod plan;
 pub use fetch::{classpath_files, fetch_items};
 pub(crate) use plan::classpath_request;
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, semanticdb_boot, semanticdb_enabled,
-    semanticdb_version, test_runner_boot, worker_boot,
+    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, repl_boot, scala3_uses_repl_artifact,
+    semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot, worker_boot,
 };
 
 use fetch::{fetch_items_of, restore_keys};
@@ -1224,12 +1224,35 @@ mod tests {
     #[test]
     fn boot_roots_per_scala_version() {
         let s3 = boot_roots("3.9.0");
+        assert_eq!(s3.len(), 3);
         assert_eq!(s3[0].roots[0], "org.scala-lang:scala3-compiler_3:3.9.0");
         assert_eq!(s3[1].roots[0], "org.scala-lang:scala3-sbt-bridge:3.9.0");
         assert_eq!(s3[1].name, "compiler-bridge@3.9.0");
+        assert_eq!(s3[2].name, "scala-repl@3.9.0");
+        assert_eq!(s3[2].roots, ["org.scala-lang:scala3-repl_3:3.9.0"]);
+        assert!(s3[2].transitive);
+
+        let s3_rc = boot_roots("3.8.0-RC1");
+        assert_eq!(s3_rc.len(), 3);
+        assert_eq!(s3_rc[2].name, "scala-repl@3.8.0-RC1");
+
+        for older in ["3.7.4", "3.3.4", "2.13.18", "2.12.21"] {
+            assert_eq!(boot_roots(older).len(), 2, "{older} bundles the REPL in scala-compiler");
+        }
+
         let s2 = boot_roots("2.13.18");
         assert_eq!(s2[1].roots[0], format!("org.scala-sbt:compiler-bridge_2.13:{ZINC_VERSION}"));
         assert_eq!(s2[1].name, format!("compiler-bridge@2.13.18+zinc-{ZINC_VERSION}"), "a Zinc upgrade re-resolves it");
+    }
+
+    #[test]
+    fn scala3_repl_artifact_detection() {
+        for v in ["3.9.0", "3.8.0", "3.8.0-RC1", "3.10.2-RC2"] {
+            assert!(scala3_uses_repl_artifact(v), "{v} should use scala3-repl_3");
+        }
+        for v in ["3.7.4", "3.3.4", "2.13.18", "2.12.21", "3.foo.8"] {
+            assert!(!scala3_uses_repl_artifact(v), "{v} should not use scala3-repl_3");
+        }
     }
 
     #[test]
