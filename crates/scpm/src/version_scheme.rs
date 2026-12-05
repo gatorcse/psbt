@@ -116,6 +116,9 @@ pub fn is_compatible(scheme: VersionScheme, current: &str, candidate: &str) -> b
         VersionScheme::Pvp => 2,
         VersionScheme::Strict | VersionScheme::Always => unreachable!(),
     };
+    if flavor_suffix(current) != flavor_suffix(candidate) {
+        return false;
+    }
     (0..prefix_len).all(|i| cur.get(i).copied().unwrap_or(0) == cand.get(i).copied().unwrap_or(0))
 }
 
@@ -146,9 +149,7 @@ pub fn pick_candidates(
         if !allow_pre && is_prerelease(v) {
             continue;
         }
-        if let (Some(cf), Some(vf)) = (cur_flavor, flavor_suffix(v))
-            && cf != vf
-        {
+        if cur_flavor != flavor_suffix(v) {
             continue;
         }
         let mv = MavenVersion::parse(v);
@@ -223,8 +224,12 @@ mod tests {
         assert_eq!(c_pre.compatible.as_deref(), Some("0.14.14"));
         assert_eq!(c_pre.latest.as_deref(), Some("0.16.0-RC1"));
 
-        let guava: Vec<String> = ["33.4.0-jre", "33.5.0-android", "33.5.0-jre"].into_iter().map(String::from).collect();
+        let guava: Vec<String> =
+            ["33.4.0-jre", "33.5.0-android", "33.5.0", "33.5.0-jre"].into_iter().map(String::from).collect();
         let g = pick_candidates(&guava, "33.4.0-jre", VersionScheme::EarlySemver, false);
         assert_eq!(g.compatible.as_deref(), Some("33.5.0-jre"));
+        assert_eq!(g.latest.as_deref(), Some("33.5.0-jre"));
+        assert!(!is_compatible(VersionScheme::EarlySemver, "33.4.0-jre", "33.5.0-android"));
+        assert!(!is_compatible(VersionScheme::EarlySemver, "33.4.0-jre", "33.5.0"));
     }
 }

@@ -1,10 +1,11 @@
 //! Dependency maintenance commands (`add`, `remove`, `update`, `outdated`, `dedupe`) and shared
 //! MCP write-tool implementations (design §5.4, §5.5, §9.3).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use serde_yaml_ng::Value;
@@ -167,19 +168,33 @@ fn parse_exact_or_catalog(ver: &str) -> Result<VersionSpec, DepsError> {
 }
 
 /// Lazy one-shot or persistent sidecar handle so a single command reuses one resolver JVM.
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), DepsError> {
+    if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+        return Err(DepsError::Command("was stopped (request cancelled)".into()));
+    }
+    Ok(())
+}
+
 struct SidecarSession<'a> {
     slot: Option<&'a ResolverSlot>,
     oneshot: std::cell::OnceCell<Sidecar>,
     machine: &'a crate::machine::Machine,
     repos: &'a [Repo],
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl<'a> SidecarSession<'a> {
-    fn new(slot: Option<&'a ResolverSlot>, machine: &'a crate::machine::Machine, repos: &'a [Repo]) -> Self {
-        SidecarSession { slot, oneshot: std::cell::OnceCell::new(), machine, repos }
+    fn new(
+        slot: Option<&'a ResolverSlot>,
+        machine: &'a crate::machine::Machine,
+        repos: &'a [Repo],
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Self {
+        SidecarSession { slot, oneshot: std::cell::OnceCell::new(), machine, repos, cancel }
     }
 
     fn run<T>(&self, mut f: impl FnMut(&Sidecar) -> Result<T, crate::resolver::ResolverError>) -> Result<T, DepsError> {
+        check_cancelled(self.cancel.as_deref())?;
         if let Some(p) = &self.machine.proxy {
             for r in self.repos {
                 p.route(r.fetch_url())
@@ -280,16 +295,25 @@ fn rel_path(root: &Path, p: &Path) -> String {
 }
 
 /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
-/// `install` unless `no_install` is true. Rolls back all edits on any failure.
+/// `install` unless `no_install` is true. Rolls back all edits on any failure or cancellation.
 fn commit_edits(
     ws_root: &Path,
     edits: &BTreeMap<PathBuf, String>,
     no_install: bool,
     resolver: Option<Arc<ResolverSlot>>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Option<InstallSummary>, Vec<String>), DepsError> {
+    check_cancelled(cancel)?;
     let mut writer = Writer::default();
     for (path, content) in edits {
-        writer.write_or_replace(path, content)?;
+        if let Err(e) = writer.write_or_replace(path, content) {
+            writer.undo();
+            return Err(e.into());
+        }
+    }
+    if let Err(e) = check_cancelled(cancel) {
+        writer.undo();
+        return Err(e);
     }
     let loaded = workspace::load(ws_root).and_then(|w| Graph::build(&w).map(|g| (w, g)));
     let (new_ws, new_graph) = match loaded {
@@ -302,6 +326,10 @@ fn commit_edits(
     if no_install {
         return Ok((None, new_ws.warnings));
     }
+    if let Err(e) = check_cancelled(cancel) {
+        writer.undo();
+        return Err(e);
+    }
     let opts = InstallOptions { frozen: false, resolver, ..Default::default() };
     let mut summary = match install::install(&new_ws, &new_graph, opts) {
         Ok(s) => s,
@@ -310,6 +338,10 @@ fn commit_edits(
             return Err(DepsError::Install(e));
         }
     };
+    if let Err(e) = check_cancelled(cancel) {
+        writer.undo();
+        return Err(e);
+    }
     summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
     if let Ok(Some(lock)) = Lockfile::read(&new_ws.root)
         && let Ok((proj, _)) = install::host_projection(&lock)
@@ -335,6 +367,7 @@ pub struct AddOptions {
     pub variant: Option<String>,
     pub no_install: bool,
     pub dry_run: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -376,8 +409,7 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos);
-
+    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
     // Pre-parse all arguments and resolve bare versions before touching files.
     let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
     for raw in &opts.dependencies {
@@ -530,7 +562,7 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
     if opts.dry_run {
         return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
-    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver)?;
+    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
     Ok(AddReport { ok: true, dry_run: false, changes, install, warnings })
 }
 
@@ -609,6 +641,7 @@ pub struct RemoveOptions {
     pub prune_catalog: bool,
     pub no_install: bool,
     pub dry_run: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -666,7 +699,7 @@ pub fn remove(
                 let yaml_path = module_edit_path(opts.variant.as_deref(), sc.key());
                 let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
                 // Check exact match or fallback `org:name` matching `org::name`.
-                let matched_keys = matching_dep_keys(&parsed_mod, opts.variant.as_deref(), sc, dep_name);
+                let matched_keys = matching_dep_keys(&parsed_mod, opts.variant.as_deref(), sc, dep_name)?;
                 for key in matched_keys {
                     if let Some(next) = yaml_edit::remove_entry(&text, &refs, &key)? {
                         text = next;
@@ -708,16 +741,21 @@ pub fn remove(
     if opts.dry_run {
         return Ok(RemoveReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
-    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver)?;
+    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
     Ok(RemoveReport { ok: true, dry_run: false, changes, install, warnings })
 }
 
-fn matching_dep_keys(m: &ModuleFile, variant: Option<&str>, scope: DepScope, query: &str) -> Vec<String> {
+fn matching_dep_keys(
+    m: &ModuleFile,
+    variant: Option<&str>,
+    scope: DepScope,
+    query: &str,
+) -> Result<Vec<String>, DepsError> {
     let target = match variant {
         Some(sel) => m.variants.get(sel),
         None => Some(m),
     };
-    let Some(target) = target else { return Vec::new() };
+    let Some(target) = target else { return Ok(Vec::new()) };
     let keys: Vec<&String> = match scope {
         DepScope::Compile => target.dependencies.keys().collect(),
         DepScope::Provided => target.provided_dependencies.keys().collect(),
@@ -727,17 +765,24 @@ fn matching_dep_keys(m: &ModuleFile, variant: Option<&str>, scope: DepScope, que
     };
     let exact: Vec<String> = keys.iter().filter(|k| ***k == query).map(|k| (*k).clone()).collect();
     if !exact.is_empty() {
-        return exact;
+        return Ok(exact);
     }
-    // Convenience: allow `org:name` to match `org::name` or `org:::name` when unambiguous.
+    // Convenience: allow `org:name` to match `org::name` or `org:::name` only when unambiguous.
     if !query.contains("::") && query.contains(':') {
-        return keys
+        let matches: Vec<String> = keys
             .iter()
             .filter(|k| Coord::parse(k).is_ok_and(|c| format!("{}:{}", c.org, c.name) == query))
             .map(|k| (*k).clone())
             .collect();
+        if matches.len() > 1 {
+            return Err(DepsError::Usage(format!(
+                "`{query}` matches multiple declarations ({}); specify the full coordinate",
+                matches.join(", ")
+            )));
+        }
+        return Ok(matches);
     }
-    Vec::new()
+    Ok(Vec::new())
 }
 
 fn prune_unused_catalog_entries(
@@ -788,6 +833,18 @@ fn prune_unused_catalog_entries(
         collect_from_module(preset, &mut used_default, &mut used_named);
         for v in preset.variants.values() {
             collect_from_module(v, &mut used_default, &mut used_named);
+        }
+    }
+    for (coord, ver_str) in &ws.config.boms {
+        if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str.as_str()) {
+            match catalog {
+                None => {
+                    used_default.insert(coord.clone());
+                }
+                Some(name) => {
+                    used_named.entry(name).or_default().insert(coord.clone());
+                }
+            }
         }
     }
     let settings_path = settings_manifest_path(ws);
@@ -846,6 +903,7 @@ pub struct OutdatedOptions {
     pub filter: Vec<String>,
     pub pre: bool,
     pub scheme: Option<VersionScheme>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -879,6 +937,7 @@ pub struct OutdatedReport {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum DeclTarget {
     Catalog(String),
+    WorkspaceBom,
     Module(String),
 }
 
@@ -905,8 +964,67 @@ fn matches_dep_filter(coord: &Coord, filters: &[String]) -> bool {
     })
 }
 
+/// Presets extended by a module in depth-first application order (parents before children).
+fn module_extends_chain(ws: &Workspace, extends: &[String]) -> Vec<String> {
+    fn visit(ws: &Workspace, name: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        if let Some(preset) = ws.config.presets.get(name) {
+            for parent in &preset.extends {
+                visit(ws, parent, seen, out);
+            }
+            out.push(name.to_string());
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for name in extends {
+        visit(ws, name, &mut seen, &mut out);
+    }
+    out
+}
+
+fn selector_matches_variant(sel: &str, v: &crate::workspace::Variant) -> bool {
+    crate::selector::VariantSelector::parse(sel).is_ok_and(|parsed| parsed.matches(v.platform, v.scala.as_ref()))
+}
+
+fn variant_declares_bom_locally(
+    ws: &Workspace,
+    parsed_mod: &ModuleFile,
+    extends_chain: &[String],
+    v: &crate::workspace::Variant,
+    coord_str: &str,
+    expected_ver: &str,
+) -> bool {
+    if parsed_mod.variants.iter().any(|(sel, vm)| {
+        selector_matches_variant(sel, v) && scope_map_has_coord_version(vm, "boms", coord_str, expected_ver)
+    }) || scope_map_has_coord_version(parsed_mod, "boms", coord_str, expected_ver)
+    {
+        return true;
+    }
+    for pname in extends_chain.iter().rev() {
+        if let Some(preset) = ws.config.presets.get(pname)
+            && (preset.variants.iter().any(|(sel, vm)| {
+                selector_matches_variant(sel, v) && scope_map_has_coord_version(vm, "boms", coord_str, expected_ver)
+            }) || scope_map_has_coord_version(preset, "boms", coord_str, expected_ver))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: &[String]) -> Vec<DepGroup> {
-    let mut map: BTreeMap<(DeclTarget, String, String), DepGroup> = BTreeMap::new();
+    let mut parsed_mods: HashMap<String, (ModuleFile, Vec<String>)> = HashMap::new();
+    for m in &ws.modules {
+        let p = module_manifest_path(ws, m);
+        let mf = fs::read_to_string(&p).map(|t| parse_module_file(ws, &t)).unwrap_or_default();
+        let chain = module_extends_chain(ws, &mf.extends);
+        parsed_mods.insert(m.name.clone(), (mf, chain));
+    }
+
+    let mut map: BTreeMap<(DeclTarget, String, String, String), DepGroup> = BTreeMap::new();
     for v in ws.variants() {
         if !selected.contains(&v.id) {
             continue;
@@ -929,14 +1047,23 @@ fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: 
                 None => dep.coord.name.clone(),
             };
             let mm = format!("{}:{}", dep.coord.org, art);
+            let coord_str = dep.coord.to_string();
             let (target, source_label, effective_scope) = match dep.source.last() {
                 Some(VersionSource::Catalog { name, .. }) => {
                     let label = if name == "default" { "catalog".to_string() } else { format!("catalog:{name}") };
                     (DeclTarget::Catalog(name.clone()), label, scope_key.to_string())
                 }
+                _ if scope_key == "boms"
+                    && parsed_mods.get(&v.module).is_none_or(|(mf, chain)| {
+                        !variant_declares_bom_locally(ws, mf, chain, v, &coord_str, &dep.version)
+                    })
+                    && ws.config.boms.get(&coord_str).is_some_and(|ver| ver.0 == dep.version) =>
+                {
+                    (DeclTarget::WorkspaceBom, "workspace.boms".to_string(), scope_key.to_string())
+                }
                 _ => (DeclTarget::Module(v.module.clone()), v.module.clone(), scope_key.to_string()),
             };
-            let key = (target.clone(), dep.coord.to_string(), effective_scope.clone());
+            let key = (target.clone(), coord_str, effective_scope.clone(), dep.version.clone());
             let entry = map.entry(key).or_insert_with(|| DepGroup {
                 target,
                 coord: dep.coord.clone(),
@@ -953,16 +1080,24 @@ fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: 
     map.into_values().collect()
 }
 
-/// Fetches POM `info.versionScheme` metadata for `selected` JVM variants via `graph`.
-fn collect_pom_schemes(
+struct VariantMetadata {
+    resolved_versions: HashMap<String, Vec<String>>,
+    pom_schemes: HashMap<String, VersionScheme>,
+}
+
+/// Fetches resolved graph versions and POM `info.versionScheme` metadata for `selected` JVM
+/// variants (dependencies, BOMs, and compiler plugins).
+fn collect_variant_metadata(
     ws: &Workspace,
     graph: &Graph,
     selected: &BTreeSet<String>,
     session: &SidecarSession<'_>,
-    repos: &[Repo],
     cache: &Path,
-) -> HashMap<String, VersionScheme> {
-    let mut schemes = HashMap::new();
+    strict_errors: bool,
+    warnings: &mut Vec<String>,
+) -> Result<VariantMetadata, DepsError> {
+    let mut resolved_versions: HashMap<String, Vec<String>> = HashMap::new();
+    let mut pom_schemes: HashMap<String, VersionScheme> = HashMap::new();
     let host = crate::system::host().system.clone();
     let jdk = ws
         .config
@@ -972,25 +1107,39 @@ fn collect_pom_schemes(
         .map(|v| v.0.clone())
         .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(install::jdk_major))
         .unwrap_or_else(|| "25".to_string());
+    let mut ingest = |dg: crate::resolver::DependencyGraph| {
+        for node in dg.nodes {
+            resolved_versions.entry(node.module.clone()).or_default().push(node.version);
+            if let Some(raw) = &node.version_scheme
+                && let Some(parsed) = version_scheme::parse_scheme(raw)
+            {
+                pom_schemes.insert(node.module, parsed);
+            }
+        }
+    };
     for v in ws.variants() {
         if !selected.contains(&v.id) || v.platform != Platform::Jvm {
             continue;
         }
-        if v.dependencies.is_empty() && v.boms.is_empty() {
-            continue;
+        let mut reqs = Vec::new();
+        if !v.dependencies.is_empty() || !v.boms.is_empty() {
+            reqs.push(classpath_request(ws, graph, v, ClasspathKind::TestRuntime, &jdk));
         }
-        let req = classpath_request(ws, graph, v, ClasspathKind::TestRuntime, &jdk);
-        if let Ok(dg) = session.run(|s| s.graph(&req, &host, &jdk, repos, cache)) {
-            for node in dg.nodes {
-                if let Some(raw) = &node.version_scheme
-                    && let Some(parsed) = version_scheme::parse_scheme(raw)
-                {
-                    schemes.insert(node.module, parsed);
-                }
+        if !v.compiler_plugins.is_empty() {
+            reqs.push(install::plugin_request(v, &jdk));
+        }
+        for req in reqs {
+            match session.run(|s| s.graph(&req, &host, &jdk, session.repos, cache)) {
+                Ok(dg) => ingest(dg),
+                Err(e) if strict_errors => return Err(e),
+                Err(e) => warnings.push(format!(
+                    "could not inspect POM metadata for `{}` ({e}); compatibility falls back to `early-semver` unless `--scheme` is given",
+                    v.id
+                )),
             }
         }
     }
-    schemes
+    Ok(VariantMetadata { resolved_versions, pom_schemes })
 }
 
 pub fn outdated(
@@ -1009,15 +1158,20 @@ pub fn outdated(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos);
+    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
+    let mut warnings = ws.warnings.clone();
 
-    let pom_schemes = collect_pom_schemes(&ws, &graph, &selected, &session, &repos, &cache);
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
     let mut outdated_list = Vec::new();
     let mut checked = 0usize;
     let mut up_to_date = 0usize;
 
     let res: Result<(), DepsError> = (|| {
+        let pom_schemes = if opts.scheme.is_some() {
+            HashMap::new()
+        } else {
+            collect_variant_metadata(&ws, &graph, &selected, &session, &cache, false, &mut warnings)?.pom_schemes
+        };
         for g in groups {
             checked += 1;
             let mut common: Option<Vec<String>> = None;
@@ -1065,7 +1219,7 @@ pub fn outdated(
     session.finish();
     res?;
 
-    Ok(OutdatedReport { ok: true, outdated: outdated_list, checked, up_to_date, warnings: ws.warnings })
+    Ok(OutdatedReport { ok: true, outdated: outdated_list, checked, up_to_date, warnings })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1077,6 +1231,7 @@ pub struct UpdateOptions {
     pub scheme: Option<VersionScheme>,
     pub no_install: bool,
     pub dry_run: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1147,7 +1302,8 @@ pub fn update(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos);
+    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
+    let mut warnings = ws.warnings.clone();
 
     let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
@@ -1170,9 +1326,15 @@ pub fn update(
             )?;
         }
     } else {
-        let pom_schemes = collect_pom_schemes(&ws, &graph, &selected, &session, &repos, &cache);
         let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
+        let strict_schemes = !opts.latest && opts.scheme.is_none();
         let res: Result<(), DepsError> = (|| {
+            let pom_schemes = if opts.scheme.is_some() {
+                HashMap::new()
+            } else {
+                collect_variant_metadata(&ws, &graph, &selected, &session, &cache, strict_schemes, &mut warnings)?
+                    .pom_schemes
+            };
             for g in &groups {
                 let mut common: Option<Vec<String>> = None;
                 for mm in &g.maven_modules {
@@ -1205,13 +1367,33 @@ pub fn update(
     }
 
     if changes.is_empty() {
-        return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings: ws.warnings });
+        return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings });
     }
     if opts.dry_run {
-        return Ok(UpdateReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
+        return Ok(UpdateReport { ok: true, dry_run: true, changes, install: None, warnings });
     }
-    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver)?;
-    Ok(UpdateReport { ok: true, dry_run: false, changes, install, warnings })
+    let (install, mut commit_warnings) =
+        commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
+    for w in warnings {
+        if !commit_warnings.contains(&w) {
+            commit_warnings.insert(0, w);
+        }
+    }
+    Ok(UpdateReport { ok: true, dry_run: false, changes, install, warnings: commit_warnings })
+}
+
+fn push_unique_update_change(
+    changes: &mut Vec<UpdateChange>,
+    file: String,
+    source: String,
+    coord: String,
+    from: String,
+    to: String,
+    version_scheme: VersionScheme,
+) {
+    if !changes.iter().any(|c| c.file == file && c.source == source && c.coord == coord) {
+        changes.push(UpdateChange { file, source, coord, from, to, version_scheme });
+    }
 }
 
 fn apply_version_update(
@@ -1226,25 +1408,36 @@ fn apply_version_update(
     let ws_settings_path = settings_manifest_path(ws);
     match &g.target {
         DeclTarget::Catalog(cat_name) => {
-            let mut text = read_file_cached(file_bufs, &ws_settings_path)?;
+            let text = read_file_cached(file_bufs, &ws_settings_path)?;
             let updated = if cat_name == "default" {
                 yaml_edit::set_entry(&text, &["catalog"], &coord_str, new_ver)?
             } else {
                 yaml_edit::set_entry(&text, &["catalogs", cat_name], &coord_str, new_ver)?
             };
-            text = updated;
-            file_bufs.insert(ws_settings_path.clone(), text);
-            let rel = rel_path(&ws.root, &ws_settings_path);
-            if !changes.iter().any(|c| c.file == rel && c.source == g.source_label && c.coord == coord_str) {
-                changes.push(UpdateChange {
-                    file: rel,
-                    source: g.source_label.clone(),
-                    coord: coord_str,
-                    from: g.current.clone(),
-                    to: new_ver.to_string(),
-                    version_scheme: scheme,
-                });
-            }
+            file_bufs.insert(ws_settings_path.clone(), updated);
+            push_unique_update_change(
+                changes,
+                rel_path(&ws.root, &ws_settings_path),
+                g.source_label.clone(),
+                coord_str,
+                g.current.clone(),
+                new_ver.to_string(),
+                scheme,
+            );
+        }
+        DeclTarget::WorkspaceBom => {
+            let text = read_file_cached(file_bufs, &ws_settings_path)?;
+            let updated = yaml_edit::set_entry(&text, &["boms"], &coord_str, new_ver)?;
+            file_bufs.insert(ws_settings_path.clone(), updated);
+            push_unique_update_change(
+                changes,
+                rel_path(&ws.root, &ws_settings_path),
+                "workspace.boms".into(),
+                coord_str,
+                g.current.clone(),
+                new_ver.to_string(),
+                scheme,
+            );
         }
         DeclTarget::Module(mod_name) => {
             let Some(m) = ws.module(mod_name) else {
@@ -1253,67 +1446,120 @@ fn apply_version_update(
             let mod_path = module_manifest_path(ws, m);
             let mut mod_text = read_file_cached(file_bufs, &mod_path)?;
             let parsed_mod = parse_module_file(ws, &mod_text);
-            let mut updated_here = false;
-            // Check matching variant overrides first, then top-level module scope.
-            for (sel, vm) in &parsed_mod.variants {
-                if scope_map_has_coord(vm, &g.scope, &coord_str) {
-                    mod_text = yaml_edit::set_entry(&mod_text, &["variants", sel, &g.scope], &coord_str, new_ver)?;
-                    updated_here = true;
+            let selected_variants: Vec<&crate::workspace::Variant> =
+                g.variants.iter().filter_map(|vid| ws.variant(vid)).collect();
+
+            let mut remaining: Vec<&crate::workspace::Variant> = Vec::new();
+            let mut updated_mod_selectors: BTreeSet<String> = BTreeSet::new();
+            let mut updated_mod_top = false;
+
+            for v in &selected_variants {
+                let matching_sels: Vec<String> = parsed_mod
+                    .variants
+                    .iter()
+                    .filter(|(sel, vm)| {
+                        selector_matches_variant(sel, v)
+                            && scope_map_has_coord_version(vm, &g.scope, &coord_str, &g.current)
+                    })
+                    .map(|(sel, _)| sel.clone())
+                    .collect();
+                if !matching_sels.is_empty() {
+                    updated_mod_selectors.extend(matching_sels);
+                } else {
+                    remaining.push(*v);
                 }
             }
-            if scope_map_has_coord(&parsed_mod, &g.scope, &coord_str) {
-                mod_text = yaml_edit::set_entry(&mod_text, &[&g.scope], &coord_str, new_ver)?;
-                updated_here = true;
+            for sel in &updated_mod_selectors {
+                mod_text = yaml_edit::set_entry(&mod_text, &["variants", sel, &g.scope], &coord_str, new_ver)?;
             }
-            if updated_here {
+            if !remaining.is_empty() && scope_map_has_coord_version(&parsed_mod, &g.scope, &coord_str, &g.current) {
+                mod_text = yaml_edit::set_entry(&mod_text, &[&g.scope], &coord_str, new_ver)?;
+                updated_mod_top = true;
+                remaining.clear();
+            }
+            if !updated_mod_selectors.is_empty() || updated_mod_top {
                 file_bufs.insert(mod_path.clone(), mod_text);
-                changes.push(UpdateChange {
-                    file: rel_path(&ws.root, &mod_path),
-                    source: mod_name.clone(),
-                    coord: coord_str,
-                    from: g.current.clone(),
-                    to: new_ver.to_string(),
-                    version_scheme: scheme,
-                });
+                push_unique_update_change(
+                    changes,
+                    rel_path(&ws.root, &mod_path),
+                    mod_name.clone(),
+                    coord_str.clone(),
+                    g.current.clone(),
+                    new_ver.to_string(),
+                    scheme,
+                );
+            }
+            if remaining.is_empty() {
                 return Ok(());
             }
-            // Otherwise it came from a preset in `scpm-workspace.yaml` (or single-module `scpm.yaml`).
+
+            // Remaining variants inherit from a preset in this module's `extends` closure.
+            let chain = module_extends_chain(ws, &parsed_mod.extends);
             let mut ws_text = read_file_cached(file_bufs, &ws_settings_path)?;
             let mut preset_updated = false;
-            for (pname, preset) in &ws.config.presets {
-                for (sel, vm) in &preset.variants {
-                    if scope_map_has_coord(vm, &g.scope, &coord_str) {
-                        ws_text = yaml_edit::set_entry(
-                            &ws_text,
-                            &["presets", pname, "variants", sel, &g.scope],
-                            &coord_str,
-                            new_ver,
-                        )?;
-                        preset_updated = true;
+            for v in remaining {
+                for pname in chain.iter().rev() {
+                    let Some(preset) = ws.config.presets.get(pname) else { continue };
+                    let matching_sels: Vec<String> = preset
+                        .variants
+                        .iter()
+                        .filter(|(sel, vm)| {
+                            selector_matches_variant(sel, v)
+                                && scope_map_has_coord_version(vm, &g.scope, &coord_str, &g.current)
+                        })
+                        .map(|(sel, _)| sel.clone())
+                        .collect();
+                    if !matching_sels.is_empty() {
+                        for sel in matching_sels {
+                            ws_text = yaml_edit::set_entry(
+                                &ws_text,
+                                &["presets", pname, "variants", &sel, &g.scope],
+                                &coord_str,
+                                new_ver,
+                            )?;
+                            preset_updated = true;
+                        }
+                        break;
                     }
-                }
-                if scope_map_has_coord(preset, &g.scope, &coord_str) {
-                    ws_text = yaml_edit::set_entry(&ws_text, &["presets", pname, &g.scope], &coord_str, new_ver)?;
-                    preset_updated = true;
+                    if scope_map_has_coord_version(preset, &g.scope, &coord_str, &g.current) {
+                        ws_text = yaml_edit::set_entry(&ws_text, &["presets", pname, &g.scope], &coord_str, new_ver)?;
+                        preset_updated = true;
+                        break;
+                    }
                 }
             }
             if preset_updated {
                 file_bufs.insert(ws_settings_path.clone(), ws_text);
-                let rel = rel_path(&ws.root, &ws_settings_path);
-                if !changes.iter().any(|c| c.file == rel && c.coord == coord_str) {
-                    changes.push(UpdateChange {
-                        file: rel,
-                        source: "presets".into(),
-                        coord: coord_str,
-                        from: g.current.clone(),
-                        to: new_ver.to_string(),
-                        version_scheme: scheme,
-                    });
-                }
+                push_unique_update_change(
+                    changes,
+                    rel_path(&ws.root, &ws_settings_path),
+                    "presets".into(),
+                    coord_str,
+                    g.current.clone(),
+                    new_ver.to_string(),
+                    scheme,
+                );
             }
         }
     }
     Ok(())
+}
+
+fn scope_map_has_coord_version(m: &ModuleFile, scope_key: &str, coord: &str, expected: &str) -> bool {
+    let matches_inline = |v: Option<&crate::version::Ver>| {
+        v.is_some_and(
+            |s| matches!(VersionSpec::parse(s.as_str()), Ok(VersionSpec::Exact { ref version }) if version == expected),
+        )
+    };
+    match scope_key {
+        "dependencies" => matches_inline(m.dependencies.get(coord).map(|d| d.version())),
+        "providedDependencies" => matches_inline(m.provided_dependencies.get(coord).map(|d| d.version())),
+        "runtimeDependencies" => matches_inline(m.runtime_dependencies.get(coord).map(|d| d.version())),
+        "testDependencies" => matches_inline(m.test_dependencies.get(coord).map(|d| d.version())),
+        "compilerPlugins" => matches_inline(m.compiler_plugins.get(coord).map(|d| d.version())),
+        "boms" => matches_inline(m.boms.get(coord)),
+        _ => false,
+    }
 }
 
 fn parse_module_file(ws: &Workspace, text: &str) -> ModuleFile {
@@ -1329,21 +1575,6 @@ fn parse_module_file(ws: &Workspace, text: &str) -> ModuleFile {
         map.remove(Value::String("ide".to_string()));
     }
     serde_yaml_ng::from_value(val).unwrap_or_default()
-}
-
-fn scope_map_has_coord(m: &ModuleFile, scope_key: &str, coord: &str) -> bool {
-    let contains_inline = |v: Option<&crate::version::Ver>| {
-        v.is_some_and(|s| matches!(VersionSpec::parse(s.as_str()), Ok(VersionSpec::Exact { .. })))
-    };
-    match scope_key {
-        "dependencies" => contains_inline(m.dependencies.get(coord).map(|d| d.version())),
-        "providedDependencies" => contains_inline(m.provided_dependencies.get(coord).map(|d| d.version())),
-        "runtimeDependencies" => contains_inline(m.runtime_dependencies.get(coord).map(|d| d.version())),
-        "testDependencies" => contains_inline(m.test_dependencies.get(coord).map(|d| d.version())),
-        "compilerPlugins" => contains_inline(m.compiler_plugins.get(coord).map(|d| d.version())),
-        "boms" => contains_inline(m.boms.get(coord)),
-        _ => false,
-    }
 }
 
 fn read_file_cached(bufs: &mut BTreeMap<PathBuf, String>, path: &Path) -> Result<String, DepsError> {
@@ -1418,40 +1649,14 @@ pub fn dedupe(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos);
+    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, None);
+    let mut warnings = ws.warnings.clone();
 
-    // Collect resolved graph versions & POM `info.versionScheme` per maven module across selected variants.
-    let mut resolved_versions: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pom_schemes: HashMap<String, VersionScheme> = HashMap::new();
-    let host = crate::system::host().system.clone();
-    let jdk = ws
-        .config
-        .lock
-        .jdk
-        .as_ref()
-        .map(|v| v.0.clone())
-        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(install::jdk_major))
-        .unwrap_or_else(|| "25".to_string());
-    for v in ws.variants() {
-        if !selected.contains(&v.id) || v.platform != Platform::Jvm {
-            continue;
-        }
-        if v.dependencies.is_empty() && v.boms.is_empty() {
-            continue;
-        }
-        let req = classpath_request(&ws, &graph, v, ClasspathKind::TestRuntime, &jdk);
-        if let Ok(dg) = session.run(|s| s.graph(&req, &host, &jdk, &repos, &cache)) {
-            for node in dg.nodes {
-                resolved_versions.entry(node.module.clone()).or_default().push(node.version);
-                if let Some(raw) = &node.version_scheme
-                    && let Some(parsed) = version_scheme::parse_scheme(raw)
-                {
-                    pom_schemes.insert(node.module, parsed);
-                }
-            }
-        }
-    }
+    let meta = collect_variant_metadata(&ws, &graph, &selected, &session, &cache, false, &mut warnings);
     session.finish();
+    let meta = meta?;
+    let resolved_versions = meta.resolved_versions;
+    let pom_schemes = meta.pom_schemes;
 
     // Group by `(coord, scala_binary_bucket)` so Scala 3 (`_3`) and Scala 2.13 (`_2.13`)
     // catalog/module ecosystems aren't conflated if a named catalog intentionally separates them.
@@ -1528,23 +1733,21 @@ pub fn dedupe(
 
     if opts.check {
         let ok = changes.is_empty() && conflicts.is_empty();
-        return Ok(DedupeReport { ok, dry_run: true, changes, conflicts, install: None, warnings: ws.warnings });
+        return Ok(DedupeReport { ok, dry_run: true, changes, conflicts, install: None, warnings });
     }
     if opts.dry_run || changes.is_empty() {
-        return Ok(DedupeReport {
-            ok: true,
-            dry_run: opts.dry_run,
-            changes,
-            conflicts,
-            install: None,
-            warnings: ws.warnings,
-        });
+        return Ok(DedupeReport { ok: true, dry_run: opts.dry_run, changes, conflicts, install: None, warnings });
     }
-    let (install, mut warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver)?;
+    let (install, mut commit_warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, None)?;
     for c in &conflicts {
         warnings.push(c.message.clone());
     }
-    Ok(DedupeReport { ok: true, dry_run: false, changes, conflicts, install, warnings })
+    for w in warnings {
+        if !commit_warnings.contains(&w) {
+            commit_warnings.insert(0, w);
+        }
+    }
+    Ok(DedupeReport { ok: true, dry_run: false, changes, conflicts, install, warnings: commit_warnings })
 }
 
 #[cfg(test)]

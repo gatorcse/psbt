@@ -1463,6 +1463,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 variant,
                 no_install,
                 dry_run,
+                cancel: None,
             };
             let report = crate::deps::add(&start, &opts, None)?;
             if cli.json {
@@ -1481,6 +1482,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 prune_catalog,
                 no_install,
                 dry_run,
+                cancel: None,
             };
             let report = crate::deps::remove(&start, &opts, None)?;
             if cli.json {
@@ -1499,6 +1501,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 scheme: scheme.map(Into::into),
                 no_install,
                 dry_run,
+                cancel: None,
             };
             let report = crate::deps::update(&start, &opts, None)?;
             if cli.json {
@@ -1509,8 +1512,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
             Ok(())
         }
         Command::Outdated { dependencies, pre, scheme } => {
-            let opts =
-                crate::deps::OutdatedOptions { dependencies, filter: cli.filter, pre, scheme: scheme.map(Into::into) };
+            let opts = crate::deps::OutdatedOptions {
+                dependencies,
+                filter: cli.filter,
+                pre,
+                scheme: scheme.map(Into::into),
+                cancel: None,
+            };
             let report = crate::deps::outdated(&start, &opts, None)?;
             if cli.json {
                 print_json(&report)?;

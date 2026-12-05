@@ -14,6 +14,9 @@ pub struct EditError(pub String);
 /// Formats `s` as a YAML scalar that round-trips back to the exact string `s` (quoting versions
 /// like `'2.10'` or `'17'` that YAML would otherwise parse as floats or integers).
 pub fn yaml_scalar(s: &str) -> String {
+    if s.chars().any(char::is_control) {
+        return format_double_quoted(s);
+    }
     let safe_unquoted = !s.is_empty()
         && !s.starts_with([
             ' ', '\t', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
@@ -21,14 +24,16 @@ pub fn yaml_scalar(s: &str) -> String {
         && !s.ends_with([' ', '\t', ':'])
         && !s.contains(" #")
         && !s.contains(": ")
-        && !s.contains('\n')
-        && !s.contains('\r')
+        && !s.chars().any(|c| matches!(c, ',' | '[' | ']' | '{' | '}'))
         && matches!(serde_yaml_ng::from_str::<Value>(s), Ok(Value::String(ref parsed)) if parsed == s);
     if safe_unquoted { s.to_string() } else { format!("'{}'", s.replace('\'', "''")) }
 }
 
 /// Formats a mapping key as a YAML key (`'2.13'` when numeric/ambiguous, plain otherwise).
 pub fn yaml_key(k: &str) -> String {
+    if k.chars().any(char::is_control) {
+        return format_double_quoted(k);
+    }
     let needs_quotes = k.is_empty()
         || k.starts_with([
             ' ', '\t', '-', '?', ':', ',', '[', ']', '{', '}', '#', '&', '*', '!', '|', '>', '\'', '"', '%', '@', '`',
@@ -36,8 +41,36 @@ pub fn yaml_key(k: &str) -> String {
         || k.ends_with([' ', '\t'])
         || k.contains(": ")
         || k.contains(" #")
+        || k.chars().any(|c| matches!(c, ',' | '[' | ']' | '{' | '}'))
         || !matches!(serde_yaml_ng::from_str::<Value>(k), Ok(Value::String(ref parsed)) if parsed == k);
     if needs_quotes { format!("'{}'", k.replace('\'', "''")) } else { k.to_string() }
+}
+
+fn format_double_quoted(s: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xffff {
+                    let _ = write!(out, "\\u{code:04x}");
+                } else {
+                    let _ = write!(out, "\\U{code:08x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Sets `path... -> key` to `value` (as a YAML scalar formatted by [`yaml_scalar`]).
@@ -294,8 +327,13 @@ fn split_scalar_and_comment(rest: &str) -> Result<(&str, &str), EditError> {
     }
     if let Some(q @ ('\'' | '"')) = trimmed.chars().next() {
         let mut escape = false;
+        let mut skip_next = false;
         let mut close = None;
         for (i, c) in trimmed[1..].char_indices() {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             if q == '"' && escape {
                 escape = false;
                 continue;
@@ -305,6 +343,7 @@ fn split_scalar_and_comment(rest: &str) -> Result<(&str, &str), EditError> {
                 continue;
             }
             if c == '\'' && q == '\'' && trimmed[i + 2..].starts_with('\'') {
+                skip_next = true;
                 continue;
             }
             if c == q {
@@ -741,5 +780,20 @@ variants:
     fn refuses_shared_anchors_without_reformatting() {
         let src = "a: &x {k: 1}\ndependencies: *x\n";
         assert!(set_entry(src, &["dependencies"], "g:a", "1.0").is_err());
+    }
+
+    #[test]
+    fn quotes_flow_indicators_controls_and_preserves_escaped_single_quote_comments() {
+        let flow = "dependencies: { g:a: 1.0 }\n";
+        let with_comma = set_entry(flow, &["dependencies"], "g:a", "1.2,3.4").unwrap();
+        assert!(with_comma.contains("'1.2,3.4'"), "{with_comma}");
+
+        let multiline = set_entry(flow, &["dependencies"], "g:a", "a\nb").unwrap();
+        let parsed: Value = serde_yaml_ng::from_str(&multiline).unwrap();
+        assert_eq!(parsed["dependencies"]["g:a"], Value::String("a\nb".into()));
+
+        let escaped = "dependencies:\n  g:a: 'a''b' # keep comment\n";
+        let updated = set_entry(escaped, &["dependencies"], "g:a", "2.0.0").unwrap();
+        assert_eq!(updated, "dependencies:\n  g:a: 2.0.0 # keep comment\n");
     }
 }

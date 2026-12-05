@@ -24,7 +24,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current
 - Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
 - `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
-- Dependency maintenance (`scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`) with comment-preserving, rollback-safe YAML edits, `versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
+- Dependency maintenance (`scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`) with comment-preserving, rollback-safe YAML edits, POM `info.versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
 - Persistent lazy resolver sidecar per `scpm bsp` / `scpm mcp` server with 10-minute idle shutdown and automatic restart on crash or classpath change
 
 ### Compilation, Testing & Runtime

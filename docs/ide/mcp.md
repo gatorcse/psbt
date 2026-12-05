@@ -36,7 +36,7 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `classpath` | `target: string` (required), `kind?: compile\|runtime\|test-compile\|test-runtime` | Returns resolved classpath entries |
 | `add_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `catalog?: string`, `variant?: string`, `noInstall?: boolean`, `dryRun?: boolean` | Adds dependencies to module manifests/catalogs (comment-preserving, rollback-safe) and re-locks |
 | `remove_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `variant?: string`, `pruneCatalog?: boolean`, `noInstall?: boolean`, `dryRun?: boolean` | Removes dependencies from module manifests (optionally pruning unused catalog entries) and re-locks |
-| `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions within `versionScheme` bounds and re-locks |
+| `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions (compatible by default; `latest` may cross `versionScheme` bounds) and re-locks unless `noInstall` or `dryRun` |
 | `outdated` | `dependencies?: string[]`, `targets?: string[]`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always` | Lists outdated dependencies with compatible (`versionScheme`) and latest versions |
 
 ## Resources (2 available)

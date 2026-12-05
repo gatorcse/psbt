@@ -32,9 +32,10 @@ pub use plan::{
 
 use fetch::{fetch_items_of, restore_keys};
 use lock::{LazySidecar, native_notes, record_artifacts, resolve_with_sidecar};
+pub(crate) use plan::plugin_request;
 use plan::{
-    BootRoot, add_dependency, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots,
-    host_native_warnings, inputs_hash, semanticdb_roots,
+    BootRoot, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots, host_native_warnings,
+    inputs_hash, semanticdb_roots,
 };
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
@@ -630,10 +631,7 @@ fn install_moving(
             requests.insert((id.clone(), kind), req);
         }
         if !v.compiler_plugins.is_empty() {
-            let mut req = ResolveRequest { jdk_version: Some(ctx.jdk.clone()), ..Default::default() };
-            for p in &v.compiler_plugins {
-                add_dependency(&mut req, v, p);
-            }
+            let req = plugin_request(v, &ctx.jdk);
             labels.push((req.clone(), format!("the compiler plugins of {id}")));
             plugin_requests.insert(id.clone(), req);
         }

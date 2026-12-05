@@ -326,10 +326,10 @@ impl Server {
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
             "classpath" => self.classpath(&args),
-            "add_dependency" => self.add_dependency(&args),
-            "remove_dependency" => self.remove_dependency(&args),
-            "update" => self.update(&args),
-            "outdated" => self.outdated(&args),
+            "add_dependency" => self.add_dependency(&args, cancelled),
+            "remove_dependency" => self.remove_dependency(&args, cancelled),
+            "update" => self.update(&args, cancelled),
+            "outdated" => self.outdated(&args, cancelled),
             _ => Err(tool_error(format!("unknown tool `{name}`"))),
         }
     }
@@ -590,7 +590,7 @@ impl Server {
         Ok(doc)
     }
 
-    fn add_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+    fn add_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
         let opts = crate::deps::AddOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
@@ -599,12 +599,13 @@ impl Server {
             variant: args["variant"].as_str().map(str::to_string),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            cancel: Some(cancelled.clone()),
         };
         let report = crate::deps::add(&self.start, &opts, Some(self.resolver.clone()))?;
         Ok(serde_json::to_value(report)?)
     }
 
-    fn remove_dependency(&self, args: &Value) -> Result<Value, ToolError> {
+    fn remove_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
         let opts = crate::deps::RemoveOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
@@ -613,12 +614,13 @@ impl Server {
             prune_catalog: args["pruneCatalog"].as_bool().unwrap_or(false),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            cancel: Some(cancelled.clone()),
         };
         let report = crate::deps::remove(&self.start, &opts, Some(self.resolver.clone()))?;
         Ok(serde_json::to_value(report)?)
     }
 
-    fn update(&self, args: &Value) -> Result<Value, ToolError> {
+    fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
         let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
         let opts = crate::deps::UpdateOptions {
             dependencies: string_array(args, "dependencies"),
@@ -628,18 +630,20 @@ impl Server {
             scheme,
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            cancel: Some(cancelled.clone()),
         };
         let report = crate::deps::update(&self.start, &opts, Some(self.resolver.clone()))?;
         Ok(serde_json::to_value(report)?)
     }
 
-    fn outdated(&self, args: &Value) -> Result<Value, ToolError> {
+    fn outdated(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
         let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
         let opts = crate::deps::OutdatedOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             pre: args["pre"].as_bool().unwrap_or(false),
             scheme,
+            cancel: Some(cancelled.clone()),
         };
         let report = crate::deps::outdated(&self.start, &opts, Some(self.resolver.clone()))?;
         Ok(serde_json::to_value(report)?)
@@ -829,6 +833,8 @@ fn tools() -> Value {
     let read_only = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
     let build =
         json!({"readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false});
+    let write_destructive =
+        json!({"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": false});
     let schema = |props: Value, required: Value| json!({"type": "object", "properties": props, "required": required, "additionalProperties": false});
     json!([
         {"name": "compile", "description": "Compile modules (and their dependencies). Unchanged modules are skipped. Returns problems only.",
@@ -863,7 +869,7 @@ fn tools() -> Value {
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
          }), json!(["dependencies"])),
-         "annotations": build},
+         "annotations": write_destructive},
         {"name": "remove_dependency", "description": "Remove dependencies from module manifests and update the lockfile.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates (`org::name`, `org:name`) or workspace module names to remove"},
@@ -874,7 +880,7 @@ fn tools() -> Value {
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
          }), json!(["dependencies"])),
-         "annotations": build},
+         "annotations": write_destructive},
         {"name": "update", "description": "Update exact dependency versions within versionScheme compatibility bounds and re-lock.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to update (`org::name` or `org::name:version`); default: all"},
@@ -885,7 +891,7 @@ fn tools() -> Value {
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview updates without modifying files"}
          }), json!([])),
-         "annotations": build},
+         "annotations": write_destructive},
         {"name": "outdated", "description": "Check dependencies for newer compatible and latest versions.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to check; default: all"},

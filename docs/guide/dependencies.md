@@ -132,7 +132,7 @@ During resolution and updates, `policy.versionConflicts` (`error` by default, `w
 
 ## Renovate automation
 
-The repository ships a shareable Renovate JSONata preset (`renovate/default.json`) covering `scpm.yaml` and `scpm-workspace.yaml` catalogs, plus a composite lockfile fix-up GitHub Action (`.github/actions/lock-fixup/action.yml`) for free hosted Renovate PRs:
+The repository ships a shareable Renovate JSONata preset (`renovate/default.json`) covering `scpm.yaml` and `scpm-workspace.yaml` catalogs (cross-build `::` / `:::` dependencies declared inside child module manifests need a local `scala:` version or `variants.<scala>` block for single-file matching; workspace catalogs and presets use `scpm-workspace.yaml`), plus a composite lockfile fix-up GitHub Action (`.github/actions/lock-fixup/action.yml`) for free hosted Renovate PRs:
 
 ```json
 {
@@ -144,9 +144,9 @@ The repository ships a shareable Renovate JSONata preset (`renovate/default.json
 ```yaml
 on:
   pull_request:
-    branches: ['renovate/**']
 jobs:
   lock-fixup:
+    if: startsWith(github.head_ref, 'renovate/')
     runs-on: ubuntu-24.04
     permissions:
       contents: write

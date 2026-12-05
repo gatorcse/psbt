@@ -184,6 +184,7 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
         "minimumReleaseAge": ws.config.policy.minimum_release_age,
         // Rejected as unsupported for now (so always empty), but part of the contract.
         "minimumReleaseAgeExclude": ws.config.policy.minimum_release_age_exclude,
+        "versionConflicts": ws.config.policy.version_conflicts,
         "nativeClassifiers": native_classifiers,
     });
     sha256_json(&inputs)
@@ -230,6 +231,14 @@ pub(super) fn scala_library(variant: &Variant) -> Option<String> {
     } else {
         format!("org.scala-lang:scala-library:{}", s.full)
     })
+}
+
+pub(crate) fn plugin_request(v: &Variant, jdk: &str) -> ResolveRequest {
+    let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
+    for p in &v.compiler_plugins {
+        add_dependency(&mut req, v, p);
+    }
+    req
 }
 
 /// The joint coursier request for one classpath of a variant: its own dependencies in the

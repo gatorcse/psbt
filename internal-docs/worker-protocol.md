@@ -209,7 +209,7 @@ Result: `{results: [...]}`, one per request in order: `{classpath: [entry], evic
 request's systems (an entry not on every system lists its `systems`, sorted), or `{bySystem:
 {<system>: [entry]}, evictions?}` when the per-system orders have a cycle, or `{error}`. An entry is `{group,
 artifact, version, classifier?, extension, url, file, repository}`. When evictions occurred, `evictions`
-contains `[{module, from?, requested, selected, versionScheme?, compatible, forced}]`.
+contains `[{module, from?, requested, selected, versionScheme?, compatible, forced}]`; `compatible` reflects a recognized POM `info.versionScheme` and defaults to `true` when the scheme is absent or unrecognized.
 
 Error codes besides the envelope's: `not_found` (`module`, `version`, `tried: [{repository, url,
 status}]`), `no_artifact` (`root`), `unauthorized` (`repository`, `url`, `status`), `transport`
