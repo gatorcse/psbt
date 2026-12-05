@@ -164,6 +164,27 @@ pub enum Command {
         #[arg(last = true)]
         args: Vec<String>,
     },
+    /// Compile a module and start an interactive Scala REPL on its classpath. The REPL runs
+    /// in the current directory (not the module's, and not `-C`'s).
+    Console {
+        /// Variant id or a module with a single variant; may be left out when there is only one
+        /// module.
+        target: Option<String>,
+        /// Include test classes, test resources, and test dependencies on the REPL classpath.
+        #[arg(long)]
+        tests: bool,
+        /// Extra JVM option passed to the REPL JVM (repeatable).
+        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+        jvm_opts: Vec<String>,
+        /// Start the REPL JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+        debug: Option<u16>,
+        #[arg(long)]
+        frozen: bool,
+        /// Extra arguments passed to the Scala REPL (after `--`).
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Manage the shared compile daemon.
     Daemon {
         #[command(subcommand)]
@@ -826,39 +847,10 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
                 eprintln!("warning: {warning}");
             }
-            let target = match (target, &ws.modules[..]) {
-                (Some(t), _) => t,
-                (None, [only]) => only.name.clone(),
-                (None, []) => return Err(Failure::Usage("the workspace has no modules to run".into())),
-                (None, modules) => {
-                    let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
-                    return Err(Failure::Usage(format!(
-                        "the workspace has {} modules; name the one to run: {}",
-                        names.len(),
-                        names.join(", ")
-                    )));
-                }
-            };
-            // The target must also pass the global --filter (an intersection, as for `classpath`).
-            let cwd = invocation_dir(&start)?;
-            let mut selected = filter::select(&ws, &graph, std::slice::from_ref(&target), &cwd)?;
-            if !cli.filter.is_empty() {
-                let allowed = filter::select(&ws, &graph, &cli.filter, &cwd)?;
-                selected.retain(|id| allowed.contains(id));
-                if selected.is_empty() {
-                    return Err(Failure::Usage(format!("`{target}` is excluded by --filter")));
-                }
-            }
-            let [id] = selected.iter().collect::<Vec<_>>()[..] else {
-                return Err(Failure::Usage(format!(
-                    "`{target}` matches {} variants; name one: {}",
-                    selected.len(),
-                    selected.iter().cloned().collect::<Vec<_>>().join(", ")
-                )));
-            };
+            let id = select_single_variant(&ws, &graph, target, &cli.filter, &start, "run")?;
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
-            let v = ws.variant(id).expect("selected ids exist");
+            let v = ws.variant(&id).expect("selected ids exist");
             {
                 let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
                 // Build output goes to stderr only; stdout belongs to the program.
@@ -878,6 +870,51 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 extra_jvm_options.push(testing::jdwp_option(port));
             }
             match testing::exec_main_with(&tc, v, main.as_deref(), &extra_jvm_options, &args) {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
+                Err(e) => Err(Failure::Command(e.to_string())),
+            }
+        }
+        Command::Console { target, tests, jvm_opts, debug, frozen, args } => {
+            let (ws, graph) = load(&start)?;
+            if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
+                eprintln!("warning: {warning}");
+            }
+            let id = select_single_variant(&ws, &graph, target, &cli.filter, &start, "start a console for")?;
+            let v = ws.variant(&id).expect("selected ids exist");
+            if v.platform != crate::platform::Platform::Jvm {
+                return Err(Failure::Usage(format!(
+                    "`{}` targets {} (`scpm console` only supports JVM variants)",
+                    v.id, v.platform
+                )));
+            }
+            if v.scala.is_none() {
+                return Err(Failure::Usage(format!(
+                    "`{}` is a Java-only variant (`scala: none`) and has no Scala REPL",
+                    v.id
+                )));
+            }
+            let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
+            let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+            {
+                let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+                // Build output goes to stderr only; stdout and stdin belong to the REPL.
+                let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
+                let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+                let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
+                let compiled = compile::compile(&tc, &graph, &target, compile::Scope { tests, runtime: true }, &handle);
+                // Stop the compile worker before the REPL starts.
+                handle.shutdown();
+                if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                    return Err(Failure::Silent);
+                }
+            }
+            let mut extra_jvm_options = jvm_opts;
+            if let Some(port) = debug {
+                extra_jvm_options.push(testing::jdwp_option(port));
+            }
+            let opts = crate::console::ConsoleOptions { tests, extra_jvm_options: &extra_jvm_options, args: &args };
+            match crate::console::exec_console(&tc, v, &opts) {
                 Ok(0) => Ok(()),
                 Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
                 Err(e) => Err(Failure::Command(e.to_string())),
@@ -1473,6 +1510,47 @@ struct LsRow {
     id: String,
     module: String,
     dir: String,
+}
+
+/// Selects the single variant targeted by `scpm run` or `scpm console`, intersecting with `-F`.
+fn select_single_variant(
+    ws: &Workspace,
+    graph: &Graph,
+    target: Option<String>,
+    global_filter: &[String],
+    start: &std::path::Path,
+    verb: &str,
+) -> Result<String, Failure> {
+    let target = match (target, &ws.modules[..]) {
+        (Some(t), _) => t,
+        (None, [only]) => only.name.clone(),
+        (None, []) => return Err(Failure::Usage(format!("the workspace has no modules to {verb}"))),
+        (None, modules) => {
+            let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+            return Err(Failure::Usage(format!(
+                "the workspace has {} modules; name the one to {verb}: {}",
+                names.len(),
+                names.join(", ")
+            )));
+        }
+    };
+    let cwd = invocation_dir(start)?;
+    let mut selected = filter::select(ws, graph, std::slice::from_ref(&target), &cwd)?;
+    if !global_filter.is_empty() {
+        let allowed = filter::select(ws, graph, global_filter, &cwd)?;
+        selected.retain(|id| allowed.contains(id));
+        if selected.is_empty() {
+            return Err(Failure::Usage(format!("`{target}` is excluded by --filter")));
+        }
+    }
+    let [id] = selected.iter().collect::<Vec<_>>()[..] else {
+        return Err(Failure::Usage(format!(
+            "`{target}` matches {} variants; name one: {}",
+            selected.len(),
+            selected.iter().cloned().collect::<Vec<_>>().join(", ")
+        )));
+    };
+    Ok(id.clone())
 }
 
 /// The canonical directory scpm runs in; path selectors are relative to it.

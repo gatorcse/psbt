@@ -11,6 +11,7 @@ pub mod cache;
 pub mod cli;
 pub mod compile;
 pub mod config;
+pub mod console;
 pub mod convert;
 pub mod coord;
 pub mod credentials;

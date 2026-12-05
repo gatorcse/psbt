@@ -64,6 +64,7 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'scpm test', link: '/cli/test' },
       { text: 'scpm ci', link: '/cli/ci' },
       { text: 'scpm run', link: '/cli/run' },
+      { text: 'scpm console', link: '/cli/console' },
       { text: 'scpm daemon', link: '/cli/daemon' },
       { text: 'scpm mcp', link: '/cli/mcp' },
       { text: 'scpm bsp', link: '/cli/bsp' },

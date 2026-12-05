@@ -41,6 +41,19 @@ pub fn bridge_boot(scala: &str) -> String {
     }
 }
 
+/// Whether a Scala version ships the REPL in a separate `scala3-repl_3` artifact (Scala 3.8+).
+pub fn scala3_uses_repl_artifact(scala: &str) -> bool {
+    let mut parts = scala.split('.');
+    let major = parts.next().and_then(|p| p.parse::<u32>().ok());
+    let minor = parts.next().and_then(|p| p.split('-').next()).and_then(|p| p.parse::<u32>().ok());
+    matches!((major, minor), (Some(3), Some(m)) if m >= 8)
+}
+
+/// Boot entry name of the Scala 3 REPL closure (Scala 3.8+).
+pub fn repl_boot(scala: &str) -> String {
+    format!("scala-repl@{scala}")
+}
+
 /// `temurin:25.0.1` → `25`, `21` → `21`.
 pub fn jdk_major(id: &str) -> Option<String> {
     let version = id.rsplit(':').next()?;
@@ -401,16 +414,21 @@ pub(super) struct BootRoot {
     pub(super) transitive: bool,
 }
 
-/// Boot closures (compiler and bridge) for a Scala version. The Scala 2 bridge comes from Zinc,
-/// so its name carries the Zinc version and a Zinc upgrade re-resolves it.
+/// Boot closures (compiler, bridge, and for Scala 3.8+, the separate REPL) for a Scala version.
+/// The Scala 2 bridge comes from Zinc, so its name carries the Zinc version and a Zinc upgrade
+/// re-resolves it.
 pub(super) fn boot_roots(full: &str) -> Vec<BootRoot> {
     let binary = crate::coord::scala_binary_version(full);
     let root = |name: String, root: String, transitive: bool| BootRoot { name, roots: vec![root], transitive };
     if binary == "3" {
-        vec![
+        let mut roots = vec![
             root(format!("scala-compiler@{full}"), format!("org.scala-lang:scala3-compiler_3:{full}"), true),
             root(bridge_boot(full), format!("org.scala-lang:scala3-sbt-bridge:{full}"), false),
-        ]
+        ];
+        if scala3_uses_repl_artifact(full) {
+            roots.push(root(repl_boot(full), format!("org.scala-lang:scala3-repl_3:{full}"), true));
+        }
+        roots
     } else {
         vec![
             root(format!("scala-compiler@{full}"), format!("org.scala-lang:scala-compiler:{full}"), true),
