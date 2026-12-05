@@ -332,10 +332,27 @@ fn lifecycle_framing_and_setup_without_resolution() {
     let conn: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".bsp/scpm.json")).unwrap()).unwrap();
     assert_eq!(conn["name"], "scpm");
     assert_eq!(conn["argv"][1], "bsp");
-    assert_eq!(Path::new(conn["argv"][0].as_str().unwrap()), bin.canonicalize().unwrap());
+    let recorded = Path::new(conn["argv"][0].as_str().unwrap());
+    assert_eq!(recorded, bin.as_path());
+    assert_eq!(recorded.canonicalize().unwrap(), bin.canonicalize().unwrap());
     assert!(String::from_utf8_lossy(&setup().stdout).starts_with("Up to date"));
     fs::write(ws.path().join(".bsp/scpm.json"), "{}").unwrap();
     assert!(!setup().status.success(), "someone else's file is left alone");
+
+    #[cfg(unix)]
+    {
+        // Invoking via a symlink (shim, Homebrew/mise, or `mbx` symlinked `target/`) preserves the
+        // invoked symlink path rather than canonicalizing it.
+        let shim_dir = tempfile::tempdir().unwrap();
+        let shim = shim_dir.path().join("scpm-shim");
+        std::os::unix::fs::symlink(&bin, &shim).unwrap();
+        let out = StdCommand::new(&shim).args(["bsp", "--setup", "--force"]).current_dir(ws.path()).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let conn: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".bsp/scpm.json")).unwrap()).unwrap();
+        let recorded = Path::new(conn["argv"][0].as_str().unwrap());
+        assert_eq!(recorded, shim.as_path());
+        assert_eq!(recorded.canonicalize().unwrap(), bin.canonicalize().unwrap());
+    }
 }
 
 #[test]
