@@ -332,22 +332,26 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     let CompilerOptions { scalac: scalac_options, javac: javac_options, .. } = compiler_options(tc, v, node.test)?;
 
     // The fingerprint covers everything that can change the output; equal fingerprints let us
-    // skip the worker entirely.
+    // skip the worker entirely. Paths inside the workspace are normalized relative to `ws.root`
+    // and sources are hashed by content sha256 so a CoW-seeded worktree at a different path with
+    // fresh git checkout mtimes gets a fast no-op hit without starting a JVM.
     let mut h = Sha256::new();
     // The variant's own compiler bridge (its boot name carries the Zinc version for Scala 2).
-    h.update(format!("v2\n{}\n{scala}\n{}\n{tools}", node.task(), install::bridge_boot(&scala)));
+    h.update(format!("v3\n{}\n{scala}\n{}\n{tools}", node.task(), install::bridge_boot(&scala)));
     for f in &sources {
-        let meta = fs::metadata(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
-        let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-        h.update(format!("src {} {} {mtime}\n", f.display(), meta.len()));
+        let len = fs::metadata(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?.len();
+        let digest = fetch::sha256_file(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
+        let rel = portable_path(&ws.root, f);
+        h.update(format!("src {rel} {len} {digest}\n"));
     }
     for (key, path) in &classpath {
-        h.update(format!("cp {}\n", key.clone().unwrap_or_else(|| path.display().to_string())));
+        h.update(format!("cp {}\n", key.clone().unwrap_or_else(|| portable_path(&ws.root, path))));
     }
     for up in upstream {
         h.update(format!("up {up}\n"));
     }
-    h.update(format!("scalac {scalac_options:?}\njavac {javac_options:?}\n"));
+    let hashed_scalac = portable_scalac_options(&ws.root, &scalac_options);
+    h.update(format!("scalac {hashed_scalac:?}\njavac {javac_options:?}\n"));
     let fingerprint = fetch::hex(&h.finalize());
 
     // The Scala library goes to the worker separately (after hashing, so a library change
@@ -395,6 +399,56 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         analysis,
         fingerprint_file: out_dir.join(fp_name),
     })
+}
+
+/// Normalizes paths inside `root` to `${WS}`-prefixed `/` form for portable fingerprints.
+fn portable_path(root: &Path, path: &Path) -> String {
+    match path.strip_prefix(root) {
+        Ok(rel) if rel.as_os_str().is_empty() => "${WS}".to_string(),
+        Ok(rel) => format!("${{WS}}/{}", rel.to_string_lossy().replace('\\', "/")),
+        Err(_) => path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+/// Normalizes workspace paths in scalac options (`-Xplugin:`, Scala 3 `-sourceroot` /
+/// `-semanticdb-target`, and Scala 2 `-P:semanticdb:sourceroot:` / `targetroot:`) for portable
+/// compile fingerprinting.
+fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(options.len());
+    let mut normalize_next = false;
+    for opt in options {
+        if normalize_next {
+            out.push(portable_path(root, Path::new(opt)));
+            normalize_next = false;
+            continue;
+        }
+        if opt == "-sourceroot" || opt == "-semanticdb-target" {
+            out.push(opt.clone());
+            normalize_next = true;
+            continue;
+        }
+        if let Some(plugins) = opt.strip_prefix("-Xplugin:") {
+            let sep = if cfg!(windows) { ";" } else { ":" };
+            let normalized: Vec<String> = plugins
+                .split(',')
+                .map(|cp| {
+                    if cp.is_empty() {
+                        return String::new();
+                    }
+                    let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
+                    entries.join(sep)
+                })
+                .collect();
+            out.push(format!("-Xplugin:{}", normalized.join(",")));
+        } else if let Some(p) = opt.strip_prefix("-P:semanticdb:sourceroot:") {
+            out.push(format!("-P:semanticdb:sourceroot:{}", portable_path(root, Path::new(p))));
+        } else if let Some(p) = opt.strip_prefix("-P:semanticdb:targetroot:") {
+            out.push(format!("-P:semanticdb:targetroot:{}", portable_path(root, Path::new(p))));
+        } else {
+            out.push(opt.clone());
+        }
+    }
+    out
 }
 
 /// `-Xplugin:` paths relative to the workspace root, made absolute: the compiler would
@@ -887,6 +941,7 @@ pub fn compile(
                                 status: TaskStatus::Skipped,
                                 duration_ms: 0,
                                 message: None,
+                                compiled_sources: None,
                             });
                             Ok(None)
                         }
@@ -921,11 +976,11 @@ pub fn compile(
 /// Compiles one node; returns its fingerprint, or `None` if it didn't compile.
 fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, CompileError> {
     let task = plan.node.task();
-    let end = |status: TaskStatus, duration_ms: u64, message: Option<String>| {
-        worker.reporter.emit(Event::TaskEnd { task: task.clone(), status, duration_ms, message });
+    let end = |status: TaskStatus, duration_ms: u64, message: Option<String>, compiled_sources: Option<u64>| {
+        worker.reporter.emit(Event::TaskEnd { task: task.clone(), status, duration_ms, message, compiled_sources });
     };
     if fs::read_to_string(&plan.fingerprint_file).is_ok_and(|old| old == plan.fingerprint) && plan.classes.is_dir() {
-        end(TaskStatus::UpToDate, 0, None);
+        end(TaskStatus::UpToDate, 0, None, Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
     let diagnostics_file = plan.fingerprint_file.with_extension("diagnostics.json");
@@ -941,7 +996,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         }
         fs::create_dir_all(&plan.classes).map_err(|e| CompileError::Setup(e.to_string()))?;
         let _ = fs::write(&plan.fingerprint_file, &plan.fingerprint);
-        end(TaskStatus::Ok, 0, Some("no sources".into()));
+        end(TaskStatus::Ok, 0, Some("no sources".into()), Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
     if let Some(tc_cache) = &test_classes_cache {
@@ -955,7 +1010,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         Ok(r) => r,
         Err(e) => {
             let _ = fs::remove_file(&plan.fingerprint_file);
-            end(TaskStatus::Crashed, elapsed, Some(e.to_string()));
+            end(TaskStatus::Crashed, elapsed, Some(e.to_string()), None);
             return Ok(None);
         }
     };
@@ -979,7 +1034,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     if fs::write(&tmp, serde_json::to_vec(&diagnostics).unwrap_or_default()).is_ok() {
         let _ = fs::rename(&tmp, &diagnostics_file);
     }
-    end(status, elapsed, result.message);
+    end(status, elapsed, result.message, Some(result.compiled_sources));
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))
 }
 
@@ -1054,6 +1109,54 @@ mod tests {
         assert_eq!(
             absolute_plugins(root, &opts),
             [format!("-Xplugin:/ws/tools/p.jar{sep}/ws/tools/support.jar,/ws/c.jar")]
+        );
+    }
+
+    #[test]
+    fn portable_paths_and_scalac_options_normalize_workspace_roots() {
+        let root_a = Path::new("/tmp/wt-a");
+        let root_b = Path::new("/tmp/wt-b");
+        assert_eq!(portable_path(root_a, root_a), "${WS}");
+        assert_eq!(portable_path(root_a, &root_a.join("src/Main.scala")), "${WS}/src/Main.scala");
+        assert_eq!(portable_path(root_a, Path::new("/cache/lib.jar")), "/cache/lib.jar");
+
+        let opts_a = vec![
+            format!("-Xplugin:{}/tools/p.jar,/cache/ext.jar", root_a.display()),
+            "-deprecation".to_string(),
+            "-Xsemanticdb".to_string(),
+            "-sourceroot".to_string(),
+            root_a.display().to_string(),
+            "-semanticdb-target".to_string(),
+            format!("{}/.scpm/out/app@jvm-3/classes", root_a.display()),
+            format!("-P:semanticdb:sourceroot:{}", root_a.display()),
+            format!("-P:semanticdb:targetroot:{}/.scpm/out/app@jvm-2.13/classes", root_a.display()),
+        ];
+        let opts_b = vec![
+            format!("-Xplugin:{}/tools/p.jar,/cache/ext.jar", root_b.display()),
+            "-deprecation".to_string(),
+            "-Xsemanticdb".to_string(),
+            "-sourceroot".to_string(),
+            root_b.display().to_string(),
+            "-semanticdb-target".to_string(),
+            format!("{}/.scpm/out/app@jvm-3/classes", root_b.display()),
+            format!("-P:semanticdb:sourceroot:{}", root_b.display()),
+            format!("-P:semanticdb:targetroot:{}/.scpm/out/app@jvm-2.13/classes", root_b.display()),
+        ];
+
+        assert_eq!(portable_scalac_options(root_a, &opts_a), portable_scalac_options(root_b, &opts_b));
+        assert_eq!(
+            portable_scalac_options(root_a, &opts_a),
+            vec![
+                "-Xplugin:${WS}/tools/p.jar,/cache/ext.jar",
+                "-deprecation",
+                "-Xsemanticdb",
+                "-sourceroot",
+                "${WS}",
+                "-semanticdb-target",
+                "${WS}/.scpm/out/app@jvm-3/classes",
+                "-P:semanticdb:sourceroot:${WS}",
+                "-P:semanticdb:targetroot:${WS}/.scpm/out/app@jvm-2.13/classes",
+            ]
         );
     }
 }
