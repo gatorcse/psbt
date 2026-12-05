@@ -81,7 +81,7 @@ Options:
 
 ## `--json` error envelope
 
-When `--json` is set, normal `scpm` commands emit a single JSON document on stdout (excluding `--help`, `--version`, and CLI parse output handled before command dispatch, `scpm run` and `scpm console` which hand stdout to the launched JVM program, and the stdio protocol servers `scpm mcp` and `scpm bsp` in serving mode; `scpm bsp --setup` and pre-launch errors from `scpm run` and `scpm console` still emit JSON):
+When `--json` is set, normal `scpm` commands emit a single JSON document on stdout (excluding `--help`, `--version`, and CLI parse output handled before command dispatch, `scpm run` and `scpm console` which hand stdout to the launched JVM program, and the stdio protocol servers `scpm mcp` and `scpm bsp` in serving mode; `scpm bsp --setup` and pre-launch errors from `scpm run` and `scpm console` still emit JSON, except compilation failures which are reported on stderr):
 - Config error (exit `2`): `{"ok": false, "error": {"kind": "config", "diagnostics": [...]}}`
 - Usage error (exit `2`): `{"ok": false, "error": {"kind": "usage", "message": "..."}}`
 - Command error (exit `1`): `{"ok": false, "error": {"kind": "command", "message": "..."}}`

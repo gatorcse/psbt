@@ -75,7 +75,7 @@ JVM flags (`jvmOptions:`) and environment variables (`env:`) configured on the m
 `scpm console` compiles a JVM Scala variant (and its upstream workspace dependencies), shuts down any foreground compile worker handle, and launches an interactive Scala REPL (`dotty.tools.repl.Main` for Scala 3, `scala.tools.nsc.MainGenericRunner` for Scala 2) in **your current working directory** with the variant's `scalacOptions`, compiler plugins, and release target:
 
 ```bash
-scpm console                      # single-module project
+scpm console                      # single-module, single-variant project
 scpm console app                  # multi-module workspace
 scpm console util@jvm-2.13        # specific cross-built variant
 scpm console app --tests          # include test classes, test resources, and testDependencies

@@ -9,7 +9,7 @@ Compile a single JVM Scala variant and its upstream workspace dependencies, then
 ## Examples
 
 ```bash
-# Single-module project
+# Single-module, single-variant project
 scpm console
 
 # Multi-module workspace

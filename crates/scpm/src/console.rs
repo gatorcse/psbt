@@ -79,8 +79,6 @@ fn artifact_identity(key: &str) -> String {
 /// `testDependencies`).
 pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec<PathBuf>, CompileError> {
     let ws = tc.ws;
-    let resources =
-        |dirs: &[PathBuf]| -> Vec<PathBuf> { dirs.iter().map(|r| ws.root.join(r)).filter(|p| p.is_dir()).collect() };
     let mut required = Vec::new();
     let mut cp = Vec::new();
     if tests {
@@ -90,30 +88,17 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
         if tc_dir.is_dir() {
             cp.push(tc_dir);
         }
-        cp.extend(resources(&v.test_resources));
+        cp.extend(crate::testing::existing_resource_dirs(&ws.root, &v.test_resources));
     }
     required.push(cp.len());
     cp.push(compile::classes_dir(&ws.root, &v.id));
-    cp.extend(resources(&v.resources));
+    cp.extend(crate::testing::existing_resource_dirs(&ws.root, &v.resources));
 
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
 
-    let push_entry = |entry: &ClasspathEntry, cp: &mut Vec<PathBuf>, required: &mut Vec<usize>| {
-        required.push(cp.len());
-        match entry {
-            ClasspathEntry::Module { module } => {
-                cp.push(compile::classes_dir(&ws.root, module));
-                if let Some(up) = ws.variant(module) {
-                    cp.extend(resources(&up.resources));
-                }
-            }
-            ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
-        }
-    };
-
     if tests {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
-            push_entry(entry, &mut cp, &mut required);
+            crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
         }
     } else {
         let mut seen_modules = BTreeSet::new();
@@ -127,7 +112,7 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
                     seen_artifacts.insert(artifact_identity(key));
                 }
             }
-            push_entry(entry, &mut cp, &mut required);
+            crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
         }
         for entry in ClasspathKind::Compile.entries(vlock) {
             let fresh = match entry {
@@ -135,17 +120,12 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
                 ClasspathEntry::Artifact(key) => seen_artifacts.insert(artifact_identity(key)),
             };
             if fresh {
-                push_entry(entry, &mut cp, &mut required);
+                crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
             }
         }
     }
 
-    if let Some(missing) = required.iter().map(|&i| &cp[i]).find(|p| !p.exists()) {
-        return Err(CompileError::Setup(format!(
-            "{} is missing; run `scpm install` / `scpm compile`",
-            missing.display()
-        )));
-    }
+    crate::testing::verify_required_paths(&cp, &required)?;
     Ok(cp)
 }
 
