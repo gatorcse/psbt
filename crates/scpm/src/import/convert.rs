@@ -106,16 +106,16 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
         let java_only = !proj.cross_paths && !proj.auto_scala_library;
         if !java_only && !has_any_supported_scala(proj) {
             let declared: Vec<String> = declared_scala_versions(proj);
+            let found = if declared.is_empty() { "none".to_string() } else { declared.join(", ") };
             warnings.push(ImportWarning {
                 scope: proj.id.clone(),
                 message: format!(
-                    "skipped sbt project `{}`: no supported Scala version (found {}; scpm supports Scala 2.12, 2.13, and 3)",
-                    proj.id,
-                    if declared.is_empty() { "none".to_string() } else { declared.join(", ") }
+                    "skipped sbt project `{}`: no supported Scala version (found {found}; scpm supports Scala 2.12, 2.13, and 3)",
+                    proj.id
                 ),
                 help: None,
             });
-            skipped_projects.insert(proj.id.clone(), "unsupported Scala version".to_string());
+            skipped_projects.insert(proj.id.clone(), format!("unsupported Scala version: {found}"));
             continue;
         }
 
@@ -137,9 +137,15 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
     }
 
     if candidates.is_empty() {
-        return Err(ImportError::Usage(
-            "no importable JVM modules found in the sbt build (only aggregates or JS/Native targets)".into(),
-        ));
+        let msg = if skipped_projects.is_empty() {
+            "no importable JVM modules found in the sbt build".to_string()
+        } else {
+            let mut reasons: Vec<String> =
+                skipped_projects.iter().map(|(id, reason)| format!("{id}: {reason}")).collect();
+            reasons.sort();
+            format!("no importable JVM modules found in the sbt build ({})", reasons.join("; "))
+        };
+        return Err(ImportError::Usage(msg));
     }
 
     // 2. Assign unique valid scpm module names.

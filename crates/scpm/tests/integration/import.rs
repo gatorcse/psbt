@@ -710,4 +710,35 @@ fn skips_out_of_root_unsupported_scala_file_repos_and_encodes_cross_overrides() 
     assert!(warnings.contains("no supported Scala version"));
     assert!(warnings.contains("HTTP/HTTPS"));
     assert!(warnings.contains("port the custom setting to `scpm.yaml`"));
+
+    // A build whose sole project has only unsupported Scala 2.11.12 fails clearly with the skip reason.
+    let only_211 = SbtBuildExport {
+        sbt_version: "1.10.7".into(),
+        root_base: root.display().to_string(),
+        root_project_id: "legacy".into(),
+        projects: vec![SbtProjectExport {
+            id: "legacy".into(),
+            name: "legacy".into(),
+            base: root.display().to_string(),
+            cross_paths: true,
+            auto_scala_library: true,
+            scala_version: Some("2.11.12".into()),
+            snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.11.12".into()), ..Default::default() }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let only_211_path = root.join("only-211.json");
+    fs::write(&only_211_path, serde_json::to_string(&only_211).unwrap()).unwrap();
+    let fail_out = scpm(&root)
+        .args(["--json", "import", "sbt", "--from-export"])
+        .arg(&only_211_path)
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let fail_val: Value = serde_json::from_slice(&fail_out).unwrap();
+    let msg = fail_val["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("legacy: unsupported Scala version: 2.11.12"), "unexpected error: {msg}");
 }
