@@ -631,7 +631,7 @@ fn install_moving(
             requests.insert((id.clone(), kind), req);
         }
         if !v.compiler_plugins.is_empty() {
-            let req = plugin_request(v, &ctx.jdk);
+            let req = plugin_request(ws, v, &ctx.jdk);
             labels.push((req.clone(), format!("the compiler plugins of {id}")));
             plugin_requests.insert(id.clone(), req);
         }

@@ -56,6 +56,8 @@ pub struct Server {
     build_lock: Mutex<()>,
     /// The build call in progress: its request id, cancellation flag, and test cancellation token.
     current: Mutex<Option<ActiveCall>>,
+    /// Active read-only tool calls (e.g., `outdated`) tracked for cancellation.
+    active_reads: Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>,
     /// Requests cancelled while waiting for the build lock.
     cancelled_ids: Mutex<std::collections::HashSet<String>>,
     /// Set when stdin closes: build calls still waiting for the lock never start.
@@ -114,6 +116,7 @@ impl Server {
             out: Arc::new(Mutex::new(out)),
             build_lock: Mutex::new(()),
             current: Mutex::new(None),
+            active_reads: Mutex::new(std::collections::HashMap::new()),
             cancelled_ids: Mutex::new(std::collections::HashSet::new()),
             closing: AtomicBool::new(false),
         }
@@ -238,13 +241,16 @@ impl Server {
         })
     }
 
-    /// Cancels the build call in progress, if any.
+    /// Cancels the build call and any active read-only calls in progress.
     fn cancel_current(&self) {
         // Bind first: a guard held in an `if let` scrutinee would live through `cancel`, which
         // locks `current` again (a self-deadlock).
         let running = lock(&self.current).as_ref().map(|c| c.id.clone());
         if let Some(id) = running {
             self.cancel(&id);
+        }
+        for flag in lock(&self.active_reads).values() {
+            flag.store(true, Ordering::SeqCst);
         }
     }
 
@@ -256,9 +262,15 @@ impl Server {
                 self.slot.cancel("was stopped (request cancelled)");
                 c.tests.cancel("was stopped (request cancelled)");
             }
-            // Not running yet (waiting for the build lock): skip it when its turn comes.
+            // Active read-only call or a build waiting for the lock.
             _ => {
-                lock(&self.cancelled_ids).insert(request_id.to_string());
+                drop(current);
+                let key = request_id.to_string();
+                if let Some(flag) = lock(&self.active_reads).get(&key) {
+                    flag.store(true, Ordering::SeqCst);
+                } else {
+                    lock(&self.cancelled_ids).insert(key);
+                }
             }
         }
     }
@@ -284,13 +296,19 @@ impl Server {
                 Some(ActiveCall { id: id.clone(), flag: cancelled.clone(), tests: test_cancel.clone() });
             guard
         });
-        // `closing` is checked after publishing `current`: either this sees it, or the EOF
-        // handler's `cancel_current` sees this call.
+        let read_key = (!builds).then(|| {
+            let key = id.to_string();
+            lock(&self.active_reads).insert(key.clone(), cancelled.clone());
+            key
+        });
+        // `closing` is checked after publishing `current` (or `active_reads`): either this sees it,
+        // or the EOF handler's `cancel_current` sees this call.
         let closing = builds && self.closing.load(Ordering::SeqCst);
         if lock(&self.cancelled_ids).remove(&id.to_string()) || closing {
-            // Only a build call published itself; a read-only one must not clear a running build.
             if builds {
                 *lock(&self.current) = None;
+            } else if let Some(key) = read_key {
+                lock(&self.active_reads).remove(&key);
             }
             return None;
         }
@@ -301,6 +319,8 @@ impl Server {
         .unwrap_or_else(|_| Err(tool_error(format!("internal error in `{name}`"))));
         if builds {
             *lock(&self.current) = None;
+        } else if let Some(key) = read_key {
+            lock(&self.active_reads).remove(&key);
         }
         // A cancelled request gets no response.
         (!cancelled.load(Ordering::SeqCst)).then(|| tool_result(id, result))

@@ -690,6 +690,15 @@ fn workspace_boms_presets_variants_and_ambiguous_remove_handling() {
     assert!(multi_yaml.contains("'3':\n    dependencies:\n      org.fix::dup: 1.2.0"), "{multi_yaml}");
     assert!(multi_yaml.contains("'2.13':\n    dependencies:\n      org.fix::dup: 1.1.0"), "{multi_yaml}");
 
+    // Updating both variants in the same file reports both distinct version-bump rows.
+    let upd_both = json_out(
+        &scpm_cmd(ws2.path(), cache.path())
+            .args(["--json", "update", "-F", "multi", "--no-install", "org.fix::dup:1.3.0"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(upd_both["changes"].as_array().unwrap().len(), 2, "{upd_both}");
+
     scpm_cmd(ws2.path(), cache.path())
         .args(["remove", "-F", "multi", "--no-install", "org.fix:ambig"])
         .assert()

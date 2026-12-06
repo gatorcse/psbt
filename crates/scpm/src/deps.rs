@@ -294,8 +294,21 @@ fn rel_path(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
+fn restore_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>) {
+    let lock_path = ws_root.join(crate::lockfile::LOCK_FILE);
+    match prev_lock {
+        Some(bytes) => {
+            let _ = fs::write(&lock_path, bytes);
+        }
+        None => {
+            let _ = fs::remove_file(&lock_path);
+        }
+    }
+}
+
 /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
-/// `install` unless `no_install` is true. Rolls back all edits on any failure or cancellation.
+/// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
+/// failure or cancellation.
 fn commit_edits(
     ws_root: &Path,
     edits: &BTreeMap<PathBuf, String>,
@@ -304,6 +317,7 @@ fn commit_edits(
     cancel: Option<&AtomicBool>,
 ) -> Result<(Option<InstallSummary>, Vec<String>), DepsError> {
     check_cancelled(cancel)?;
+    let prev_lock = (!no_install).then(|| fs::read(ws_root.join(crate::lockfile::LOCK_FILE)).ok()).flatten();
     let mut writer = Writer::default();
     for (path, content) in edits {
         if let Err(e) = writer.write_or_replace(path, content) {
@@ -335,11 +349,13 @@ fn commit_edits(
         Ok(s) => s,
         Err(e) => {
             writer.undo();
+            restore_lockfile(ws_root, prev_lock.as_deref());
             return Err(DepsError::Install(e));
         }
     };
     if let Err(e) = check_cancelled(cancel) {
         writer.undo();
+        restore_lockfile(ws_root, prev_lock.as_deref());
         return Err(e);
     }
     summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
@@ -1126,7 +1142,7 @@ fn collect_variant_metadata(
             reqs.push(classpath_request(ws, graph, v, ClasspathKind::TestRuntime, &jdk));
         }
         if !v.compiler_plugins.is_empty() {
-            reqs.push(install::plugin_request(v, &jdk));
+            reqs.push(install::plugin_request(ws, v, &jdk));
         }
         for req in reqs {
             match session.run(|s| s.graph(&req, &host, &jdk, session.repos, cache)) {
@@ -1391,7 +1407,8 @@ fn push_unique_update_change(
     to: String,
     version_scheme: VersionScheme,
 ) {
-    if !changes.iter().any(|c| c.file == file && c.source == source && c.coord == coord) {
+    if !changes.iter().any(|c| c.file == file && c.source == source && c.coord == coord && c.from == from && c.to == to)
+    {
         changes.push(UpdateChange { file, source, coord, from, to, version_scheme });
     }
 }
