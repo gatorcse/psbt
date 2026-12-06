@@ -1152,15 +1152,26 @@ pub fn compile(
                     );
                     let cp_kind = if is_test { ClasspathKind::TestCompile } else { ClasspathKind::Compile };
                     let needs_classes = generators::uses_compile_classpath(gen_cfg);
-                    for v in &variants_for_key {
+                    if let Some(primary) = variants_for_key.first() {
                         if is_test {
                             if needs_classes {
-                                d.push(Node::main(&v.id));
+                                d.push(Node::main(&primary.id));
+                            } else if key.variant.is_some() {
+                                d.extend(variant_gens(&primary.id, false));
                             } else {
-                                d.extend(variant_gens(&v.id, false));
+                                for mg in &primary.generators {
+                                    if !mg.per_variant
+                                        && matches!(
+                                            mg.output_kind,
+                                            GeneratorOutputKind::Sources | GeneratorOutputKind::Resources
+                                        )
+                                    {
+                                        d.push(Node::Gen(GenKey::for_variant(primary, mg)));
+                                    }
+                                }
                             }
                         }
-                        for u in install::upstream_variants(graph, &v.id, cp_kind) {
+                        for u in install::upstream_variants(graph, &primary.id, cp_kind) {
                             if needs_classes {
                                 d.push(Node::main(&u));
                             } else {

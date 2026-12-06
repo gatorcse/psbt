@@ -94,6 +94,8 @@ When `scpm.yaml` is the root of a single-module project, `ide` combines module a
 
 Each entry in `generators:` defines a declarative out-of-process code or resource generator for the module. Generated outputs are written by `scpm` under `.scpm/gen/<module>/<gen>/` (or `.scpm/gen/<module>/@<variant>/<gen>/` when `perVariant: true`) and automatically wired into compilation, tests, `.metals/mbt.json`, `.idea/`, and BSP.
 
+Every merged generator must specify either `run` or `tool` (never both); individual keys in `GeneratorDef` are optional in the JSON Schema so `presets:` and `variants:` overlays can customize settings such as `inputs`, `env`, or `args` on top of a shared generator.
+
 Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` include `${outDir}` (staged output directory), `${inputs}`, `${moduleDir}`, `${workspaceRoot}`, `${name}`, `${variant}`, `${platform}`, `${scalaVersion}`, `${scalaBinaryVersion}`, `${organization}`, `${version}`, `${depfile}`, `${compileClasspath}`, and `${upstreamResourceDirs}`. Generated processes also receive `SCPM_GEN_OUT`, `SCPM_MODULE_DIR`, and `SCPM_WORKSPACE_ROOT` environment variables.
 
 <!-- BEGIN:SCHEMA:module-generator -->
@@ -113,7 +115,7 @@ Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` inclu
 
 ### `tool` (`ToolDef`)
 
-Instead of an external shell/process `run:` command, a generator can execute a locked Maven/Coursier JVM tool (`tool:`). Tool dependencies are locked under `boot:` in `scpm-lock.yaml`, verified by SHA-256 on restore, and warmed with JDK 25+ Leyden AOT caching.
+Instead of an external shell/process `run:` command, a generator can execute a locked Maven/Coursier JVM tool (`tool:`). Tool dependencies are locked under `boot:` in `scpm-lock.yaml`, verified by SHA-256 on restore, and warmed with JDK 25+ Leyden AOT caching. A merged `tool` requires `coord`, `mainClass`, and `version` (unless included in `coord`).
 
 <!-- BEGIN:SCHEMA:module-tool -->
 | Key | Type | Default | Description |

@@ -1156,6 +1156,11 @@ fn later_phase_module_keys_say_not_supported_yet() {
     let legacy_gen_err = config_error(legacy_gen.path(), &["ls"]);
     once(&legacy_gen_err, "unknown key `generatedSources`");
     once(&legacy_gen_err, ".scpm/gen/");
+
+    let legacy_single = workspace(&[("scpm.yaml", "scala: none\nvariants:\n  jvm: {generatedSources: [gen]}\n")]);
+    let legacy_single_err = config_error(legacy_single.path(), &["ls"]);
+    once(&legacy_single_err, "unknown key `generatedSources`");
+    once(&legacy_single_err, ".scpm/gen/");
 }
 
 #[test]

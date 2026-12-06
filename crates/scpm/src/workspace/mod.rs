@@ -594,7 +594,7 @@ fn legacy_ws_help(mut diags: Diagnostics) -> Diagnostics {
 fn single_file_help(mut diags: Diagnostics) -> Diagnostics {
     for d in &mut diags.0 {
         let Some(word) = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`')) else { continue };
-        if d.key.is_none()
+        if d.key.as_deref().is_none_or(|k| k.starts_with("variants."))
             && let Some(hint) = legacy_key_help(word)
         {
             d.help = Some(hint.to_string());

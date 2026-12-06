@@ -16,8 +16,8 @@ use crate::selector::VariantSelector;
 use crate::version::{Ver, VersionSpec};
 
 use super::validate::{
-    INSIDE_WORKSPACE, Kind, check_depfile_path, check_input_glob, depth_of, is_absolute, leaves_root, module_checks,
-    normalize, normalize_variant_keys, split_tool_coord, unknown_preset,
+    INSIDE_WORKSPACE, Kind, check_cwd_path, check_depfile_path, check_input_glob, depth_of, is_absolute, leaves_root,
+    module_checks, normalize, normalize_variant_keys, split_tool_coord, unknown_preset,
 };
 use super::{
     Ctx, Dependency, Generator, GeneratorKind, Module, ResolvedTool, ScalaVersion, Scope, Variant, VersionSource,
@@ -666,7 +666,7 @@ fn generator_texts(g: &Generator) -> Vec<&str> {
     match &g.kind {
         GeneratorKind::Run(RunCommand::Shell(s)) => texts.push(s.as_str()),
         GeneratorKind::Run(RunCommand::Argv(v)) => texts.extend(v.iter().map(String::as_str)),
-        GeneratorKind::Tool(_) => {}
+        GeneratorKind::Tool(tool) => texts.extend(tool.jvm_options.iter().map(String::as_str)),
     }
     texts.extend(g.args.iter().map(String::as_str));
     texts.extend(g.env.values().map(String::as_str));
@@ -723,18 +723,13 @@ fn resolve_generators(
                 ok = false;
             }
         }
-        if let Some(cwd) = &def.cwd {
-            if is_absolute(cwd) {
-                ok = false;
-            } else if leaves_root(cwd, depth) {
-                diags.push(
-                    Diagnostic::new(format!("`{cwd}` (from a preset) is outside the workspace for this module"))
-                        .in_file(file)
-                        .at_key(format!("{prefix}.cwd"))
-                        .with_help(INSIDE_WORKSPACE),
-                );
-                ok = false;
+        if let Some(cwd) = &def.cwd
+            && let Some(d) = check_cwd_path(cwd, Some(depth))
+        {
+            if check_cwd_path(cwd, None).is_none() {
+                diags.push(d.in_file(file).at_key(format!("{prefix}.cwd")));
             }
+            ok = false;
         }
         if let Some(depfile) = &def.depfile
             && let Some(d) = check_depfile_path(depfile, Some(depth))
@@ -916,6 +911,8 @@ fn check_module_scoped_generators(
     }
     let multi_platform = platforms.len() > 1;
     let multi_scala = scalas.len() > 1;
+    let multi_org = variants.iter().map(|v| v.organization.as_deref()).collect::<BTreeSet<_>>().len() > 1;
+    let multi_ver = variants.iter().map(|v| v.version.as_deref()).collect::<BTreeSet<_>>().len() > 1;
     for name in names {
         let first = variants.iter().find_map(|v| v.generators.iter().find(|g| g.name == name));
         let Some(first) = first else { continue };
@@ -938,6 +935,8 @@ fn check_module_scoped_generators(
                 || t.contains("${upstreamResourceDirs}")
                 || (multi_platform && t.contains("${platform}"))
                 || (multi_scala && (t.contains("${scalaVersion}") || t.contains("${scalaBinaryVersion}")))
+                || (multi_org && t.contains("${organization}"))
+                || (multi_ver && t.contains("${version}"))
         });
         if uses_variant_var {
             diags.push(

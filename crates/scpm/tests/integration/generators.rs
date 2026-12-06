@@ -191,6 +191,14 @@ echo "package pkg; public class Registry { public static String all() { return $
     assert_eq!(task_status(&doc2, "app@jvm#compile"), "upToDate");
     assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 1);
 
+    // Deleting a generated output directly must invalidate the stamp and restore it.
+    let gen_a = dir.path().join(".scpm/gen/schema/emit/pkg/Gen_a.java");
+    fs::remove_file(&gen_a).unwrap();
+    let (ok_tamper, doc_tamper) = compile_json(dir.path(), cache.path(), &["--no-daemon"]);
+    assert!(ok_tamper, "compile after deleting generated output failed: {doc_tamper}");
+    assert_eq!(task_status(&doc_tamper, "schema#gen:emit"), "ok");
+    assert!(gen_a.exists());
+
     // Deleting an input must prune its stale generated file from .scpm/gen and recompile cleanly.
     fs::remove_file(dir.path().join("modules/schema/data/b.txt")).unwrap();
     let (ok3, doc3) = compile_json(dir.path(), cache.path(), &["--no-daemon"]);
@@ -515,9 +523,9 @@ generators:
         let aots: Vec<_> = fs::read_dir(aot_dir.path())
             .unwrap()
             .filter_map(Result::ok)
-            .filter(|e| e.path().extension().is_some_and(|x| x == "aot"))
+            .filter(|e| e.file_name().to_str().is_some_and(|n| n.starts_with("tool-") && n.ends_with(".aot")))
             .collect();
-        assert!(!aots.is_empty(), "expected Leyden AOT cache for tool JVM");
+        assert!(!aots.is_empty(), "expected Leyden AOT cache (tool-*.aot) for tool JVM");
 
         // Trigger a clean input change to verify reusing the trained AOT cache succeeds.
         fs::write(dir.path().join("modules/code/input.txt"), "hello-aot").unwrap();
@@ -831,6 +839,36 @@ fn generator_config_validation_diagnostics() {
             "module_scoped_variant_divergence",
             "scala: ['3.9.0', '2.13.18']\ngenerators:\n  g:\n    run: 'echo ${scalaBinaryVersion}'\n",
             "perVariant: true",
+        ),
+        (
+            "tool_jvm_options_variant_divergence",
+            "scala: ['3.9.0', '2.13.18']\ngenerators:\n  g:\n    tool: { coord: 'a:b:1.0', mainClass: M, jvmOptions: ['-Dscala=${scalaVersion}'] }\n",
+            "perVariant: true",
+        ),
+        (
+            "module_scoped_org_divergence",
+            "scala: ['3.9.0', '2.13.18']\norganization: com.example\nvariants:\n  '2.13': { organization: com.other }\ngenerators:\n  g:\n    run: 'echo ${organization}'\n",
+            "perVariant: true",
+        ),
+        (
+            "depfile_bare_outdir",
+            "scala: none\ngenerators:\n  g:\n    depfile: '${outDir}'\n    run: echo hi\n",
+            "must name a file",
+        ),
+        (
+            "depfile_missing_slash_after_placeholder",
+            "scala: none\ngenerators:\n  g:\n    depfile: '${workspaceRoot}../../victim'\n    run: echo hi\n",
+            "must put `/` after `${workspaceRoot}`",
+        ),
+        (
+            "cwd_escaping_workspace_root",
+            "scala: none\ngenerators:\n  g:\n    cwd: '${workspaceRoot}/../outside'\n    run: echo hi\n",
+            "outside `${workspaceRoot}`",
+        ),
+        (
+            "tool_classifier_comma_rejected",
+            "scala: none\ngenerators:\n  g:\n    tool: { coord: 'a:b:1.0', classifier: 'a,b', mainClass: M }\n",
+            "invalid classifier",
         ),
     ];
 

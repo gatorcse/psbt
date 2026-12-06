@@ -600,7 +600,16 @@ pub fn finish_tool_training(plan: &ToolAotPlan, ok: bool) {
 /// Whether HotSpot stderr output from a `-XX:AOTMode=on` launch indicates an AOT cache failure.
 pub fn is_aot_failure(stderr_lines: &[String]) -> bool {
     stderr_lines.iter().any(|l| {
-        l.contains("AOTCache") || l.contains("AOT mode") || l.contains("shared archive") || l.contains("CDS archive")
+        l.contains("An error has occurred while processing the AOT cache")
+            || l.contains("An error has occurred while processing the shared archive")
+            || l.contains("Not a valid AOT cache")
+            || l.contains("Unable to map ")
+            || l.contains("Unable to use shared archive")
+            || l.contains("Specified AOT cache")
+            || l.contains("Cannot open AOT cache")
+            || l.contains("[aot]")
+            || l.contains("[aot ")
+            || (l.contains("[cds") && l.contains("error"))
     })
 }
 
@@ -806,5 +815,15 @@ mod tests {
             ambient_java_opts: &[],
         });
         assert_ne!(base, updated_jar);
+    }
+
+    #[test]
+    fn aot_failure_classifier_ignores_unrelated_tool_errors() {
+        assert!(!is_aot_failure(&["Generator error: invalid AOTCache output directory".into()]));
+        assert!(!is_aot_failure(&["Failed reading shared archive from user zip".into()]));
+        assert!(is_aot_failure(&[
+            "[0.012s][error][aot] An error has occurred while processing the AOT cache file.".into()
+        ]));
+        assert!(is_aot_failure(&["Unable to map shared archive".into()]));
     }
 }

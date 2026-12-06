@@ -430,27 +430,51 @@ pub(super) fn check_input_glob(raw: &str, depth: Option<usize>) -> Option<Diagno
     None
 }
 
+fn check_placeholder_path(raw: &str, depth: Option<usize>, kind: &str, allow_bare_dir: bool) -> Option<Diagnostic> {
+    if raw.trim().is_empty() {
+        return Some(Diagnostic::new(format!("`{kind}` cannot be empty")));
+    }
+    for base in ["${outDir}", "${moduleDir}", "${workspaceRoot}"] {
+        if raw == base {
+            return if allow_bare_dir {
+                None
+            } else {
+                Some(Diagnostic::new(format!("`{kind}` must name a file, not `{base}`")))
+            };
+        }
+        if let Some(suffix) = raw.strip_prefix(base) {
+            let Some(rest) = suffix.strip_prefix('/').or_else(|| suffix.strip_prefix('\\')) else {
+                return Some(Diagnostic::new(format!("`{kind}` `{raw}` must put `/` after `{base}`")));
+            };
+            if rest.is_empty() {
+                return if allow_bare_dir {
+                    None
+                } else {
+                    Some(Diagnostic::new(format!("`{kind}` must name a file, not `{raw}`")))
+                };
+            }
+            if is_absolute(rest) {
+                return Some(Diagnostic::new(format!("`{kind}` `{raw}` is outside the workspace")));
+            }
+            let escapes = match base {
+                "${moduleDir}" => depth.is_some_and(|d| leaves_root(rest, d)),
+                _ => leaves_root(rest, 0),
+            };
+            if escapes {
+                return Some(Diagnostic::new(format!("`{kind}` `{raw}` is outside `{base}`")));
+            }
+            return None;
+        }
+    }
+    check_source_dir(raw, depth)
+}
+
 pub(super) fn check_depfile_path(depfile: &str, depth: Option<usize>) -> Option<Diagnostic> {
-    if depfile.trim().is_empty() {
-        return Some(Diagnostic::new("`depfile` cannot be empty"));
-    }
-    if depfile.starts_with("${outDir}") || depfile.starts_with("${moduleDir}") {
-        if depfile.contains("..") {
-            return Some(Diagnostic::new(format!("`depfile` `{depfile}` cannot contain `..`")));
-        }
-        return None;
-    }
-    if let Some(rest) = depfile.strip_prefix("${workspaceRoot}/").or_else(|| depfile.strip_prefix("${workspaceRoot}\\"))
-    {
-        if rest.is_empty() || is_absolute(rest) || leaves_root(rest, 0) {
-            return Some(Diagnostic::new(format!("`depfile` `{depfile}` is outside the workspace")));
-        }
-        return None;
-    }
-    if depfile == "${workspaceRoot}" {
-        return Some(Diagnostic::new("`depfile` must name a file, not `${workspaceRoot}`"));
-    }
-    check_source_dir(depfile, depth)
+    check_placeholder_path(depfile, depth, "depfile", false)
+}
+
+pub(super) fn check_cwd_path(cwd: &str, depth: Option<usize>) -> Option<Diagnostic> {
+    check_placeholder_path(cwd, depth, "cwd", true)
 }
 
 fn check_tool_raw(tool: &ToolDef, prefix: &str) -> Vec<Diagnostic> {
@@ -483,7 +507,7 @@ fn check_tool_raw(tool: &ToolDef, prefix: &str) -> Vec<Diagnostic> {
         }
     }
     if let Some(c) = &tool.classifier
-        && (c.trim().is_empty() || c.contains(['/', '\\', ':', '@']) || c.contains(".."))
+        && (c.trim().is_empty() || c.contains([',', '/', '\\', ':', '@']) || c.contains(".."))
     {
         out.push(Diagnostic::new(format!("invalid classifier `{c}`")).at_key(at("classifier")));
     }
@@ -530,7 +554,7 @@ fn generator_checks(name: &str, g: &GeneratorDef, prefix: &str, depth: Option<us
         }
     }
     if let Some(cwd) = &g.cwd
-        && let Some(d) = check_source_dir(cwd, depth)
+        && let Some(d) = check_cwd_path(cwd, depth)
     {
         out.push(d.at_key(at("cwd")));
     }

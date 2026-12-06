@@ -79,6 +79,8 @@ struct GenStamp {
     fingerprint: String,
     #[serde(default)]
     depfile_deps: Vec<DepfileEntry>,
+    #[serde(default)]
+    outputs: Vec<DepfileEntry>,
 }
 
 /// Whether a generator's placeholders reference the compile classpath (so it must wait for
@@ -128,7 +130,8 @@ pub fn run_generator(
     let matched_inputs = match_inputs(&tc.ws.root, module_rel_dir, &gen_cfg.inputs).map_err(CompileError::Setup)?;
     let base_fingerprint = compute_fingerprint(tc, graph, &variants_for_key, gen_cfg, &matched_inputs)?;
 
-    if gen_cfg.cache && output_dir.is_dir() && is_stamp_fresh(&tc.ws.root, &stamp_path, &base_fingerprint)? {
+    if gen_cfg.cache && output_dir.is_dir() && is_stamp_fresh(&tc.ws.root, &stamp_path, &base_fingerprint, &output_dir)?
+    {
         reporter.emit(Event::TaskEnd {
             task,
             status: TaskStatus::UpToDate,
@@ -154,7 +157,16 @@ pub fn run_generator(
         .map_err(|e| CompileError::Setup(format!("cannot create {}: {e}", staging_dir.display())))?;
 
     let depfile_path = gen_cfg.depfile.as_deref().map(|tmpl| {
-        let vars = build_vars(tc, graph, primary_variant, &module_dir, &staging_dir, None, &matched_inputs);
+        let vars = build_vars(
+            tc,
+            graph,
+            primary_variant,
+            gen_cfg.output_kind,
+            &module_dir,
+            &staging_dir,
+            None,
+            &matched_inputs,
+        );
         let expanded = expand_scalar(tmpl, &vars);
         let p = PathBuf::from(expanded);
         if p.is_absolute() { p } else { module_dir.join(p) }
@@ -166,8 +178,16 @@ pub fn run_generator(
         let _ = fs::remove_file(df);
     }
 
-    let vars =
-        build_vars(tc, graph, primary_variant, &module_dir, &staging_dir, depfile_path.as_deref(), &matched_inputs);
+    let vars = build_vars(
+        tc,
+        graph,
+        primary_variant,
+        gen_cfg.output_kind,
+        &module_dir,
+        &staging_dir,
+        depfile_path.as_deref(),
+        &matched_inputs,
+    );
     let cwd = match &gen_cfg.cwd {
         Some(rel) => module_dir.join(expand_scalar(rel, &vars)),
         None => module_dir.clone(),
@@ -248,7 +268,8 @@ pub fn run_generator(
     let _ = fs::remove_dir_all(&staging_dir);
 
     if gen_cfg.cache {
-        write_stamp(&stamps_dir, &stamp_path, &GenStamp { fingerprint: base_fingerprint, depfile_deps })
+        let outputs = hash_output_tree(&output_dir)?;
+        write_stamp(&stamps_dir, &stamp_path, &GenStamp { fingerprint: base_fingerprint, depfile_deps, outputs })
             .map_err(|e| CompileError::Setup(format!("{task}: writing stamp: {e}")))?;
     }
 
@@ -307,22 +328,28 @@ struct Vars<'a> {
     upstream_resource_dirs: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_vars<'a>(
     tc: &'a Toolchain,
     graph: &'a Graph,
     v: &'a Variant,
+    output_kind: GeneratorOutputKind,
     module_dir: &'a Path,
     out_dir: &'a Path,
     depfile: Option<&'a Path>,
     inputs: &'a [PathBuf],
 ) -> Vars<'a> {
     let sep = if cfg!(windows) { ";" } else { ":" };
+    let cp_kind = match output_kind {
+        GeneratorOutputKind::Sources | GeneratorOutputKind::Resources => ClasspathKind::Compile,
+        GeneratorOutputKind::TestSources | GeneratorOutputKind::TestResources => ClasspathKind::TestCompile,
+    };
     let compile_classpath = tc
-        .classpath(&v.id, ClasspathKind::Compile)
+        .classpath(&v.id, cp_kind)
         .ok()
         .map(|entries| entries.into_iter().map(|(_, p)| worker::java_path(&p)).collect::<Vec<_>>().join(sep));
     let mut up_res = Vec::new();
-    for up_id in install::upstream_variants(graph, &v.id, ClasspathKind::Compile) {
+    for up_id in install::upstream_variants(graph, &v.id, cp_kind) {
         if let Some(up) = tc.ws.variant(&up_id) {
             for r in up.all_resources() {
                 let abs = tc.ws.root.join(r);
@@ -819,14 +846,7 @@ fn compute_fingerprint(
         v0.module, gen_cfg.name, gen_cfg.per_variant, gen_cfg.output_kind
     ));
     h.update(format!("org={:?}\nver={:?}\n", v0.organization, v0.version));
-    if gen_cfg.per_variant {
-        h.update(format!(
-            "variant={}\nplatform={}\nscala={:?}\n",
-            v0.id,
-            v0.platform,
-            v0.scala.as_ref().map(|s| &s.full)
-        ));
-    }
+    h.update(format!("variant={}\nplatform={}\nscala={:?}\n", v0.id, v0.platform, v0.scala.as_ref().map(|s| &s.full)));
     // Config fields (exact YAML semantics).
     let cfg_json = serde_json::json!({
         "kind": &gen_cfg.kind,
@@ -908,7 +928,20 @@ fn compute_fingerprint(
     Ok(fetch::hex(&h.finalize()))
 }
 
-fn is_stamp_fresh(root: &Path, stamp_path: &Path, expected_fp: &str) -> Result<bool, CompileError> {
+fn hash_output_tree(output_dir: &Path) -> Result<Vec<DepfileEntry>, CompileError> {
+    let files = walk_files_sorted(output_dir)?;
+    let mut entries = Vec::with_capacity(files.len());
+    for abs in files {
+        let rel = abs.strip_prefix(output_dir).unwrap_or(&abs);
+        let rel_str = crate::diag::slash_path(rel);
+        let meta = fs::metadata(&abs).map_err(|e| CompileError::Setup(format!("{}: {e}", abs.display())))?;
+        let sha = fetch::sha256_file(&abs).map_err(|e| CompileError::Setup(format!("{}: {e}", abs.display())))?;
+        entries.push(DepfileEntry { path: rel_str, len: Some(meta.len()), sha256: Some(sha) });
+    }
+    Ok(entries)
+}
+
+fn is_stamp_fresh(root: &Path, stamp_path: &Path, expected_fp: &str, output_dir: &Path) -> Result<bool, CompileError> {
     let Ok(bytes) = fs::read(stamp_path) else {
         return Ok(false);
     };
@@ -937,7 +970,7 @@ fn is_stamp_fresh(root: &Path, stamp_path: &Path, expected_fp: &str) -> Result<b
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(hash_output_tree(output_dir)? == stamp.outputs)
 }
 
 fn write_stamp(stamps_dir: &Path, stamp_path: &Path, stamp: &GenStamp) -> io::Result<()> {
@@ -1092,6 +1125,9 @@ pub fn sync_dir(staging: &Path, target: &Path) -> io::Result<()> {
     while let Some(rel_dir) = queue.pop_front() {
         let src_dir = if rel_dir.as_os_str().is_empty() { staging.to_path_buf() } else { staging.join(&rel_dir) };
         let dst_dir = if rel_dir.as_os_str().is_empty() { target.to_path_buf() } else { target.join(&rel_dir) };
+        if !rel_dir.as_os_str().is_empty() && fs::symlink_metadata(&dst_dir).is_ok_and(|m| !m.is_dir()) {
+            fs::remove_file(&dst_dir)?;
+        }
         fs::create_dir_all(&dst_dir)?;
         for entry in fs::read_dir(&src_dir)? {
             let entry = entry?;
@@ -1237,5 +1273,31 @@ mod tests {
         assert_eq!(fs::metadata(target.join("pkg/Keep.scala")).unwrap().modified().unwrap(), keep_mtime);
         assert!(!target.join("pkg/Old.scala").exists());
         assert_eq!(fs::read_to_string(target.join("pkg/New.scala")).unwrap(), "object New");
+    }
+
+    #[test]
+    fn sync_dir_replaces_file_with_directory_and_directory_with_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s1 = tmp.path().join("s1");
+        let s2 = tmp.path().join("s2");
+        let target = tmp.path().join("target");
+
+        fs::create_dir_all(&s1).unwrap();
+        fs::write(s1.join("Node"), "file").unwrap();
+        sync_dir(&s1, &target).unwrap();
+        assert!(target.join("Node").is_file());
+
+        fs::create_dir_all(s2.join("Node")).unwrap();
+        fs::write(s2.join("Node/Leaf.scala"), "object Leaf").unwrap();
+        sync_dir(&s2, &target).unwrap();
+        assert!(target.join("Node").is_dir());
+        assert_eq!(fs::read_to_string(target.join("Node/Leaf.scala")).unwrap(), "object Leaf");
+
+        let s3 = tmp.path().join("s3");
+        fs::create_dir_all(&s3).unwrap();
+        fs::write(s3.join("Node"), "file").unwrap();
+        sync_dir(&s3, &target).unwrap();
+        assert!(target.join("Node").is_file());
+        assert_eq!(fs::read_to_string(target.join("Node")).unwrap(), "file");
     }
 }

@@ -73,7 +73,7 @@ testDependencies:
 |---|---|---|
 | Single & multi-module configs, catalogs, BOMs, presets, variants | Implemented | [Workspaces](/guide/workspaces), [Dependencies](/guide/dependencies) |
 | Universal 5-system `scpm-lock.yaml` & Rust HTTP/2 restore | Implemented | [Lockfile & Installs](/guide/lockfile) |
-| JVM compilation (Scala 3, 2.13, 2.12, Java), code `generators:`, forked tests, `scpm run`, `scpm console` | Implemented | [Compiling & Testing](/guide/build-and-test) |
+| JVM compilation (Scala 3, 2.13, 2.12, Java), code and resource `generators:`, forked tests, `scpm run`, `scpm console` | Implemented | [Compiling & Testing](/guide/build-and-test) |
 | Shared Unix compile daemon + JDK 25 Leyden AOT cache | Implemented | [Daemon & AOT](/guide/daemon) |
 | `scpm ci`, `scpm doctor`, `--json`, GitHub annotations, JUnit XML | Implemented | [CI & Reporting](/guide/ci), [scpm doctor](/cli/doctor) |
 | Metals v2 (`mbt.json`), IntelliJ (`.idea/`), BSP 2.1.0, MCP server | Implemented (early) | [IDEs & Agents](/ide/) |
