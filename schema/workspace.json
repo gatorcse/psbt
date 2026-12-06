@@ -861,6 +861,28 @@
               "type": "null"
             }
           ]
+        },
+        "scalaJs": {
+          "description": "Scala.js version (e.g. `1.23.0`). Defaults to `1.23.0` when any variant targets `js`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "scalaNative": {
+          "description": "Scala Native version (e.g. `0.5.13`). Defaults to `0.5.13` when any variant targets `native`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "additionalProperties": false

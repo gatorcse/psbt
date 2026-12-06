@@ -36,7 +36,7 @@ Modules can declare out-of-process `generators:` in `scpm.yaml` using either ext
 
 ## Testing (`scpm test`)
 
-`scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory:
+`scpm test` compiles main and test sources, links Scala.js and Scala Native test binaries when needed, and runs each selected variant's tests in a **forked runner** with the module directory as its working directory (plain-Java `test-runner` for JVM, or `TestAdapter` via Node.js / native binary for JS and Native):
 
 ```bash
 scpm test                              # run all tests across the workspace
@@ -62,11 +62,13 @@ JUnit XML reports are written to `.scpm/out/<variant>/test-reports/junit.xml`. I
 
 ## Running (`scpm run`)
 
-`scpm run` compiles the target variant and its runtime dependencies, shuts down any foreground compile worker handle, and executes `java` (via `exec` on Unix) in **your current working directory** (not the module directory and not `-C`'s directory), passing stdout/stderr/exit code directly through:
+`scpm run` compiles the target variant and its runtime dependencies, links Scala.js (`node`) or Scala Native (`clang++`) executables when targeting `js` or `native` (cached by input fingerprint), shuts down any foreground compile worker handle, and executes `java`, `node <main.js>`, or the native binary (via `exec` on Unix) in **your current working directory** (not the module directory and not `-C`'s directory), passing stdout/stderr/exit code directly through:
 
 ```bash
 scpm run app -- --port 8080
 scpm run app@jvm-2.13 --main com.example.Worker -- --once
+scpm run app@js-3 -- --flag
+scpm run app@native-3 -- --flag
 ```
 
 In a single-module project (or a workspace with one module and one variant), `<target>` may be omitted:

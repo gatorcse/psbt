@@ -62,7 +62,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **Windows parity**: Named-pipe shared daemon transport and Windows CI/release artifacts (`#40`). Today Windows runs cold foreground workers.
 
 ### Phase 2 — Daily Driver
-- **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`). (`generators:` `#51`, `scpm add|remove|update|outdated|dedupe` `#44`, `scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have landed.)
+- **Scala.js & Scala Native (`#46`)**: `platforms: [jvm, js, native]` cross-building, artifact locking (`_sjs1_`, `_native0.5_`, `toolchain.scalaJs`, `toolchain.scalaNative`), linking via `scpmd`, `scpm run`, and `scpm test` / `scpm ci` are implemented (`generators:` `#51`, `scpm add|remove|update|outdated|dedupe` `#44`, `scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have also landed).
 - **IDE session verification (`#49`)**: Real interactive GUI verification in IntelliJ IDEA (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (plus Metals `--watch` in `#93`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain

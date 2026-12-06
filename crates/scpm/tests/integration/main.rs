@@ -8,6 +8,7 @@ mod generators;
 mod ide;
 mod import;
 mod install;
+mod platforms;
 mod resolver;
 mod shared_daemon;
 mod support;

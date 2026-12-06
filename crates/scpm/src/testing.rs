@@ -14,13 +14,39 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::compile::{CompileError, Toolchain, classes_dir};
+use crate::compile::{CompileError, Toolchain, classes_dir, ensure_linked, linker_classpath};
 use crate::install::{self, ClasspathKind};
 use crate::lockfile::ClasspathEntry;
-use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
-use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
+use crate::platform::Platform;
+use crate::report::{Event, Mode, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
+use crate::rpc::test_runner::{
+    DiscoverParams, DiscoverResult, PlatformRunParams, RunParams, RunResult, RunStatus, TestEvent,
+};
 use crate::worker::{self, Worker};
 use crate::workspace::Variant;
+
+/// Resolves the `node` executable used to run Scala.js artifacts (`SCPM_NODE` override, then `PATH`).
+pub fn node_executable() -> Result<PathBuf, CompileError> {
+    if let Some(explicit) = std::env::var_os("SCPM_NODE").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(explicit);
+        if p.is_file() || p.components().count() == 1 {
+            return Ok(p);
+        }
+        return Err(CompileError::Setup(format!("SCPM_NODE points to missing file: {}", p.display())));
+    }
+    let name = if cfg!(windows) { "node.exe" } else { "node" };
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(CompileError::Setup(
+        "cannot find `node` on PATH (install Node.js, e.g. via `mise install node`, or set `SCPM_NODE`)".into(),
+    ))
+}
 
 /// Cancellation handle for a single test run: tracks the cancellation flag and the test JVMs
 /// spawned for that run so cancelling kills only that run's workers and prevents starting more.
@@ -316,15 +342,21 @@ fn fork_runner(
     cases: &Arc<Mutex<Vec<TestCase>>>,
     cancel: &CancelToken,
 ) -> Result<(TaskStatus, Option<String>), CompileError> {
-    let mut classpath = runner_cp.to_vec();
-    classpath.extend(runtime_classpath(tc, v, true)?);
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
-    let mut jvm_options = v.jvm_options.clone();
-    jvm_options.extend(opts.extra_jvm_options.iter().cloned());
+    let (classpath, main_class, jvm_options) = if v.platform == Platform::Jvm {
+        let mut cp = runner_cp.to_vec();
+        cp.extend(runtime_classpath(tc, v, true)?);
+        let mut opts_jvm = v.jvm_options.clone();
+        opts_jvm.extend(opts.extra_jvm_options.iter().cloned());
+        (cp, "scpm.testrunner.Main", opts_jvm)
+    } else {
+        let cp = tc.worker_classpath()?;
+        (cp, "scpm.worker.PlatformTestMain", opts.extra_jvm_options.clone())
+    };
     let spec = worker::Spawn {
         name: "the test JVM",
         classpath: &classpath,
-        main: "scpm.testrunner.Main",
+        main: main_class,
         jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
         cwd: Some(&module_dir),
@@ -368,33 +400,69 @@ fn fork_runner(
             }
         }
     };
-    let runner = Arc::new(Worker::spawn(spec, on_event)?);
-    cancel.register(&runner);
-    let started = Instant::now();
-
-    // The watchdog stops waiting as soon as the run finishes (no thread sleeps out the full
-    // timeout), and on timeout kills the runner's whole process group.
-    let (done_tx, done_rx) = mpsc::channel::<()>();
-    let watchdog = opts.timeout.map(|limit| {
-        let runner = runner.clone();
-        std::thread::spawn(move || {
-            if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
-                runner.kill(&format!("timed out after {}s", limit.as_secs()));
-            }
-        })
-    });
-    let params = RunParams {
-        target: v.id.clone(),
-        test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
-        frameworks: Vec::new(),
-        filters: opts.filters.clone(),
-        test_names: opts.test_names.clone(),
+    let (runner, result): (Arc<Worker>, Result<RunResult, worker::WorkerError>) = if v.platform == Platform::Jvm {
+        let runner = Arc::new(Worker::spawn(spec, on_event)?);
+        cancel.register(&runner);
+        let started_wait = Instant::now();
+        let _ = started_wait;
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog = opts.timeout.map(|limit| {
+            let runner = runner.clone();
+            std::thread::spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                    runner.kill(&format!("timed out after {}s", limit.as_secs()));
+                }
+            })
+        });
+        let params = RunParams {
+            target: v.id.clone(),
+            test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
+            frameworks: Vec::new(),
+            filters: opts.filters.clone(),
+            test_names: opts.test_names.clone(),
+        };
+        let res = runner.request_typed("run", &params);
+        let _ = done_tx.send(());
+        if let Some(w) = watchdog {
+            let _ = w.join();
+        }
+        (runner, res)
+    } else {
+        let linked = ensure_linked(tc, v, true, None, &[], reporter)?;
+        let node_exe = (v.platform == Platform::Js).then(node_executable).transpose()?;
+        let linker_cp = linker_classpath(tc, v)?;
+        let runtime_cp = runtime_classpath(tc, v, true)?;
+        let runner = Arc::new(Worker::spawn(spec, on_event)?);
+        cancel.register(&runner);
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let watchdog = opts.timeout.map(|limit| {
+            let runner = runner.clone();
+            std::thread::spawn(move || {
+                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                    runner.kill(&format!("timed out after {}s", limit.as_secs()));
+                }
+            })
+        });
+        let params = PlatformRunParams {
+            target: v.id.clone(),
+            platform: v.platform.as_str().to_string(),
+            linker_classpath: linker_cp,
+            linked_artifact: linked,
+            node_executable: node_exe,
+            test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
+            classpath: runtime_cp,
+            frameworks: Vec::new(),
+            filters: opts.filters.clone(),
+            test_names: opts.test_names.clone(),
+        };
+        let res = runner.request_typed("run", &params);
+        let _ = done_tx.send(());
+        if let Some(w) = watchdog {
+            let _ = w.join();
+        }
+        (runner, res)
     };
-    let result: Result<RunResult, _> = runner.request_typed("run", &params);
-    let _ = done_tx.send(());
-    if let Some(w) = watchdog {
-        let _ = w.join();
-    }
+    let started = Instant::now();
     let remaining = opts.timeout.map(|t| t.saturating_sub(started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
     let exit = Arc::try_unwrap(runner).ok().and_then(|r| r.wait_timeout(Some(remaining)));
     Ok(match result {
@@ -522,24 +590,23 @@ pub fn exec_main_with(
     let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
         CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
     })?;
-    let java = worker::java()?;
     let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
+    let program = cmd.get_program().to_string_lossy().into_owned();
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         let err = cmd.exec();
-        Err(CompileError::Setup(format!("cannot start {}: {err}", java.path.display())))
+        Err(CompileError::Setup(format!("cannot start {program}: {err}")))
     }
     #[cfg(not(unix))]
     {
-        let status =
-            cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {}: {e}", java.path.display())))?;
+        let status = cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {program}: {e}")))?;
         Ok(status.code().unwrap_or(1))
     }
 }
 
-/// `java <jvmOptions> <extra_jvm_options> -cp <runtime classpath> <main> <args>` with the
-/// variant's environment, as `scpm run` starts it (the BSP server runs it the same way).
+/// Command to run `main` for a variant (`java ...` on JVM, `node <main.js>` on JS, or `<bin>`
+/// on Native) with the variant's environment, as `scpm run` starts it.
 pub fn main_command(
     tc: &Toolchain,
     v: &Variant,
@@ -547,12 +614,37 @@ pub fn main_command(
     extra_jvm_options: &[String],
     args: &[String],
 ) -> Result<Command, CompileError> {
-    let classpath = runtime_classpath(tc, v, false)?;
-    let java = worker::java()?;
-    let joined = std::env::join_paths(&classpath).map_err(|e| CompileError::Setup(e.to_string()))?;
-    let mut cmd = Command::new(&java.path);
-    cmd.args(&v.jvm_options).args(extra_jvm_options).arg("-cp").arg(joined).arg(main).args(args).envs(v.env.iter());
-    Ok(cmd)
+    match v.platform {
+        Platform::Jvm => {
+            let classpath = runtime_classpath(tc, v, false)?;
+            let java = worker::java()?;
+            let joined = std::env::join_paths(&classpath).map_err(|e| CompileError::Setup(e.to_string()))?;
+            let mut cmd = Command::new(&java.path);
+            cmd.args(&v.jvm_options)
+                .args(extra_jvm_options)
+                .arg("-cp")
+                .arg(joined)
+                .arg(main)
+                .args(args)
+                .envs(v.env.iter());
+            Ok(cmd)
+        }
+        Platform::Js => {
+            let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "run"));
+            let main_js = ensure_linked(tc, v, false, Some(main), args, &reporter)?;
+            let node = node_executable()?;
+            let mut cmd = Command::new(node);
+            cmd.arg(main_js).envs(v.env.iter());
+            Ok(cmd)
+        }
+        Platform::Native => {
+            let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "run"));
+            let binary = ensure_linked(tc, v, false, Some(main), &[], &reporter)?;
+            let mut cmd = Command::new(binary);
+            cmd.args(args).envs(v.env.iter());
+            Ok(cmd)
+        }
+    }
 }
 
 /// Test classes per framework, as `scpm test` would run them, found by the test runner's
@@ -575,15 +667,44 @@ fn discover_tests_with_cancel(
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Ok(None);
     }
-    let mut classpath = runner_classpath(tc)?;
-    // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
-    classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
+    let test_dir = test_classes_dir(&tc.ws.root, &v.id);
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let (classpath, main_class, jvm_options, req_value) = if v.platform == Platform::Jvm {
+        let mut cp = runner_classpath(tc)?;
+        // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
+        cp.extend(runtime_classpath_unchecked(tc, v, true)?);
+        let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_dir] };
+        let val = serde_json::to_value(&params).map_err(|e| CompileError::Setup(e.to_string()))?;
+        (cp, "scpm.testrunner.Main", v.jvm_options.clone(), val)
+    } else {
+        if !test_dir.is_dir() {
+            return Ok(Some(Vec::new()));
+        }
+        let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "discover"));
+        let linked = ensure_linked(tc, v, true, None, &[], &reporter)?;
+        let node_exe = (v.platform == Platform::Js).then(node_executable).transpose()?;
+        let linker_cp = linker_classpath(tc, v)?;
+        let runtime_cp = runtime_classpath_unchecked(tc, v, true)?;
+        let params = PlatformRunParams {
+            target: v.id.clone(),
+            platform: v.platform.as_str().to_string(),
+            linker_classpath: linker_cp,
+            linked_artifact: linked,
+            node_executable: node_exe,
+            test_classes_dirs: vec![test_dir],
+            classpath: runtime_cp,
+            frameworks: Vec::new(),
+            filters: Vec::new(),
+            test_names: Vec::new(),
+        };
+        let val = serde_json::to_value(&params).map_err(|e| CompileError::Setup(e.to_string()))?;
+        (tc.worker_classpath()?, "scpm.worker.PlatformTestMain", Vec::new(), val)
+    };
     let spec = worker::Spawn {
         name: "the test runner",
         classpath: &classpath,
-        main: "scpm.testrunner.Main",
-        jvm_options: &v.jvm_options,
+        main: main_class,
+        jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
         cwd: Some(&module_dir),
         log_file: None,
@@ -595,7 +716,6 @@ fn discover_tests_with_cancel(
         cancel: None,
     };
     let runner = Arc::new(Worker::spawn(spec, |_| {})?);
-    let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let result: Result<DiscoverResult, _> = std::thread::scope(|s| {
         let runner_ref = runner.clone();
@@ -612,7 +732,8 @@ fn discover_tests_with_cancel(
                 }
             }
         });
-        let res: Result<DiscoverResult, _> = runner.request_typed_timeout("discover", &params, Some(DISCOVERY_TIMEOUT));
+        let res: Result<DiscoverResult, _> =
+            runner.request_typed_timeout("discover", &req_value, Some(DISCOVERY_TIMEOUT));
         let _ = done_tx.send(());
         res
     });

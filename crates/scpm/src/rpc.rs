@@ -132,6 +132,55 @@ pub mod compile {
         pub request_id: u64,
     }
 
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkJsParams {
+        pub target: String,
+        pub linker_classpath: Vec<PathBuf>,
+        #[serde(default)]
+        pub classpath: Vec<PathBuf>,
+        pub output_dir: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub main_class: Option<String>,
+        #[serde(default)]
+        pub args: Vec<String>,
+        #[serde(default)]
+        pub test: bool,
+        pub module_kind: String,
+        #[serde(default)]
+        pub optimizer: bool,
+        pub source_map: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkNativeParams {
+        pub target: String,
+        pub linker_classpath: Vec<PathBuf>,
+        #[serde(default)]
+        pub classpath: Vec<PathBuf>,
+        pub base_dir: PathBuf,
+        pub module_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub main_class: Option<String>,
+        #[serde(default)]
+        pub test: bool,
+        pub mode: String,
+        pub lto: String,
+        pub gc: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct LinkResult {
+        pub status: CompileStatus,
+        pub duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub output_path: Option<PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub message: Option<String>,
+    }
+
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
     pub struct Pos {
@@ -474,6 +523,26 @@ pub mod test_runner {
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
+    pub struct PlatformRunParams {
+        pub target: String,
+        pub platform: String,
+        pub linker_classpath: Vec<PathBuf>,
+        pub linked_artifact: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub node_executable: Option<PathBuf>,
+        pub test_classes_dirs: Vec<PathBuf>,
+        #[serde(default)]
+        pub classpath: Vec<PathBuf>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub frameworks: Vec<String>,
+        #[serde(default)]
+        pub filters: Vec<String>,
+        #[serde(default)]
+        pub test_names: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct DiscoverParams {
         pub target: String,
         pub test_classes_dirs: Vec<PathBuf>,
@@ -664,6 +733,59 @@ mod tests {
             let parsed: compile::CompileResult = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, expected);
         }
+    }
+
+    #[test]
+    fn link_params_and_result_golden_contract() {
+        let js_params = compile::LinkJsParams {
+            target: "app@js-3#link".into(),
+            linker_classpath: vec![PathBuf::from("/jars/scalajs-linker.jar")],
+            classpath: vec![PathBuf::from("/ws/.scpm/out/app@js-3/classes")],
+            output_dir: PathBuf::from("/ws/.scpm/out/app@js-3/js"),
+            main_class: Some("app.Main".into()),
+            args: vec!["--flag".into()],
+            test: false,
+            module_kind: "commonjs".into(),
+            optimizer: false,
+            source_map: true,
+        };
+        let js_wire: Value = serde_json::to_value(&js_params).unwrap();
+        assert_eq!(serde_json::from_value::<compile::LinkJsParams>(js_wire).unwrap(), js_params);
+
+        let native_params = compile::LinkNativeParams {
+            target: "app@native-3#link-test".into(),
+            linker_classpath: vec![PathBuf::from("/jars/scalanative-tools.jar")],
+            classpath: vec![PathBuf::from("/ws/.scpm/out/app@native-3/test-classes")],
+            base_dir: PathBuf::from("/ws/.scpm/out/app@native-3/native-test"),
+            module_name: "app".into(),
+            main_class: None,
+            test: true,
+            mode: "debug".into(),
+            lto: "none".into(),
+            gc: "immix".into(),
+        };
+        let native_wire: Value = serde_json::to_value(&native_params).unwrap();
+        assert_eq!(serde_json::from_value::<compile::LinkNativeParams>(native_wire).unwrap(), native_params);
+
+        let link_res: compile::LinkResult =
+            serde_json::from_str(r#"{"status":"ok","durationMs":120,"outputPath":"/out/main.js"}"#).unwrap();
+        assert_eq!(link_res.status, compile::CompileStatus::Ok);
+        assert_eq!(link_res.output_path, Some(PathBuf::from("/out/main.js")));
+
+        let platform_test = test_runner::PlatformRunParams {
+            target: "app@js-3#test".into(),
+            platform: "js".into(),
+            linker_classpath: vec![PathBuf::from("/jars/scalajs-linker.jar")],
+            linked_artifact: PathBuf::from("/out/main.js"),
+            node_executable: Some(PathBuf::from("/usr/bin/node")),
+            test_classes_dirs: vec![PathBuf::from("/out/test-classes")],
+            classpath: vec![PathBuf::from("/jars/munit.jar")],
+            frameworks: vec![],
+            filters: vec![],
+            test_names: vec![],
+        };
+        let test_wire: Value = serde_json::to_value(&platform_test).unwrap();
+        assert_eq!(serde_json::from_value::<test_runner::PlatformRunParams>(test_wire).unwrap(), platform_test);
     }
 
     #[test]

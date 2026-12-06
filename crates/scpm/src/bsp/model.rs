@@ -339,7 +339,7 @@ fn load_model(
                     "scalaOrganization": "org.scala-lang",
                     "scalaVersion": s.full,
                     "scalaBinaryVersion": s.binary,
-                    "platform": 1,
+                    "platform": v.platform.bsp_id(),
                     "jars": jars,
                     "jvmBuildTarget": jvm,
                 });
@@ -354,7 +354,12 @@ fn load_model(
             "tags": tags,
             "languageIds": languages,
             "dependencies": deps,
-            "capabilities": {"canCompile": true, "canTest": *test, "canRun": !*test, "canDebug": true},
+            "capabilities": {
+                "canCompile": true,
+                "canTest": *test,
+                "canRun": !*test,
+                "canDebug": v.platform == crate::platform::Platform::Jvm
+            },
             "dataKind": data_kind,
             "data": data,
         });

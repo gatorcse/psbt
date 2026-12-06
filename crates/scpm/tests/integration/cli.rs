@@ -1122,10 +1122,7 @@ fn every_preset_is_validated_even_if_unused() {
     once(&err, "preset cycle");
     once(&err, "scpm-workspace.yaml: presets.c.scala: `banana` is not a full Scala version");
     once(&err, "scpm-workspace.yaml: presets.c.generators.gen.args: `args` applies only to `tool` generators");
-    once(
-        &err,
-        "scpm-workspace.yaml: presets.c.platforms: the `js` platform is not supported yet (planned for Phase 2)",
-    );
+    assert!(!err.contains("presets.c.platforms"), "{err}");
     once(&err, "scpm-workspace.yaml: presets.d.name: presets cannot set `name`");
 }
 
@@ -1139,10 +1136,10 @@ fn later_phase_module_keys_say_not_supported_yet() {
         "scpm-workspace.yaml: scpm: `scpm` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.minimumReleaseAgeExclude: `policy.minimumReleaseAgeExclude` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.securityBypass: `policy.securityBypass` is not supported yet (planned for Phase 3)",
-        "modules/a/scpm.yaml: platforms: the `native` platform is not supported yet (planned for Phase 2)",
     ] {
         once(&err, expected);
     }
+    assert!(!err.contains("not supported yet (planned for Phase 2)"), "{err}");
 
     let legacy_tasks = workspace(&[("scpm-workspace.yaml", WS), ("modules/b/scpm.yaml", "tasks: {gen: {run: x}}\n")]);
     let legacy_tasks_err = config_error(legacy_tasks.path(), &["ls"]);
@@ -1500,11 +1497,11 @@ fn graph_errors_point_at_modules() {
 fn modules_that_fail_to_load_are_not_unknown_to_their_dependents() {
     let dir = workspace(&[
         ("scpm-workspace.yaml", WS),
-        ("modules/b/scpm.yaml", "platforms: [js]\n"),
+        ("modules/b/scpm.yaml", "scala: banana\n"),
         ("modules/a/scpm.yaml", "dependencies: {b: 'workspace:*'}\n"),
     ]);
     let err = config_error(dir.path(), &["ls"]);
-    once(&err, "modules/b/scpm.yaml: platforms: the `js` platform is not supported yet (planned for Phase 2)");
+    once(&err, "modules/b/scpm.yaml: scala: `banana` is not a full Scala version");
     assert!(!err.contains("unknown workspace module"), "{err}");
 
     // The name comes from `name:` when the file has one, even if the file doesn't validate.

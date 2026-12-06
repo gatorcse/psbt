@@ -191,6 +191,12 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
         return Err((INVALID_PARAMS, "`targets` must contain at least one build target".into()));
     };
     let v = model.variant(&target);
+    if v.platform != crate::platform::Platform::Jvm {
+        return Err((
+            INVALID_PARAMS,
+            format!("`{}` targets {} (`debugSession/start` only supports JVM targets)", v.id, v.platform),
+        ));
+    }
     let mut env: HashMap<String, String> = v.env.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
     merge_env(&mut env, &params["environmentVariables"]);
     let module_dir =
