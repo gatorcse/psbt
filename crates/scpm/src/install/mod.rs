@@ -454,7 +454,7 @@ pub(crate) fn rollback_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>, writte
     }
     match prev_lock {
         Some(bytes) => {
-            let _ = std::fs::write(&lock_path, bytes);
+            let _ = crate::lockfile::write_lock_bytes(ws_root, bytes);
         }
         None => {
             let _ = std::fs::remove_file(&lock_path);

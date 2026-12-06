@@ -339,16 +339,7 @@ impl Lockfile {
         if fs::read_to_string(&path).is_ok_and(|old| old == new) {
             return Ok(false);
         }
-        // A unique temporary file in the same directory, renamed into place: concurrent
-        // writers never see (or clobber) each other's partial files.
-        let write_err = |source: std::io::Error| LockError::Write { path: path.clone(), source };
-        let mut tmp = tempfile::Builder::new()
-            .prefix(&format!(".{LOCK_FILE}."))
-            .suffix(".tmp")
-            .tempfile_in(root)
-            .map_err(write_err)?;
-        tmp.write_all(new.as_bytes()).and_then(|()| tmp.as_file().sync_all()).map_err(write_err)?;
-        tmp.persist(&path).map_err(|e| write_err(e.error))?;
+        write_lock_bytes(root, new.as_bytes())?;
         Ok(true)
     }
 
@@ -383,6 +374,22 @@ impl Lockfile {
         let used: BTreeSet<String> = self.referenced_artifacts().into_iter().map(str::to_string).collect();
         self.artifacts.retain(|k, _| used.contains(k));
     }
+}
+
+/// Atomically writes `bytes` to `scpm-lock.yaml` in `root` via a same-directory temporary file.
+pub(crate) fn write_lock_bytes(root: &Path, bytes: &[u8]) -> Result<(), LockError> {
+    let path = root.join(LOCK_FILE);
+    // A unique temporary file in the same directory, renamed into place: concurrent
+    // writers/readers never see (or clobber) each other's partial files.
+    let write_err = |source: std::io::Error| LockError::Write { path: path.clone(), source };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(&format!(".{LOCK_FILE}."))
+        .suffix(".tmp")
+        .tempfile_in(root)
+        .map_err(write_err)?;
+    tmp.write_all(bytes).and_then(|()| tmp.as_file().sync_all()).map_err(write_err)?;
+    tmp.persist(&path).map_err(|e| write_err(e.error))?;
+    Ok(())
 }
 
 #[cfg(test)]
