@@ -27,6 +27,13 @@ Changed variants compile via Zinc `2.1.0` inside `compile-worker` (running on th
 - `.scpm/out/<variant>/test-classes`
 - `.scpm/out/<variant>/analysis.zip`
 
+### Code & resource generators (`generators:`)
+
+Modules can declare out-of-process `generators:` in `scpm.yaml` using either external `run:` commands or locked Maven/Coursier `tool:` dependencies (resolved into `scpm-lock.yaml` `boot:` and warmed with JDK 25+ Leyden AOT caching). Before compiling a module or any downstream `workspace:*` dependent, `scpm` hashes `inputs`, generator config, locked tool/upstream JARs, and upstream resources in Rust:
+
+- When inputs are unchanged (unless `cache: false`), generators are skipped in Rust without launching any child process or JVM.
+- When inputs change, outputs are written to a staging directory (`${out}`) and atomically synced into `.scpm/gen/<module>/<gen>/` (or `.scpm/gen/<module>/@<variant>/<gen>/` with `perVariant: true`), pruning deleted outputs and automatically updating `.metals/mbt.json`, `.idea/`, and BSP targets.
+
 ## Testing (`scpm test`)
 
 `scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory:

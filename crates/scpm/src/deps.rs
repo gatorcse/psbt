@@ -821,6 +821,36 @@ fn prune_unused_catalog_entries(
                     }
                 }
             }
+            for gen_def in mf.generators.values() {
+                if let Some(tool) = &gen_def.tool
+                    && let Some(raw_coord) = tool.coord.as_deref()
+                {
+                    let (coord_str, embedded_ver) = if let Some(idx) = raw_coord.rfind(":catalog:") {
+                        (&raw_coord[..idx], Some(&raw_coord[idx + 1..]))
+                    } else if let Some(prefix) = raw_coord.strip_suffix(":catalog") {
+                        (prefix, Some("catalog"))
+                    } else if crate::coord::Coord::parse(raw_coord).is_ok() {
+                        (raw_coord, None)
+                    } else if let Some((prefix, ver)) = raw_coord.rsplit_once(':') {
+                        (prefix, Some(ver))
+                    } else {
+                        (raw_coord, None)
+                    };
+                    let ver_str = tool.version.as_ref().map(|v| v.as_str()).or(embedded_ver);
+                    if let Some(ver_str) = ver_str
+                        && let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str)
+                    {
+                        match catalog {
+                            None => {
+                                used_default.insert(coord_str.to_string());
+                            }
+                            Some(name) => {
+                                used_named.entry(name).or_default().insert(coord_str.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         };
     for m in &ws.modules {
         let p = module_manifest_path(ws, m);

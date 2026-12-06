@@ -13,7 +13,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::cache;
+use crate::config::GeneratorOutputKind;
 use crate::fetch;
+use crate::generators::{self, GenKey};
 use crate::graph::Graph;
 use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind, InstallError};
@@ -264,20 +266,29 @@ fn remove_stale(path: &Path, dir: bool) -> Result<(), CompileError> {
     }
 }
 
-/// A schedulable unit: a variant's main or test sources.
+/// A schedulable unit: a generator execution, or a variant's main or test compile.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-struct Node {
-    variant: String,
-    test: bool,
+enum Node {
+    Gen(GenKey),
+    Compile { variant: String, test: bool },
 }
 
 impl Node {
     fn main(variant: &str) -> Node {
-        Node { variant: variant.to_string(), test: false }
+        Node::Compile { variant: variant.to_string(), test: false }
+    }
+
+    fn is_test(&self) -> bool {
+        matches!(self, Node::Compile { test: true, .. })
     }
 
     fn task(&self) -> String {
-        format!("{}#{}", self.variant, if self.test { "test-compile" } else { "compile" })
+        match self {
+            Node::Gen(k) => k.task(),
+            Node::Compile { variant, test } => {
+                format!("{variant}#{}", if *test { "test-compile" } else { "compile" })
+            }
+        }
     }
 }
 
@@ -311,25 +322,28 @@ fn tool_identity() -> Result<String, CompileError> {
     Ok(format!("java {java}\nworker {worker} {}\n", install::worker_boot()))
 }
 
-/// `upstream`: fingerprints of the main nodes this node depends on.
+/// `upstream`: fingerprints of the main compile nodes this node depends on.
 fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result<Plan, CompileError> {
     let ws = tc.ws;
-    let v = ws.variant(&node.variant).expect("scheduled nodes are variants");
+    let Node::Compile { variant, test } = node else {
+        unreachable!("plan() is only called for Compile nodes");
+    };
+    let v = ws.variant(variant).expect("scheduled nodes are variants");
     let scala = install::compiler_scala(ws, v);
-    let (src_dirs, kind, classes_name, analysis_name, fp_name) = if node.test {
-        (&v.test_sources, ClasspathKind::TestCompile, "test-classes", "test-analysis.zip", "test-fingerprint")
+    let (src_dirs, kind, classes_name, analysis_name, fp_name) = if *test {
+        (v.all_test_sources(), ClasspathKind::TestCompile, "test-classes", "test-analysis.zip", "test-fingerprint")
     } else {
-        (&v.sources, ClasspathKind::Compile, "classes", "analysis.zip", "fingerprint")
+        (v.all_sources(), ClasspathKind::Compile, "classes", "analysis.zip", "fingerprint")
     };
     let out_dir = ws.root.join(".scpm/out").join(&v.id);
     let classes = out_dir.join(classes_name);
-    let sources = source_files(&ws.root, src_dirs)?;
+    let sources = source_files(&ws.root, &src_dirs)?;
     let mut classpath: Vec<(Option<String>, PathBuf)> = tc.classpath(&v.id, kind)?;
-    if node.test {
+    if *test {
         classpath.insert(0, (None, classes_dir(&ws.root, &v.id)));
     }
 
-    let CompilerOptions { scalac: scalac_options, javac: javac_options, .. } = compiler_options(tc, v, node.test)?;
+    let CompilerOptions { scalac: scalac_options, javac: javac_options, .. } = compiler_options(tc, v, *test)?;
 
     // The fingerprint covers everything that can change the output; equal fingerprints let us
     // skip the worker entirely. Paths inside the workspace are normalized relative to `ws.root`
@@ -1088,21 +1102,79 @@ pub fn compile(
     worker: &WorkerHandle,
 ) -> Result<bool, CompileError> {
     let with_tests = scope.tests;
-    // Main nodes depend on their compile-scope upstream; test nodes depend on their own main
-    // node and on the main nodes of their test-compile upstream. Test-scope workspace edges
-    // only ever point from a test node to main nodes, so this graph has no cycles even when
-    // the module graph has test-scope cycles.
+    let variant_gens = |variant_id: &str, test: bool| -> Vec<Node> {
+        let Some(v) = tc.ws.variant(variant_id) else { return Vec::new() };
+        v.generators
+            .iter()
+            .filter(|g| {
+                if test {
+                    matches!(g.output_kind, GeneratorOutputKind::TestSources | GeneratorOutputKind::TestResources)
+                } else {
+                    matches!(g.output_kind, GeneratorOutputKind::Sources | GeneratorOutputKind::Resources)
+                }
+            })
+            .map(|g| Node::Gen(GenKey::for_variant(v, g)))
+            .collect()
+    };
+    // Main nodes depend on their main generators and compile-scope upstream; test nodes depend
+    // on their own main node, test generators, and test-compile upstream. Generator nodes depend
+    // on upstream generators (and upstream compiles if using `${compileClasspath}`). Test-scope
+    // workspace edges only ever point from test nodes/generators to main nodes/generators, so
+    // this graph has no cycles even when the module graph has test-scope cycles.
     let deps_of = |node: &Node| -> Vec<Node> {
-        let main_nodes = |kind| -> Vec<Node> {
-            install::upstream_variants(graph, &node.variant, kind).iter().map(|u| Node::main(u)).collect()
+        let main_nodes = |id: &str, kind| -> Vec<Node> {
+            install::upstream_variants(graph, id, kind).iter().map(|u| Node::main(u)).collect()
         };
-        if node.test {
-            let mut d = vec![Node::main(&node.variant)];
-            d.extend(main_nodes(ClasspathKind::TestCompile));
-            d
-        } else {
-            main_nodes(ClasspathKind::Compile)
-        }
+        let mut d = match node {
+            Node::Compile { variant, test: true } => {
+                let mut d = vec![Node::main(variant)];
+                d.extend(variant_gens(variant, true));
+                d.extend(main_nodes(variant, ClasspathKind::TestCompile));
+                d
+            }
+            Node::Compile { variant, test: false } => {
+                let mut d = variant_gens(variant, false);
+                d.extend(main_nodes(variant, ClasspathKind::Compile));
+                d
+            }
+            Node::Gen(key) => {
+                let variants_for_key: Vec<&crate::workspace::Variant> = match &key.variant {
+                    Some(vid) => tc.ws.variant(vid).into_iter().collect(),
+                    None => tc.ws.module(&key.module).map(|m| m.variants.iter().collect()).unwrap_or_default(),
+                };
+                let mut d = Vec::new();
+                if let Some(first) = variants_for_key.first()
+                    && let Some(gen_cfg) = first.generators.iter().find(|g| g.name == key.generator)
+                {
+                    let is_test = matches!(
+                        gen_cfg.output_kind,
+                        GeneratorOutputKind::TestSources | GeneratorOutputKind::TestResources
+                    );
+                    let cp_kind = if is_test { ClasspathKind::TestCompile } else { ClasspathKind::Compile };
+                    let needs_classes = generators::uses_compile_classpath(gen_cfg);
+                    for v in &variants_for_key {
+                        if is_test {
+                            if needs_classes {
+                                d.push(Node::main(&v.id));
+                            } else {
+                                d.extend(variant_gens(&v.id, false));
+                            }
+                        }
+                        for u in install::upstream_variants(graph, &v.id, cp_kind) {
+                            if needs_classes {
+                                d.push(Node::main(&u));
+                            } else {
+                                d.extend(variant_gens(&u, false));
+                            }
+                        }
+                    }
+                }
+                d
+            }
+        };
+        let mut seen = BTreeSet::new();
+        d.retain(|n| seen.insert(n.clone()));
+        d
     };
     let mut deps: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
     let mut frontier: Vec<Node> = targets.iter().map(|t| Node::main(t)).collect();
@@ -1117,7 +1189,10 @@ pub fn compile(
     if with_tests {
         for t in targets {
             let Some(v) = tc.ws.variant(t) else { continue };
-            if source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
+            frontier.extend(variant_gens(t, true));
+            if !source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() || v.has_test_source_generator() {
+                frontier.push(Node::Compile { variant: t.clone(), test: true });
+            } else {
                 // No test sources (any more): drop output left by deleted tests rather than
                 // scheduling a test node, which would also build test-only upstream modules.
                 // The fingerprint goes first so a partial cleanup is never mistaken for a
@@ -1126,8 +1201,6 @@ pub fn compile(
                 remove_stale(&out_dir.join("test-fingerprint"), false)?;
                 remove_stale(&out_dir.join("test-analysis.zip"), false)?;
                 remove_stale(&out_dir.join("test-classes"), true)?;
-            } else {
-                frontier.push(Node { variant: t.clone(), test: true });
             }
         }
     }
@@ -1139,10 +1212,23 @@ pub fn compile(
         frontier.extend(d.iter().cloned());
         deps.insert(node, d);
     }
-    // Queue in dependency order: main nodes by the graph's order, then test nodes.
+    // Queue in dependency order: generators first, then main compiles by graph order, then test compiles.
     let position: HashMap<&str, usize> = graph.order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
     let mut order: Vec<Node> = deps.keys().cloned().collect();
-    order.sort_by_key(|n| (n.test, position.get(n.variant.as_str()).copied().unwrap_or(usize::MAX)));
+    order.sort_by_key(|n| match n {
+        Node::Gen(k) => {
+            let pos = match &k.variant {
+                Some(vid) => position.get(vid.as_str()).copied().unwrap_or(usize::MAX),
+                None => tc
+                    .ws
+                    .module(&k.module)
+                    .and_then(|m| m.variants.iter().filter_map(|v| position.get(v.id.as_str())).min().copied())
+                    .unwrap_or(usize::MAX),
+            };
+            (0u8, pos, false)
+        }
+        Node::Compile { variant, test } => (1u8, position.get(variant.as_str()).copied().unwrap_or(usize::MAX), *test),
+    });
     let tools = tool_identity()?;
 
     // Scheduler state: finished fingerprints (None = failed or skipped).
@@ -1174,7 +1260,17 @@ pub fn compile(
                     };
                     let upstream: Option<Vec<String>> = {
                         let d = crate::lock(&done);
-                        deps[&node].iter().map(|u| d[u].clone()).collect()
+                        if deps[&node].iter().any(|u| d[u].is_none()) {
+                            None
+                        } else {
+                            Some(
+                                deps[&node]
+                                    .iter()
+                                    .filter(|u| matches!(u, Node::Compile { .. }))
+                                    .filter_map(|u| d[u].clone())
+                                    .collect(),
+                            )
+                        }
                     };
                     // A panic must not leave the other threads waiting forever.
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &upstream {
@@ -1188,7 +1284,19 @@ pub fn compile(
                             });
                             Ok(None)
                         }
-                        Some(ups) => plan(tc, &node, ups, &tools).and_then(|p| compile_plan(&p, worker)),
+                        Some(ups) => match &node {
+                            Node::Gen(key) => {
+                                let ok = generators::run_generator(
+                                    tc,
+                                    graph,
+                                    key,
+                                    &worker.reporter,
+                                    Some(&worker.slot.cancelled),
+                                )?;
+                                Ok(ok.then(|| "gen".to_string()))
+                            }
+                            Node::Compile { .. } => plan(tc, &node, ups, &tools).and_then(|p| compile_plan(&p, worker)),
+                        },
                     }));
                     let result = match outcome {
                         Ok(Ok(fp)) => fp,
@@ -1227,7 +1335,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         return Ok(Some(plan.fingerprint.clone()));
     }
     let diagnostics_file = plan.fingerprint_file.with_extension("diagnostics.json");
-    let test_classes_cache = plan.node.test.then(|| plan.fingerprint_file.with_file_name("test-classes.json"));
+    let test_classes_cache = plan.node.is_test().then(|| plan.fingerprint_file.with_file_name("test-classes.json"));
     if plan.sources_empty {
         // Nothing to compile: make sure no output from deleted sources lingers.
         remove_stale(&plan.fingerprint_file, false)?;

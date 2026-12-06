@@ -40,13 +40,10 @@ ide:
 | `modules` | string[] | `[]` | Globs of module directories (each containing `scpm.yaml`). `!` excludes. |
 | `organization` | string | — | Default organization (groupId) for modules. |
 | `overrides` | map&lt;string, string \| integer&gt; | `{}` | Forced versions applied workspace-wide. |
-| `pipelineBase` | string | — | <Badge type="danger" text="Superseded (#51)" /> — |
-| `pipelines` | map&lt;string, string[]&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> — |
 | `policy` | Policy | `{}` | — |
 | `presets` | map&lt;string, ModuleFile&gt; | `{}` | Named fragments that modules merge in with `extends:`. |
 | `repositories` | (`central` \| RepositoryDef)[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
 | `scpm` | string \| integer | — | <Badge type="warning" text="Planned (Phase 3)" /> Pinned scpm version. |
-| `tasks` | map&lt;string, TaskDef&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> Task defaults inherited by every module. |
 | `toolchain` | Toolchain | `{}` | — |
 | `versioning` | Versioning | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 <!-- END:SCHEMA:workspace-top -->

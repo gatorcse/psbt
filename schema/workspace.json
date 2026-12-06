@@ -75,22 +75,6 @@
       },
       "default": {}
     },
-    "pipelineBase": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "pipelines": {
-      "type": "object",
-      "additionalProperties": {
-        "type": "array",
-        "items": {
-          "type": "string"
-        }
-      },
-      "default": {}
-    },
     "policy": {
       "$ref": "#/$defs/Policy",
       "default": {}
@@ -121,14 +105,6 @@
           "type": "null"
         }
       ]
-    },
-    "tasks": {
-      "description": "Task defaults inherited by every module.",
-      "type": "object",
-      "additionalProperties": {
-        "$ref": "#/$defs/TaskDef"
-      },
-      "default": {}
     },
     "toolchain": {
       "$ref": "#/$defs/Toolchain",
@@ -230,6 +206,120 @@
         }
       ]
     },
+    "GeneratorDef": {
+      "description": "Declarative out-of-process code or resource generator (`scpm.yaml` `generators:`).",
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Arguments passed to `tool.mainClass` (valid only with `tool`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cache": {
+          "description": "Cache outputs by input hash (default `true`). Set `false` to run on every build.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "cwd": {
+          "description": "Working directory relative to the module directory (default: the module directory).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "depfile": {
+          "description": "Optional Makefile `.d` depfile or JSON manifest path written by the generator.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "env": {
+          "description": "Environment variables passed to the generator process (also part of the input hash).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "inputs": {
+          "description": "Input file globs relative to the module directory (`!` excludes).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "outputKind": {
+          "description": "How generated files are registered (`sources`, `resources`, `test-sources`, `test-resources`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GeneratorOutputKind"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "perVariant": {
+          "description": "Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module\n(`.scpm/gen/<module>/<gen>/`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "run": {
+          "description": "External command to execute (shell string or argv list). Mutually exclusive with `tool`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RunCommand"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tool": {
+          "description": "Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`).\nMutually exclusive with `run`.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ToolDef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "GeneratorOutputKind": {
+      "description": "How a generator's output directory is wired into compilation, runtime, tests, and IDEs.",
+      "oneOf": [
+        {
+          "description": "Generated Scala/Java source files compiled with main sources (default).",
+          "type": "string",
+          "const": "sources"
+        },
+        {
+          "description": "Generated resources added to main and test runtime classpaths.",
+          "type": "string",
+          "const": "resources"
+        },
+        {
+          "description": "Generated Scala/Java source files compiled with test sources.",
+          "type": "string",
+          "const": "test-sources"
+        },
+        {
+          "description": "Generated resources added to the test runtime classpath.",
+          "type": "string",
+          "const": "test-resources"
+        }
+      ]
+    },
     "LockSettings": {
       "type": "object",
       "properties": {
@@ -313,11 +403,11 @@
             "type": "string"
           }
         },
-        "generatedSources": {
-          "description": "Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled\nwith the main sources.",
-          "type": "array",
-          "items": {
-            "type": "string"
+        "generators": {
+          "description": "Declarative out-of-process code or resource generators for this module.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/GeneratorDef"
           }
         },
         "ide": {
@@ -434,12 +524,6 @@
           ],
           "items": {
             "type": "string"
-          }
-        },
-        "tasks": {
-          "type": "object",
-          "additionalProperties": {
-            "$ref": "#/$defs/TaskDef"
           }
         },
         "testDependencies": {
@@ -683,57 +767,75 @@
         "url"
       ]
     },
-    "TaskDef": {
-      "description": "A task definition, pnpm style.",
+    "RunCommand": {
+      "description": "Command executed by a `run:` generator: either a shell command string or an explicit argv list.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "ToolDef": {
+      "description": "Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpm-lock.yaml` `boot:`).",
       "type": "object",
       "properties": {
-        "concurrencyGroup": {
+        "classifier": {
+          "description": "Optional Maven classifier for the primary tool artifact.",
           "type": [
             "string",
             "null"
           ]
         },
-        "dependsOn": {
-          "description": "`^task` = that task in each upstream module; `task` = same module.",
+        "coord": {
+          "description": "Maven coordinate: `org:name`, `org::name`, or `org:::name` (with `version:`),\nor `org:name:version` / `org::name:version` when `version` is omitted.",
           "type": [
-            "array",
+            "string",
             "null"
-          ],
-          "items": {
-            "type": "string"
-          }
+          ]
         },
-        "env": {
-          "description": "Environment variables that are part of the cache key.",
+        "exclude": {
+          "description": "`org:name` exclusion patterns (`*` allowed in either part).",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
-        "inputs": {
-          "type": [
-            "array",
-            "null"
-          ],
+        "jvmOptions": {
+          "description": "JVM options passed to the tool JVM (e.g. `-Xmx512m`).",
+          "type": "array",
           "items": {
             "type": "string"
           }
         },
-        "outputs": {
-          "description": "Declared outputs make the task cacheable; `[]` means \"no files\".",
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
-        },
-        "run": {
-          "description": "Shell command, or `builtin:<name> [args]`. Omitted for built-in tasks like `compile`.",
+        "mainClass": {
+          "description": "Fully qualified Java/Scala main class to invoke.",
           "type": [
             "string",
             "null"
+          ]
+        },
+        "transitive": {
+          "description": "Resolve transitive dependencies of the tool (default `true`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Exact version, `catalog`, or `catalog:<name>` (required unless included in `coord`).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
           ]
         }
       },

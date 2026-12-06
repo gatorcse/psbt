@@ -30,7 +30,7 @@ variants:
 | `dependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
 | `env` | map&lt;string, string&gt; | — | Environment variables for forked `run` and `test` JVMs. |
 | `extends` | string[] | — | Presets to merge in, in order. |
-| `generatedSources` | string[] | — | <Badge type="danger" text="Superseded (#51)" /> Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled with the main sources. |
+| `generators` | map&lt;string, GeneratorDef&gt; | — | Declarative out-of-process code or resource generators for this module. |
 | `ide` | ModuleIde | — | IDE settings (not allowed in `variants` overrides). |
 | `javacOptions` | string[] | — | — |
 | `jvmOptions` | string[] | — | JVM options for forked `run` and `test` JVMs. |
@@ -46,7 +46,6 @@ variants:
 | `scala` | Ver \| Ver[] | — | Scala version(s). A list cross-builds. `none` marks a Java-only module. Defaults to `toolchain.scala`. |
 | `scalacOptions` | string[] | — | — |
 | `sources` | string[] | — | Source directories relative to the module. Default `src/main/scala`, `src/main/java` plus version- and platform-specific `src/main/scala-<x>` directories that exist. |
-| `tasks` | map&lt;string, TaskDef&gt; | — | <Badge type="danger" text="Superseded (#51)" /> — |
 | `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
@@ -91,17 +90,39 @@ When `scpm.yaml` is the root of a single-module project, `ide` combines module a
 | `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
 <!-- END:SCHEMA:single-module-ide -->
 
-## `tasks` <Badge type="danger" text="Superseded (#51)" />
+## `generators` (`GeneratorDef`)
 
-`tasks`, `pipelines`, and `generatedSources` are legacy schema placeholders currently rejected at load time: repo-wide task orchestration is delegated to `mise`, and module-level code generation will use declarative `generators:` ([`#51`](https://github.com/gatorcse/scpm/issues/51)).
+Each entry in `generators:` defines a declarative out-of-process code or resource generator for the module. Generated outputs are written by `scpm` under `.scpm/gen/<module>/<gen>/` (or `.scpm/gen/<module>/@<variant>/<gen>/` when `perVariant: true`) and automatically wired into compilation, tests, `.metals/mbt.json`, `.idea/`, and BSP.
 
-<!-- BEGIN:SCHEMA:module-task -->
+Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` include `${outDir}` (staged output directory), `${inputs}`, `${moduleDir}`, `${workspaceRoot}`, `${name}`, `${variant}`, `${platform}`, `${scalaVersion}`, `${scalaBinaryVersion}`, `${organization}`, `${version}`, `${depfile}`, `${compileClasspath}`, and `${upstreamResourceDirs}`. Generated processes also receive `SCPM_GEN_OUT`, `SCPM_MODULE_DIR`, and `SCPM_WORKSPACE_ROOT` environment variables.
+
+<!-- BEGIN:SCHEMA:module-generator -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `concurrencyGroup` | string | — | — |
-| `dependsOn` | string[] | — | `^task` = that task in each upstream module; `task` = same module. |
-| `env` | string[] | — | Environment variables that are part of the cache key. |
-| `inputs` | string[] | — | — |
-| `outputs` | string[] | — | Declared outputs make the task cacheable; `[]` means "no files". |
-| `run` | string | — | Shell command, or `builtin:<name> [args]`. Omitted for built-in tasks like `compile`. |
-<!-- END:SCHEMA:module-task -->
+| `args` | string[] | — | Arguments passed to `tool.mainClass` (valid only with `tool`). |
+| `cache` | boolean | — | Cache outputs by input hash (default `true`). Set `false` to run on every build. |
+| `cwd` | string | — | Working directory relative to the module directory (default: the module directory). |
+| `depfile` | string | — | Optional Makefile `.d` depfile or JSON manifest path written by the generator. |
+| `env` | map&lt;string, string&gt; | — | Environment variables passed to the generator process (also part of the input hash). |
+| `inputs` | string[] | — | Input file globs relative to the module directory (`!` excludes). |
+| `outputKind` | `sources` \| `resources` \| `test-sources` \| `test-resources` | — | How generated files are registered (`sources`, `resources`, `test-sources`, `test-resources`). |
+| `perVariant` | boolean | — | Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module (`.scpm/gen/<module>/<gen>/`). |
+| `run` | string \| string[] | — | External command to execute (shell string or argv list). Mutually exclusive with `tool`. |
+| `tool` | ToolDef | — | Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`). Mutually exclusive with `run`. |
+<!-- END:SCHEMA:module-generator -->
+
+### `tool` (`ToolDef`)
+
+Instead of an external shell/process `run:` command, a generator can execute a locked Maven/Coursier JVM tool (`tool:`). Tool dependencies are locked under `boot:` in `scpm-lock.yaml`, verified by SHA-256 on restore, and warmed with JDK 25+ Leyden AOT caching.
+
+<!-- BEGIN:SCHEMA:module-tool -->
+| Key | Type | Default | Description |
+|---|---|---|---|
+| `classifier` | string | — | Optional Maven classifier for the primary tool artifact. |
+| `coord` | string | — | Maven coordinate: `org:name`, `org::name`, or `org:::name` (with `version:`), or `org:name:version` / `org::name:version` when `version` is omitted. |
+| `exclude` | string[] | — | `org:name` exclusion patterns (`*` allowed in either part). |
+| `jvmOptions` | string[] | — | JVM options passed to the tool JVM (e.g. `-Xmx512m`). |
+| `mainClass` | string | — | Fully qualified Java/Scala main class to invoke. |
+| `transitive` | boolean | — | Resolve transitive dependencies of the tool (default `true`). |
+| `version` | string \| integer | — | Exact version, `catalog`, or `catalog:<name>` (required unless included in `coord`). |
+<!-- END:SCHEMA:module-tool -->

@@ -116,7 +116,7 @@ pub(crate) fn push_classpath_entry(
         ClasspathEntry::Module { module } => {
             cp.push(classes_dir(&tc.ws.root, module));
             if let Some(up) = tc.ws.variant(module) {
-                cp.extend(existing_resource_dirs(&tc.ws.root, &up.resources));
+                cp.extend(existing_resource_dirs(&tc.ws.root, &up.all_resources()));
             }
         }
         ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
@@ -158,11 +158,11 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
     if test {
         required.push(cp.len());
         cp.push(test_classes_dir(&ws.root, &v.id));
-        cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+        cp.extend(existing_resource_dirs(&ws.root, &v.all_test_resources()));
     }
     required.push(cp.len());
     cp.push(classes_dir(&ws.root, &v.id));
-    cp.extend(existing_resource_dirs(&ws.root, &v.resources));
+    cp.extend(existing_resource_dirs(&ws.root, &v.all_resources()));
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| install::InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {
         push_classpath_entry(tc, entry, &mut cp, &mut required);
@@ -177,11 +177,23 @@ pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
     Ok(cp)
 }
 
-/// Variants among `targets` that have test sources.
+/// Whether any target has existing test sources or a `test-sources` generator.
+pub fn has_potential_tests(tc: &Toolchain, targets: &BTreeSet<String>) -> Result<bool, CompileError> {
+    for v in targets.iter().filter_map(|id| tc.ws.variant(id)) {
+        if v.has_test_source_generator()
+            || !crate::compile::source_files(&tc.ws.root, &v.all_test_sources())?.is_empty()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Variants among `targets` that have test sources (handwritten or generated).
 pub fn with_tests<'a>(tc: &'a Toolchain, targets: &BTreeSet<String>) -> Result<Vec<&'a Variant>, CompileError> {
     let mut found = Vec::new();
     for v in targets.iter().filter_map(|id| tc.ws.variant(id)) {
-        if !crate::compile::source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
+        if !crate::compile::source_files(&tc.ws.root, &v.all_test_sources())?.is_empty() {
             found.push(v);
         }
     }
@@ -328,7 +340,7 @@ fn fork_runner(
         let reporter = reporter.clone();
         let cases = cases.clone();
         let task = task.to_string();
-        let roots: Vec<PathBuf> = v.test_sources.iter().chain(&v.sources).cloned().collect();
+        let roots: Vec<PathBuf> = v.all_test_sources().into_iter().chain(v.all_sources()).collect();
         let ws_root = tc.ws.root.clone();
         move |e: Value| {
             let Ok(event) = serde_json::from_value::<TestEvent>(e) else { return };

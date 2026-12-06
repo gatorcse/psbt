@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
-use crate::config::ModuleFile;
+use crate::config::{GeneratorDef, ModuleFile, RunCommand, ToolDef};
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest};
 use crate::platform::Platform;
@@ -177,9 +177,6 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
     let policy = &config.policy;
     let unsupported = [
         (config.scpm.is_some(), "scpm", 3),
-        (!config.tasks.is_empty(), "tasks", 3),
-        (!config.pipelines.is_empty(), "pipelines", 3),
-        (config.pipeline_base.is_some(), "pipelineBase", 3),
         (config.versioning.is_some(), "versioning", 4),
         (policy.minimum_release_age.is_some(), "policy.minimumReleaseAge", 3),
         (!policy.minimum_release_age_exclude.is_empty(), "policy.minimumReleaseAgeExclude", 3),
@@ -296,11 +293,8 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
     if let Some(p) = m.platforms.iter().find(|p| **p != Platform::Jvm) {
         out.push(not_supported(at("platforms"), &format!("the `{p}` platform"), 2));
     }
-    if !m.tasks.is_empty() {
-        out.push(not_supported(at("tasks"), "`tasks`", 3));
-    }
-    if !m.generated_sources.is_empty() {
-        out.push(not_supported(at("generatedSources"), "`generatedSources`", 3));
+    for (gen_name, gen_def) in &m.generators {
+        out.extend(generator_checks(gen_name, gen_def, &at(&format!("generators.{gen_name}")), depth));
     }
     for key in m.boms.keys() {
         if let Err(e) = Coord::parse(key) {
@@ -349,6 +343,203 @@ fn check_source_dir(dir: &str, depth: Option<usize>) -> Option<Diagnostic> {
     depth
         .filter(|&d| leaves_root(dir, d))
         .map(|_| Diagnostic::new(format!("`{dir}` is outside the workspace")).with_help(INSIDE_WORKSPACE))
+}
+
+pub(super) fn valid_generator_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+        && !name.contains("..")
+}
+
+/// Splits `<coord>[:<version>]` into `(coord_str, Option<version_str>)`.
+/// Accepts `org:name`, `org::name`, `org:::name` with optional trailing `:<ver>` (including
+/// `:catalog` and `:catalog:<name>`).
+pub(super) fn split_tool_coord(raw: &str) -> Result<(&str, Option<&str>), Diagnostic> {
+    if let Some(idx) = raw.rfind(":catalog:") {
+        let prefix = &raw[..idx];
+        if Coord::parse(prefix).is_ok() {
+            return Ok((prefix, Some(&raw[idx + 1..])));
+        }
+    }
+    if let Some(prefix) = raw.strip_suffix(":catalog")
+        && Coord::parse(prefix).is_ok()
+    {
+        return Ok((prefix, Some("catalog")));
+    }
+    if Coord::parse(raw).is_ok() {
+        return Ok((raw, None));
+    }
+    if let Some((prefix, ver)) = raw.rsplit_once(':')
+        && Coord::parse(prefix).is_ok()
+    {
+        if ver.is_empty() {
+            return Err(Diagnostic::new(format!("empty version in tool coordinate `{raw}`")));
+        }
+        return Ok((prefix, Some(ver)));
+    }
+    Coord::parse(raw).map(|_| (raw, None)).map_err(|e| Diagnostic::new(e.to_string()))
+}
+
+pub(super) fn check_input_glob(raw: &str, depth: Option<usize>) -> Option<Diagnostic> {
+    let pat = raw.strip_prefix('!').unwrap_or(raw);
+    if pat.trim().is_empty() {
+        return Some(Diagnostic::new("generator input glob cannot be empty"));
+    }
+    if is_absolute(pat) {
+        return Some(
+            Diagnostic::new(format!("`{raw}` is an absolute path"))
+                .with_help("generator inputs are relative to the module directory"),
+        );
+    }
+    let has_glob_after_parent = {
+        let mut seen_glob = false;
+        let mut parent_after_glob = false;
+        for c in Path::new(pat).components() {
+            match c {
+                Component::ParentDir if seen_glob => {
+                    parent_after_glob = true;
+                    break;
+                }
+                Component::Normal(seg) => {
+                    let s = seg.to_string_lossy();
+                    if s.contains(['*', '?', '[', ']', '{', '}']) {
+                        seen_glob = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        parent_after_glob
+    };
+    if has_glob_after_parent {
+        return Some(
+            Diagnostic::new(format!("`{raw}` uses `..` after a glob wildcard"))
+                .with_help("put any `..` segments at the start of the input glob before wildcards"),
+        );
+    }
+    if depth.is_some_and(|d| leaves_root(pat, d)) {
+        return Some(
+            Diagnostic::new(format!("`{raw}` is outside the workspace"))
+                .with_help("generator inputs must stay inside the workspace root"),
+        );
+    }
+    if let Err(e) = globset::GlobBuilder::new(pat).literal_separator(true).build() {
+        return Some(Diagnostic::new(format!("invalid generator input glob `{raw}`: {e}")));
+    }
+    None
+}
+
+pub(super) fn check_depfile_path(depfile: &str, depth: Option<usize>) -> Option<Diagnostic> {
+    if depfile.trim().is_empty() {
+        return Some(Diagnostic::new("`depfile` cannot be empty"));
+    }
+    if depfile.starts_with("${outDir}") || depfile.starts_with("${moduleDir}") {
+        if depfile.contains("..") {
+            return Some(Diagnostic::new(format!("`depfile` `{depfile}` cannot contain `..`")));
+        }
+        return None;
+    }
+    if let Some(rest) = depfile.strip_prefix("${workspaceRoot}/").or_else(|| depfile.strip_prefix("${workspaceRoot}\\"))
+    {
+        if rest.is_empty() || is_absolute(rest) || leaves_root(rest, 0) {
+            return Some(Diagnostic::new(format!("`depfile` `{depfile}` is outside the workspace")));
+        }
+        return None;
+    }
+    if depfile == "${workspaceRoot}" {
+        return Some(Diagnostic::new("`depfile` must name a file, not `${workspaceRoot}`"));
+    }
+    check_source_dir(depfile, depth)
+}
+
+fn check_tool_raw(tool: &ToolDef, prefix: &str) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let at = |k: &str| format!("{prefix}.tool.{k}");
+    if let Some(coord) = &tool.coord {
+        match split_tool_coord(coord) {
+            Ok((_, Some(_))) if tool.version.is_some() => {
+                out.push(
+                    Diagnostic::new("tool specifies both a version in `coord` and a separate `version`")
+                        .at_key(at("version"))
+                        .with_help("remove the version from `coord`, or remove `version:`"),
+                );
+            }
+            Ok(_) => {}
+            Err(d) => out.push(d.at_key(at("coord"))),
+        }
+    }
+    if let Some(main) = &tool.main_class
+        && (main.trim().is_empty() || main.chars().any(char::is_whitespace) || main.contains(['/', '\\', ':']))
+    {
+        out.push(Diagnostic::new(format!("invalid `mainClass` `{main}`")).at_key(at("mainClass")));
+    }
+    for pattern in &tool.exclude {
+        if pattern.split(':').count() != 2 {
+            out.push(
+                Diagnostic::new(format!("invalid exclusion `{pattern}`; expected `org:name` (`*` allowed)"))
+                    .at_key(at("exclude")),
+            );
+        }
+    }
+    if let Some(c) = &tool.classifier
+        && (c.trim().is_empty() || c.contains(['/', '\\', ':', '@']) || c.contains(".."))
+    {
+        out.push(Diagnostic::new(format!("invalid classifier `{c}`")).at_key(at("classifier")));
+    }
+    out
+}
+
+fn generator_checks(name: &str, g: &GeneratorDef, prefix: &str, depth: Option<usize>) -> Vec<Diagnostic> {
+    let mut out = Vec::new();
+    let at = |k: &str| format!("{prefix}.{k}");
+    if !valid_generator_name(name) {
+        out.push(
+            Diagnostic::new(format!("invalid generator name `{name}`"))
+                .at_key(prefix)
+                .with_help("generator names start with a letter or digit and use only ASCII letters, digits, `-`, `_` and `.` (no `..`)"),
+        );
+    }
+    if g.run.is_some() && g.tool.is_some() {
+        out.push(Diagnostic::new("a generator cannot set both `run` and `tool`").at_key(prefix));
+    }
+    if g.run.is_some() && !g.args.is_empty() {
+        out.push(
+            Diagnostic::new("`args` applies only to `tool` generators")
+                .at_key(at("args"))
+                .with_help("put command arguments inside `run`"),
+        );
+    }
+    if let Some(run) = &g.run {
+        match run {
+            RunCommand::Shell(s) if s.trim().is_empty() => {
+                out.push(Diagnostic::new("`run` command cannot be empty").at_key(at("run")));
+            }
+            RunCommand::Argv(argv) if argv.is_empty() || argv[0].trim().is_empty() => {
+                out.push(Diagnostic::new("`run` argument list cannot be empty").at_key(at("run")));
+            }
+            _ => {}
+        }
+    }
+    if let Some(tool) = &g.tool {
+        out.extend(check_tool_raw(tool, prefix));
+    }
+    for (i, pat) in g.inputs.iter().enumerate() {
+        if let Some(d) = check_input_glob(pat, depth) {
+            out.push(d.at_key(at(&format!("inputs[{i}]"))));
+        }
+    }
+    if let Some(cwd) = &g.cwd
+        && let Some(d) = check_source_dir(cwd, depth)
+    {
+        out.push(d.at_key(at("cwd")));
+    }
+    if let Some(depfile) = &g.depfile
+        && let Some(d) = check_depfile_path(depfile, depth)
+    {
+        out.push(d.at_key(at("depfile")));
+    }
+    out
 }
 
 pub(super) const INSIDE_WORKSPACE: &str =

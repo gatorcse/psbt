@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, VersionScheme, WORKSPACE_FILE, WORKSPACE_IDE_KEYS,
-    WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
+    GeneratorOutputKind, MODULE_FILE, ModuleFile, ModuleIde, Repository, RunCommand, VersionScheme, WORKSPACE_FILE,
+    WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
 };
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths};
@@ -110,13 +110,87 @@ pub struct Variant {
     /// `.scpm/out/<variant-id>/`, relative to the workspace root.
     #[serde(serialize_with = "ser_path")]
     pub out_dir: PathBuf,
-    #[serde(skip_serializing_if = "Vec::is_empty", serialize_with = "ser_paths")]
-    pub generated_sources: Vec<PathBuf>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub generators: Vec<Generator>,
     pub publish: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_scheme: Option<VersionScheme>,
+}
+
+/// A resolved declarative generator on a variant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Generator {
+    pub name: String,
+    #[serde(flatten)]
+    pub kind: GeneratorKind,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    pub output_kind: GeneratorOutputKind,
+    /// `.scpm/gen/<module>/<gen>/` (or `.scpm/gen/<module>/@<variant>/<gen>/` when `per_variant`).
+    #[serde(serialize_with = "ser_path")]
+    pub output_dir: PathBuf,
+    pub per_variant: bool,
+    pub cache: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depfile: Option<String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
-    pub tasks: IndexMap<String, TaskDef>,
+    pub env: IndexMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GeneratorKind {
+    Run(RunCommand),
+    Tool(ResolvedTool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedTool {
+    pub coord: Coord,
+    pub version: String,
+    pub source: Vec<VersionSource>,
+    pub main_class: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub jvm_options: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier: Option<String>,
+    pub transitive: bool,
+    /// Key in `scpm-lock.yaml` `boot:`.
+    pub boot_name: String,
+}
+
+impl Variant {
+    pub fn generated_dirs(&self, kind: GeneratorOutputKind) -> impl Iterator<Item = &PathBuf> {
+        self.generators.iter().filter(move |g| g.output_kind == kind).map(|g| &g.output_dir)
+    }
+
+    pub fn all_sources(&self) -> Vec<PathBuf> {
+        self.sources.iter().chain(self.generated_dirs(GeneratorOutputKind::Sources)).cloned().collect()
+    }
+
+    pub fn all_resources(&self) -> Vec<PathBuf> {
+        self.resources.iter().chain(self.generated_dirs(GeneratorOutputKind::Resources)).cloned().collect()
+    }
+
+    pub fn all_test_sources(&self) -> Vec<PathBuf> {
+        self.test_sources.iter().chain(self.generated_dirs(GeneratorOutputKind::TestSources)).cloned().collect()
+    }
+
+    pub fn all_test_resources(&self) -> Vec<PathBuf> {
+        self.test_resources.iter().chain(self.generated_dirs(GeneratorOutputKind::TestResources)).cloned().collect()
+    }
+
+    pub fn has_test_source_generator(&self) -> bool {
+        self.generators.iter().any(|g| g.output_kind == GeneratorOutputKind::TestSources)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -263,7 +337,7 @@ fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Di
     let mut diags = Diagnostics::default();
     let (config, raw, root_module) = match &workspace_file {
         Some(path) => {
-            let (config, raw) = parse_file::<WorkspaceFile>(root, path)?;
+            let (config, raw) = parse_file::<WorkspaceFile>(root, path).map_err(legacy_ws_help)?;
             (config, raw, None)
         }
         None if root.join(MODULE_FILE).is_file() => {
@@ -475,13 +549,41 @@ fn ide_part<T: DeserializeOwned>(part: &Value, file: &Path) -> Result<T, Diagnos
     from_value::<Ide<T>>(&Value::Mapping(m), file).map(|i| i.ide)
 }
 
-/// Says where a workspace key written in a module file of a workspace belongs.
+/// Says where a workspace key written in a module file of a workspace belongs, and guides
+/// users off superseded legacy schema keys (`tasks`, `pipelines`, `pipelineBase`,
+/// `generatedSources`).
 pub(super) fn workspace_key_help(mut diags: Diagnostics) -> Diagnostics {
     for d in &mut diags.0 {
-        // Only at the top level: `lock` under a task is wrong in either file.
+        // Only at the top level: `lock` under a generator is wrong in either file.
         let key = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`'));
-        if let Some(key) = key.filter(|k| d.key.is_none() && WORKSPACE_ONLY_KEYS.contains(k)) {
-            d.help = Some(format!("`{key}` is a workspace setting: it belongs in {WORKSPACE_FILE}"));
+        if let Some(key) = key {
+            if d.key.is_none() && WORKSPACE_ONLY_KEYS.contains(&key) {
+                d.help = Some(format!("`{key}` is a workspace setting: it belongs in {WORKSPACE_FILE}"));
+            } else if d.key.as_deref().is_none_or(|k| k.starts_with("variants.") || k.starts_with("presets."))
+                && let Some(hint) = legacy_key_help(key)
+            {
+                d.help = Some(hint.to_string());
+            }
+        }
+    }
+    diags
+}
+
+pub(super) fn legacy_key_help(key: &str) -> Option<&'static str> {
+    match key {
+        "tasks" | "pipelines" | "pipelineBase" => Some(
+            "repo-wide tasks and pipelines are delegated to `mise`; use `generators:` for module-level code generation",
+        ),
+        "generatedSources" => Some("use `generators:` instead; scpm manages generated directories under `.scpm/gen/`"),
+        _ => None,
+    }
+}
+
+fn legacy_ws_help(mut diags: Diagnostics) -> Diagnostics {
+    for d in &mut diags.0 {
+        let key = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`'));
+        if let Some(hint) = key.filter(|_| d.key.is_none()).and_then(legacy_key_help) {
+            d.help = Some(hint.to_string());
         }
     }
     diags
@@ -492,6 +594,12 @@ pub(super) fn workspace_key_help(mut diags: Diagnostics) -> Diagnostics {
 fn single_file_help(mut diags: Diagnostics) -> Diagnostics {
     for d in &mut diags.0 {
         let Some(word) = d.message.strip_prefix("unknown key `").and_then(|m| m.strip_suffix('`')) else { continue };
+        if d.key.is_none()
+            && let Some(hint) = legacy_key_help(word)
+        {
+            d.help = Some(hint.to_string());
+            continue;
+        }
         let extra: &[&str] = match d.key.as_deref() {
             None => WORKSPACE_ONLY_KEYS,
             Some("ide") => WORKSPACE_IDE_KEYS,
@@ -792,8 +900,8 @@ mod tests {
         fs::write(tmp.path().join("lib").join(MODULE_FILE), "catalog: {a: 1}\n").unwrap();
         let err = load(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("unknown key `catalog`") && err.contains("belongs in scpm-workspace.yaml"), "{err}");
-        // Nested, the usual help stays: `lock` isn't valid under a task in either file.
-        fs::write(tmp.path().join("lib").join(MODULE_FILE), "tasks:\n  t:\n    lock: x\n").unwrap();
+        // Nested, the usual help stays: `lock` isn't valid under a generator in either file.
+        fs::write(tmp.path().join("lib").join(MODULE_FILE), "generators:\n  g:\n    lock: x\n").unwrap();
         let err = load(tmp.path()).unwrap_err().to_string();
         assert!(err.contains("unknown key `lock`") && !err.contains("belongs in"), "{err}");
     }
