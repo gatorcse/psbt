@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -450,6 +450,179 @@ fn train_cache(
     archive_stamp(aot_path, lock_path)
 }
 
+/// Prepared Leyden AOT plan for a one-shot generator `tool:` JVM launch.
+pub struct ToolAotPlan {
+    pub aot_path: PathBuf,
+    pub lock_path: PathBuf,
+    pub train_tmp: Option<PathBuf>,
+    pub existing: Option<AotArchive>,
+    _in_process: Option<InProcessGuard>,
+    _lock_file: Option<File>,
+}
+
+/// Computes a 16-hex-char Leyden AOT cache key for a generator `tool:` invocation.
+pub fn tool_cache_key(
+    boot_name: &str,
+    java: &Java,
+    java_flags: &[&str],
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    main: &str,
+    ambient_java_opts: &[(&str, &str)],
+) -> String {
+    let mut h = Sha256::new();
+    h.update(format!(
+        "{CACHE_VERSION}\nos={}\narch={}\ntool={boot_name}\nmain={main}\n",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    ));
+    h.update(format!("java={}\n", java_fingerprint(java)));
+    for flag in java_flags {
+        h.update(format!("flag={flag}\n"));
+    }
+    for opt in jvm_options {
+        h.update(format!("opt={}\n", normalize_jvm_option(opt)));
+    }
+    for (k, v) in ambient_java_opts {
+        h.update(format!("env={k}={v}\n"));
+    }
+    for p in classpath {
+        let abs = std::path::absolute(p).unwrap_or_else(|_| p.clone());
+        let (len, mtime) = fs::metadata(&abs).map_or((0, 0), |m| (m.len(), mtime_secs(&m)));
+        h.update(format!("cp={} {len} {mtime}\n", abs.display()));
+    }
+    fetch::hex(&h.finalize())[..KEY_LEN].to_string()
+}
+
+/// Checks whether a generator `tool:` JVM launch is eligible for Leyden AOT caching.
+pub fn is_tool_eligible(
+    java: &Java,
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    ambient_java_opts: &[(&str, &str)],
+) -> bool {
+    enabled()
+        && java.major >= MIN_JAVA
+        && !classpath.is_empty()
+        && classpath.iter().all(|p| p.is_file())
+        && !jvm_options.iter().any(|o| has_incompatible_option(o))
+        && !ambient_java_opts.iter().any(|(_, v)| v.split_whitespace().any(has_incompatible_option))
+}
+
+/// Prepares either an existing AOT archive or a single-run `-XX:AOTCacheOutput=` training plan
+/// for a generator `tool:`. Returns `None` when AOT is disabled or ineligible.
+pub fn prepare_tool_cache(
+    boot_name: &str,
+    java: &Java,
+    java_flags: &[&str],
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    main: &str,
+    clear_env: bool,
+) -> Option<ToolAotPlan> {
+    let dir = cache_dir()?;
+    prepare_tool_cache_in(&dir, boot_name, java, java_flags, jvm_options, classpath, main, clear_env)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_tool_cache_in(
+    dir: &Path,
+    boot_name: &str,
+    java: &Java,
+    java_flags: &[&str],
+    jvm_options: &[String],
+    classpath: &[PathBuf],
+    main: &str,
+    clear_env: bool,
+) -> Option<ToolAotPlan> {
+    let ambient_owned = ambient_java_options(clear_env);
+    let ambient: Vec<(&str, &str)> = ambient_owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    if !is_tool_eligible(java, jvm_options, classpath, &ambient) {
+        return None;
+    }
+    fs::create_dir_all(dir).ok()?;
+    let key = tool_cache_key(boot_name, java, java_flags, jvm_options, classpath, main, &ambient);
+    let aot_path = dir.join(format!("tool-{key}.aot"));
+    let lock_path = dir.join(format!("tool-{key}.lock"));
+    if let Some(existing) = archive_stamp(&aot_path, &lock_path) {
+        return Some(ToolAotPlan {
+            aot_path,
+            lock_path,
+            train_tmp: None,
+            existing: Some(existing),
+            _in_process: None,
+            _lock_file: None,
+        });
+    }
+    let in_process = InProcessGuard::try_acquire(&aot_path)?;
+    let lock_file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
+    if !fetch::try_lock(&lock_file).ok()? {
+        return None;
+    }
+    if let Some(existing) = archive_stamp(&aot_path, &lock_path) {
+        return Some(ToolAotPlan {
+            aot_path,
+            lock_path,
+            train_tmp: None,
+            existing: Some(existing),
+            _in_process: None,
+            _lock_file: None,
+        });
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = dir.join(format!("tool-{key}.aot.tmp-{}-{seq}", std::process::id()));
+    let _ = fs::remove_file(&tmp_path);
+    let _ = fs::remove_file(format!("{}.config", tmp_path.display()));
+    Some(ToolAotPlan {
+        aot_path,
+        lock_path,
+        train_tmp: Some(tmp_path),
+        existing: None,
+        _in_process: Some(in_process),
+        _lock_file: Some(lock_file),
+    })
+}
+
+/// Publishes or cleans up the temporary AOT cache produced during a single-run `tool:` training.
+pub fn finish_tool_training(plan: &ToolAotPlan, ok: bool) {
+    let Some(tmp_path) = &plan.train_tmp else { return };
+    let config_tmp = PathBuf::from(format!("{}.config", tmp_path.display()));
+    if ok && is_valid_cache_file(tmp_path) {
+        if fs::rename(tmp_path, &plan.aot_path).is_err() {
+            let _ = fs::remove_file(tmp_path);
+        }
+    } else {
+        let _ = fs::remove_file(tmp_path);
+    }
+    let _ = fs::remove_file(&config_tmp);
+}
+
+/// Whether HotSpot stderr output from a `-XX:AOTMode=on` launch indicates an AOT cache failure.
+pub fn is_aot_failure(stderr_lines: &[String]) -> bool {
+    stderr_lines.iter().any(|l| {
+        l.contains("An error has occurred while processing the AOT cache")
+            || l.contains("An error has occurred while processing the shared archive")
+            || l.contains("Not a valid AOT cache")
+            || l.contains("Unable to map ")
+            || l.contains("Unable to use shared archive")
+            || l.contains("Specified AOT cache")
+            || l.contains("Cannot open AOT cache")
+            || l.contains("[aot]")
+            || l.contains("[aot ")
+            || (l.contains("[cds") && l.contains("error"))
+    })
+}
+
+/// HotSpot informational lines emitted to stderr during `-XX:AOTCacheOutput=` training.
+pub fn is_aot_training_noise(line: &str) -> bool {
+    line.starts_with("Temporary AOTConfiguration recorded:")
+        || line.starts_with("Launching child process ")
+        || line.starts_with("Picked up JAVA_TOOL_OPTIONS:")
+        || line.starts_with("Reading AOTConfiguration ")
+        || line.starts_with("AOTCache creation is complete:")
+        || line.starts_with("Removed temporary AOT configuration file ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,5 +815,15 @@ mod tests {
             ambient_java_opts: &[],
         });
         assert_ne!(base, updated_jar);
+    }
+
+    #[test]
+    fn aot_failure_classifier_ignores_unrelated_tool_errors() {
+        assert!(!is_aot_failure(&["Generator error: invalid AOTCache output directory".into()]));
+        assert!(!is_aot_failure(&["Failed reading shared archive from user zip".into()]));
+        assert!(is_aot_failure(&[
+            "[0.012s][error][aot] An error has occurred while processing the AOT cache file.".into()
+        ]));
+        assert!(is_aot_failure(&["Unable to map shared archive".into()]));
     }
 }

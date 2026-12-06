@@ -398,26 +398,52 @@ impl Server {
             "workspace/buildTargets" => Ok(json!({"targets": self.model_fresh()?.targets})),
             "workspace/reload" => self.reload(flag),
             "buildTarget/sources" => self.per_target(params, |m, r| {
+                use crate::config::GeneratorOutputKind;
                 let v = m.variant(r);
-                let dirs = if r.test { &v.test_sources } else { &v.sources };
-                let sources: Vec<Value> = dirs
+                let (dirs, gen_kind) = if r.test {
+                    (&v.test_sources, GeneratorOutputKind::TestSources)
+                } else {
+                    (&v.sources, GeneratorOutputKind::Sources)
+                };
+                let mut sources: Vec<Value> = dirs
                     .iter()
                     .map(|d| json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2, "generated": false}))
                     .collect();
+                for d in v.generated_dirs(gen_kind) {
+                    sources.push(json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2, "generated": true}));
+                }
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
-                let dirs = if r.test { &v.test_resources } else { &v.resources };
+                let dirs = if r.test { v.all_test_resources() } else { v.all_resources() };
                 let uris: Vec<String> = dirs.iter().map(|d| protocol::dir_uri(&m.ws.root.join(d))).collect();
                 Ok(json!({"target": {"uri": r.uri}, "resources": uris}))
             }),
             "buildTarget/outputPaths" => self.per_target(params, |m, r| {
                 // IntelliJ applies excludes only under a module's base directory: a module at the
-                // workspace root excludes all of `.scpm/` (and the other tools' directories).
-                let at_root = m.ws.module(&m.variant(r).module).is_some_and(|md| md.dir == ".");
+                // workspace root excludes all of `.scpm/` (or its subdirectories when generators
+                // emit under `.scpm/gen/`).
+                let mod_opt = m.ws.module(&m.variant(r).module);
+                let at_root = mod_opt.is_some_and(|md| md.dir == ".");
                 if at_root {
-                    let dirs: Vec<Value> = [".scpm", ".metals", ".bsp"]
+                    let has_gens = mod_opt.is_some_and(|md| md.variants.iter().any(|v| !v.generators.is_empty()));
+                    let list: &[&str] = if has_gens {
+                        &[
+                            ".scpm/out",
+                            ".scpm/runs",
+                            ".scpm/logs",
+                            ".scpm/ide",
+                            ".scpm/idea-out",
+                            ".scpm/gen/.staging",
+                            ".scpm/gen/.stamps",
+                            ".metals",
+                            ".bsp",
+                        ]
+                    } else {
+                        &[".scpm", ".metals", ".bsp"]
+                    };
+                    let dirs: Vec<Value> = list
                         .iter()
                         .map(|d| json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2}))
                         .collect();

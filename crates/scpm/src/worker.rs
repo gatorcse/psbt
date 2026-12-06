@@ -438,7 +438,7 @@ fn release_identity(home: &Path) -> Option<String> {
 
 /// JVM flags for helper processes: keep HotSpot's own output off stdout (the protocol
 /// channel), exit on OOM, and silence JDK 24+ warnings that would otherwise fill stderr.
-fn helper_jvm_flags(java: &Java) -> Vec<&'static str> {
+pub(crate) fn helper_jvm_flags(java: &Java) -> Vec<&'static str> {
     let mut flags = vec![
         "-XX:+ExitOnOutOfMemoryError",
         "-XX:+DisplayVMOutputToStderr",

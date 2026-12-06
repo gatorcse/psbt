@@ -76,7 +76,7 @@ impl Server {
         let mut targets = Vec::new();
         for (uri, r) in model.by_uri.iter().collect::<BTreeMap<_, _>>() {
             let v = model.variant(r);
-            let dirs = if r.test { &v.test_sources } else { &v.sources };
+            let dirs = if r.test { v.all_test_sources() } else { v.all_sources() };
             let under = |d: &PathBuf| {
                 let dir = model.ws.root.join(d);
                 file.starts_with(&dir) || dir.canonicalize().is_ok_and(|c| file.starts_with(c))

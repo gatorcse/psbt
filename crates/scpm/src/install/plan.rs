@@ -550,6 +550,28 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
     ]
 }
 
+pub(super) fn tool_roots(ws: &Workspace) -> Vec<BootRoot> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for v in ws.variants() {
+        for g in &v.generators {
+            if let crate::workspace::GeneratorKind::Tool(tool) = &g.kind
+                && seen.insert(tool.boot_name.clone())
+            {
+                let mut s = format!("{}:{}:{}", tool.coord.org, artifact_name(v, &tool.coord), tool.version);
+                for ex in &tool.exclude {
+                    s.push_str(&format!(",exclude={}", ex.replacen(':', "%", 1)));
+                }
+                if let Some(c) = &tool.classifier {
+                    s.push_str(&format!(",classifier={c}"));
+                }
+                out.push(BootRoot { name: tool.boot_name.clone(), roots: vec![s], transitive: tool.transitive });
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn bom_string(v: &Variant, bom: &Dependency) -> String {
     format!("{}:{}:{}", bom.coord.org, artifact_name(v, &bom.coord), bom.version)
 }

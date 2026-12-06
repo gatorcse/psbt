@@ -35,7 +35,7 @@ use lock::{LazySidecar, native_notes, record_artifacts, resolve_with_sidecar};
 pub(crate) use plan::plugin_request;
 use plan::{
     BootRoot, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots, host_native_warnings,
-    inputs_hash, semanticdb_roots,
+    inputs_hash, semanticdb_roots, tool_roots,
 };
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
@@ -576,12 +576,14 @@ fn install_moving(
     // plus the JVM helpers.
     let scala_versions: BTreeSet<String> = ws.variants().map(|v| compiler_scala(ws, v)).collect();
     // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
-    // these; commands that need a boot entry then say it is missing.
-    let boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
+    // these; commands that need a boot entry then say it is missing. Generator `tool:` roots
+    // are always included when declared so tests with fake servers can still lock them.
+    let mut boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
         scala_versions.iter().flat_map(|v| boot_roots(v)).chain(helper_roots()).chain(semanticdb_roots(ws)?).collect()
     };
+    boot.extend(tool_roots(ws));
     let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
     let boot_inputs_changed = previous.boot_inputs != boot_inputs;
     let missing_boot: Vec<&BootRoot> =

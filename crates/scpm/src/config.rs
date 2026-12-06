@@ -42,7 +42,7 @@ pub const MODULE_FILE: &str = "scpm.yaml";
 
 /// The keys of [`WorkspaceFile`] that a module file doesn't have. A single-module project's
 /// `scpm.yaml` may hold all of them except `modules`; the keys both files have (`organization`,
-/// `boms`, `tasks`, `$schema`) are the module's there, which for one module means the same.
+/// `boms`, `$schema`) are the module's there, which for one module means the same.
 pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
     "scpm",
     "modules",
@@ -52,8 +52,6 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
     "catalogs",
     "overrides",
     "presets",
-    "pipelines",
-    "pipelineBase",
     "policy",
     "versioning",
     "lock",
@@ -100,13 +98,6 @@ pub struct WorkspaceFile {
     /// Named fragments that modules merge in with `extends:`.
     #[serde(default)]
     pub presets: IndexMap<String, ModuleFile>,
-    /// Task defaults inherited by every module.
-    #[serde(default)]
-    pub tasks: IndexMap<String, TaskDef>,
-    #[serde(default)]
-    pub pipelines: IndexMap<String, Vec<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pipeline_base: Option<String>,
     #[serde(default)]
     pub policy: Policy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,26 +263,106 @@ impl<'de> Deserialize<'de> for Repository {
     }
 }
 
-/// A task definition, pnpm style.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+/// How a generator's output directory is wired into compilation, runtime, tests, and IDEs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum GeneratorOutputKind {
+    /// Generated Scala/Java source files compiled with main sources (default).
+    #[default]
+    Sources,
+    /// Generated resources added to main and test runtime classpaths.
+    Resources,
+    /// Generated Scala/Java source files compiled with test sources.
+    TestSources,
+    /// Generated resources added to the test runtime classpath.
+    TestResources,
+}
+
+/// Command executed by a `run:` generator: either a shell command string or an explicit argv list.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RunCommand {
+    Shell(String),
+    Argv(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for RunCommand {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_yaml_ng::Value::deserialize(d)?;
+        match value {
+            serde_yaml_ng::Value::String(s) => Ok(RunCommand::Shell(s)),
+            serde_yaml_ng::Value::Sequence(_) => {
+                serde_yaml_ng::from_value(value).map(RunCommand::Argv).map_err(D::Error::custom)
+            }
+            _ => Err(D::Error::custom("expected a shell command string or a list of command arguments")),
+        }
+    }
+}
+
+/// Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpm-lock.yaml` `boot:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct TaskDef {
-    /// Shell command, or `builtin:<name> [args]`. Omitted for built-in tasks like `compile`.
+pub struct ToolDef {
+    /// Maven coordinate: `org:name`, `org::name`, or `org:::name` (with `version:`),
+    /// or `org:name:version` / `org::name:version` when `version` is omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<String>,
-    /// `^task` = that task in each upstream module; `task` = same module.
+    pub coord: Option<String>,
+    /// Exact version, `catalog`, or `catalog:<name>` (required unless included in `coord`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub depends_on: Option<Vec<String>>,
+    pub version: Option<Ver>,
+    /// Fully qualified Java/Scala main class to invoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inputs: Option<Vec<String>>,
-    /// Declared outputs make the task cacheable; `[]` means "no files".
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub outputs: Option<Vec<String>>,
-    /// Environment variables that are part of the cache key.
+    pub main_class: Option<String>,
+    /// JVM options passed to the tool JVM (e.g. `-Xmx512m`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub env: Vec<String>,
+    pub jvm_options: Vec<String>,
+    /// `org:name` exclusion patterns (`*` allowed in either part).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Optional Maven classifier for the primary tool artifact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub concurrency_group: Option<String>,
+    pub classifier: Option<String>,
+    /// Resolve transitive dependencies of the tool (default `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transitive: Option<bool>,
+}
+
+/// Declarative out-of-process code or resource generator (`scpm.yaml` `generators:`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GeneratorDef {
+    /// External command to execute (shell string or argv list). Mutually exclusive with `tool`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<RunCommand>,
+    /// Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`).
+    /// Mutually exclusive with `run`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<ToolDef>,
+    /// Arguments passed to `tool.mainClass` (valid only with `tool`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Input file globs relative to the module directory (`!` excludes).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<String>,
+    /// How generated files are registered (`sources`, `resources`, `test-sources`, `test-resources`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_kind: Option<GeneratorOutputKind>,
+    /// Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module
+    /// (`.scpm/gen/<module>/<gen>/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_variant: Option<bool>,
+    /// Cache outputs by input hash (default `true`). Set `false` to run on every build.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<bool>,
+    /// Optional Makefile `.d` depfile or JSON manifest path written by the generator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depfile: Option<String>,
+    /// Environment variables passed to the generator process (also part of the input hash).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub env: IndexMap<String, String>,
+    /// Working directory relative to the module directory (default: the module directory).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -437,10 +508,9 @@ pub struct ModuleFile {
     pub test_sources: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_resources: Option<Vec<String>>,
-    /// Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled
-    /// with the main sources.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub generated_sources: Vec<String>,
+    /// Declarative out-of-process code or resource generators for this module.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub generators: IndexMap<String, GeneratorDef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -448,8 +518,6 @@ pub struct ModuleFile {
     /// Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub variants: IndexMap<String, ModuleFile>,
-    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
-    pub tasks: IndexMap<String, TaskDef>,
     /// IDE settings (not allowed in `variants` overrides).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ide: Option<ModuleIde>,

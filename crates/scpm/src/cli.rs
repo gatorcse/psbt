@@ -1668,8 +1668,8 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
         let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
         let v = ws.variant(id).expect("selected ids exist");
         let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
-        let variants = testing::with_tests(&tc, &target).map_err(|e| Failure::Command(e.to_string()))?;
-        let runner_cp = if variants.is_empty() {
+        let has_tests = testing::has_potential_tests(&tc, &target).map_err(|e| Failure::Command(e.to_string()))?;
+        let runner_cp = if !has_tests {
             Vec::new()
         } else {
             testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?
@@ -1685,6 +1685,7 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
                 return Err(Failure::Silent);
             }
         }
+        let variants = testing::with_tests(&tc, &target).map_err(|e| Failure::Command(e.to_string()))?;
         if variants.is_empty() {
             return Err(Failure::Command(format!("{} has no test sources", args.namespace)));
         }
@@ -1813,9 +1814,9 @@ fn compile_and_test(
     // so no failure after this point (a missing JDK included) leaves the last run's reports.
     testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
     let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
-        let variants = testing::with_tests(&tc, selected)?;
+        let has_tests = testing::has_potential_tests(&tc, selected)?;
         // Check the runner before compiling anything.
-        let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
+        let runner_cp = if !has_tests { Vec::new() } else { testing::runner_classpath(&tc)? };
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
         // The compile worker isn't needed while tests run.
@@ -1823,6 +1824,7 @@ fn compile_and_test(
         if !compiled? {
             return Ok(Ok(false));
         }
+        let variants = testing::with_tests(&tc, selected)?;
         // Release the workspace build lock before spawning suspended debug test JVMs so other
         // commands in this workspace are not blocked while waiting for a debugger.
         if opts.debug {

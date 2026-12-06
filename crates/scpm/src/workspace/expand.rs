@@ -4,21 +4,24 @@ use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value;
 
-use crate::config::{DepSpec, MODULE_FILE, ModuleFile, OneOrMany, WORKSPACE_FILE};
+use crate::config::{
+    DepSpec, GeneratorDef, GeneratorOutputKind, MODULE_FILE, ModuleFile, OneOrMany, RunCommand, ToolDef, WORKSPACE_FILE,
+};
 use crate::coord::{Coord, CrossKind};
 use crate::diag::{Diagnostic, Diagnostics, slash_path};
+use crate::fetch;
 use crate::merge::{merge_module, untag_replace};
 use crate::platform::Platform;
 use crate::selector::VariantSelector;
 use crate::version::{Ver, VersionSpec};
 
 use super::validate::{
-    INSIDE_WORKSPACE, Kind, depth_of, is_absolute, leaves_root, module_checks, normalize, normalize_variant_keys,
-    unknown_preset,
+    INSIDE_WORKSPACE, Kind, check_cwd_path, check_depfile_path, check_input_glob, depth_of, is_absolute, leaves_root,
+    module_checks, normalize, normalize_variant_keys, split_tool_coord, unknown_preset,
 };
 use super::{
-    Ctx, Dependency, Module, ScalaVersion, Scope, Variant, VersionSource, WorkspaceDependency, from_value, parse_file,
-    source_suffixes, valid_module_name, variant_id, workspace_key_help,
+    Ctx, Dependency, Generator, GeneratorKind, Module, ResolvedTool, ScalaVersion, Scope, Variant, VersionSource,
+    WorkspaceDependency, from_value, parse_file, source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
 
 /// Where a module's effective `scala` came from, so errors point at the right file.
@@ -255,6 +258,9 @@ pub(super) fn expand_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, Diagnos
                 .at_key(format!("variants.{}", entry.key))
                 .with_help(format!("this module's variants: {}", all_ids.join(", "))),
         );
+    }
+    if variants.len() > 1 {
+        check_module_scoped_generators(&variants, &platforms, &scalas, &file, &mut diags);
     }
     let mut ide_primary = variants.first().map(|v| v.id.clone()).unwrap_or_default();
     if let Some(selector) = base.ide.as_ref().and_then(|ide| ide.primary.as_deref()) {
@@ -527,15 +533,28 @@ fn build_variant(
     let test_sources = resolve_dirs(&cfg.test_sources, &["src/test/scala", "src/test/java"], "test");
     let test_resources = resolve_dirs(&cfg.test_resources, &["src/test/resources"], "test");
     let out_dir = PathBuf::from(".scpm/out").join(&id);
-    let mut tasks = ctx.config.tasks.clone();
-    tasks.extend(cfg.tasks.clone());
+    let effective_org = cfg.organization.clone().or_else(|| ctx.config.organization.clone());
+    let effective_version = cfg.version.as_ref().map(|v| v.0.clone());
+    let generators = resolve_generators(
+        ctx,
+        name,
+        &id,
+        platform,
+        scala.as_ref(),
+        effective_org.as_deref(),
+        effective_version.as_deref(),
+        depth,
+        file,
+        &cfg.generators,
+        &mut diags,
+    );
     let variant = Variant {
         id,
         module: name.to_string(),
         platform,
         scala,
-        organization: cfg.organization.clone().or_else(|| ctx.config.organization.clone()),
-        version: cfg.version.as_ref().map(|v| v.0.clone()),
+        organization: effective_org,
+        version: effective_version,
         dependencies,
         workspace_dependencies,
         compiler_plugins,
@@ -550,11 +569,10 @@ fn build_variant(
         resources,
         test_sources,
         test_resources,
-        generated_sources: cfg.generated_sources.iter().map(|d| out_dir.join(d)).collect(),
         out_dir,
+        generators,
         publish: cfg.publish.unwrap_or(false),
         version_scheme: cfg.version_scheme,
-        tasks,
     };
     diags.into_result(variant)
 }
@@ -641,4 +659,294 @@ pub(super) fn bom_dependency(ctx: &Ctx, key: &str, spec: &Ver) -> Result<Depende
         transitive: false,
         natives: None,
     })
+}
+
+fn generator_texts(g: &Generator) -> Vec<&str> {
+    let mut texts = Vec::new();
+    match &g.kind {
+        GeneratorKind::Run(RunCommand::Shell(s)) => texts.push(s.as_str()),
+        GeneratorKind::Run(RunCommand::Argv(v)) => texts.extend(v.iter().map(String::as_str)),
+        GeneratorKind::Tool(tool) => texts.extend(tool.jvm_options.iter().map(String::as_str)),
+    }
+    texts.extend(g.args.iter().map(String::as_str));
+    texts.extend(g.env.values().map(String::as_str));
+    if let Some(d) = &g.depfile {
+        texts.push(d.as_str());
+    }
+    if let Some(c) = &g.cwd {
+        texts.push(c.as_str());
+    }
+    texts
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_generators(
+    ctx: &Ctx,
+    module_name: &str,
+    variant_id: &str,
+    platform: Platform,
+    scala: Option<&ScalaVersion>,
+    organization: Option<&str>,
+    version: Option<&str>,
+    depth: usize,
+    file: &Path,
+    defs: &indexmap::IndexMap<String, GeneratorDef>,
+    diags: &mut Diagnostics,
+) -> Vec<Generator> {
+    let mut out = Vec::new();
+    let variant_suffix = variant_id.strip_prefix(&format!("{module_name}@")).unwrap_or(variant_id);
+    for (gen_name, def) in defs {
+        let prefix = format!("generators.{gen_name}");
+        let mut ok = true;
+        if def.run.is_none() && def.tool.is_none() {
+            diags.push(
+                Diagnostic::new(format!("generator `{gen_name}` must specify either `run` or `tool`"))
+                    .in_file(file)
+                    .at_key(&prefix),
+            );
+            ok = false;
+        }
+        if def.run.is_some() && def.tool.is_some() {
+            ok = false;
+        }
+        if def.tool.is_none() && !def.args.is_empty() {
+            diags.push(
+                Diagnostic::new("`args` applies only to `tool` generators")
+                    .in_file(file)
+                    .at_key(format!("{prefix}.args")),
+            );
+            ok = false;
+        }
+        for (i, pat) in def.inputs.iter().enumerate() {
+            if let Some(d) = check_input_glob(pat, Some(depth)) {
+                diags.push(d.in_file(file).at_key(format!("{prefix}.inputs[{i}]")));
+                ok = false;
+            }
+        }
+        if let Some(cwd) = &def.cwd
+            && let Some(d) = check_cwd_path(cwd, Some(depth))
+        {
+            if check_cwd_path(cwd, None).is_none() {
+                diags.push(d.in_file(file).at_key(format!("{prefix}.cwd")));
+            }
+            ok = false;
+        }
+        if let Some(depfile) = &def.depfile
+            && let Some(d) = check_depfile_path(depfile, Some(depth))
+        {
+            diags.push(d.in_file(file).at_key(format!("{prefix}.depfile")));
+            ok = false;
+        }
+
+        let kind = match (&def.run, &def.tool) {
+            (Some(run), None) => Some(GeneratorKind::Run(run.clone())),
+            (None, Some(tool)) => match resolve_tool(ctx, platform, scala, tool) {
+                Ok(t) => Some(GeneratorKind::Tool(t)),
+                Err((sub_key, d)) => {
+                    diags.push(d.in_file(file).at_key(format!("{prefix}.tool.{sub_key}")));
+                    ok = false;
+                    None
+                }
+            },
+            _ => None,
+        };
+        if !ok {
+            continue;
+        }
+        let Some(kind) = kind else { continue };
+        let per_variant = def.per_variant.unwrap_or(false);
+        let output_dir = if per_variant {
+            PathBuf::from(".scpm/gen").join(module_name).join(format!("@{variant_suffix}")).join(gen_name)
+        } else {
+            PathBuf::from(".scpm/gen").join(module_name).join(gen_name)
+        };
+        let generator = Generator {
+            name: gen_name.clone(),
+            kind,
+            args: def.args.clone(),
+            inputs: def.inputs.clone(),
+            output_kind: def.output_kind.unwrap_or(GeneratorOutputKind::Sources),
+            output_dir,
+            per_variant,
+            cache: def.cache.unwrap_or(true),
+            depfile: def.depfile.clone(),
+            env: def.env.clone(),
+            cwd: def.cwd.clone(),
+        };
+        for text in generator_texts(&generator) {
+            if text.contains("${depfile}") && generator.depfile.is_none() {
+                diags.push(
+                    Diagnostic::new("`${depfile}` placeholder used, but `depfile:` is not set")
+                        .in_file(file)
+                        .at_key(&prefix),
+                );
+            }
+            if (text.contains("${scalaVersion}") || text.contains("${scalaBinaryVersion}")) && scala.is_none() {
+                diags.push(
+                    Diagnostic::new("`${scalaVersion}` / `${scalaBinaryVersion}` cannot be used in a Java-only module (`scala: none`)")
+                        .in_file(file)
+                        .at_key(&prefix),
+                );
+            }
+            if text.contains("${organization}") && organization.is_none() {
+                diags.push(
+                    Diagnostic::new("`${organization}` placeholder used, but `organization:` is not set")
+                        .in_file(file)
+                        .at_key(&prefix)
+                        .with_help("set `organization:` in scpm.yaml or scpm-workspace.yaml"),
+                );
+            }
+            if text.contains("${version}") && version.is_none() {
+                diags.push(
+                    Diagnostic::new("`${version}` placeholder used, but `version:` is not set")
+                        .in_file(file)
+                        .at_key(&prefix)
+                        .with_help("set `version:` in scpm.yaml"),
+                );
+            }
+        }
+        out.push(generator);
+    }
+    out
+}
+
+fn resolve_tool(
+    ctx: &Ctx,
+    platform: Platform,
+    scala: Option<&ScalaVersion>,
+    tool: &ToolDef,
+) -> Result<ResolvedTool, (&'static str, Diagnostic)> {
+    let Some(raw_coord) = tool.coord.as_deref() else {
+        return Err(("coord", Diagnostic::new("`tool.coord` is required")));
+    };
+    let (coord_str, embedded_ver) = split_tool_coord(raw_coord).map_err(|d| ("coord", d))?;
+    let coord = Coord::parse(coord_str).map_err(|e| ("coord", Diagnostic::new(e.to_string())))?;
+    if scala.is_none() && coord.cross != CrossKind::Java {
+        return Err((
+            "coord",
+            Diagnostic::new(format!("`{coord}` needs a Scala version, but this module is Java-only (`scala: none`)"))
+                .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"),
+        ));
+    }
+    let ver_owned: Ver;
+    let ver_spec = match (&tool.version, embedded_ver) {
+        (Some(_), Some(_)) => {
+            return Err((
+                "version",
+                Diagnostic::new("tool specifies both a version in `coord` and a separate `version`"),
+            ));
+        }
+        (Some(v), None) => v,
+        (None, Some(v)) => {
+            ver_owned = Ver(v.to_string());
+            &ver_owned
+        }
+        (None, None) => {
+            return Err((
+                "version",
+                Diagnostic::new("`tool.version` is required (or append `:<version>` to `tool.coord`)"),
+            ));
+        }
+    };
+    let (resolved, source) = resolve_catalog(ctx, coord_str, ver_spec).map_err(|d| ("version", d))?;
+    let version = match resolved {
+        VersionSpec::Exact { version } => version,
+        VersionSpec::Workspace { .. } => {
+            return Err(("version", Diagnostic::new("a generator `tool` cannot use `workspace:`")));
+        }
+        VersionSpec::Catalog { .. } => {
+            return Err(("version", Diagnostic::new("catalog entries must be exact versions")));
+        }
+    };
+    let Some(main_class) = tool.main_class.as_deref() else {
+        return Err(("mainClass", Diagnostic::new("`tool.mainClass` is required")));
+    };
+    if main_class.trim().is_empty() || main_class.chars().any(char::is_whitespace) {
+        return Err(("mainClass", Diagnostic::new(format!("invalid `mainClass` `{main_class}`"))));
+    }
+    let transitive = tool.transitive.unwrap_or(true);
+    let artifact = match scala {
+        Some(s) => coord.artifact_name(&s.full, platform),
+        None => coord.name.clone(),
+    };
+    let mut boot_name = format!("tool@{}:{artifact}:{version}", coord.org);
+    if !tool.exclude.is_empty() || tool.classifier.is_some() || !transitive {
+        use sha2::{Digest, Sha256};
+        let doc = serde_json::json!({
+            "exclude": &tool.exclude,
+            "classifier": &tool.classifier,
+            "transitive": transitive,
+        });
+        let digest = Sha256::digest(serde_json::to_vec(&doc).expect("tool options serialize"));
+        boot_name.push('@');
+        boot_name.push_str(&fetch::hex(&digest)[..12]);
+    }
+    Ok(ResolvedTool {
+        coord,
+        version,
+        source,
+        main_class: main_class.to_string(),
+        jvm_options: tool.jvm_options.clone(),
+        exclude: tool.exclude.clone(),
+        classifier: tool.classifier.clone(),
+        transitive,
+        boot_name,
+    })
+}
+
+fn check_module_scoped_generators(
+    variants: &[Variant],
+    platforms: &[Platform],
+    scalas: &[Option<ScalaVersion>],
+    file: &Path,
+    diags: &mut Diagnostics,
+) {
+    let mut names: BTreeSet<&str> = BTreeSet::new();
+    for v in variants {
+        for g in &v.generators {
+            if !g.per_variant {
+                names.insert(g.name.as_str());
+            }
+        }
+    }
+    let multi_platform = platforms.len() > 1;
+    let multi_scala = scalas.len() > 1;
+    let multi_org = variants.iter().map(|v| v.organization.as_deref()).collect::<BTreeSet<_>>().len() > 1;
+    let multi_ver = variants.iter().map(|v| v.version.as_deref()).collect::<BTreeSet<_>>().len() > 1;
+    for name in names {
+        let first = variants.iter().find_map(|v| v.generators.iter().find(|g| g.name == name));
+        let Some(first) = first else { continue };
+        let differs = variants.iter().any(|v| v.generators.iter().find(|g| g.name == name) != Some(first));
+        if differs {
+            diags.push(
+                Diagnostic::new(format!(
+                    "generator `{name}` differs across variants of `{}` while `perVariant` is false",
+                    variants[0].module
+                ))
+                .in_file(file)
+                .at_key(format!("generators.{name}"))
+                .with_help("set `perVariant: true` so each variant gets its own generated output directory"),
+            );
+            continue;
+        }
+        let uses_variant_var = generator_texts(first).iter().any(|t| {
+            t.contains("${variant}")
+                || t.contains("${compileClasspath}")
+                || t.contains("${upstreamResourceDirs}")
+                || (multi_platform && t.contains("${platform}"))
+                || (multi_scala && (t.contains("${scalaVersion}") || t.contains("${scalaBinaryVersion}")))
+                || (multi_org && t.contains("${organization}"))
+                || (multi_ver && t.contains("${version}"))
+        });
+        if uses_variant_var {
+            diags.push(
+                Diagnostic::new(format!(
+                    "generator `{name}` uses variant-specific placeholders across multiple variants while `perVariant` is false"
+                ))
+                .in_file(file)
+                .at_key(format!("generators.{name}"))
+                .with_help("set `perVariant: true` so each variant generates into its own output directory"),
+            );
+        }
+    }
 }

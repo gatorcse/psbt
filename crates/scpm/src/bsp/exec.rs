@@ -182,9 +182,9 @@ impl Tasks {
         {
             let mut state = lock(&self.state);
             state.ids.remove(task);
-            // Only compile tasks repeat across passes; a variant's test task legitimately runs
-            // once per runner request (per-suite selections), and each run is reported.
-            if task.ends_with("#compile") || task.ends_with("#test-compile") {
+            // Compile and generator tasks repeat across passes; a variant's test task legitimately
+            // runs once per runner request (per-suite selections), and each run is reported.
+            if task.ends_with("#compile") || task.ends_with("#test-compile") || task.contains("#gen:") {
                 state.finished.insert(task.to_string());
             }
         }
@@ -536,17 +536,16 @@ impl Server {
                 .map(|r| r.variant)
                 .filter(|v| !only_listed || selection.contains_key(v))
                 .collect();
-            let with_tests = testing::with_tests(b.tc, &variants).map_err(|e| e.to_string())?;
-            let runner_cp = if with_tests.is_empty() {
-                Vec::new()
-            } else {
-                testing::runner_classpath(b.tc).map_err(|e| e.to_string())?
-            };
-            testing::clear_reports(b.tc, &with_tests);
+            let all: Vec<_> = variants.iter().filter_map(|id| b.tc.ws.variant(id)).collect();
+            testing::clear_reports(b.tc, &all);
+            let has_tests = testing::has_potential_tests(b.tc, &variants).map_err(|e| e.to_string())?;
+            let runner_cp =
+                if !has_tests { Vec::new() } else { testing::runner_classpath(b.tc).map_err(|e| e.to_string())? };
             let scope = compile::Scope { tests: true, runtime: true };
             if !compile::compile(b.tc, &b.model.graph, &variants, scope, b.handle).map_err(|e| e.to_string())? {
                 return Ok(false);
             }
+            let with_tests = testing::with_tests(b.tc, &variants).map_err(|e| e.to_string())?;
             if with_tests.is_empty() {
                 b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
                 return Ok(true);
@@ -718,6 +717,45 @@ impl Server {
                     && e.kind() != io::ErrorKind::NotFound
                 {
                     failed.push(format!("{}: {e}", p.display()));
+                }
+            }
+            if let Some(v) = model.ws.variant(&r.variant) {
+                for g in &v.generators {
+                    let matches_scope = if r.test {
+                        matches!(
+                            g.output_kind,
+                            crate::config::GeneratorOutputKind::TestSources
+                                | crate::config::GeneratorOutputKind::TestResources
+                        )
+                    } else {
+                        matches!(
+                            g.output_kind,
+                            crate::config::GeneratorOutputKind::Sources | crate::config::GeneratorOutputKind::Resources
+                        )
+                    };
+                    if matches_scope {
+                        let gen_out = model.ws.root.join(&g.output_dir);
+                        if let Err(e) = std::fs::remove_dir_all(&gen_out)
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            failed.push(format!("{}: {e}", gen_out.display()));
+                        }
+                        let stamps_dir = model.ws.root.join(".scpm/gen/.stamps");
+                        if let Ok(entries) = std::fs::read_dir(&stamps_dir) {
+                            let task = crate::generators::GenKey::for_variant(v, g).task();
+                            let prefix = format!(
+                                "{}_",
+                                task.chars()
+                                    .map(|c| if c.is_ascii_alphanumeric() || "-_@.".contains(c) { c } else { '_' })
+                                    .collect::<String>()
+                            );
+                            for entry in entries.flatten() {
+                                if entry.file_name().to_string_lossy().starts_with(&prefix) {
+                                    let _ = std::fs::remove_file(entry.path());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

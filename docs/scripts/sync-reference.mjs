@@ -21,17 +21,12 @@ const SCHEMAS_ONLY = args.has('--schemas-only') || args.has('--check-schemas')
 const PLANNED_KEYS = {
   workspace: {
     scpm: { type: 'warning', label: 'Planned (Phase 3)' },
-    tasks: { type: 'danger', label: 'Superseded (#51)' },
-    pipelines: { type: 'danger', label: 'Superseded (#51)' },
-    pipelineBase: { type: 'danger', label: 'Superseded (#51)' },
     versioning: { type: 'warning', label: 'Planned (Phase 4)' },
     'policy.minimumReleaseAge': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.minimumReleaseAgeExclude': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.securityBypass': { type: 'warning', label: 'Planned (Phase 3)' },
   },
   module: {
-    generatedSources: { type: 'danger', label: 'Superseded (#51)' },
-    tasks: { type: 'danger', label: 'Superseded (#51)' },
     publish: { type: 'warning', label: 'Planned (Phase 4)' },
     versionScheme: { type: 'warning', label: 'Planned (Phase 3 / 4)' },
   },
@@ -62,6 +57,8 @@ function formatSchemaType(prop, defs) {
     if (refName === 'VersionScheme') return '`early-semver` | `semver-spec` | `pvp` | `strict` | `always`'
     if (refName === 'Repository') return '`central` | RepositoryDef'
     if (refName === 'Credentials') return 'string | { user, password }'
+    if (refName === 'GeneratorOutputKind') return '`sources` | `resources` | `test-sources` | `test-resources`'
+    if (refName === 'RunCommand') return 'string | string[]'
     return refName
   }
   if (Array.isArray(prop.type)) {
@@ -139,7 +136,8 @@ function renderSchemaSections() {
   const modTop = renderPropertiesTable(mod.properties, mod.$defs, mod.required, PLANNED_KEYS.module)
   const modDep = renderPropertiesTable(mod.$defs.DepDetails.properties, mod.$defs, mod.$defs.DepDetails.required)
   const modIde = renderPropertiesTable(mod.$defs.ModuleIde.properties, mod.$defs, mod.$defs.ModuleIde.required)
-  const modTask = renderPropertiesTable(mod.$defs.TaskDef.properties, mod.$defs, mod.$defs.TaskDef.required)
+  const modGen = renderPropertiesTable(mod.$defs.GeneratorDef.properties, mod.$defs, mod.$defs.GeneratorDef.required)
+  const modTool = renderPropertiesTable(mod.$defs.ToolDef.properties, mod.$defs, mod.$defs.ToolDef.required)
 
   const singleOnlyKeys = Object.keys(single.properties).filter(
     (k) => !(k in mod.properties) && !(k in ws.properties)
@@ -169,7 +167,8 @@ function renderSchemaSections() {
       'SCHEMA:module-top': modTop,
       'SCHEMA:module-dep-details': modDep,
       'SCHEMA:module-ide': modIde,
-      'SCHEMA:module-task': modTask,
+      'SCHEMA:module-generator': modGen,
+      'SCHEMA:module-tool': modTool,
       'SCHEMA:single-module-ide': singleIde + (singleOnlyKeys.length ? `\n\nExtra single-module keys: ${singleOnlyKeys.map((k) => `\`${k}\``).join(', ')}` : ''),
     },
     'configuration/user-config.md': {

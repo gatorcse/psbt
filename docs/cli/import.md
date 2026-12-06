@@ -42,7 +42,7 @@ scpm import sbt --from-export sbt-export.json --dry-run
 | `sbt-tpolecat`, `sbt-typelevel-settings`, `sbt-wartremover` | Evaluated `scalacOptions` and compiler plugins imported directly |
 | `sbt-bloop`, `sbt-metals` | Replaced by `scpm ide metals`, `scpm idea`, and `scpm bsp --setup` |
 | `sbt-scalafmt`, `sbt-scalafix` | Warned; run standalone `scalafmt` / `scalafix` via `mise` |
-| `sbt-buildinfo`, `sbt-protoc`, `smithy4s`, `sbt-twirl` | Warned with detected hints (planned `generators:` in Phase 2, `#51`) |
+| `sbt-buildinfo`, `sbt-protoc`, `smithy4s`, `sbt-twirl` | Warned with detected hints (migrate to declarative `generators:`) |
 | `sbt-assembly`, `sbt-native-packager` | Warned with recipe using `scpm classpath --kind runtime` / `mise` |
 | `ScalaJSPlugin`, `ScalaNativePlugin`, `scalajs-bundler` | Skips non-JVM targets with warning (`platforms: [js, native]` planned in Phase 2, `#46`) |
 | `sbt-ci-release`, `sbt-pgp`, `sbt-sonatype`, `sbt-dynver`, `sbt-mima` | Preserves `publish:` & `versionScheme:`; warns (`scpm publish` / `change` planned in Phase 4, `#54`) |

@@ -230,9 +230,9 @@ pub fn build(
             let mut depends_on = if test { vec![v.id.clone()] } else { Vec::new() };
             depends_on.extend(upstream);
             let (dirs, out) = if test {
-                (&v.test_sources, test_classes_dir(&ws.root, &v.id))
+                (v.all_test_sources(), test_classes_dir(&ws.root, &v.id))
             } else {
-                (&v.sources, classes_dir(&ws.root, &v.id))
+                (v.all_sources(), classes_dir(&ws.root, &v.id))
             };
             let (main_classes, test_classes) = if test {
                 let suites = read_cached_discovered_tests(&ws.root, tc.lock, v)

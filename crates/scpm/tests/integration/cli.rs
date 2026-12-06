@@ -679,10 +679,16 @@ fn replace_tag_and_matrix_keys() {
 
 #[test]
 fn later_phase_keys_say_not_supported_yet() {
-    let ws = format!("{WS}pipelines:\n  default: [compile]\n");
+    let ws = format!("{WS}versioning:\n  fixed: []\n");
     let dir = workspace(&[("scpm-workspace.yaml", &ws)]);
     let err = config_error(dir.path(), &["ls"]);
-    assert!(err.contains("`pipelines` is not supported yet (planned for Phase 3)"), "{err}");
+    assert!(err.contains("`versioning` is not supported yet (planned for Phase 4)"), "{err}");
+
+    let legacy = format!("{WS}pipelines:\n  default: [compile]\n");
+    let dir2 = workspace(&[("scpm-workspace.yaml", &legacy)]);
+    let err2 = config_error(dir2.path(), &["ls"]);
+    assert!(err2.contains("unknown key `pipelines`"), "{err2}");
+    assert!(err2.contains("delegated to `mise`"), "{err2}");
 }
 
 #[test]
@@ -1108,14 +1114,14 @@ fn cross_built_errors_are_reported_once() {
 #[test]
 fn every_preset_is_validated_even_if_unused() {
     let ws = format!(
-        "{WS}presets:\n  a: {{extends: [b]}}\n  b: {{extends: [a]}}\n  c: {{scala: banana, tasks: {{gen: {{run: x}}}}, platforms: [js]}}\n  d: {{name: d}}\n"
+        "{WS}presets:\n  a: {{extends: [b]}}\n  b: {{extends: [a]}}\n  c: {{scala: banana, generators: {{gen: {{run: x, args: [a]}}}}, platforms: [js]}}\n  d: {{name: d}}\n"
     );
     let dir = workspace(&[("scpm-workspace.yaml", &ws)]);
     let err = config_error(dir.path(), &["ls"]);
     once(&err, "scpm-workspace.yaml: presets.a: preset cycle: a → b → a");
     once(&err, "preset cycle");
     once(&err, "scpm-workspace.yaml: presets.c.scala: `banana` is not a full Scala version");
-    once(&err, "scpm-workspace.yaml: presets.c.tasks: `tasks` is not supported yet (planned for Phase 3)");
+    once(&err, "scpm-workspace.yaml: presets.c.generators.gen.args: `args` applies only to `tool` generators");
     once(
         &err,
         "scpm-workspace.yaml: presets.c.platforms: the `js` platform is not supported yet (planned for Phase 2)",
@@ -1125,25 +1131,36 @@ fn every_preset_is_validated_even_if_unused() {
 
 #[test]
 fn later_phase_module_keys_say_not_supported_yet() {
-    let ws = format!(
-        "{WS}tasks: {{compile: {{dependsOn: ['^compile']}}}}\npolicy:\n  minimumReleaseAgeExclude: [org.foo:bar]\n  securityBypass: 'off'\n"
-    );
-    let dir = workspace(&[
-        ("scpm-workspace.yaml", &ws),
-        ("modules/a/scpm.yaml", "platforms: [jvm, native]\n"),
-        ("modules/b/scpm.yaml", "tasks: {gen: {run: x}}\nvariants:\n  jvm: {generatedSources: [gen]}\n"),
-    ]);
+    let ws =
+        format!("{WS}scpm: '0.1.0'\npolicy:\n  minimumReleaseAgeExclude: [org.foo:bar]\n  securityBypass: 'off'\n");
+    let dir = workspace(&[("scpm-workspace.yaml", &ws), ("modules/a/scpm.yaml", "platforms: [jvm, native]\n")]);
     let err = config_error(dir.path(), &["ls"]);
     for expected in [
-        "scpm-workspace.yaml: tasks: `tasks` is not supported yet (planned for Phase 3)",
+        "scpm-workspace.yaml: scpm: `scpm` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.minimumReleaseAgeExclude: `policy.minimumReleaseAgeExclude` is not supported yet (planned for Phase 3)",
         "scpm-workspace.yaml: policy.securityBypass: `policy.securityBypass` is not supported yet (planned for Phase 3)",
         "modules/a/scpm.yaml: platforms: the `native` platform is not supported yet (planned for Phase 2)",
-        "modules/b/scpm.yaml: tasks: `tasks` is not supported yet (planned for Phase 3)",
-        "modules/b/scpm.yaml: variants.jvm.generatedSources: `generatedSources` is not supported yet (planned for Phase 3)",
     ] {
         once(&err, expected);
     }
+
+    let legacy_tasks = workspace(&[("scpm-workspace.yaml", WS), ("modules/b/scpm.yaml", "tasks: {gen: {run: x}}\n")]);
+    let legacy_tasks_err = config_error(legacy_tasks.path(), &["ls"]);
+    once(&legacy_tasks_err, "unknown key `tasks`");
+    once(&legacy_tasks_err, "use `generators:` for module-level code generation");
+
+    let legacy_gen = workspace(&[
+        ("scpm-workspace.yaml", WS),
+        ("modules/c/scpm.yaml", "variants:\n  jvm: {generatedSources: [gen]}\n"),
+    ]);
+    let legacy_gen_err = config_error(legacy_gen.path(), &["ls"]);
+    once(&legacy_gen_err, "unknown key `generatedSources`");
+    once(&legacy_gen_err, ".scpm/gen/");
+
+    let legacy_single = workspace(&[("scpm.yaml", "scala: none\nvariants:\n  jvm: {generatedSources: [gen]}\n")]);
+    let legacy_single_err = config_error(legacy_single.path(), &["ls"]);
+    once(&legacy_single_err, "unknown key `generatedSources`");
+    once(&legacy_single_err, ".scpm/gen/");
 }
 
 #[test]
