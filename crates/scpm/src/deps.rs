@@ -294,18 +294,6 @@ fn rel_path(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).unwrap_or(p).to_string_lossy().replace('\\', "/")
 }
 
-fn restore_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>) {
-    let lock_path = ws_root.join(crate::lockfile::LOCK_FILE);
-    match prev_lock {
-        Some(bytes) => {
-            let _ = fs::write(&lock_path, bytes);
-        }
-        None => {
-            let _ = fs::remove_file(&lock_path);
-        }
-    }
-}
-
 /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
 /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
 /// failure or cancellation.
@@ -345,17 +333,18 @@ fn commit_edits(
         return Err(e);
     }
     let opts = InstallOptions { frozen: false, resolver, ..Default::default() };
-    let mut summary = match install::install(&new_ws, &new_graph, opts) {
+    let (res, written_lock) = install::install_tracking_lock(&new_ws, &new_graph, opts);
+    let mut summary = match res {
         Ok(s) => s,
         Err(e) => {
             writer.undo();
-            restore_lockfile(ws_root, prev_lock.as_deref());
+            install::rollback_lockfile(ws_root, prev_lock.as_deref(), written_lock.as_deref());
             return Err(DepsError::Install(e));
         }
     };
     if let Err(e) = check_cancelled(cancel) {
         writer.undo();
-        restore_lockfile(ws_root, prev_lock.as_deref());
+        install::rollback_lockfile(ws_root, prev_lock.as_deref(), written_lock.as_deref());
         return Err(e);
     }
     summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());

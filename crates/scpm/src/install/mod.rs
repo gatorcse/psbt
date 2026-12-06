@@ -425,11 +425,41 @@ pub(super) fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String
 /// Locks stale variants (unless frozen), writes the lockfile, and restores every locked
 /// artifact into the coursier cache.
 pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
+    install_tracking_lock(ws, graph, opts).0
+}
+
+pub(crate) fn install_tracking_lock(
+    ws: &Workspace,
+    graph: &Graph,
+    opts: InstallOptions,
+) -> (Result<InstallSummary, InstallError>, Option<Vec<u8>>) {
     let mut moved = None;
-    install_moving(ws, graph, opts, &mut moved).map_err(|e| match moved {
+    let mut written_lock = None;
+    let res = install_moving(ws, graph, opts, &mut moved, Some(&mut written_lock)).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
-    })
+    });
+    (res, written_lock)
+}
+
+/// Restores `scpm-lock.yaml` to `prev_lock` under `.scpm/install.lock`, only if the lockfile on
+/// disk still matches what our run wrote (`written_lock`), so a concurrent install's newer lock is
+/// never clobbered.
+pub(crate) fn rollback_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>, written_lock: Option<&[u8]>) {
+    let Some(expected) = written_lock else { return };
+    let Ok(_guard) = acquire_install_lock(ws_root) else { return };
+    let lock_path = ws_root.join(crate::lockfile::LOCK_FILE);
+    if std::fs::read(&lock_path).ok().as_deref() != Some(expected) {
+        return;
+    }
+    match prev_lock {
+        Some(bytes) => {
+            let _ = std::fs::write(&lock_path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&lock_path);
+        }
+    }
 }
 
 /// A re-lock that moved the default set and then failed (a system that can't resolve, a
@@ -484,6 +514,7 @@ fn install_moving(
     graph: &Graph,
     opts: InstallOptions,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
+    written_lock: Option<&mut Option<Vec<u8>>>,
 ) -> Result<InstallSummary, InstallError> {
     let _install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
     // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
@@ -785,6 +816,9 @@ fn install_moving(
         lock.native_mappings = Some(table.version);
     }
     let lockfile_written = if opts.frozen { false } else { lock.write(&ws.root)? };
+    if lockfile_written && let Some(slot) = written_lock {
+        *slot = std::fs::read(ws.root.join(crate::lockfile::LOCK_FILE)).ok();
+    }
     drop(_install_lock);
     sidecar.finish();
 
@@ -2020,5 +2054,28 @@ mod tests {
             final_lock.variants["b@jvm"].compile_classpath,
             Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }])
         );
+    }
+
+    #[test]
+    fn rollback_lockfile_restores_only_when_unmodified_by_concurrent_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join(crate::lockfile::LOCK_FILE);
+        let prev = b"lockfileVersion: 1\n# previous\n";
+        let ours = b"lockfileVersion: 1\n# ours\n";
+        let newer = b"lockfileVersion: 1\n# newer\n";
+
+        std::fs::write(&lock_path, ours).unwrap();
+        rollback_lockfile(dir.path(), Some(prev), Some(ours));
+        assert_eq!(std::fs::read(&lock_path).unwrap(), prev);
+
+        // If another install overwrote the lock in the meantime, rollback must leave `newer` alone.
+        std::fs::write(&lock_path, newer).unwrap();
+        rollback_lockfile(dir.path(), Some(prev), Some(ours));
+        assert_eq!(std::fs::read(&lock_path).unwrap(), newer);
+
+        // When no previous lock existed and ours is still on disk, rollback removes it.
+        std::fs::write(&lock_path, ours).unwrap();
+        rollback_lockfile(dir.path(), None, Some(ours));
+        assert!(!lock_path.exists());
     }
 }
