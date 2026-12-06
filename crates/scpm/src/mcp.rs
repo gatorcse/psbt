@@ -523,6 +523,7 @@ impl Server {
             if variants.is_empty() {
                 return if filtered { Err("no tests matched `suites` / `tests`".into()) } else { Ok(true) };
             }
+            compile::link_tests(tc, &variants, handle, reporter).map_err(|e| e.to_string())?;
             let ok = testing::run_tests(tc, &variants, &runner_cp, &opts, reporter, cancel);
             if filtered && reporter.tests_run() == 0 {
                 return Err("no tests matched `suites` / `tests`".into());

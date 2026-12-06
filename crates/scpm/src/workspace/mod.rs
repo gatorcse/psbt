@@ -75,6 +75,12 @@ pub struct Variant {
     pub platform: Platform,
     /// `None` for Java-only modules (`scala: none`).
     pub scala: Option<ScalaVersion>,
+    /// Effective Scala.js version when `platform == Platform::Js`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scala_js: Option<String>,
+    /// Effective Scala Native version when `platform == Platform::Native`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scala_native: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub organization: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

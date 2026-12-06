@@ -142,6 +142,11 @@ lazy val compileWorker = project
     Compile / mainClass := Some("scpm.worker.Main"),
     libraryDependencies ++= workerDeps ++ Seq(
       "ch.epfl.scala" %% "scala-debug-adapter" % "4.2.13" % "provided",
+      "org.scala-js" %% "scalajs-linker" % "1.23.0" % "provided",
+      "org.scala-js" %% "scalajs-sbt-test-adapter" % "1.23.0" % "provided",
+      "org.scala-js" %% "scalajs-env-nodejs" % "1.7.0" % "provided",
+      "org.scala-native" %% "tools" % "0.5.13" % "provided",
+      "org.scala-native" %% "test-runner" % "0.5.13" % "provided",
       "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-macros" %
         workerDepVersion("jsoniter-scala-core_3") % "compile-internal,test-internal",
       "org.scalameta" %% "munit" % "1.3.6" % Test

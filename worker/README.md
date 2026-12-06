@@ -218,7 +218,7 @@ own fingerprint check.
   changed by hand without recompiling upstream, dependents can miss the change. The CLI always
   compiles upstream first.
 - No pipelining or early output (`earlyAnalysisStore`, `earlyJarPath`) yet.
-- No Scala 2.12 (needs a bridge compiled from source) and no Scala.js or Scala Native linking.
+- No Scala 2.12 JVM bridge compiled from source (binary Zinc bridge jars are used). Scala.js and Scala Native linking run via lazily-loaded linker classloaders (`linkJs`, `linkNative`).
 - Compile progress `unitsDone`/`unitsTotal` are passed through from the compiler as they are.
   Scala 3 counts units × phases.
 - `javaHome` uses Zinc's forked `javac`. Without it, Java sources are compiled in-process by the

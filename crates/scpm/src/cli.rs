@@ -1105,6 +1105,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 eprintln!("warning: {warning}");
             }
             let id = select_single_variant(&ws, &graph, target, &cli.filter, &start, "run")?;
+            let v = ws.variant(&id).expect("selected ids exist");
+            if debug.is_some() && v.platform != crate::platform::Platform::Jvm {
+                return Err(Failure::Usage(format!(
+                    "`{}` targets {} (`--debug` only supports JVM variants)",
+                    v.id, v.platform
+                )));
+            }
+            let resolved_main = main.as_deref().or(v.main_class.as_deref());
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
             let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
             let v = ws.variant(&id).expect("selected ids exist");
@@ -1116,9 +1124,22 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
                 let compiled =
                     compile::compile(&tc, &graph, &target, compile::Scope { tests: false, runtime: true }, &handle);
+                let ok = match compiled {
+                    Ok(true) if v.platform != crate::platform::Platform::Jvm => {
+                        if let Some(m) = resolved_main {
+                            compile::link_variant(&tc, v, false, Some(m), &args, &handle, &reporter)
+                                .map(|_| true)
+                                .map_err(|e| Failure::Command(e.to_string()))
+                        } else {
+                            Ok(true)
+                        }
+                    }
+                    Ok(b) => Ok(b),
+                    Err(e) => Err(Failure::Command(e.to_string())),
+                };
                 // Stop the compile worker before the program starts.
                 handle.shutdown();
-                if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+                if !ok? {
                     return Err(Failure::Silent);
                 }
             }
@@ -1625,6 +1646,13 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
             selected.len()
         )));
     };
+    let v_check = ws.variant(id).expect("selected ids exist");
+    if args.debug.is_some() && v_check.platform != crate::platform::Platform::Jvm {
+        return Err(Failure::Usage(format!(
+            "`{}` targets {} (`--debug` only supports JVM variants)",
+            v_check.id, v_check.platform
+        )));
+    }
     let (lock, _) = ensure_installed(&ws, &graph, args.frozen)?;
     let mut extra_jvm_options = args.jvm_opts;
     if let Some(port) = args.debug {
@@ -1634,15 +1662,29 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
     if !is_test {
         let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
         let v = ws.variant(id).expect("selected ids exist");
+        let resolved_main = args.main.as_deref().or(v.main_class.as_deref());
         {
             let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
             let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
-            let handle = compile::WorkerHandle::new(&tc, reporter);
+            let handle = compile::WorkerHandle::new(&tc, reporter.clone());
             let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
             let compiled =
                 compile::compile(&tc, &graph, &target, compile::Scope { tests: false, runtime: true }, &handle);
+            let ok = match compiled {
+                Ok(true) if v.platform != crate::platform::Platform::Jvm => {
+                    if let Some(m) = resolved_main {
+                        compile::link_variant(&tc, v, false, Some(m), &args.args, &handle, &reporter)
+                            .map(|_| true)
+                            .map_err(|e| Failure::Command(e.to_string()))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ok(b) => Ok(b),
+                Err(e) => Err(Failure::Command(e.to_string())),
+            };
             handle.shutdown();
-            if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+            if !ok? {
                 return Err(Failure::Silent);
             }
         }
@@ -1677,11 +1719,26 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
         {
             let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
             let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
-            let handle = compile::WorkerHandle::new(&tc, reporter);
+            let handle = compile::WorkerHandle::new(&tc, reporter.clone());
             let compiled =
                 compile::compile(&tc, &graph, &target, compile::Scope { tests: true, runtime: true }, &handle);
+            let ok = match compiled {
+                Ok(true) if v.platform != crate::platform::Platform::Jvm => {
+                    let has_any_tests =
+                        !testing::with_tests(&tc, &target).map_err(|e| Failure::Command(e.to_string()))?.is_empty();
+                    if has_any_tests {
+                        compile::link_variant(&tc, v, true, None, &[], &handle, &reporter)
+                            .map(|_| true)
+                            .map_err(|e| Failure::Command(e.to_string()))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                Ok(b) => Ok(b),
+                Err(e) => Err(Failure::Command(e.to_string())),
+            };
             handle.shutdown();
-            if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+            if !ok? {
                 return Err(Failure::Silent);
             }
         }
@@ -1689,27 +1746,61 @@ fn run_ide_launch(start: &std::path::Path, filter: &[String], json: bool, args: 
         if variants.is_empty() {
             return Err(Failure::Command(format!("{} has no test sources", args.namespace)));
         }
-        let mut classpath = runner_cp;
-        classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
         let java = crate::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
-        let joined = std::env::join_paths(&classpath).map_err(|e| Failure::Command(e.to_string()))?;
-        let mut cmd_args = v.jvm_options.clone();
-        cmd_args.extend(extra_jvm_options);
-        cmd_args.push("-cp".into());
-        cmd_args.push(joined.to_string_lossy().into_owned());
-        cmd_args.push("scpm.testrunner.Main".into());
         let module_dir = ws.module(&v.module).map(|m| ws.root.join(&m.dir)).unwrap_or_else(|| ws.root.clone());
-        let params = crate::rpc::test_runner::RunParams {
-            target: v.id.clone(),
-            test_classes_dirs: vec![testing::test_classes_dir(&ws.root, &v.id)],
-            frameworks: Vec::new(),
-            filters: args.suites,
-            test_names: args.tests,
+        let (cmd_args, params_json) = if v.platform == crate::platform::Platform::Jvm {
+            let mut classpath = runner_cp;
+            classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
+            let joined = std::env::join_paths(&classpath).map_err(|e| Failure::Command(e.to_string()))?;
+            let mut args_vec = v.jvm_options.clone();
+            args_vec.extend(extra_jvm_options);
+            args_vec.push("-cp".into());
+            args_vec.push(joined.to_string_lossy().into_owned());
+            args_vec.push("scpm.testrunner.Main".into());
+            let params = crate::rpc::test_runner::RunParams {
+                target: v.id.clone(),
+                test_classes_dirs: vec![testing::test_classes_dir(&ws.root, &v.id)],
+                frameworks: Vec::new(),
+                filters: args.suites,
+                test_names: args.tests,
+            };
+            let val = serde_json::to_value(&params).map_err(|e| Failure::Command(e.to_string()))?;
+            (args_vec, val)
+        } else {
+            let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
+            let linked = compile::ensure_linked(&tc, v, true, None, &[], &reporter)
+                .map_err(|e| Failure::Command(e.to_string()))?;
+            let node_exe = (v.platform == crate::platform::Platform::Js)
+                .then(testing::node_executable)
+                .transpose()
+                .map_err(|e| Failure::Command(e.to_string()))?;
+            let linker_cp = compile::linker_classpath(&tc, v).map_err(|e| Failure::Command(e.to_string()))?;
+            let runtime_cp = testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?;
+            let worker_cp = tc.worker_classpath().map_err(|e| Failure::Command(e.to_string()))?;
+            let joined = std::env::join_paths(&worker_cp).map_err(|e| Failure::Command(e.to_string()))?;
+            let mut args_vec = extra_jvm_options;
+            args_vec.push("-cp".into());
+            args_vec.push(joined.to_string_lossy().into_owned());
+            args_vec.push("scpm.worker.PlatformTestMain".into());
+            let params = crate::rpc::test_runner::PlatformRunParams {
+                target: v.id.clone(),
+                platform: v.platform.as_str().to_string(),
+                linker_classpath: linker_cp,
+                linked_artifact: linked,
+                node_executable: node_exe,
+                test_classes_dirs: vec![testing::test_classes_dir(&ws.root, &v.id)],
+                classpath: runtime_cp,
+                frameworks: Vec::new(),
+                filters: args.suites,
+                test_names: args.tests,
+            };
+            let val = serde_json::to_value(&params).map_err(|e| Failure::Command(e.to_string()))?;
+            (args_vec, val)
         };
         let req_line = serde_json::to_string(&serde_json::json!({
             "id": 1,
             "method": "run",
-            "params": params,
+            "params": params_json,
         }))
         .map_err(|e| Failure::Command(e.to_string()))?;
         return print_launch_command(
@@ -1819,12 +1910,16 @@ fn compile_and_test(
         let runner_cp = if !has_tests { Vec::new() } else { testing::runner_classpath(&tc)? };
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
-        // The compile worker isn't needed while tests run.
-        handle.shutdown();
         if !compiled? {
+            handle.shutdown();
             return Ok(Ok(false));
         }
         let variants = testing::with_tests(&tc, selected)?;
+        if !variants.is_empty() {
+            compile::link_tests(&tc, &variants, &handle, reporter)?;
+        }
+        // The compile worker isn't needed while tests run.
+        handle.shutdown();
         // Release the workspace build lock before spawning suspended debug test JVMs so other
         // commands in this workspace are not blocked while waiting for a debugger.
         if opts.debug {

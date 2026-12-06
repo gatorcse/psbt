@@ -11,7 +11,7 @@ use crate::coord::{Coord, CrossKind};
 use crate::diag::{Diagnostic, Diagnostics, slash_path};
 use crate::fetch;
 use crate::merge::{merge_module, untag_replace};
-use crate::platform::Platform;
+use crate::platform::{DEFAULT_SCALA_JS, DEFAULT_SCALA_NATIVE, Platform};
 use crate::selector::VariantSelector;
 use crate::version::{Ver, VersionSpec};
 
@@ -548,11 +548,24 @@ fn build_variant(
         &cfg.generators,
         &mut diags,
     );
+    let scala_js = (platform == Platform::Js).then(|| {
+        ctx.config.toolchain.scala_js.as_ref().map(|v| v.0.clone()).unwrap_or_else(|| DEFAULT_SCALA_JS.to_string())
+    });
+    let scala_native = (platform == Platform::Native).then(|| {
+        ctx.config
+            .toolchain
+            .scala_native
+            .as_ref()
+            .map(|v| v.0.clone())
+            .unwrap_or_else(|| DEFAULT_SCALA_NATIVE.to_string())
+    });
     let variant = Variant {
         id,
         module: name.to_string(),
         platform,
         scala,
+        scala_js,
+        scala_native,
         organization: effective_org,
         version: effective_version,
         dependencies,

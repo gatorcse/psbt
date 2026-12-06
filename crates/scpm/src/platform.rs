@@ -4,6 +4,12 @@ use std::str::FromStr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Default Scala.js version used when `toolchain.scalaJs` is unset.
+pub const DEFAULT_SCALA_JS: &str = "1.23.0";
+
+/// Default Scala Native version used when `toolchain.scalaNative` is unset.
+pub const DEFAULT_SCALA_NATIVE: &str = "0.5.13";
+
 /// The target platform of a module variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -21,6 +27,15 @@ impl Platform {
             Platform::Jvm => "jvm",
             Platform::Js => "js",
             Platform::Native => "native",
+        }
+    }
+
+    /// BSP `ScalaPlatform` integer id (`1 = JVM`, `2 = JS`, `3 = Native`).
+    pub fn bsp_id(self) -> u32 {
+        match self {
+            Platform::Jvm => 1,
+            Platform::Js => 2,
+            Platform::Native => 3,
         }
     }
 

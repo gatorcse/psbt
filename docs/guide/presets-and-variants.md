@@ -50,12 +50,9 @@ This creates two variants with deterministic IDs:
 - `core@jvm-2.13`
 
 Other variant forms:
-- **Java-only module** (`scala: none`): produces `core@jvm` (no Scala suffix).
+- **Cross-platform modules** (`platforms: [jvm, js, native]`): expands `<mod>@jvm-<bin>`, `<mod>@js-<bin>`, `<mod>@native-<bin>`, using `toolchain.scalaJs` (default `1.23.0`) and `toolchain.scalaNative` (default `0.5.13`), with platform-specific source directories (`src/main/scala-jvm`, `scala-js`, `scala-native`) included automatically.
+- **Java-only module** (`scala: none`): produces `core@jvm` (no Scala suffix, JVM only).
 - **Defaults**: If `scala` is omitted, it falls back to `toolchain.scala`. If `platforms` is omitted, it defaults to `[jvm]`.
-
-::: warning JVM-Only Today
-The schema accepts `jvm`, `js`, and `native` in `platforms:`, because cross-platform modeling is built into the config layer. However, `js` and `native` are **not implemented yet** (planned for Phase 2) and are rejected at load time.
-:::
 
 ## Per-variant overlays (`variants:`)
 
