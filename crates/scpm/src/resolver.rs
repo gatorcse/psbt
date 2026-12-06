@@ -45,6 +45,8 @@ pub struct ResolveRequest {
     pub natives: Vec<crate::natives::NativeSpec>,
 }
 
+pub type ResolveOutcome = (crate::install::Resolution, Vec<EvictionInfo>);
+
 /// A resolved artifact, in classpath order.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedArtifact {
@@ -372,6 +374,20 @@ impl Sidecar {
         cache: &Path,
     ) -> Result<Vec<Result<crate::install::Resolution, String>>, ResolverError> {
         let results = self.resolve_raw(requests, systems, jdk, repos, cache)?;
+        Ok(results.into_iter().map(|r| r.resolution().map(|(res, _)| res)).collect())
+    }
+
+    /// Resolves every request in one call, returning each request's
+    /// [`Resolution`](crate::install::Resolution) together with any dependency evictions observed.
+    pub fn resolve_detailed(
+        &self,
+        requests: &[&ResolveRequest],
+        systems: &[String],
+        jdk: &str,
+        repos: &[Repo],
+        cache: &Path,
+    ) -> Result<Vec<Result<ResolveOutcome, String>>, ResolverError> {
+        let results = self.resolve_raw(requests, systems, jdk, repos, cache)?;
         Ok(results.into_iter().map(RequestResult::resolution).collect())
     }
 
@@ -418,11 +434,22 @@ impl Sidecar {
 
     /// The versions of `org:name` in the repositories its group may come from, ascending.
     pub fn list_versions(&self, module: &str, repos: &[Repo], cache: &Path) -> Result<Vec<String>, ResolverError> {
+        self.list_versions_with_refresh(module, repos, cache, false)
+    }
+
+    /// Like [`Self::list_versions`], optionally forcing a metadata refresh (`refresh: true`).
+    pub fn list_versions_with_refresh(
+        &self,
+        module: &str,
+        repos: &[Repo],
+        cache: &Path,
+        refresh: bool,
+    ) -> Result<Vec<String>, ResolverError> {
         let params = wire::ListVersionsParams {
             repositories: repository_params(repos)?,
             cache: cache.to_path_buf(),
             ttl: None,
-            refresh: false,
+            refresh,
             offline: false,
             module: module.to_string(),
         };
@@ -491,7 +518,7 @@ impl Sidecar {
             // a reply without it is a failure to report, not a module without sources.
             let want = format!("{module}:sources");
             match result.resolution() {
-                Ok(resolution) => match resolution.artifacts().into_iter().find(|a| a.key == want) {
+                Ok((resolution, _)) => match resolution.artifacts().into_iter().find(|a| a.key == want) {
                     Some(a) => {
                         out.found.insert(module.clone(), a.file.clone());
                     }
@@ -928,9 +955,12 @@ pub struct DependencyGraph {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GraphNode {
     pub module: String,
     pub version: String,
+    #[serde(default)]
+    pub version_scheme: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -1184,11 +1214,34 @@ impl Entry {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// An eviction reported by the resolver sidecar for `resolve`, including `info.versionScheme`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EvictionInfo {
+    pub module: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    pub requested: String,
+    pub selected: String,
+    #[serde(default)]
+    pub version_scheme: Option<String>,
+    #[serde(default = "default_true")]
+    pub compatible: bool,
+    #[serde(default)]
+    pub forced: bool,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequestResult {
     classpath: Option<Vec<Entry>>,
     by_system: Option<BTreeMap<String, Vec<Entry>>>,
+    #[serde(default)]
+    evictions: Vec<EvictionInfo>,
     error: Option<ErrorBody>,
 }
 
@@ -1215,23 +1268,27 @@ impl ErrorBody {
 }
 
 impl RequestResult {
-    fn resolution(self) -> Result<crate::install::Resolution, String> {
+    fn resolution(self) -> Result<(crate::install::Resolution, Vec<EvictionInfo>), String> {
         use crate::install::Resolution;
         if let Some(e) = self.error {
             return Err(e.describe());
         }
+        let evictions = self.evictions;
         if let Some(list) = self.classpath {
-            return list
+            let res = list
                 .into_iter()
                 .map(|e| Ok((e.artifact()?, e.systems.clone())))
                 .collect::<Result<_, String>>()
-                .map(Resolution::Merged);
+                .map(Resolution::Merged)?;
+            return Ok((res, evictions));
         }
         let by = self.by_system.ok_or("the resolver sidecar answered with neither a classpath nor an error")?;
-        by.into_iter()
+        let res = by
+            .into_iter()
             .map(|(s, list)| Ok((s, list.iter().map(Entry::artifact).collect::<Result<Vec<_>, String>>()?)))
             .collect::<Result<_, String>>()
-            .map(Resolution::BySystem)
+            .map(Resolution::BySystem)?;
+        Ok((res, evictions))
     }
 }
 
@@ -1241,7 +1298,7 @@ mod tests {
 
     #[test]
     fn why_chains_come_from_the_graph() {
-        let node = |m: &str, v: &str| GraphNode { module: m.into(), version: v.into() };
+        let node = |m: &str, v: &str| GraphNode { module: m.into(), version: v.into(), version_scheme: None };
         let edge = |f: &str, t: &str, r: &str| GraphEdge { from: f.into(), to: t.into(), requested: r.into() };
         // Roots a and b; both reach c (b asks for an older version), c reaches d, and d points
         // back at c (a cycle). b also depends on a, so a is a root with a parent.

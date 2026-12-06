@@ -22,7 +22,7 @@ import coursier.graph.DependencyTree
 import coursier.maven.MavenRepository
 import coursier.params.ResolutionParams
 import coursier.util.{ Artifact, EitherT, Task }
-import coursier.version.{ Version, VersionConstraint }
+import coursier.version.{ Version, VersionCompatibility, VersionConstraint, VersionInterval }
 
 import java.io.File
 import java.net.{ ProxySelector, URI }
@@ -201,7 +201,10 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
     trees.foreach(visit)
     GraphResult(
       roots = req.roots.map(_.module).distinct,
-      nodes = nodes.toList.map(GraphNode(_, _)),
+      nodes = nodes.toList.map { (m, v) =>
+        val (o, n) = Service.module(m)
+        GraphNode(m, v, Service.versionSchemeOf(resolution, Service.mod(o, n), Version(v)))
+      },
       edges = edges.toList
     )
 
@@ -351,9 +354,17 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
       val systems = req.systems.distinct.sorted
       if systems.isEmpty then throw ResolverError.plain("bad_request", s"${req.label}: no systems")
       val perSystem = systems.map(s => Future(s -> resolveSystem(spec, repos, cache, req, s))(using systemsEc))
-      Merge.merge(perSystem.map(Await.result(_, Duration.Inf)).toMap) match
-        case Right(list) => RequestResult(classpath = Some(list))
-        case Left(by)    => RequestResult(bySystem = Some(by))
+      val resolved = perSystem.map(Await.result(_, Duration.Inf)).toMap
+      val classpaths = resolved.view.mapValues(_._1).toMap
+      val evictions = resolved.values
+        .flatMap(_._2)
+        .toList
+        .distinctBy(e => (e.module, e.from, e.requested, e.selected))
+        .sortBy(e => (e.module, e.from.getOrElse(""), e.requested, e.selected))
+      val evictionsOpt = Option(evictions).filter(_.nonEmpty)
+      Merge.merge(classpaths) match
+        case Right(list) => RequestResult(classpath = Some(list), evictions = evictionsOpt)
+        case Left(by)    => RequestResult(bySystem = Some(by), evictions = evictionsOpt)
     catch
       case e: ResolverError => RequestResult(error = Some(e.body))
       case NonFatal(e) =>
@@ -389,14 +400,15 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
       gradleModuleSupport = None
     )(using Task.sync)
 
-  /** One system's classpath for a request, in coursier's order, natives next to their module. */
+  /** One system's classpath for a request, in coursier's order, natives next to their module,
+    * plus any evictions observed in the resolved dependency graph. */
   private def resolveSystem(
       spec: CacheSpec,
       repos: Seq[Routed],
       cache: FileCache[Task],
       req: ResolveRequestSpec,
       system: String
-  ): List[Entry] =
+  ): (List[Entry], List[EvictionInfo]) =
     val recording = Recording(cache)
     val natives = req.natives.map(n => (Service.module(n.module), n.versions.map(Interval.parse), n.natives.get(system)))
     // Native jar URL → (the module's main jar URL, its classifier).
@@ -469,7 +481,7 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
     val extras = result.fullExtraArtifacts.toList.collect {
       case (art, Some(file)) if nativeOf.containsKey(art.url) => art.url -> file
     }.toMap
-    main.flatMap { e =>
+    val entries = main.flatMap { e =>
       val natives = extras.toList.sortBy(_._1).collect {
         case (url, file) if nativeOf.get(url)._1 == e.url =>
           e.copy(
@@ -481,6 +493,7 @@ final class Service(proxy: Option[ProxySpec], trust: Option[TrustSpec], userAgen
       }
       e :: natives
     }
+    (entries, Service.evictionsOf(result.resolution))
 
 object Service:
   /** Downloads and resolution work share one pool, sized for the total concurrency a re-lock had
@@ -526,6 +539,75 @@ object Service:
       scalaOrganizationOverride = None,
       ignoreOptionalFromDepMgmt = false
     )
+
+  def parseVersionScheme(s: String): Option[VersionCompatibility] =
+    s.trim.toLowerCase(Locale.ROOT) match
+      case "early-semver" => Some(VersionCompatibility.EarlySemVer)
+      case "semver-spec"  => Some(VersionCompatibility.SemVerSpec)
+      case "pvp"          => Some(VersionCompatibility.PackVer)
+      case "strict"       => Some(VersionCompatibility.Strict)
+      case "always"       => Some(VersionCompatibility.Always)
+      case _              => None
+
+  def versionSchemeOf(
+      res: coursier.core.Resolution,
+      mod: Module,
+      selected: Version,
+      requestedOpt: Option[VersionConstraint] = None
+  ): Option[String] =
+    def propFrom(proj: coursier.core.Project): Option[String] =
+      proj.properties.collectFirst {
+        case (k, v) if k.equalsIgnoreCase("info.versionScheme") && v.trim.nonEmpty =>
+          v.trim.toLowerCase(Locale.ROOT)
+      }
+    val selectedProj = res.projectCache0.collectFirst {
+      case ((m, vc), (_, proj)) if m == mod && (vc.preferred.contains(selected) || proj.actualVersion0 == selected) =>
+        proj
+    }
+    val requestedProj = requestedOpt.flatMap { rvc =>
+      res.projectCache0.collectFirst { case ((m, vc), (_, proj)) if m == mod && vc == rvc => proj }
+    }
+    selectedProj.flatMap(propFrom).orElse(requestedProj.flatMap(propFrom))
+
+  def evictionsOf(res: coursier.core.Resolution): List[EvictionInfo] =
+    val retained = res.retainedVersions
+    val forcedMods = res.forceVersions0.keySet
+    val requests = scala.collection.mutable.ListBuffer[(Option[String], Module, VersionConstraint)]()
+    for d <- res.rootDependencies do requests += ((None, d.module, d.versionConstraint))
+    val seen = scala.collection.mutable.HashSet[(String, String, MinimizedExclusions, Boolean)]()
+    def visit(t: DependencyTree): Unit =
+      val m = s"${t.dependency.module.organization.value}:${t.dependency.module.name.value}"
+      val v = t.retainedVersion0.asString
+      if seen.add((m, v, t.dependency.minimizedExclusions, t.dependency.transitive)) then
+        for c <- t.children do
+          requests += ((Some(s"$m:$v"), c.dependency.module, c.dependency.versionConstraint))
+          visit(c)
+    DependencyTree(res, res.rootDependencies, false).foreach(visit)
+    requests.toList
+      .flatMap { (fromOpt, toMod, reqVc) =>
+        retained.get(toMod).flatMap { selected =>
+          val exactMatch = reqVc.preferred.contains(selected)
+          val intervalMatch = reqVc.interval != VersionInterval.zero && reqVc.interval.contains(selected)
+          if exactMatch || intervalMatch || reqVc.asString == selected.repr then None
+          else
+            val schemeOpt = versionSchemeOf(res, toMod, selected, Some(reqVc))
+            val forced = forcedMods.contains(toMod)
+            val compat = schemeOpt.flatMap(parseVersionScheme).forall(_.isCompatible(reqVc.asString, selected.repr))
+            Some(
+              EvictionInfo(
+                module = s"${toMod.organization.value}:${toMod.name.value}",
+                from = fromOpt,
+                requested = reqVc.asString,
+                selected = selected.repr,
+                versionScheme = schemeOpt,
+                compatible = compat,
+                forced = forced
+              )
+            )
+        }
+      }
+      .distinctBy(e => (e.module, e.from, e.requested, e.selected))
+      .sortBy(e => (e.module, e.from.getOrElse(""), e.requested, e.selected))
 
   def mod(org: String, name: String): Module = Module(Organization(org), ModuleName(name), Map.empty)
 

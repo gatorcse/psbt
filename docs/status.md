@@ -24,6 +24,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current
 - Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
 - `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
+- Dependency maintenance (`scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`) with comment-preserving, rollback-safe YAML edits, POM `info.versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
 - Persistent lazy resolver sidecar per `scpm bsp` / `scpm mcp` server with 10-minute idle shutdown and automatic restart on crash or classpath change
 
 ### Compilation, Testing & Runtime
@@ -44,7 +45,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - `scpm doctor` read-only environment & workspace health diagnostics (`--json` supported)
 - Structured `.scpm/runs/*.ndjson` run logs, `--json` output mode, and automatic GitHub Actions annotations + step summaries
 - IDE integration: `scpm ide metals` (`.metals/mbt.json` with discovered `mainClasses`/`testClasses` and opt-in `--write-importer`), `scpm ide launch` (Metals v2 run/test/debug launcher), `scpm idea` (native `.idea/` with per-module `javacOptions` & bytecode target), `scpm bsp` / `scpm bsp --setup` (BSP `2.1.0` with cached workspace stamp, `ide.semanticdb`, and `debugSession/start` via `scala-debug-adapter`)
-- MCP server (`scpm mcp`) with 9 read/build tools and 2 workspace/run resources
+- MCP server (`scpm mcp`) with 13 read/build/dependency-write tools and 2 workspace/run resources
 
 ---
 
@@ -60,14 +61,13 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **Windows parity**: Named-pipe shared daemon transport and Windows CI/release artifacts (`#40`). Today Windows runs cold foreground workers.
 
 ### Phase 2 — Daily Driver
-- **Dependency maintenance & MCP write tools**: `scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`, `versionScheme` conflict checks, and MCP write tools (`#44`).
 - **Declarative per-module code generators (`generators:`)**: Out-of-process `run:` / `tool:` code generation with Rust input hashing, `.scpm/gen/` outputs, and IDE integration (`#51`)—replacing the legacy `tasks:`/`pipelines:`/`generatedSources:` placeholders.
-- **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`). (`scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have landed.)
+- **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`). (`scpm add|remove|update|outdated|dedupe` `#44`, `scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have landed.)
 - **IDE session verification (`#49`)**: Real interactive GUI verification in IntelliJ IDEA (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (plus Metals `--watch` in `#93`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain
 - **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter, SARIF, and Dependency Submission (`#52`).
-- **Supply-chain policy & self-bootstrap**: `scpm audit` (`--fix`), `policy.minimumReleaseAge`, `policy.versionConflicts`, and workspace `scpm:` pin re-exec (`#53`). (These `policy.*` and `scpm:` keys are currently rejected at load time.)
+- **Supply-chain policy & self-bootstrap**: `scpm audit` (`--fix`), `policy.minimumReleaseAge`, and workspace `scpm:` pin re-exec (`#53`). (These `policy.minimumReleaseAge*`/`policy.securityBypass` and `scpm:` keys are currently rejected at load time.)
 
 ### Phase 4 — Release Management
 - **`scpm change`, `scpm version`, `scpm publish`**: MiMa / tasty-mima compatibility checks, workspace version propagation, keyless Sigstore signing on by default (plus PGP where Central requires it), per-group signature verification policies, and `scpm upgrade` (`#54`). (`versioning:` is currently rejected at load time; `publish:` and `versionScheme:` are stored but not yet acted on.)

@@ -33,6 +33,11 @@ Commands:
   idea       Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`)
   doctor     Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health
   worktree   Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs
+  add        Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
+  remove     Remove dependencies from module manifests and update the lockfile
+  update     Update exact dependency versions within `versionScheme` compatibility bounds and re-lock
+  outdated   Check configured dependencies for newer compatible and latest versions
+  dedupe     Collapse divergent dependency versions across workspace declarations and evicted dependencies
   help       Print this message or the help of the given subcommand(s)
 
 Options:
@@ -72,6 +77,11 @@ Options:
 | [`scpm idea`](/cli/idea) | Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`) |
 | [`scpm doctor`](/cli/doctor) | Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health |
 | [`scpm worktree`](/cli/worktree) | Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs |
+| [`scpm add`](/cli/add) | Add dependencies to a module (and optionally a workspace catalog) and update the lockfile |
+| [`scpm remove`](/cli/remove) | Remove dependencies from module manifests and update the lockfile |
+| [`scpm update`](/cli/update) | Update exact dependency versions within `versionScheme` compatibility bounds and re-lock |
+| [`scpm outdated`](/cli/outdated) | Check configured dependencies for newer compatible and latest versions |
+| [`scpm dedupe`](/cli/dedupe) | Collapse divergent dependency versions across workspace declarations and evicted dependencies |
 <!-- END:CLI:command-table -->
 
 ## Exit codes

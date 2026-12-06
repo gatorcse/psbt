@@ -1,0 +1,706 @@
+//! Dependency maintenance commands (`add`, `remove`, `update`, `outdated`, `dedupe`),
+//! `policy.versionConflicts`, and MCP write tools against local HTTP Maven fixtures.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::{Arc, RwLock};
+
+use assert_cmd::Command;
+use serde_json::Value;
+
+use crate::support::{Reply, Server, skip};
+
+fn stage() -> Option<PathBuf> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");
+    if dir.join("classpath.txt").is_file() {
+        Some(dir)
+    } else {
+        skip("the resolver's jars are not built (run `sbt resolver/stage` in worker/)");
+        None
+    }
+}
+
+fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
+    let mut cmd = Command::cargo_bin("scpm").unwrap();
+    let config = dir.join(".user-config.yaml");
+    if !config.exists() {
+        fs::write(&config, "").unwrap();
+    }
+    let daemon_dir = dir.join(".scpm-daemon");
+    cmd.arg("-C")
+        .arg(dir)
+        .env("COURSIER_CACHE", cache)
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("SCPM_CONFIG", &config)
+        .env("SCPM_DAEMON_DIR", &daemon_dir)
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS")
+        .env_remove("SCPM_RESOLVER_CLASSPATH");
+    cmd
+}
+
+#[derive(Default)]
+struct Repo {
+    files: HashMap<String, Vec<u8>>,
+    versions: HashMap<(String, String), Vec<String>>,
+}
+
+impl Repo {
+    fn module(&mut self, coord: &str, deps: &[&str], scheme: Option<&str>) -> &mut Self {
+        let [g, a, v] = coord.split(':').collect::<Vec<_>>()[..] else { panic!("{coord}") };
+        let dep_xml = deps
+            .iter()
+            .map(|d| {
+                let [dg, da, dv] = d.split(':').collect::<Vec<_>>()[..] else { panic!("{d}") };
+                format!("<dependency><groupId>{dg}</groupId><artifactId>{da}</artifactId><version>{dv}</version></dependency>")
+            })
+            .collect::<String>();
+        let props_xml = scheme
+            .map(|s| format!("<properties><info.versionScheme>{s}</info.versionScheme></properties>"))
+            .unwrap_or_default();
+        let pom = format!(
+            "<?xml version=\"1.0\"?><project><modelVersion>4.0.0</modelVersion><groupId>{g}</groupId><artifactId>{a}</artifactId><version>{v}</version>{props_xml}<dependencies>{dep_xml}</dependencies></project>"
+        );
+        let group_path = g.replace('.', "/");
+        let base = format!("/maven/{group_path}/{a}/{v}/{a}-{v}");
+        self.files.insert(format!("{base}.pom"), pom.into_bytes());
+        self.files.insert(format!("{base}.jar"), format!("{coord} jar").into_bytes());
+
+        let vers = self.versions.entry((g.to_string(), a.to_string())).or_default();
+        if !vers.iter().any(|existing| existing == v) {
+            vers.push(v.to_string());
+        }
+        let versions_xml = vers.iter().map(|ver| format!("<version>{ver}</version>")).collect::<String>();
+        let latest = vers.last().map(String::as_str).unwrap_or(v);
+        let metadata = format!(
+            "<?xml version=\"1.0\"?><metadata><groupId>{g}</groupId><artifactId>{a}</artifactId><versioning><latest>{latest}</latest><release>{latest}</release><versions>{versions_xml}</versions></versioning></metadata>"
+        );
+        self.files.insert(format!("/maven/{group_path}/{a}/maven-metadata.xml"), metadata.into_bytes());
+        self
+    }
+}
+
+fn live_server(repo: Arc<RwLock<Repo>>) -> Server {
+    Server::start(move |req, _| {
+        let guard = repo.read().unwrap();
+        match guard.files.get(&req.path) {
+            Some(bytes) => Reply::Ok(bytes.clone()),
+            None => Reply::Status(404, Vec::new()),
+        }
+    })
+}
+
+fn json_out(out: &std::process::Output) -> Value {
+    assert!(
+        out.status.success(),
+        "command failed ({}):\nstdout: {}\nstderr: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        panic!("invalid JSON ({e}):\n{}", String::from_utf8_lossy(&out.stdout));
+    })
+}
+
+struct Mcp {
+    child: std::process::Child,
+    stdin: Option<std::process::ChildStdin>,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl Mcp {
+    const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+    fn spawn(mut cmd: StdCommand) -> Mcp {
+        let mut child = cmd
+            .arg("mcp")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take();
+        let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in stdout.lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Mcp { child, stdin, lines }
+    }
+
+    fn send(&mut self, msg: Value) {
+        use std::io::Write;
+        let stdin = self.stdin.as_mut().unwrap();
+        writeln!(stdin, "{msg}").unwrap();
+        stdin.flush().unwrap();
+    }
+
+    fn read_until(&mut self, id: u64) -> Value {
+        let deadline = std::time::Instant::now() + Self::REPLY_TIMEOUT;
+        loop {
+            let line = match self.lines.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(line) => line,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("no reply to request {id} in time"),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("server closed stdout"),
+            };
+            let msg: Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("non-JSON on stdout ({e}): {line}"));
+            assert_eq!(msg["jsonrpc"], "2.0", "{line}");
+            if msg["id"] == id {
+                return msg;
+            }
+        }
+    }
+
+    fn finish(mut self) -> std::process::ExitStatus {
+        self.stdin.take();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return status;
+            }
+            assert!(std::time::Instant::now() < deadline, "the MCP server did not exit");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+#[test]
+fn add_and_remove_preserve_comments_catalog_workspace_and_rollback() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:lib:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:lib:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:testlib:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:catlib:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:keep:1.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("modules/core")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/app")).unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!(
+            "# workspace header\nrepositories:\n  - id: local\n    url: {}\ncatalog:\n  org.fix:keep: 1.0.0\nmodules:\n  - modules/core\n  - modules/app\n",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    fs::write(ws.path().join("modules/core/scpm.yaml"), "scala: none\n").unwrap();
+    fs::write(
+        ws.path().join("modules/app/scpm.yaml"),
+        "# app manifest\nscala: none\ndependencies:\n  # keep this comment\n  org.fix:keep: catalog\n",
+    )
+    .unwrap();
+
+    // Add bare coordinate -> resolves latest (1.2.0) and writes exact version.
+    let added = json_out(
+        &scpm_cmd(ws.path(), cache.path()).args(["--json", "add", "-F", "app", "org.fix:lib"]).output().unwrap(),
+    );
+    assert_eq!(added["ok"], true, "{added}");
+    assert_eq!(added["changes"][0]["spec"], "1.2.0");
+    let app_yaml = fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap();
+    assert!(app_yaml.contains("# app manifest"), "{app_yaml}");
+    assert!(app_yaml.contains("# keep this comment"), "{app_yaml}");
+    assert!(app_yaml.contains("org.fix:lib: 1.2.0"), "{app_yaml}");
+
+    // Add test dep, catalog dep, and workspace module dep.
+    json_out(
+        &scpm_cmd(ws.path(), cache.path())
+            .args(["--json", "add", "-F", "app", "--test", "org.fix:testlib:1.0.0"])
+            .output()
+            .unwrap(),
+    );
+    json_out(
+        &scpm_cmd(ws.path(), cache.path())
+            .args(["--json", "add", "-F", "app", "--catalog", "org.fix:catlib:1.0.0"])
+            .output()
+            .unwrap(),
+    );
+    json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "add", "-F", "app", "core"]).output().unwrap());
+    let ws_yaml = fs::read_to_string(ws.path().join("scpm-workspace.yaml")).unwrap();
+    assert!(ws_yaml.contains("# workspace header"), "{ws_yaml}");
+    assert!(ws_yaml.contains("org.fix:catlib: 1.0.0"), "{ws_yaml}");
+    let app_yaml = fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap();
+    assert!(app_yaml.contains("testDependencies:"), "{app_yaml}");
+    assert!(app_yaml.contains("org.fix:catlib: catalog"), "{app_yaml}");
+    assert!(app_yaml.contains("core: workspace"), "{app_yaml}");
+
+    // Reject range syntax before touching manifests (exit code 2).
+    let before_app = fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap();
+    scpm_cmd(ws.path(), cache.path()).args(["add", "-F", "app", "org.fix:lib:^1.0.0"]).assert().code(2);
+    assert_eq!(fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap(), before_app);
+
+    // Failed install rolls back both manifest and lockfile cleanly.
+    let before_lock = fs::read_to_string(ws.path().join("scpm-lock.yaml")).unwrap();
+    scpm_cmd(ws.path(), cache.path()).args(["add", "-F", "app", "org.fix:does-not-exist:9.9.9"]).assert().code(1);
+    assert_eq!(fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap(), before_app);
+    assert_eq!(fs::read_to_string(ws.path().join("scpm-lock.yaml")).unwrap(), before_lock);
+
+    // Remove test dep (prunes empty block) and catalog dep with --prune-catalog.
+    json_out(
+        &scpm_cmd(ws.path(), cache.path())
+            .args(["--json", "remove", "-F", "app", "--test", "org.fix:testlib"])
+            .output()
+            .unwrap(),
+    );
+    json_out(
+        &scpm_cmd(ws.path(), cache.path())
+            .args(["--json", "remove", "-F", "app", "--prune-catalog", "org.fix:catlib"])
+            .output()
+            .unwrap(),
+    );
+    let app_after = fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap();
+    assert!(!app_after.contains("testDependencies:"), "{app_after}");
+    assert!(!app_after.contains("org.fix:catlib"), "{app_after}");
+    assert!(app_after.contains("# keep this comment"), "{app_after}");
+    let ws_after = fs::read_to_string(ws.path().join("scpm-workspace.yaml")).unwrap();
+    assert!(!ws_after.contains("org.fix:catlib"), "{ws_after}");
+    assert!(ws_after.contains("org.fix:keep: 1.0.0"), "{ws_after}");
+}
+
+#[test]
+fn single_module_add_outdated_update_remove() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:solo:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:solo:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:solo:2.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!("name: soloapp\nscala: none\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven")),
+    )
+    .unwrap();
+
+    json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "add", "org.fix:solo:1.0.0"]).output().unwrap());
+    let outdated = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "outdated"]).output().unwrap());
+    assert_eq!(outdated["outdated"][0]["compatible"], "1.2.0", "{outdated}");
+    assert_eq!(outdated["outdated"][0]["latest"], "2.0.0", "{outdated}");
+
+    let updated = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update"]).output().unwrap());
+    assert_eq!(updated["changes"][0]["to"], "1.2.0", "{updated}");
+    let manifest = fs::read_to_string(ws.path().join("scpm.yaml")).unwrap();
+    assert!(manifest.contains("org.fix:solo: 1.2.0"), "{manifest}");
+
+    json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "remove", "org.fix:solo"]).output().unwrap());
+    let manifest = fs::read_to_string(ws.path().join("scpm.yaml")).unwrap();
+    assert!(!manifest.contains("org.fix:solo"), "{manifest}");
+}
+
+#[test]
+fn outdated_and_update_respect_version_scheme_pre_and_refresh() {
+    if stage().is_none() {
+        return;
+    }
+    let repo = Arc::new(RwLock::new(Repo::default()));
+    {
+        let mut r = repo.write().unwrap();
+        r.module("org.fix:lib:1.1.0", &[], Some("early-semver"))
+            .module("org.fix:lib:1.2.0", &[], Some("early-semver"))
+            .module("org.fix:lib:2.0.0-M1", &[], Some("early-semver"))
+            .module("org.fix:lib:2.0.0", &[], Some("early-semver"))
+            .module("org.fix:zero:0.1.0", &[], Some("early-semver"))
+            .module("org.fix:zero:0.1.5", &[], Some("early-semver"))
+            .module("org.fix:zero:0.2.0", &[], Some("early-semver"))
+            .module("org.fix:strictlib:1.0.0", &[], Some("strict"))
+            .module("org.fix:strictlib:1.0.1", &[], Some("strict"));
+    }
+    let server = live_server(repo.clone());
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("modules/app")).unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!("repositories:\n  - id: local\n    url: {}\nmodules: [modules/app]\n", server.url("/maven")),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("modules/app/scpm.yaml"),
+        "scala: none\ndependencies:\n  # detailed entry\n  org.fix:lib:\n    version: 1.1.0\n    exclude:\n      - org.unused:junk\n  org.fix:zero: 0.1.0\n  org.fix:strictlib: 1.0.0\n",
+    )
+    .unwrap();
+    json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "install"]).output().unwrap());
+
+    // Add 1.2.1 AFTER initial install so refresh: true must bypass cached maven-metadata.xml.
+    repo.write().unwrap().module("org.fix:lib:1.2.1", &[], Some("early-semver"));
+
+    let out = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "outdated"]).output().unwrap());
+    let entries = out["outdated"].as_array().unwrap();
+    let find =
+        |coord: &str| entries.iter().find(|e| e["coord"] == coord).unwrap_or_else(|| panic!("missing {coord}: {out}"));
+
+    assert_eq!(find("org.fix:lib")["compatible"], "1.2.1", "{out}");
+    assert_eq!(find("org.fix:lib")["latest"], "2.0.0", "{out}");
+    assert_eq!(find("org.fix:zero")["compatible"], "0.1.5", "{out}");
+    assert_eq!(find("org.fix:zero")["latest"], "0.2.0", "{out}");
+    // strict allows no automatic compatible bump even for patch 1.0.1.
+    assert!(find("org.fix:strictlib").get("compatible").is_none(), "{out}");
+    assert_eq!(find("org.fix:strictlib")["latest"], "1.0.1", "{out}");
+
+    // Compatible update bumps lib -> 1.2.1, zero -> 0.1.5, skips strictlib, preserves exclude + comment.
+    let upd = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update"]).output().unwrap());
+    assert_eq!(upd["changes"].as_array().unwrap().len(), 2, "{upd}");
+    let app_yaml = fs::read_to_string(ws.path().join("modules/app/scpm.yaml")).unwrap();
+    assert!(app_yaml.contains("# detailed entry"), "{app_yaml}");
+    assert!(app_yaml.contains("version: 1.2.1"), "{app_yaml}");
+    assert!(app_yaml.contains("org.unused:junk"), "{app_yaml}");
+    assert!(app_yaml.contains("org.fix:zero: 0.1.5"), "{app_yaml}");
+    assert!(app_yaml.contains("org.fix:strictlib: 1.0.0"), "{app_yaml}");
+
+    // Latest update on lib bumps to 2.0.0 (and --pre with 2.1.0-M1 would include prerelease).
+    repo.write().unwrap().module("org.fix:lib:2.1.0-M1", &[], Some("early-semver"));
+    let pre_out = json_out(
+        &scpm_cmd(ws.path(), cache.path()).args(["--json", "outdated", "--pre", "org.fix:lib"]).output().unwrap(),
+    );
+    assert_eq!(find("org.fix:lib")["latest"], "2.0.0"); // sanity on previous var
+    assert_eq!(pre_out["outdated"][0]["latest"], "2.1.0-M1", "{pre_out}");
+
+    let latest_upd = json_out(
+        &scpm_cmd(ws.path(), cache.path()).args(["--json", "update", "--latest", "org.fix:lib"]).output().unwrap(),
+    );
+    assert_eq!(latest_upd["changes"][0]["to"], "2.0.0", "{latest_upd}");
+}
+
+#[test]
+fn dedupe_aligns_compatible_versions_and_blocks_incompatible_without_force() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:shared:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:shared:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:breaking:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:breaking:2.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+
+    // Compatible mismatch: 1.0.0 vs 1.2.0
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!("repositories:\n  - id: local\n    url: {}\nmodules: [modules/a, modules/b]\n", server.url("/maven")),
+    )
+    .unwrap();
+    fs::write(ws.path().join("modules/a/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:shared: 1.0.0\n").unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:shared: 1.2.0\n").unwrap();
+
+    // --check fails when duplicates exist.
+    scpm_cmd(ws.path(), cache.path()).args(["dedupe", "--check"]).assert().code(1);
+
+    let deduped = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "dedupe"]).output().unwrap());
+    assert_eq!(deduped["ok"], true, "{deduped}");
+    assert_eq!(deduped["changes"][0]["to"], "1.2.0", "{deduped}");
+    assert!(fs::read_to_string(ws.path().join("modules/a/scpm.yaml")).unwrap().contains("org.fix:shared: 1.2.0"));
+    scpm_cmd(ws.path(), cache.path()).args(["dedupe", "--check"]).assert().success();
+
+    // Incompatible mismatch: 1.0.0 vs 2.0.0 requires --force.
+    let ws2 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws2.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws2.path().join("modules/b")).unwrap();
+    fs::write(
+        ws2.path().join("scpm-workspace.yaml"),
+        format!("repositories:\n  - id: local\n    url: {}\nmodules: [modules/a, modules/b]\n", server.url("/maven")),
+    )
+    .unwrap();
+    fs::write(ws2.path().join("modules/a/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:breaking: 1.0.0\n")
+        .unwrap();
+    fs::write(ws2.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:breaking: 2.0.0\n")
+        .unwrap();
+
+    let blocked = scpm_cmd(ws2.path(), cache.path()).args(["--json", "dedupe"]).output().unwrap();
+    assert!(!blocked.status.success());
+    assert!(fs::read_to_string(ws2.path().join("modules/a/scpm.yaml")).unwrap().contains("1.0.0"));
+
+    let forced = json_out(&scpm_cmd(ws2.path(), cache.path()).args(["--json", "dedupe", "--force"]).output().unwrap());
+    assert_eq!(forced["ok"], true, "{forced}");
+    assert!(fs::read_to_string(ws2.path().join("modules/a/scpm.yaml")).unwrap().contains("org.fix:breaking: 2.0.0"));
+}
+
+#[test]
+fn policy_version_conflicts_error_warn_off_and_overrides() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:leaf:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:leaf:2.0.0", &[], Some("early-semver"))
+        .module("org.fix:mid:1.0.0", &["org.fix:leaf:1.0.0"], None);
+    let server = Server::maven(r.files, None);
+
+    let setup = |policy_yaml: &str, overrides_yaml: &str| {
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+        fs::write(
+            ws.path().join("scpm-workspace.yaml"),
+            format!(
+                "repositories:\n  - id: local\n    url: {}\n{policy_yaml}{overrides_yaml}modules: [modules/a]\n",
+                server.url("/maven")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("modules/a/scpm.yaml"),
+            "scala: none\ndependencies:\n  org.fix:mid: 1.0.0\n  org.fix:leaf: 2.0.0\n",
+        )
+        .unwrap();
+        ws
+    };
+
+    let cache = tempfile::tempdir().unwrap();
+
+    // Default (`error`): rejects incompatible eviction 1.0.0 -> 2.0.0.
+    let ws_err = setup("", "");
+    let fail = scpm_cmd(ws_err.path(), cache.path()).arg("install").assert().code(1);
+    let stderr = String::from_utf8_lossy(&fail.get_output().stderr);
+    assert!(stderr.contains("versionScheme conflicts") && stderr.contains("org.fix:leaf"), "{stderr}");
+    assert!(!ws_err.path().join("scpm-lock.yaml").exists());
+
+    // `warn`: installs and emits conflict warning.
+    let ws_warn = setup("policy:\n  versionConflicts: warn\n", "");
+    let warn_json = json_out(&scpm_cmd(ws_warn.path(), cache.path()).args(["--json", "install"]).output().unwrap());
+    let warnings = warn_json["warnings"].to_string();
+    assert!(warnings.contains("org.fix:leaf") && warnings.contains("early-semver"), "{warn_json}");
+
+    // `off`: installs with no conflict warning.
+    let ws_off = setup("policy:\n  versionConflicts: off\n", "");
+    let off_json = json_out(&scpm_cmd(ws_off.path(), cache.path()).args(["--json", "install"]).output().unwrap());
+    assert!(off_json["warnings"].as_array().is_none_or(|w| w.is_empty()), "{off_json}");
+
+    // Forced override clears the conflict even under `error`.
+    let ws_override = setup("", "overrides:\n  org.fix:leaf: 2.0.0\n");
+    json_out(&scpm_cmd(ws_override.path(), cache.path()).args(["--json", "install"]).output().unwrap());
+}
+
+#[test]
+fn mcp_write_tools_and_outdated() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:lib:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:lib:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:lib:2.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let config = ws.path().join(".user-config.yaml");
+    fs::write(&config, "").unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        format!("name: mcpapp\nscala: none\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven")),
+    )
+    .unwrap();
+
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+    cmd.arg("-C")
+        .arg(ws.path())
+        .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_TEST_SKIP_BOOT", "1")
+        .env("SCPM_CONFIG", &config)
+        .env("SCPM_DAEMON_DIR", ws.path().join(".scpm-daemon"))
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS")
+        .env_remove("SCPM_RESOLVER_CLASSPATH");
+    let mut mcp = Mcp::spawn(cmd);
+
+    mcp.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}}));
+    assert_eq!(mcp.read_until(1)["result"]["serverInfo"]["name"], "scpm");
+
+    let call = |id: u64, name: &str, arguments: Value| serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+
+    mcp.send(call(2, "add_dependency", serde_json::json!({"dependencies": ["org.fix:lib:1.0.0"]})));
+    let add_res = mcp.read_until(2);
+    assert_eq!(add_res["result"]["structuredContent"]["ok"], true, "{add_res}");
+
+    mcp.send(call(3, "outdated", serde_json::json!({})));
+    let out_res = mcp.read_until(3);
+    assert_eq!(out_res["result"]["structuredContent"]["outdated"][0]["compatible"], "1.2.0", "{out_res}");
+
+    mcp.send(call(4, "update", serde_json::json!({})));
+    let upd_res = mcp.read_until(4);
+    assert_eq!(upd_res["result"]["structuredContent"]["changes"][0]["to"], "1.2.0", "{upd_res}");
+    assert!(fs::read_to_string(ws.path().join("scpm.yaml")).unwrap().contains("org.fix:lib: 1.2.0"));
+
+    mcp.send(call(5, "remove_dependency", serde_json::json!({"dependencies": ["org.fix:lib"]})));
+    let rem_res = mcp.read_until(5);
+    assert_eq!(rem_res["result"]["structuredContent"]["ok"], true, "{rem_res}");
+    assert!(!fs::read_to_string(ws.path().join("scpm.yaml")).unwrap().contains("org.fix:lib"));
+
+    assert!(mcp.finish().success());
+}
+
+#[test]
+fn renovate_preset_and_lock_fixup_action_parse() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let renovate: Value =
+        serde_json::from_str(&fs::read_to_string(root.join("renovate/default.json")).unwrap()).unwrap();
+    let managers = renovate["customManagers"].as_array().unwrap();
+    assert!(!managers.is_empty(), "{renovate}");
+    assert_eq!(managers[0]["customType"], "jsonata");
+
+    let action: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fs::read_to_string(root.join(".github/actions/lock-fixup/action.yml")).unwrap())
+            .unwrap();
+    assert!(action.get("runs").is_some(), "{action:?}");
+}
+
+#[test]
+fn policy_version_conflicts_change_invalidates_existing_lock() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:leaf:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:leaf:2.0.0", &[], Some("early-semver"))
+        .module("org.fix:mid:1.0.0", &["org.fix:leaf:1.0.0"], None);
+    let server = Server::maven(r.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    let ws_file = ws.path().join("scpm-workspace.yaml");
+    fs::write(
+        &ws_file,
+        format!(
+            "repositories:\n  - id: local\n    url: {}\npolicy:\n  versionConflicts: off\nmodules: [modules/a]\n",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "scala: none\ndependencies:\n  org.fix:mid: 1.0.0\n  org.fix:leaf: 2.0.0\n",
+    )
+    .unwrap();
+
+    json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "install"]).output().unwrap());
+
+    // Switching only `policy.versionConflicts` from `off` -> `error` must invalidate `inputsHash`.
+    let updated_ws = fs::read_to_string(&ws_file).unwrap().replace("versionConflicts: off", "versionConflicts: error");
+    fs::write(&ws_file, updated_ws).unwrap();
+    let fail = scpm_cmd(ws.path(), cache.path()).arg("install").assert().code(1);
+    let stderr = String::from_utf8_lossy(&fail.get_output().stderr);
+    assert!(stderr.contains("versionScheme conflicts") && stderr.contains("org.fix:leaf"), "{stderr}");
+}
+
+#[test]
+fn workspace_boms_presets_variants_and_ambiguous_remove_handling() {
+    if stage().is_none() {
+        return;
+    }
+    let mut r = Repo::default();
+    r.module("org.fix:bom:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:bom:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:catbom:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:plib:1.0.0", &[], Some("early-semver"))
+        .module("org.fix:plib:1.2.0", &[], Some("early-semver"))
+        .module("org.fix:temp:1.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("modules/a")).unwrap();
+    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
+    let ws_file = ws.path().join("scpm-workspace.yaml");
+    fs::write(
+        &ws_file,
+        format!(
+            "repositories:\n  - id: local\n    url: {}\ncatalog:\n  org.fix:catbom: 1.0.0\n  org.fix:temp: 1.0.0\nboms:\n  org.fix:bom: 1.0.0\n  org.fix:catbom: catalog\npresets:\n  used:\n    dependencies:\n      org.fix:plib: 1.0.0\n  unused:\n    dependencies:\n      org.fix:plib: 1.0.0\nmodules: [modules/a, modules/b]\n",
+            server.url("/maven")
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("modules/a/scpm.yaml"),
+        "scala: none\nextends: [used]\ndependencies:\n  org.fix:temp: catalog\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\n").unwrap();
+
+    // Update `-F a`: updates `boms:` in scpm-workspace.yaml and `presets.used`, leaves `presets.unused` alone.
+    let upd = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update", "-F", "a"]).output().unwrap());
+    assert_eq!(upd["ok"], true, "{upd}");
+    let ws_after = fs::read_to_string(&ws_file).unwrap();
+    assert!(ws_after.contains("org.fix:bom: 1.2.0"), "{ws_after}");
+    assert!(ws_after.contains("used:\n    dependencies:\n      org.fix:plib: 1.2.0"), "{ws_after}");
+    assert!(ws_after.contains("unused:\n    dependencies:\n      org.fix:plib: 1.0.0"), "{ws_after}");
+
+    // `remove --prune-catalog` keeps `org.fix:catbom` (used by workspace `boms:`), removes `org.fix:temp`.
+    json_out(
+        &scpm_cmd(ws.path(), cache.path())
+            .args(["--json", "remove", "-F", "a", "--prune-catalog", "org.fix:temp"])
+            .output()
+            .unwrap(),
+    );
+    let ws_pruned = fs::read_to_string(&ws_file).unwrap();
+    assert!(ws_pruned.contains("org.fix:catbom: 1.0.0"), "{ws_pruned}");
+    assert!(!ws_pruned.contains("org.fix:temp"), "{ws_pruned}");
+
+    // Variant filter isolation + differing variant pins in `--no-install` mode, and ambiguous `org:name` remove.
+    let ws2 = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws2.path().join("modules/multi")).unwrap();
+    fs::write(
+        ws2.path().join("scpm-workspace.yaml"),
+        format!("repositories:\n  - id: local\n    url: {}\nmodules: [modules/multi]\n", server.url("/maven")),
+    )
+    .unwrap();
+    fs::write(
+        ws2.path().join("modules/multi/scpm.yaml"),
+        "scala: [3.3.4, 2.13.16]\nvariants:\n  '3':\n    dependencies:\n      org.fix::dup: 1.0.0\n  '2.13':\n    dependencies:\n      org.fix::dup: 1.1.0\ndependencies:\n  org.fix::ambig: 1.0.0\n  org.fix:::ambig: 1.0.0\n",
+    )
+    .unwrap();
+    let upd_v3 = json_out(
+        &scpm_cmd(ws2.path(), cache.path())
+            .args(["--json", "update", "-F", "multi@jvm-3", "--no-install", "org.fix::dup:1.2.0"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(upd_v3["changes"][0]["to"], "1.2.0", "{upd_v3}");
+    let multi_yaml = fs::read_to_string(ws2.path().join("modules/multi/scpm.yaml")).unwrap();
+    assert!(multi_yaml.contains("'3':\n    dependencies:\n      org.fix::dup: 1.2.0"), "{multi_yaml}");
+    assert!(multi_yaml.contains("'2.13':\n    dependencies:\n      org.fix::dup: 1.1.0"), "{multi_yaml}");
+
+    // Updating both variants in the same file reports both distinct version-bump rows.
+    let upd_both = json_out(
+        &scpm_cmd(ws2.path(), cache.path())
+            .args(["--json", "update", "-F", "multi", "--no-install", "org.fix::dup:1.3.0"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(upd_both["changes"].as_array().unwrap().len(), 2, "{upd_both}");
+
+    scpm_cmd(ws2.path(), cache.path())
+        .args(["remove", "-F", "multi", "--no-install", "org.fix:ambig"])
+        .assert()
+        .code(2);
+}

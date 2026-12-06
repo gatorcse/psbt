@@ -1,6 +1,7 @@
 mod bsp;
 mod cli;
 mod compile;
+mod deps;
 mod fetch;
 mod fixture_lock;
 mod ide;

@@ -69,7 +69,8 @@ final class FixtureServer:
       profiles: Seq[(String, Seq[String])] = Nil,
       parent: Option[String] = None,
       classifiers: Seq[String] = Seq(""),
-      packaging: String = "jar"
+      packaging: String = "jar",
+      properties: Seq[(String, String)] = Nil
   ): Unit =
     def dep(d: String) =
       val Array(o, n, v) = d.split(':')
@@ -78,11 +79,14 @@ final class FixtureServer:
       val Array(o, n, v) = p.split(':')
       s"<parent><groupId>$o</groupId><artifactId>$n</artifactId><version>$v</version></parent>"
     }
+    val propsXml =
+      if properties.isEmpty then ""
+      else s"<properties>${properties.map((k, v) => s"<$k>$v</$k>").mkString}</properties>"
     val profileXml = profiles.zipWithIndex.map { case ((family, ds), i) =>
       s"<profile><id>p$i</id><activation><os><family>$family</family></os></activation><dependencies>${ds.map(dep).mkString}</dependencies></profile>"
     }.mkString
     val pom =
-      s"""<?xml version="1.0"?><project><modelVersion>4.0.0</modelVersion>$parentXml<groupId>$org</groupId><artifactId>$name</artifactId><version>$version</version><packaging>$packaging</packaging><dependencies>${deps.map(dep).mkString}</dependencies><profiles>$profileXml</profiles></project>"""
+      s"""<?xml version="1.0"?><project><modelVersion>4.0.0</modelVersion>$parentXml<groupId>$org</groupId><artifactId>$name</artifactId><version>$version</version><packaging>$packaging</packaging>$propsXml<dependencies>${deps.map(dep).mkString}</dependencies><profiles>$profileXml</profiles></project>"""
     val base = s"/$repo/${org.replace('.', '/')}/$name/$version/$name-$version"
     files.synchronized {
       files(s"$base.pom") = pom.getBytes
@@ -501,4 +505,66 @@ class CredentialsSuite extends munit.FunSuite:
     assert(r.error.isEmpty, r.toString)
     assert(open.headers.asScala.exists(_._1.endsWith("red-1.0.pom")), open.headers.toString)
     assert(open.headers.asScala.forall(_._2.isEmpty), open.headers.toString)
+  }
+
+class VersionSchemeSuite extends munit.FunSuite:
+  private val server = FixtureServer()
+  private val service = Service(None, None, Some("scpm-test"))
+  private val repos = List(RepoSpec("public", server.url("public")))
+
+  override def afterAll(): Unit = server.stop()
+
+  test("graph and resolve report info.versionScheme and eviction compatibility across schemes") {
+    for (name, scheme, older, newer, expectCompatible) <- Seq(
+        ("lib-early-ok", "early-semver", "1.0.0", "1.2.0", true),
+        ("lib-early-bad", "early-semver", "1.0.0", "2.0.0", false),
+        ("lib-early-zero-ok", "early-semver", "0.14.1", "0.14.2", true),
+        ("lib-early-zero-bad", "early-semver", "0.14.1", "0.15.0", false),
+        ("lib-pvp-ok", "pvp", "1.2.0", "1.2.5", true),
+        ("lib-pvp-bad", "pvp", "1.2.0", "1.3.0", false),
+        ("lib-semver-zero-bad", "semver-spec", "0.14.1", "0.14.2", false),
+        ("lib-semver-ok", "semver-spec", "2.0.0", "2.5.0", true),
+        ("lib-strict-bad", "strict", "1.0.0", "1.0.1", false),
+        ("lib-always-ok", "always", "1.0.0", "2.0.0", true)
+      )
+    do
+      server.module("public", "org.vs", name, older, properties = Seq("info.versionScheme" -> scheme))
+      server.module("public", "org.vs", name, newer, properties = Seq("info.versionScheme" -> scheme))
+      server.module("public", "org.vs", s"consumer-$name", "1.0.0", deps = Seq(s"org.vs:$name:$older"))
+
+      val cache = Files.createTempDirectory("vs-cache").toFile
+      val req = ResolveRequestSpec(
+        label = name,
+        systems = List("linux-x86_64"),
+        jdk = "25",
+        roots = List(RootSpec(s"org.vs:consumer-$name", "1.0.0"), RootSpec(s"org.vs:$name", newer)),
+        artifactTypes = List("jar")
+      )
+      val g = service.graph(GraphParams(repos, cache.getPath, request = req))
+      val node = g.nodes.find(_.module == s"org.vs:$name").getOrElse(fail(s"missing node $name"))
+      assertEquals(node.versionScheme, Some(scheme), name)
+
+      val res = service.resolve(ResolveParams(repos, cache.getPath, requests = List(req))).results.head
+      assert(res.error.isEmpty, res.toString)
+      val ev = res.evictions.getOrElse(Nil).find(_.module == s"org.vs:$name").getOrElse(fail(s"missing eviction $name: ${res.evictions}"))
+      assertEquals(ev.requested, older, name)
+      assertEquals(ev.selected, newer, name)
+      assertEquals(ev.versionScheme, Some(scheme), name)
+      assertEquals(ev.compatible, expectCompatible, s"$name ($scheme: $older -> $newer)")
+      assertEquals(ev.forced, false, name)
+
+    // Forced overrides mark `forced = true`.
+    val cache = Files.createTempDirectory("vs-forced").toFile
+    val forcedReq = ResolveRequestSpec(
+      label = "forced",
+      systems = List("linux-x86_64"),
+      jdk = "25",
+      roots = List(RootSpec("org.vs:consumer-lib-early-bad", "1.0.0")),
+      forced = List("org.vs:lib-early-bad:2.0.0"),
+      artifactTypes = List("jar")
+    )
+    val forcedRes = service.resolve(ResolveParams(repos, cache.getPath, requests = List(forcedReq))).results.head
+    val forcedEv = forcedRes.evictions.getOrElse(Nil).find(_.module == "org.vs:lib-early-bad").getOrElse(fail("missing forced eviction"))
+    assertEquals(forcedEv.forced, true)
+    assertEquals(forcedEv.compatible, false)
   }

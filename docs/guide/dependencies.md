@@ -117,3 +117,45 @@ overrides:
 ```
 
 Overrides must specify **exact** versions.
+
+## Dependency maintenance & `versionScheme` checks
+
+`scpm` provides comment-preserving, rollback-safe dependency maintenance commands:
+
+- [`scpm add`](/cli/add): add exact dependencies (or resolve latest stable versions), `catalog` references, or `workspace:*` module links and re-lock.
+- [`scpm remove`](/cli/remove): remove dependencies from module manifests (optionally pruning unused catalog entries with `--prune-catalog`) and re-lock.
+- [`scpm outdated`](/cli/outdated): check repositories (`refresh: true`) for newer compatible (`versionScheme`) and latest versions.
+- [`scpm update`](/cli/update): bump exact versions within `versionScheme` bounds (or `--latest` for breaking bumps) across manifests, presets, and catalogs.
+- [`scpm dedupe`](/cli/dedupe): align divergent dependency versions across modules and evicted direct dependencies.
+
+During resolution and updates, `policy.versionConflicts` (`error` by default, `warn`, or `off`) checks evicted artifacts against their POM `info.versionScheme` (`early-semver`, `semver-spec`, `pvp`, `strict`, `always`).
+
+## Renovate automation
+
+The repository ships a shareable Renovate JSONata preset (`renovate/default.json`) covering `scpm.yaml` and `scpm-workspace.yaml` catalogs (cross-build `::` / `:::` dependencies declared inside child module manifests need a local `scala:` version or `variants.<scala>` block for single-file matching; workspace catalogs and presets use `scpm-workspace.yaml`), plus a composite lockfile fix-up GitHub Action (`.github/actions/lock-fixup/action.yml`) for free hosted Renovate PRs:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github>gatorcse/scpm//renovate/default.json"]
+}
+```
+
+```yaml
+on:
+  pull_request:
+jobs:
+  lock-fixup:
+    if: startsWith(github.head_ref, 'renovate/')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: java scpm
+      - uses: gatorcse/scpm/.github/actions/lock-fixup@main
+```

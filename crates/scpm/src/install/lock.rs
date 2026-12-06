@@ -6,7 +6,7 @@ use crate::fetch;
 use crate::lockfile::{ArtifactLock, Lockfile};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
-use crate::resolver::{ResolveRequest, ResolvedArtifact};
+use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
 
 use super::fetch::repos_for_url;
 use super::{InstallError, LockContext, Resolution};
@@ -182,14 +182,14 @@ pub(super) fn resolve_with_sidecar<'a>(
     ctx: &LockContext,
     repos: &[Repo],
     cache: &Path,
-) -> Result<HashMap<&'a ResolveRequest, Resolution>, InstallError> {
+) -> Result<HashMap<&'a ResolveRequest, (Resolution, Vec<EvictionInfo>)>, InstallError> {
     let mut distinct: Vec<&ResolveRequest> = Vec::new();
     for r in requests {
         if !distinct.contains(r) {
             distinct.push(r);
         }
     }
-    let results = sidecar.run(|s| s.resolve(&distinct, &ctx.systems, &ctx.jdk, repos, cache))?;
+    let results = sidecar.run(|s| s.resolve_detailed(&distinct, &ctx.systems, &ctx.jdk, repos, cache))?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {

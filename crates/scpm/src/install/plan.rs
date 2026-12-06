@@ -184,6 +184,7 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
         "minimumReleaseAge": ws.config.policy.minimum_release_age,
         // Rejected as unsupported for now (so always empty), but part of the contract.
         "minimumReleaseAgeExclude": ws.config.policy.minimum_release_age_exclude,
+        "versionConflicts": ws.config.policy.version_conflicts,
         "nativeClassifiers": native_classifiers,
     });
     sha256_json(&inputs)
@@ -232,6 +233,29 @@ pub(super) fn scala_library(variant: &Variant) -> Option<String> {
     })
 }
 
+fn workspace_forced_overrides(ws: &Workspace, v: &Variant) -> Vec<String> {
+    ws.config
+        .overrides
+        .iter()
+        .filter_map(|(k, ver)| Coord::parse(k).ok().map(|c| format!("{}:{}:{ver}", c.org, artifact_name(v, &c))))
+        .collect()
+}
+
+pub(crate) fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveRequest {
+    let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
+    for p in &v.compiler_plugins {
+        add_dependency(&mut req, v, p);
+    }
+    let mut seen = BTreeSet::new();
+    for bom in &v.boms {
+        if seen.insert(format!("{}:{}", bom.coord.org, artifact_name(v, &bom.coord))) {
+            req.boms.push(bom_string(v, bom));
+        }
+    }
+    req.forced = workspace_forced_overrides(ws, v);
+    req
+}
+
 /// The joint coursier request for one classpath of a variant: its own dependencies in the
 /// classpath's scopes plus what its upstream variants contribute (design §5.4).
 pub(crate) fn classpath_request(
@@ -264,12 +288,7 @@ pub(crate) fn classpath_request(
             add_dependency(&mut req, up, dep);
         }
     }
-    let mut forced: Vec<String> = ws
-        .config
-        .overrides
-        .iter()
-        .filter_map(|(k, ver)| Coord::parse(k).ok().map(|c| format!("{}:{}:{ver}", c.org, artifact_name(v, &c))))
-        .collect();
+    let mut forced = workspace_forced_overrides(ws, v);
     if let Some(lib) = scala_library(v) {
         req.dependencies.insert(0, lib.clone());
         forced.push(lib);

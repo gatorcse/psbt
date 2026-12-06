@@ -1,0 +1,68 @@
+name: scpm lockfile fix-up
+description: Regenerate scpm-lock.yaml after dependency update PRs (for Renovate or Dependabot branches) and push a commit when it changed.
+
+inputs:
+  working-directory:
+    description: Workspace directory containing scpm-workspace.yaml or scpm.yaml
+    required: false
+    default: '.'
+  scpm-bin:
+    description: Path or name of the scpm binary to run
+    required: false
+    default: 'scpm'
+  commit-message:
+    description: Commit message used when scpm-lock.yaml changes
+    required: false
+    default: 'chore(deps): update scpm-lock.yaml'
+  git-user-name:
+    description: Git commit author name
+    required: false
+    default: 'github-actions[bot]'
+  git-user-email:
+    description: Git commit author email
+    required: false
+    default: '41898282+github-actions[bot]@users.noreply.github.com'
+  push:
+    description: Push the lockfile commit back to the PR branch
+    required: false
+    default: 'true'
+
+outputs:
+  updated:
+    description: Whether scpm-lock.yaml was created or modified ('true' or 'false')
+    value: ${{ steps.commit.outputs.updated }}
+
+runs:
+  using: composite
+  steps:
+    - name: Re-lock dependencies
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        SCPM_BIN: ${{ inputs.scpm-bin }}
+        CI: 'false'
+      run: |
+        "$SCPM_BIN" install
+
+    - name: Commit and push lockfile changes
+      id: commit
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        COMMIT_MESSAGE: ${{ inputs.commit-message }}
+        GIT_USER_NAME: ${{ inputs.git-user-name }}
+        GIT_USER_EMAIL: ${{ inputs.git-user-email }}
+        SHOULD_PUSH: ${{ inputs.push }}
+      run: |
+        if [[ -z "$(git status --porcelain -- scpm-lock.yaml)" ]]; then
+          echo "updated=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        git config user.name "$GIT_USER_NAME"
+        git config user.email "$GIT_USER_EMAIL"
+        git add -- scpm-lock.yaml
+        git commit -m "$COMMIT_MESSAGE" -- scpm-lock.yaml
+        if [[ "$SHOULD_PUSH" == "true" ]]; then
+          git push
+        fi
+        echo "updated=true" >> "$GITHUB_OUTPUT"
