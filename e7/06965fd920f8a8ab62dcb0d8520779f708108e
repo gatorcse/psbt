@@ -1,0 +1,18 @@
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 139-140
+docs/cli/test.md
+  h_1f1269b1d0739b 20,43
+internal-docs/roadmap.md
+  h_1f1269b1d0739b 22-23,64-66
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e706965fd920f8a8ab62dcb0d8520779f708108e",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
