@@ -1,0 +1,28 @@
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 190-196,200-204,214,244,331,348-349,359-360,371-372,412,423,734-785
+crates/scpm/src/bsp/exec.rs
+  h_1f1269b1d0739b 97,130,145,147-150,201-202,217,232,318,350
+crates/scpm/src/bsp/mod.rs
+  h_1f1269b1d0739b 114,154,309-314,409,416,426,430
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 30-32,54-64,278-286,291,299,325,378,401,502,504-518,520-526,601-602
+crates/scpm/src/bsp/targets.rs
+  h_1f1269b1d0739b 18,35-42,117-118,224-228,230,239
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 118-124,546,558-565,615-625,650-681,970,974-986,1547-1631
+worker/compile-worker/src/main/scala/scpm/worker/ZincCompiler.scala
+  h_1f1269b1d0739b 38,95,148,179-198
+worker/compile-worker/src/test/scala/scpm/worker/ZincJdkInvalidationSuite.scala
+  h_1f1269b1d0739b 1-70
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4d48200888486c286e065fd529a8b9c24c1b1e36",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
