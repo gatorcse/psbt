@@ -1,0 +1,28 @@
+crates/scpm/src/bsp/exec.rs
+  h_1f1269b1d0739b 553-556
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 1029-1039,1929-1934,1936,1949-1954,1957
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 1165-1168,1170,1173-1175,1177-1183,1186,1200-1216,1219,1256,1259,1265-1266,1276,1292,1355,1359,1367-1370
+crates/scpm/src/mcp.rs
+  h_1f1269b1d0739b 526-533,536
+crates/scpm/src/report.rs
+  h_1f1269b1d0739b 215-223,227
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 403,411,429,431-433,460-492,631,639,669-671,673-678,682
+crates/scpm/tests/integration/platforms.rs
+  h_1f1269b1d0739b 41-54,292,296-303,405-415,446-508
+worker/test-runner/src/main/java/scpm/testrunner/TestRun.java
+  h_1f1269b1d0739b 39-40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "50fed854aa0fefe3c511b83d7b335c14d9357c0c",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
