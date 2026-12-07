@@ -129,4 +129,4 @@ jobs:
           restore-keys: |
             aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-
             aot-${{ runner.os }}-${{ runner.arch }}-
-      - run: cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
+      - run: SCPM_AOT_DIR="$HOME/.cache/scpm/aot" cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4

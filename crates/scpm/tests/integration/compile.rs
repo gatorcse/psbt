@@ -952,6 +952,7 @@ impl Daemons {
         cmd.arg("-C")
             .arg(ws)
             .env("COURSIER_CACHE", test_cache::coursier_cache())
+            .env("SCPM_AOT_DIR", test_cache::aot_dir())
             .env("SCPM_WORKER_JAR", worker_jar())
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS")
@@ -1394,6 +1395,7 @@ fn a_non_executable_java_earlier_on_path_is_skipped() {
         .scpm(ws.path())
         .args(["compile", "javalib"])
         .env("PATH", &path)
+        .env("SCPM_NO_AOT", "1")
         .env_remove("JAVA_HOME")
         .env_remove("SCPM_JAVA_HOME")
         .env_remove("SCPM_JAVA")
@@ -1516,7 +1518,12 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
         .collect();
     let ws = locked_workspace();
     let compile = |java: &Path| -> Vec<(String, String)> {
-        let out = cold_scpm(ws.path()).args(["--json", "compile", "javalib"]).env("SCPM_JAVA", java).output().unwrap();
+        let out = cold_scpm(ws.path())
+            .args(["--json", "compile", "javalib"])
+            .env("SCPM_JAVA", java)
+            .env("SCPM_NO_AOT", "1")
+            .output()
+            .unwrap();
         assert!(
             out.status.success(),
             "{}{}",
@@ -1538,6 +1545,7 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
         let out = cold_scpm(ws.path())
             .args(["--json", "compile", "javalib"])
             .env("SCPM_JAVA", "java")
+            .env("SCPM_NO_AOT", "1")
             .env("PATH", std::env::join_paths(dirs).unwrap())
             .output()
             .unwrap();

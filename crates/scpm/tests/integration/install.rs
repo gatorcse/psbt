@@ -57,7 +57,12 @@ fn copy_dir(from: &Path, to: &Path) {
 
 fn scpm(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
-    cmd.arg("-C").arg(dir).env("COURSIER_CACHE", cache).env_remove("CI").env_remove("COURSIER_CREDENTIALS");
+    cmd.arg("-C")
+        .arg(dir)
+        .env("COURSIER_CACHE", cache)
+        .env("SCPM_AOT_DIR", test_cache::aot_dir())
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS");
     // Never the developer's own machine settings: an empty user config.
     cmd.env("SCPM_CONFIG", test_cache::empty_user_config());
     cmd
@@ -970,6 +975,7 @@ fn concurrent_installs_all_succeed() {
                 .arg(ws.path())
                 .arg("install")
                 .env("COURSIER_CACHE", shared_cache())
+                .env("SCPM_AOT_DIR", test_cache::aot_dir())
                 .env("SCPM_TEST_SKIP_BOOT", "1")
                 .env_remove("CI")
                 .stdout(std::process::Stdio::piped())
@@ -1061,6 +1067,7 @@ fn concurrent_installs_with_different_edits_both_land() {
             .arg(ws.path())
             .args(["--json", "install"])
             .env("COURSIER_CACHE", cache.path())
+            .env("SCPM_AOT_DIR", test_cache::aot_dir())
             .env("SCPM_CONFIG", &config)
             .env("SCPM_TEST_SKIP_BOOT", "1")
             .env_remove("CI")
@@ -1280,6 +1287,7 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
         .arg(ws.path())
         .args(["install", "--frozen"])
         .env("COURSIER_CACHE", empty.path())
+        .env("SCPM_AOT_DIR", test_cache::aot_dir())
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env_remove("CI")
         .output()
@@ -1567,7 +1575,7 @@ fn fake_jdk(dir: &Path, os: &str, arch: &str) -> PathBuf {
 /// `scpm` whose project JDK (so its host system) is `jdk`.
 fn scpm_on(dir: &Path, cache: &Path, jdk: &Path) -> Command {
     let mut cmd = scpm_no_boot(dir, cache);
-    cmd.env_remove("SCPM_JAVA").env("SCPM_JAVA_HOME", jdk);
+    cmd.env_remove("SCPM_JAVA").env("SCPM_JAVA_HOME", jdk).env("SCPM_NO_AOT", "1");
     cmd
 }
 
