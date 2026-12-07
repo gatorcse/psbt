@@ -1,0 +1,24 @@
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 824-839,942,952,1532-1546
+crates/scpm/src/daemon/mod.rs
+  h_1f1269b1d0739b 274
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 144-145,147,1022
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 87,858-859,944-945,961-963,1187-1188
+crates/scpm/tests/integration/shared_daemon.rs
+  h_1f1269b1d0739b 21-25,44,53-54
+crates/scpm/tests/integration/worktree.rs
+  h_1f1269b1d0739b 93-94,110
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "794120d1131eb433664029756660ad5d2f98eb0e",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
