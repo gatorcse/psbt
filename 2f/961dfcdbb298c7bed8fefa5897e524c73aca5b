@@ -1,0 +1,20 @@
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 1142-1144
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 1183-1191,1235-1236
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 504-509
+crates/scpm/tests/integration/platforms.rs
+  h_1f1269b1d0739b 522-524
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2f961dfcdbb298c7bed8fefa5897e524c73aca5b",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
