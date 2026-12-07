@@ -1839,7 +1839,16 @@ fn daemon_top_reports_empty_and_running_daemon_snapshots() {
     assert_eq!(d0["state"], "running", "{snap:#}");
     assert!(d0["heapUsedBytes"].as_u64().is_some_and(|n| n > 0), "{snap:#}");
     assert!(d0["heapMaxBytes"].as_u64().is_some_and(|max| max >= d0["heapUsedBytes"].as_u64().unwrap()), "{snap:#}");
-    assert!(table.contains('/'), "expected used/max heap column in top output:\n{table}");
+    let data_line = table.lines().nth(1).expect("daemon top data row");
+    let heap_col = data_line.split_whitespace().nth(5).expect("HEAP column");
+    let (used_part, max_part) = heap_col
+        .split_once('/')
+        .unwrap_or_else(|| panic!("expected used/max in HEAP column, got {heap_col:?} in:\n{table}"));
+    assert!(
+        used_part.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && max_part.chars().next().is_some_and(|c| c.is_ascii_digit()),
+        "expected numeric used/max in HEAP column, got {heap_col:?} in:\n{table}"
+    );
 
     // Polling `daemon top` / `daemon/status` must not reset the daemon's idle timer.
     let idle_before = d0["idleSeconds"].as_u64().unwrap();

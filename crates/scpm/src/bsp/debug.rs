@@ -611,10 +611,14 @@ impl Server {
                 }
                 lock(&self.server.debug_sessions).remove(&self.session_id);
                 if let Some(mut child) = self.unwaited_child.take() {
+                    self.handle.stopped.store(true, Ordering::SeqCst);
                     drop(lock(&self.handle.stdin).take());
-                    kill_group(self.handle.pid);
-                    let _ = child.wait();
-                    self.handle.exited.store(true, Ordering::SeqCst);
+                    let _lifecycle = lock(&self.handle.lifecycle);
+                    if !self.handle.exited.load(Ordering::SeqCst) {
+                        kill_group(self.handle.pid);
+                        let _ = child.wait();
+                        self.handle.exited.store(true, Ordering::SeqCst);
+                    }
                 } else {
                     self.handle.stop();
                 }
