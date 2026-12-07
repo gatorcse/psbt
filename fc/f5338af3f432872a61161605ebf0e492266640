@@ -1,0 +1,14 @@
+.config/nextest.toml
+  h_1f1269b1d0739b 4-5,10-13,15-17,19,21-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fcf5338af3f432872a61161605ebf0e492266640",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
