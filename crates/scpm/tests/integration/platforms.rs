@@ -266,9 +266,14 @@ class GreetingSuite extends munit.FunSuite {
     let install = scpm(tmp.path(), &cache).args(["install"]).output().unwrap();
     assert!(install.status.success(), "install stderr: {}", String::from_utf8_lossy(&install.stderr));
 
+    // Verify CommonJS package.json guard persists after linking so ancestor `"type": "module"` does not break `node`.
+    fs::write(tmp.path().join("package.json"), "{\"type\":\"module\"}\n").unwrap();
+
     // `scpm run` on Scala 3 JS, Scala 2.13 JS, and Scala 3 JVM.
     let run_js3 = scpm(tmp.path(), &cache).args(["run", "app@js-3", "--", "alice"]).output().unwrap();
     assert!(run_js3.status.success(), "js-3 run stderr: {}", String::from_utf8_lossy(&run_js3.stderr));
+    let cjs_pkg = fs::read_to_string(tmp.path().join(".scpm/out/app@js-3/js/package.json")).unwrap();
+    assert!(cjs_pkg.contains("commonjs"), "unexpected package.json: {cjs_pkg}");
     let out_js3 = String::from_utf8_lossy(&run_js3.stdout);
     assert!(out_js3.contains("hello alice from js-3 ([\"js\",\"impl\"])"), "got: {out_js3}");
 

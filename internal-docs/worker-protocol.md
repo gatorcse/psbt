@@ -113,6 +113,48 @@ fatal JVM error (`VirtualMachineError`: `InternalError`, `OutOfMemoryError` when
 exits with status 3. The CLI does not replace the worker within the same command: the remaining
 compile requests fail with the worker error. The next command starts a new worker.
 
+### `linkJs`
+
+Links a Scala.js target (`main` or `test`) by dynamically loading `linkerClasspath` into an isolated `URLClassLoader`.
+
+`params`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `target` | string | Task id used in events, e.g. `app@js-3#link`. |
+| `linkerClasspath` | string[] | Resolved `scalajs-linker` + `scalajs-sbt-test-adapter` + `scalajs-env-nodejs` jars. |
+| `classpath` | string[]? | Variant output dirs and dependency jars containing `.sjsir` / classes. |
+| `outputDir` | string | Directory where linked JS files (and CommonJS `package.json` guard) are written. |
+| `mainClass` | string? | Entry main class when `test` is false. |
+| `args` | string[]? | Baked-in arguments for main method initialization (`test` false). |
+| `test` | bool? | When true, initializes `TestAdapterInitializer`. |
+| `moduleKind` | string | `commonjs`, `esmodule`, or `nomodule`. |
+| `optimizer` | bool? | Enable full Scala.js optimizer. |
+| `sourceMap` | bool | Emit JS source maps. |
+
+`result`: `{"status": "ok" | "failed" | "cancelled" | "crashed", "durationMs": 123, "outputPath"?: "/abs/main.js", "message"?: "..."}`.
+
+### `linkNative`
+
+Links a Scala Native target (`main` or `test`) into a native executable by dynamically loading `linkerClasspath` (`tools` + `test-runner`).
+
+`params`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `target` | string | Task id used in events, e.g. `app@native-3#link`. |
+| `linkerClasspath` | string[] | Resolved `org.scala-native:tools_3` + `test-runner_3` jars. |
+| `classpath` | string[]? | Variant output dirs and dependency jars containing `.nir` / classes. |
+| `baseDir` | string | Working directory for intermediate LLVM IR, object files, and binary. |
+| `moduleName` | string | Base name for the output binary (with `-test` suffix when `test` is true). |
+| `mainClass` | string? | Entry main class when `test` is false. |
+| `test` | bool? | When true, links the Scala Native test runner entry point. |
+| `mode` | string | Build mode (`debug` \| `release-fast` \| `release-full`). |
+| `lto` | string | Link-time optimization (`none` \| `thin` \| `full`). |
+| `gc` | string | Garbage collector (`immix` \| `boehm` \| `commix` \| `none`). |
+
+`result`: same shape as `linkJs`, with `outputPath` pointing to the linked native executable.
+
 ### `cancel`
 
 `params`: `{"requestId": 1}` → `result`: `{}`. Cancellation is best-effort: a request
@@ -175,6 +217,25 @@ suite, an `error` log naming it, and a `crashed` result with the counts so far a
 
 The runner is plain Java with no dependency beyond `test-interface`, so it can share a flat
 classpath with Scala 2 or Scala 3 tests.
+
+### `PlatformTestMain` (Scala.js & Scala Native test execution)
+
+To run JS or Native tests (`run` only; `discover` always uses `scpm.testrunner.Main`), the CLI launches `scpm.worker.PlatformTestMain` from the compile worker classpath and sends one `run` request with `PlatformRunParams`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `target` | string | Variant id, e.g. `app@js-3`. |
+| `platform` | string | `js` or `native`. |
+| `linkerClasspath` | string[] | Platform test-adapter jars (`scalajs-sbt-test-adapter` / Scala Native `test-runner`). |
+| `linkedArtifact` | string | Path to the already-linked JS module or Native executable. |
+| `nodeExecutable` | string? | Path to `node` (required when `platform` is `js`). |
+| `testClassesDirs` | string[] | Compiled test class directories used to match `TaskDef` fingerprints. |
+| `classpath` | string[]? | Test runtime classpath (classes + dependency jars) for loading framework fingerprint classes. |
+| `frameworks` | string[]? | Explicit `sbt.testing.Framework` names (empty auto-detects known frameworks). |
+| `filters` | string[]? | Suite glob filters. |
+| `testNames` | string[]? | Individual test names to run. |
+
+Events (`test.suite.start`, `test.case`, `test.suite.end`, `log`) and the final `RunResult` match `scpm.testrunner.Main`'s `run` wire format.
 
 ## Methods: resolver sidecar
 

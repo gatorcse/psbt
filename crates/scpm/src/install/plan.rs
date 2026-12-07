@@ -639,14 +639,26 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
     ]
 }
 
+fn scalajs_linker_roots(scala_js: &str) -> Vec<String> {
+    vec![
+        format!("org.scala-js:scalajs-linker_3:{scala_js}"),
+        format!("org.scala-js:scalajs-sbt-test-adapter_3:{scala_js}"),
+        "org.scala-js:scalajs-env-nodejs_3:1.7.0".to_string(),
+    ]
+}
+
+fn scalanative_tools_roots(scala_native: &str) -> Vec<String> {
+    vec![format!("org.scala-native:tools_3:{scala_native}"), format!("org.scala-native:test-runner_3:{scala_native}")]
+}
+
 /// Boot entry name of the Scala.js linker + NodeJSEnv + sbt test adapter closure.
 pub fn scalajs_linker_boot(scala_js: &str) -> String {
-    format!("scalajs-linker@{scala_js}")
+    helper_boot_name(&format!("scalajs-linker@{scala_js}"), &scalajs_linker_roots(scala_js).join("\n"))
 }
 
 /// Boot entry name of the Scala Native build tools + test runner closure.
 pub fn scalanative_tools_boot(scala_native: &str) -> String {
-    format!("scalanative-tools@{scala_native}")
+    helper_boot_name(&format!("scalanative-tools@{scala_native}"), &scalanative_tools_roots(scala_native).join("\n"))
 }
 
 /// Platform linker/test-adapter closures needed by JS and Native variants in the workspace.
@@ -663,22 +675,10 @@ pub(super) fn platform_boot_roots(ws: &Workspace) -> Vec<BootRoot> {
     }
     let mut out = Vec::new();
     for sjs in sjs_versions {
-        out.push(BootRoot {
-            name: scalajs_linker_boot(sjs),
-            roots: vec![
-                format!("org.scala-js:scalajs-linker_3:{sjs}"),
-                format!("org.scala-js:scalajs-sbt-test-adapter_3:{sjs}"),
-                "org.scala-js:scalajs-env-nodejs_3:1.7.0".to_string(),
-            ],
-            transitive: true,
-        });
+        out.push(BootRoot { name: scalajs_linker_boot(sjs), roots: scalajs_linker_roots(sjs), transitive: true });
     }
     for sn in sn_versions {
-        out.push(BootRoot {
-            name: scalanative_tools_boot(sn),
-            roots: vec![format!("org.scala-native:tools_3:{sn}"), format!("org.scala-native:test-runner_3:{sn}")],
-            transitive: true,
-        });
+        out.push(BootRoot { name: scalanative_tools_boot(sn), roots: scalanative_tools_roots(sn), transitive: true });
     }
     out
 }

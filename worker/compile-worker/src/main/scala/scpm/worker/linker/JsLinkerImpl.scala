@@ -44,10 +44,6 @@ final class JsLinkerImpl extends JsLinkerService:
         case "nomodule" => ModuleKind.NoModule
         case _          => ModuleKind.CommonJSModule
 
-      // Ensure Node.js interprets CommonJS outputs as CJS even if an ancestor package.json has `"type": "module"`.
-      if moduleKind == ModuleKind.CommonJSModule then
-        Files.writeString(outDir.resolve("package.json"), "{\"type\":\"commonjs\"}\n", UTF_8)
-
       val cfg = StandardConfig()
         .withModuleKind(moduleKind)
         .withOptimizer(params.optimizer)
@@ -71,6 +67,11 @@ final class JsLinkerImpl extends JsLinkerService:
       val out = PathOutputDirectory(outDir)
       val report = Await.result(linker.link(irFiles, initializers, out, logger), Duration.Inf)
       if cancelled.get() then return LinkResult(CompileStatus.Cancelled, elapsedMs)
+
+      // Write after `linker.link(...)` because `PathOutputDirectory` prunes files it did not emit;
+      // ensures Node.js interprets CommonJS outputs as CJS even under an ancestor `"type": "module"`.
+      if moduleKind == ModuleKind.CommonJSModule then
+        Files.writeString(outDir.resolve("package.json"), "{\"type\":\"commonjs\"}\n", UTF_8)
 
       val entryName = report.publicModules.headOption.map(_.moduleFileName).getOrElse("main.js")
       LinkResult(CompileStatus.Ok, elapsedMs, outputPath = Some(outDir.resolve(entryName).toString))

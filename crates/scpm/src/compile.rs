@@ -1177,9 +1177,12 @@ pub fn link_tests<'a>(
         if v.platform == Platform::Jvm {
             runnable.push(v);
         } else {
-            match link_variant_task(tc, v, true, None, &[], worker, reporter)? {
-                Ok(_) => runnable.push(v),
-                Err(_) => all_ok = false,
+            match link_variant_task(tc, v, true, None, &[], worker, reporter) {
+                Ok(Ok(_)) => runnable.push(v),
+                // `link_variant_task` already emitted `TaskEnd` for linker and worker failures;
+                // continue linking and testing the remaining variants rather than aborting the run.
+                Ok(Err(_)) | Err(CompileError::Worker(_)) => all_ok = false,
+                Err(e) => return Err(e),
             }
         }
     }
