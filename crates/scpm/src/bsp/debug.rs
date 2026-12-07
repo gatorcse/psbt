@@ -474,6 +474,10 @@ impl Server {
         }
     }
 
+    fn stopping(&self, flag: &Arc<AtomicBool>) -> bool {
+        flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) || self.exiting.load(Ordering::SeqCst)
+    }
+
     fn resolve_tool_jars(&self, model: &Model, deps: &[String]) -> Result<Vec<PathBuf>, String> {
         {
             let cache = lock(&self.debug_tool_cache);
@@ -555,7 +559,7 @@ impl Server {
         let spec_json = serde_json::to_string(&spec).map_err(internal)?;
 
         let adapter_cp = self.debug_adapter_classpath(&model).map_err(internal)?;
-        if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
+        if self.stopping(flag) {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
 
@@ -592,32 +596,52 @@ impl Server {
             exited: exited.clone(),
             lifecycle: Mutex::new(()),
         });
+
+        struct StartGuard<'a> {
+            server: &'a Server,
+            session_id: u64,
+            handle: Arc<DebugSessionHandle>,
+            unwaited_child: Option<std::process::Child>,
+            active: bool,
+        }
+        impl Drop for StartGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                lock(&self.server.debug_sessions).remove(&self.session_id);
+                if let Some(mut child) = self.unwaited_child.take() {
+                    drop(lock(&self.handle.stdin).take());
+                    kill_group(self.handle.pid);
+                    let _ = child.wait();
+                    self.handle.exited.store(true, Ordering::SeqCst);
+                } else {
+                    self.handle.stop();
+                }
+            }
+        }
+        let mut guard =
+            StartGuard { server: self, session_id, handle: handle.clone(), unwaited_child: Some(child), active: true };
+
         {
             let mut sessions = lock(&self.debug_sessions);
-            if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
-                drop(sessions);
-                handle.stop();
-                let _ = child.wait();
-                exited.store(true, Ordering::SeqCst);
+            if self.stopping(flag) {
                 return Err((REQUEST_CANCELLED, "request cancelled".into()));
             }
             sessions.insert(session_id, handle.clone());
         }
 
         {
-            let mut guard = lock(&handle.stdin);
-            if let Some(w) = guard.as_mut()
+            let mut stdin_guard = lock(&handle.stdin);
+            if let Some(w) = stdin_guard.as_mut()
                 && let Err(e) = writeln!(w, "{spec_json}").and_then(|()| w.flush())
             {
-                drop(guard);
-                lock(&self.debug_sessions).remove(&session_id);
-                handle.stop();
-                let _ = child.wait();
-                exited.store(true, Ordering::SeqCst);
+                drop(stdin_guard);
                 return Err(internal(format!("failed to send debug spec: {e}")));
             }
         }
 
+        let mut child = guard.unwaited_child.take().expect("child still owned until reader thread starts");
         let (listen_tx, listen_rx) = mpsc::channel::<Result<String, String>>();
         {
             let server = self.clone();
@@ -641,7 +665,7 @@ impl Server {
                             AdapterEvent::Log { level, message } => {
                                 let kind = match level.as_str() {
                                     "error" => MSG_ERROR,
-                                    "warn" => MSG_WARNING,
+                                    "warn" | "warning" => MSG_WARNING,
                                     "info" => MSG_INFO,
                                     _ => MSG_LOG,
                                 };
@@ -696,38 +720,27 @@ impl Server {
 
         let deadline = Instant::now() + LISTENING_TIMEOUT;
         let uri = loop {
-            if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
-                lock(&self.debug_sessions).remove(&session_id);
-                handle.stop();
+            if self.stopping(flag) {
                 return Err((REQUEST_CANCELLED, "request cancelled".into()));
             }
             match listen_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Ok(uri)) => break uri,
-                Ok(Err(e)) => {
-                    lock(&self.debug_sessions).remove(&session_id);
-                    handle.stop();
-                    return Err((INTERNAL_ERROR, e));
-                }
+                Ok(Err(e)) => return Err((INTERNAL_ERROR, e)),
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    lock(&self.debug_sessions).remove(&session_id);
-                    handle.stop();
                     return Err((INTERNAL_ERROR, "debug adapter stopped unexpectedly".into()));
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if Instant::now() >= deadline {
-                        lock(&self.debug_sessions).remove(&session_id);
-                        handle.stop();
                         return Err((INTERNAL_ERROR, "timed out waiting for debug adapter to listen".into()));
                     }
                 }
             }
         };
 
-        if flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) {
-            lock(&self.debug_sessions).remove(&session_id);
-            handle.stop();
+        if self.stopping(flag) {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
+        guard.active = false;
         Ok(json!({"uri": uri}))
     }
 }
@@ -781,5 +794,41 @@ mod tests {
         assert_eq!(selection_cfg.test_filters, vec!["MainSuite"]);
         assert_eq!(selection_cfg.test_names, vec!["works"]);
         assert!(selection_cfg.working_directory.starts_with(&display_link));
+
+        let multi_suites_cfg = parse_launch_config(
+            &model,
+            &json!({
+                "targets": [{"uri": test_uri}],
+                "dataKind": "scala-test-suites",
+                "data": ["app.MainSuite", "app.ExtraSuite"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(multi_suites_cfg.test_filters, vec!["app.MainSuite", "app.ExtraSuite"]);
+        assert!(multi_suites_cfg.test_names.is_empty());
+
+        let multi_selection_whole = parse_launch_config(
+            &model,
+            &json!({
+                "targets": [{"uri": test_uri}],
+                "dataKind": "scala-test-suites-selection",
+                "data": {"suites": [{"className": "app.MainSuite", "tests": []}, {"className": "app.ExtraSuite", "tests": []}]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(multi_selection_whole.test_filters, vec!["app.MainSuite", "app.ExtraSuite"]);
+        assert!(multi_selection_whole.test_names.is_empty());
+
+        let empty_selection = parse_launch_config(
+            &model,
+            &json!({
+                "targets": [{"uri": test_uri}],
+                "dataKind": "scala-test-suites-selection",
+                "data": {"suites": []}
+            }),
+        )
+        .unwrap();
+        assert!(empty_selection.test_filters.is_empty());
+        assert!(empty_selection.test_names.is_empty());
     }
 }

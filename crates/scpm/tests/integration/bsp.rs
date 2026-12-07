@@ -1648,3 +1648,126 @@ fn symlinked_root_uri_preserves_client_paths() {
 
     c.shutdown();
 }
+
+#[test]
+fn debug_session_cleaned_up_on_abnormal_eof() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let ws_canon = ws.path().canonicalize().unwrap();
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_app = c.target("app@jvm-3");
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.Main", "arguments": ["eof-cleanup"]}
+        }),
+    );
+    let uri = res["uri"].as_str().expect("uri").to_string();
+    let addr = uri.strip_prefix("tcp://").expect("tcp:// URI").to_string();
+
+    // Launch the debuggee JVM (suspended at JDWP) before simulating client crash via stdin EOF.
+    let mut dap = DapClient::connect(&uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("launch", json!({"noDebug": false}));
+    dap.wait_event("initialized", |_| true);
+
+    // Close BSP stdin without `build/shutdown` or `build/exit`.
+    drop(c.stdin.take());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = c.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "BSP server did not exit on stdin EOF");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!status.success(), "expected non-zero exit on abnormal EOF, got {status:?}");
+
+    let dap_deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(&addr).is_err() {
+            break;
+        }
+        assert!(Instant::now() < dap_deadline, "debug adapter still listening on {addr} after EOF");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    #[cfg(unix)]
+    {
+        let marker = ws_canon.display().to_string();
+        let ps_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let out = StdCommand::new("ps").args(["-Ao", "pid=,command="]).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            let leaked: Vec<&str> =
+                text.lines().filter(|l| l.contains("-agentlib:jdwp") && l.contains(&marker)).collect();
+            if leaked.is_empty() {
+                break;
+            }
+            assert!(Instant::now() < ps_deadline, "orphaned JDWP debuggee JVM(s) after BSP EOF: {leaked:#?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    drop(dap);
+}
+
+#[test]
+fn debug_session_test_suites_runs_multiple_suites_and_reports_results() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let extra_suite = ws.path().join("modules/app/src/test/scala/app/ExtraSuite.scala");
+    fs::write(
+        &extra_suite,
+        "package app\n\nclass ExtraSuite extends munit.FunSuite:\n  test(\"extra\") { assertEquals(2 + 2, 4) }\n",
+    )
+    .unwrap();
+
+    let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_main = c.target("app@jvm-3");
+    let t_test = c.target("app@jvm-3:test");
+    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_test.clone()]}))["statusCode"], 1);
+
+    let discovered = c.ok("buildTarget/scalaTestClasses", json!({"targets": [t_main, t_test.clone()]}));
+    let disc_items = items(&discovered);
+    assert_eq!(disc_items.len(), 1, "only test targets should return classes: {discovered:#}");
+    let classes = strings(&disc_items[0]["classes"]);
+    assert!(classes.contains(&"app.MainSuite".to_string()), "{classes:?}");
+    assert!(classes.contains(&"app.ExtraSuite".to_string()), "{classes:?}");
+
+    // Metals sends `scala-test-suites` with a list of suite class names when `supportsTestSelection` is false.
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_test],
+            "dataKind": "scala-test-suites",
+            "data": ["app.MainSuite", "app.ExtraSuite"]
+        }),
+    );
+    let uri = res["uri"].as_str().expect("uri");
+    let mut dap = DapClient::connect(uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("launch", json!({"noDebug": true}));
+    dap.wait_event("initialized", |_| true);
+    dap.request("configurationDone", json!({}));
+
+    let mut seen_suites = Vec::new();
+    while seen_suites.len() < 2 {
+        let ev = dap.wait_event("testResult", |_| true);
+        let suite = ev["body"]["data"]["suiteName"].as_str().unwrap().to_string();
+        let tests = ev["body"]["data"]["tests"].as_array().unwrap();
+        assert!(tests.iter().all(|t| t["kind"] == "passed"), "expected all passed in {suite}: {ev:#}");
+        seen_suites.push(suite);
+    }
+    seen_suites.sort();
+    assert_eq!(seen_suites, vec!["app.ExtraSuite", "app.MainSuite"]);
+    dap.wait_event("terminated", |_| true);
+    drop(dap);
+    c.shutdown();
+}

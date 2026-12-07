@@ -123,6 +123,10 @@ final case class CancelParams(requestId: Long)
 object CancelParams:
   given JsonValueCodec[CancelParams] = JsonCodecMaker.make
 
+final case class StatsResult(heapUsedBytes: Long, heapCommittedBytes: Long, heapMaxBytes: Long)
+object StatsResult:
+  given JsonValueCodec[StatsResult] = JsonCodecMaker.make
+
 final case class Empty()
 object Empty:
   given JsonValueCodec[Empty] = JsonCodecMaker.make

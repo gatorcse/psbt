@@ -84,6 +84,11 @@ final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
         case "cancel" =>
           Option(jobs.get(request.params.decode[CancelParams].requestId)).foreach(_.cancelled.set(true))
           out.result(id, Empty())
+        case "stats" =>
+          val rt = Runtime.getRuntime
+          val committed = rt.totalMemory()
+          val used = math.max(0L, committed - rt.freeMemory())
+          out.result(id, StatsResult(used, committed, rt.maxMemory()))
         case other => out.error(Some(id), "unknown_method", s"unknown method: $other")
     catch
       case e: JsonReaderException => out.error(Some(id), "bad_request", e.getMessage)

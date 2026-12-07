@@ -137,6 +137,7 @@ pub struct Server {
     semanticdb_hinted: AtomicBool,
     initialized: AtomicBool,
     shutdown: AtomicBool,
+    exiting: AtomicBool,
     /// Files with diagnostics published, per target URI (to clear them when they go away).
     published: Mutex<HashMap<String, BTreeSet<String>>>,
     next_task: AtomicU64,
@@ -169,6 +170,7 @@ impl Server {
             semanticdb_hinted: AtomicBool::new(false),
             initialized: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
             published: Mutex::new(HashMap::new()),
             next_task: AtomicU64::new(0),
             debug_sessions: Mutex::new(HashMap::new()),
@@ -209,6 +211,7 @@ impl Server {
             // Exit or end of input: stop in-flight work instead of finishing it. Builds stop at
             // once; a request that can't be cancelled (a resolve in progress) is not waited for
             // beyond a short grace period: the process exits under it.
+            server.exiting.store(true, Ordering::SeqCst);
             server.cancel_all();
             server.stop_debug_sessions();
             let deadline = std::time::Instant::now() + EXIT_GRACE;
@@ -391,7 +394,10 @@ impl Server {
         } else {
             match result {
                 Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
-                Err((code, m)) => error_reply(id, code, &m),
+                Err((code, m)) => {
+                    self.stop_debug_sessions_for_request(&flag);
+                    error_reply(id, code, &m)
+                }
             }
         };
         self.send(&reply);
@@ -453,6 +459,15 @@ impl Server {
             "debugSession/start" => self.debug_session_start(params, key, flag),
             "buildTarget/cleanCache" => self.clean_cache(params, key, flag),
             _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
+        }
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop_debug_sessions();
+        if let Some(pid) = *lock(&self.program) {
+            kill_group(pid);
         }
     }
 }
