@@ -212,10 +212,19 @@ impl Reporter {
         let dir = root.join(".scpm/runs");
         let log_path = dir.join(format!("{run}.ndjson"));
         let log = fs::create_dir_all(&dir).ok().and_then(|()| File::create(&log_path).ok());
+        Self::with_log(mode, root, log, Some(log_path))
+    }
+
+    /// Reporter that does not open or truncate any `.scpm/runs/<run>.ndjson` file.
+    pub fn ephemeral(mode: Mode, root: &Path) -> Reporter {
+        Self::with_log(mode, root, None, None)
+    }
+
+    fn with_log(mode: Mode, root: &Path, log: Option<File>, log_path: Option<PathBuf>) -> Reporter {
         Reporter {
             mode,
             log: Mutex::new(log),
-            log_path: Some(log_path),
+            log_path,
             state: Mutex::new(State::default()),
             color: mode == Mode::Text && io::stderr().is_terminal(),
             repo_prefix: repo_prefix(root),

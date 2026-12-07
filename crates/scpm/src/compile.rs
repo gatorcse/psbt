@@ -1162,19 +1162,28 @@ fn prepare_link_plan(
     Ok(LinkCachePlan { linker_cp, cp, fp, link_dir, stamp_file, cached_output })
 }
 
-/// Links any JS or Native variants in `variants` for test execution, caching results by input fingerprint.
-pub fn link_tests(
+/// Links any JS or Native variants in `variants` for test execution, caching results by input
+/// fingerprint. Individual link task failures emit `TaskEnd` and are excluded from the returned
+/// runnable list without aborting other variants; `all_ok` is `false` if any link failed.
+pub fn link_tests<'a>(
     tc: &Toolchain,
-    variants: &[&crate::workspace::Variant],
+    variants: &[&'a crate::workspace::Variant],
     worker: &WorkerHandle,
     reporter: &Arc<Reporter>,
-) -> Result<(), CompileError> {
+) -> Result<(Vec<&'a crate::workspace::Variant>, bool), CompileError> {
+    let mut runnable = Vec::with_capacity(variants.len());
+    let mut all_ok = true;
     for &v in variants {
-        if v.platform != Platform::Jvm {
-            link_variant(tc, v, true, None, &[], worker, reporter)?;
+        if v.platform == Platform::Jvm {
+            runnable.push(v);
+        } else {
+            match link_variant_task(tc, v, true, None, &[], worker, reporter)? {
+                Ok(_) => runnable.push(v),
+                Err(_) => all_ok = false,
+            }
         }
     }
-    Ok(())
+    Ok((runnable, all_ok))
 }
 
 /// Links a single JS or Native variant (`test = false` for `scpm run` with `main_class`, or
@@ -1188,9 +1197,26 @@ pub fn link_variant(
     worker: &WorkerHandle,
     reporter: &Arc<Reporter>,
 ) -> Result<PathBuf, CompileError> {
+    match link_variant_task(tc, v, test, main_class, main_args, worker, reporter)? {
+        Ok(path) => Ok(path),
+        Err(msg) => Err(CompileError::Setup(msg)),
+    }
+}
+
+/// Runs one link task. Returns `Ok(Ok(path))` on success, `Ok(Err(msg))` when linking ran and
+/// already emitted `Event::TaskEnd` with a non-OK status, or `Err(...)` on setup/worker errors.
+fn link_variant_task(
+    tc: &Toolchain,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+    worker: &WorkerHandle,
+    reporter: &Arc<Reporter>,
+) -> Result<Result<PathBuf, String>, CompileError> {
     let plan = prepare_link_plan(tc, v, test, main_class, main_args)?;
     if let Some(cached) = plan.cached_output {
-        return Ok(cached);
+        return Ok(Ok(cached));
     }
 
     let task = format!("{}#{}", v.id, if test { "link-test" } else { "link" });
@@ -1227,17 +1253,17 @@ pub fn link_variant(
 
     match res {
         Ok(r) if r.status == CompileStatus::Ok => {
-            let out_path = r.output_path.ok_or_else(|| {
+            let Some(out_path) = r.output_path else {
                 let msg = format!("{task}: linker succeeded without returning an output path");
                 reporter.emit(Event::TaskEnd {
-                    task: task.clone(),
+                    task,
                     status: TaskStatus::Crashed,
                     duration_ms: started.elapsed().as_millis() as u64,
                     message: Some(msg.clone()),
                     compiled_sources: None,
                 });
-                CompileError::Setup(msg)
-            })?;
+                return Ok(Err(msg));
+            };
             let _ = fs::create_dir_all(&plan.link_dir);
             let _ = fs::write(&plan.stamp_file, format!("{}\n{}", plan.fp, out_path.display()));
             reporter.emit(Event::TaskEnd {
@@ -1247,7 +1273,7 @@ pub fn link_variant(
                 message: None,
                 compiled_sources: None,
             });
-            Ok(out_path)
+            Ok(Ok(out_path))
         }
         Ok(r) => {
             let task_status = match r.status {
@@ -1263,7 +1289,7 @@ pub fn link_variant(
                 message: Some(msg.clone()),
                 compiled_sources: None,
             });
-            Err(CompileError::Setup(msg))
+            Ok(Err(msg))
         }
         Err(e) => {
             let msg = e.to_string();
@@ -1326,18 +1352,20 @@ fn link_fingerprint(
             h.update(format!("dir {} {}\n", portable_path(root, entry), files.len()));
             for f in files {
                 let meta = fs::metadata(&f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
-                let mtime =
-                    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
-                h.update(format!("f {} {} {}\n", portable_path(root, &f), meta.len(), mtime));
+                h.update(format!("f {} {} {}\n", portable_path(root, &f), meta.len(), modified_nanos(&meta)));
             }
         } else if entry.is_file() {
             let meta = fs::metadata(entry).map_err(|e| CompileError::Setup(format!("{}: {e}", entry.display())))?;
-            h.update(format!("jar {} {}\n", portable_path(root, entry), meta.len()));
+            h.update(format!("jar {} {} {}\n", portable_path(root, entry), meta.len(), modified_nanos(&meta)));
         } else {
             h.update(format!("missing {}\n", portable_path(root, entry)));
         }
     }
     Ok(fetch::hex(&h.finalize()))
+}
+
+fn modified_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
 /// What to build for a set of targets.

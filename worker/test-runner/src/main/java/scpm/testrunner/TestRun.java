@@ -36,6 +36,8 @@ final class TestRun {
           "utest.runner.Framework",
           "org.specs2.runner.Specs2Framework",
           "org.scalacheck.ScalaCheckFramework",
+          "org.scalajs.junit.JUnitFramework",
+          "scala.scalanative.junit.JUnitFramework",
           "com.novocode.junit.JUnitFramework");
 
   private final RunParams params;

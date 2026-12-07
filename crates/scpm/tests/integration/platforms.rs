@@ -38,6 +38,20 @@ fn write_files(root: &Path, files: &[(&str, &str)]) {
     }
 }
 
+fn assert_unlinked_discovery(dir: &Path, cache: &Path, ids: &[&str], suite: &str, link_subdir: &str) {
+    let ws = scpm::workspace::load(dir).unwrap();
+    let lock = scpm::lockfile::Lockfile::read(dir).unwrap().unwrap();
+    let (lock, _) = scpm::install::host_projection(&lock).unwrap();
+    let tc = scpm::compile::Toolchain::with_cache(&ws, &lock, cache).unwrap();
+    for &id in ids {
+        let v = ws.variant(id).unwrap();
+        let discovered = scpm::testing::discover_tests(&tc, v).unwrap();
+        let classes: Vec<&str> = discovered.iter().flat_map(|(_, cs)| cs.iter().map(String::as_str)).collect();
+        assert!(classes.contains(&suite), "missing suite for {id}: {discovered:?}");
+        assert!(!dir.join(".scpm/out").join(id).join(link_subdir).exists(), "discovery must not link {id}");
+    }
+}
+
 fn scpm(dir: &Path, cache: &Path) -> Command {
     let worker_jar = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).unwrap();
     let mut cmd = Command::cargo_bin("scpm").unwrap();
@@ -275,10 +289,18 @@ class GreetingSuite extends munit.FunSuite {
     assert!(run_jvm.status.success());
     assert!(String::from_utf8_lossy(&run_jvm.stdout).contains("hello jvm from jvm-3 (jvm-impl)"));
 
-    // `--debug` is rejected clearly for JS.
+    // `--debug` is rejected clearly for JS on both `run` and `test`.
     let dbg = scpm(tmp.path(), &cache).args(["run", "app@js-3", "--debug=5005"]).output().unwrap();
     assert!(!dbg.status.success());
     assert!(String::from_utf8_lossy(&dbg.stderr).contains("--debug"));
+    let dbg_test = scpm(tmp.path(), &cache).args(["test", "app@js-3", "--debug=5005"]).output().unwrap();
+    assert_eq!(dbg_test.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&dbg_test.stderr).contains("--debug"));
+
+    // Test discovery after `compile --tests` works on JS targets without linking `.scpm/out/.../js-test`.
+    let comp_tests = scpm(tmp.path(), &cache).args(["compile", "--tests"]).output().unwrap();
+    assert!(comp_tests.status.success(), "compile --tests stderr: {}", String::from_utf8_lossy(&comp_tests.stderr));
+    assert_unlinked_discovery(tmp.path(), &cache, &["app@js-3", "app@js-2.13"], "app.GreetingSuite", "js-test");
 
     // `scpm test` & `scpm ci` across both JS and JVM variants.
     let test = scpm(tmp.path(), &cache).args(["--json", "test"]).output().unwrap();
@@ -380,6 +402,17 @@ class NativeSuite extends munit.FunSuite {
     let install = scpm(tmp.path(), &cache).args(["install"]).output().unwrap();
     assert!(install.status.success(), "install stderr: {}", String::from_utf8_lossy(&install.stderr));
 
+    // Native test discovery works after `compile --tests` without running the Native linker.
+    let comp_tests = scpm(tmp.path(), &cache).args(["compile", "--tests"]).output().unwrap();
+    assert!(comp_tests.status.success(), "compile --tests stderr: {}", String::from_utf8_lossy(&comp_tests.stderr));
+    assert_unlinked_discovery(
+        tmp.path(),
+        &cache,
+        &["app@native-3", "app@native-2.13"],
+        "app.NativeSuite",
+        "native-test",
+    );
+
     let run3 = scpm(tmp.path(), &cache).args(["run", "app@native-3", "--", "alice"]).output().unwrap();
     assert!(run3.status.success(), "native-3 run stderr: {}", String::from_utf8_lossy(&run3.stderr));
     let out3 = String::from_utf8_lossy(&run3.stdout);
@@ -409,4 +442,67 @@ class NativeSuite extends munit.FunSuite {
     // Frozen `scpm ci` passes for Native variants.
     let ci = scpm(tmp.path(), &cache).args(["ci"]).output().unwrap();
     assert!(ci.status.success(), "native ci stderr: {}", String::from_utf8_lossy(&ci.stderr));
+}
+
+#[test]
+fn link_failure_on_js_does_not_abort_jvm_tests() {
+    if !worker_prerequisites() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    write_files(
+        tmp.path(),
+        &[
+            (
+                "scpm-workspace.yaml",
+                "\
+modules:
+  - modules/*
+toolchain:
+  scala: '3.9.0'
+  scalaJs: 1.23.0
+lock:
+  systems: [linux-x86_64]
+catalog:
+  org.scalameta::munit: 1.2.1
+",
+            ),
+            (
+                "modules/app/scpm.yaml",
+                "\
+platforms: [jvm, js]
+testDependencies:
+  org.scalameta::munit: catalog
+",
+            ),
+            ("modules/app/src/main/scala-jvm/app/Impl.scala", "package app\nobject Impl { def ok: Boolean = true }\n"),
+            (
+                "modules/app/src/main/scala-js/app/Impl.scala",
+                "package app\nimport scala.scalajs.js.annotation.JSExportTopLevel\nobject Impl {\n  @JSExportTopLevel(\"dup\") def a(): Int = 1\n  def ok: Boolean = true\n}\nobject Dup {\n  @JSExportTopLevel(\"dup\") def b(): Int = 2\n}\n",
+            ),
+            (
+                "modules/app/src/test/scala/app/AppSuite.scala",
+                "package app\nclass AppSuite extends munit.FunSuite { test(\"ok\") { assert(Impl.ok) } }\n",
+            ),
+        ],
+    );
+
+    let cache = test_cache::coursier_cache();
+    let install = scpm(tmp.path(), &cache).args(["install"]).output().unwrap();
+    assert!(install.status.success(), "install stderr: {}", String::from_utf8_lossy(&install.stderr));
+
+    let out = scpm(tmp.path(), &cache).args(["--json", "test"]).output().unwrap();
+    assert!(!out.status.success(), "test unexpectedly succeeded");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["ok"], false, "{doc}");
+    // JS link task failed without preventing JVM tests from running and reporting.
+    assert!(
+        doc["tasks"]
+            .as_array()
+            .is_some_and(|ts| ts.iter().any(|t| t["task"] == "app@js-3#link-test" && t["status"] == "failed")),
+        "expected app@js-3#link-test failure in {doc}"
+    );
+    let jvm_junit = tmp.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
+    assert!(jvm_junit.is_file(), "JVM tests did not run when JS link failed: {doc}");
 }

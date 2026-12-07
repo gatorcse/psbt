@@ -1026,6 +1026,17 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let mut selectors = cli.filter.clone();
             selectors.extend(targets);
             let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
+            if debug.is_some()
+                && let Some(non_jvm) = selected
+                    .iter()
+                    .filter_map(|id| ws.variant(id))
+                    .find(|v| v.platform != crate::platform::Platform::Jvm)
+            {
+                return Err(Failure::Usage(format!(
+                    "`{}` targets {} (`--debug` only supports JVM variants)",
+                    non_jvm.id, non_jvm.platform
+                )));
+            }
             let (lock, _) = ensure_installed(&ws, &graph, frozen)?;
             let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
             let started = std::time::Instant::now();
@@ -1915,11 +1926,14 @@ fn compile_and_test(
             return Ok(Ok(false));
         }
         let variants = testing::with_tests(&tc, selected)?;
-        if !variants.is_empty() {
-            compile::link_tests(&tc, &variants, &handle, reporter)?;
-        }
-        // The compile worker isn't needed while tests run.
+        let linked = if variants.is_empty() {
+            Ok((Vec::new(), true))
+        } else {
+            compile::link_tests(&tc, &variants, &handle, reporter)
+        };
+        // The compile worker isn't needed while tests run (and must shut down on link setup errors).
         handle.shutdown();
+        let (runnable, link_ok) = linked?;
         // Release the workspace build lock before spawning suspended debug test JVMs so other
         // commands in this workspace are not blocked while waiting for a debugger.
         if opts.debug {
@@ -1932,11 +1946,15 @@ fn compile_and_test(
             eprintln!("no test sources in the selected modules");
             return Ok(Ok(true));
         }
-        let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter, &testing::CancelToken::new());
-        if filtered && reporter.tests_run() == 0 {
+        let tests_ok = if runnable.is_empty() {
+            true
+        } else {
+            testing::run_tests(&tc, &runnable, &runner_cp, opts, reporter, &testing::CancelToken::new())
+        };
+        if filtered && link_ok && reporter.tests_run() == 0 {
             return Ok(Err("no tests matched --suite / --test".to_string()));
         }
-        Ok(Ok(ok))
+        Ok(Ok(link_ok && tests_ok))
     });
     match result {
         Ok(Ok(ok)) => (ok, None),

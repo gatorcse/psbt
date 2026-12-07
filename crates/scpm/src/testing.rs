@@ -400,20 +400,7 @@ fn fork_runner(
             }
         }
     };
-    let (runner, result): (Arc<Worker>, Result<RunResult, worker::WorkerError>) = if v.platform == Platform::Jvm {
-        let runner = Arc::new(Worker::spawn(spec, on_event)?);
-        cancel.register(&runner);
-        let started_wait = Instant::now();
-        let _ = started_wait;
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let watchdog = opts.timeout.map(|limit| {
-            let runner = runner.clone();
-            std::thread::spawn(move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
-                    runner.kill(&format!("timed out after {}s", limit.as_secs()));
-                }
-            })
-        });
+    let run = if v.platform == Platform::Jvm {
         let params = RunParams {
             target: v.id.clone(),
             test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
@@ -421,28 +408,12 @@ fn fork_runner(
             filters: opts.filters.clone(),
             test_names: opts.test_names.clone(),
         };
-        let res = runner.request_typed("run", &params);
-        let _ = done_tx.send(());
-        if let Some(w) = watchdog {
-            let _ = w.join();
-        }
-        (runner, res)
+        run_with_watchdog(spec, on_event, &params, opts.timeout, cancel)?
     } else {
         let linked = ensure_linked(tc, v, true, None, &[], reporter)?;
         let node_exe = (v.platform == Platform::Js).then(node_executable).transpose()?;
         let linker_cp = linker_classpath(tc, v)?;
         let runtime_cp = runtime_classpath(tc, v, true)?;
-        let runner = Arc::new(Worker::spawn(spec, on_event)?);
-        cancel.register(&runner);
-        let (done_tx, done_rx) = mpsc::channel::<()>();
-        let watchdog = opts.timeout.map(|limit| {
-            let runner = runner.clone();
-            std::thread::spawn(move || {
-                if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
-                    runner.kill(&format!("timed out after {}s", limit.as_secs()));
-                }
-            })
-        });
         let params = PlatformRunParams {
             target: v.id.clone(),
             platform: v.platform.as_str().to_string(),
@@ -455,17 +426,11 @@ fn fork_runner(
             filters: opts.filters.clone(),
             test_names: opts.test_names.clone(),
         };
-        let res = runner.request_typed("run", &params);
-        let _ = done_tx.send(());
-        if let Some(w) = watchdog {
-            let _ = w.join();
-        }
-        (runner, res)
+        run_with_watchdog(spec, on_event, &params, opts.timeout, cancel)?
     };
-    let started = Instant::now();
-    let remaining = opts.timeout.map(|t| t.saturating_sub(started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
-    let exit = Arc::try_unwrap(runner).ok().and_then(|r| r.wait_timeout(Some(remaining)));
-    Ok(match result {
+    let remaining = opts.timeout.map(|t| t.saturating_sub(run.started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
+    let exit = Arc::try_unwrap(run.runner).ok().and_then(|r| r.wait_timeout(Some(remaining)));
+    Ok(match run.result {
         Ok(r) if r.status == RunStatus::Ok && exit.is_none() => (
             TaskStatus::Crashed,
             Some("the test JVM did not exit after reporting (non-daemon threads or shutdown hooks?)".into()),
@@ -490,6 +455,39 @@ fn fork_runner(
             (TaskStatus::Crashed, Some(message))
         }
     })
+}
+
+struct WatchdogRun {
+    runner: Arc<Worker>,
+    result: Result<RunResult, worker::WorkerError>,
+    started: Instant,
+}
+
+fn run_with_watchdog<P: serde::Serialize>(
+    spec: worker::Spawn<'_>,
+    on_event: impl Fn(Value) + Send + Sync + 'static,
+    params: &P,
+    timeout: Option<Duration>,
+    cancel: &CancelToken,
+) -> Result<WatchdogRun, CompileError> {
+    let runner = Arc::new(Worker::spawn(spec, on_event)?);
+    cancel.register(&runner);
+    let started = Instant::now();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let watchdog = timeout.map(|limit| {
+        let runner = runner.clone();
+        std::thread::spawn(move || {
+            if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                runner.kill(&format!("timed out after {}s", limit.as_secs()));
+            }
+        })
+    });
+    let result = runner.request_typed("run", params);
+    let _ = done_tx.send(());
+    if let Some(w) = watchdog {
+        let _ = w.join();
+    }
+    Ok(WatchdogRun { runner, result, started })
 }
 
 /// `.scpm/out/<id>/test-reports/junit.xml`, one `<testsuite>` per suite. A crashed or timed-out
@@ -630,7 +628,7 @@ pub fn main_command(
             Ok(cmd)
         }
         Platform::Js => {
-            let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "run"));
+            let reporter = Arc::new(Reporter::ephemeral(Mode::Quiet, &tc.ws.root));
             let main_js = ensure_linked(tc, v, false, Some(main), args, &reporter)?;
             let node = node_executable()?;
             let mut cmd = Command::new(node);
@@ -638,7 +636,7 @@ pub fn main_command(
             Ok(cmd)
         }
         Platform::Native => {
-            let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "run"));
+            let reporter = Arc::new(Reporter::ephemeral(Mode::Quiet, &tc.ws.root));
             let binary = ensure_linked(tc, v, false, Some(main), &[], &reporter)?;
             let mut cmd = Command::new(binary);
             cmd.args(args).envs(v.env.iter());
@@ -668,42 +666,20 @@ fn discover_tests_with_cancel(
         return Ok(None);
     }
     let test_dir = test_classes_dir(&tc.ws.root, &v.id);
+    if v.platform != Platform::Jvm && !test_dir.is_dir() {
+        return Ok(Some(Vec::new()));
+    }
     let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
-    let (classpath, main_class, jvm_options, req_value) = if v.platform == Platform::Jvm {
-        let mut cp = runner_classpath(tc)?;
-        // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
-        cp.extend(runtime_classpath_unchecked(tc, v, true)?);
-        let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_dir] };
-        let val = serde_json::to_value(&params).map_err(|e| CompileError::Setup(e.to_string()))?;
-        (cp, "scpm.testrunner.Main", v.jvm_options.clone(), val)
-    } else {
-        if !test_dir.is_dir() {
-            return Ok(Some(Vec::new()));
-        }
-        let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, "discover"));
-        let linked = ensure_linked(tc, v, true, None, &[], &reporter)?;
-        let node_exe = (v.platform == Platform::Js).then(node_executable).transpose()?;
-        let linker_cp = linker_classpath(tc, v)?;
-        let runtime_cp = runtime_classpath_unchecked(tc, v, true)?;
-        let params = PlatformRunParams {
-            target: v.id.clone(),
-            platform: v.platform.as_str().to_string(),
-            linker_classpath: linker_cp,
-            linked_artifact: linked,
-            node_executable: node_exe,
-            test_classes_dirs: vec![test_dir],
-            classpath: runtime_cp,
-            frameworks: Vec::new(),
-            filters: Vec::new(),
-            test_names: Vec::new(),
-        };
-        let val = serde_json::to_value(&params).map_err(|e| CompileError::Setup(e.to_string()))?;
-        (tc.worker_classpath()?, "scpm.worker.PlatformTestMain", Vec::new(), val)
-    };
+    let mut classpath = runner_classpath(tc)?;
+    // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
+    classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
+    let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_dir] };
+    let req_value = serde_json::to_value(&params).map_err(|e| CompileError::Setup(e.to_string()))?;
+    let jvm_options = if v.platform == Platform::Jvm { v.jvm_options.clone() } else { Vec::new() };
     let spec = worker::Spawn {
         name: "the test runner",
         classpath: &classpath,
-        main: main_class,
+        main: "scpm.testrunner.Main",
         jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
         cwd: Some(&module_dir),

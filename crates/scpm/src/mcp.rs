@@ -523,12 +523,17 @@ impl Server {
             if variants.is_empty() {
                 return if filtered { Err("no tests matched `suites` / `tests`".into()) } else { Ok(true) };
             }
-            compile::link_tests(tc, &variants, handle, reporter).map_err(|e| e.to_string())?;
-            let ok = testing::run_tests(tc, &variants, &runner_cp, &opts, reporter, cancel);
-            if filtered && reporter.tests_run() == 0 {
+            let (runnable, link_ok) =
+                compile::link_tests(tc, &variants, handle, reporter).map_err(|e| e.to_string())?;
+            let tests_ok = if runnable.is_empty() {
+                true
+            } else {
+                testing::run_tests(tc, &runnable, &runner_cp, &opts, reporter, cancel)
+            };
+            if filtered && link_ok && reporter.tests_run() == 0 {
                 return Err("no tests matched `suites` / `tests`".into());
             }
-            Ok(ok)
+            Ok(link_ok && tests_ok)
         })
     }
 

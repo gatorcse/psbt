@@ -550,9 +550,10 @@ impl Server {
                 b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
                 return Ok(true);
             }
-            compile::link_tests(b.tc, &with_tests, b.handle, b.reporter).map_err(|e| e.to_string())?;
-            let mut ok = true;
-            for v in with_tests {
+            let (runnable, link_ok) =
+                compile::link_tests(b.tc, &with_tests, b.handle, b.reporter).map_err(|e| e.to_string())?;
+            let mut ok = link_ok;
+            for v in runnable {
                 if b.flag.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
