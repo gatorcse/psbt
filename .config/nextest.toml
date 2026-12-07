@@ -1,13 +1,36 @@
 # Cap concurrent JVM-spawning integration tests so parallel nextest runs (and
 # concurrent worktree sessions) do not stampede CPU/memory with simultaneous
 # Zinc compile workers, forked test JVMs, and resolver sidecars, while keeping
-# fast pure-Rust tests (lib, cli, fetch, test_cache, fixture_lock) at full CPU
-# parallelism.
+# fast pure-Rust tests (lib, cli, fetch, test_cache, fixture_lock, and
+# `--from-export` import tests) at full CPU parallelism.
 
 [test-groups]
 jvm = { max-threads = 4 }
 
+# CI runs `[profile.default]`, which executes the full test suite.
+# Explicitly set `status-level = "pass"` so PASS lines and the final summary
+# remain visible even in non-TTY / piped logs, while `final-status-level = "flaky"`
+# avoids repeating every passing test after the summary.
 [profile.default]
+status-level = "pass"
+final-status-level = "flaky"
+
 [[profile.default.overrides]]
-filter = 'binary(integration) & test(/^(bsp|compile|ide|import|install|resolver|worktree)::/)'
+filter = 'binary(integration) & (test(/^(bsp|compile|deps|ide|install|resolver|worktree)::/) | test(=import::live_sbt_e2e_import))'
 test-group = 'jvm'
+
+# Quick local iteration profile (`cargo nextest run -P fast`) that inherits the
+# `default` profile settings (including `jvm` throttling and pass output) and
+# skips the 4 slowest E2E long-pole tests (live sbt import, Leyden AOT cache
+# training/recovery, and pinned resolver JAR verification).
+[profile.fast]
+default-filter = '''
+not (
+  binary(integration) & (
+    test(=import::live_sbt_e2e_import)
+    | test(=compile::compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache)
+    | test(=resolver::leyden_aot_trains_reuses_and_recovers_from_corrupt_cache)
+    | test(=resolver::the_resolvers_jars_come_from_the_pinned_list)
+  )
+)
+'''
