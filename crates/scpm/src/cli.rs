@@ -136,7 +136,8 @@ pub enum Command {
         /// Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
         #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
         debug: Option<u16>,
-        /// Print the test runner launch command after compiling instead of running tests.
+        /// Print the test runner launch command after compiling instead of running tests
+        /// (`--timeout` is accepted and ignored since no test JVM is spawned).
         #[arg(long)]
         print_command: bool,
         #[arg(long)]
