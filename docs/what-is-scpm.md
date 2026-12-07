@@ -13,7 +13,7 @@
 - **Modern, visible dependency management**: `scpm-lock.yaml` pins every direct and transitive artifact—plus SHA-256 digests and compiler boot JARs—for Linux, macOS, and Windows in one pass, alongside first-class `catalog:`/`catalogs:`, `boms:`, `overrides:`, and `workspace:*` module links. When the lock is current, `scpm install --frozen` and `scpm ci` restore JARs in pure Rust with no resolver JVM.
 - **Low overhead across checkouts and worktrees**: Instead of leaving a heavy per-repo build server running, `scpm` shares one idle-reaping Zinc daemon (`scpm daemon`) per toolchain across every checkout and git worktree—keeping memory light even when spinning up parallel worktrees or coding agents.
 - **Start single-module, promote without friction**: Begin with one `scpm.yaml` (which accepts workspace keys like `catalog:` and `repositories:`). When the project grows, `scpm convert workspace` promotes it to `scpm-workspace.yaml` + `modules/<name>` while keeping your existing `scpm-lock.yaml` valid.
-- **First-class CI, IDE, and agent tooling**: `scpm ci` runs frozen foreground builds with GitHub Actions annotations, step summaries, and JUnit XML; `scpm ide metals`, `scpm idea`, and `scpm bsp` integrate with editors; and `scpm mcp` + `--json` + `.scpm/runs/latest.ndjson` expose compact, structured build state to agents.
+- **First-class CI, IDE, and agent tooling**: `scpm ci` runs frozen foreground builds with GitHub Actions annotations, step summaries, and JUnit XML; `scpm ide metals-v2`, `scpm ide idea`, and `scpm ide bsp` / `scpm bsp` integrate with editors; and `scpm mcp` + `--json` + `.scpm/runs/latest.ndjson` expose compact, structured build state to agents.
 
 ## How scpm is structured
 

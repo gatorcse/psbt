@@ -78,7 +78,6 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'scpm classpath', link: '/cli/classpath' },
       { text: 'scpm schema', link: '/cli/schema' },
       { text: 'scpm ide', link: '/cli/ide' },
-      { text: 'scpm idea', link: '/cli/idea' },
       { text: 'scpm doctor', link: '/cli/doctor' },
       { text: 'scpm worktree', link: '/cli/worktree' },
     ],

@@ -54,7 +54,7 @@ pub struct Module {
     /// Directory relative to the workspace root (`.` for the root module), `/`-separated.
     pub dir: String,
     pub variants: Vec<Variant>,
-    /// The variant `scpm idea` turns into an IntelliJ module (`ide.primary`, else the first).
+    /// The variant `scpm ide idea` turns into an IntelliJ module (`ide.primary`, else the first).
     pub ide_primary: String,
 }
 

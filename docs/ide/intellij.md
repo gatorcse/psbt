@@ -2,11 +2,10 @@
 
 `scpm` can populate native IntelliJ IDEA project files directly into `.idea/`—or integrate over [BSP](/ide/bsp).
 
-## Native `.idea/` generation (`scpm idea`)
+## Native `.idea/` generation (`scpm ide idea`)
 
 ```bash
-scpm idea
-# or: scpm ide idea
+scpm ide idea
 ```
 
 This writes:
@@ -21,7 +20,7 @@ IntelliJ compiles into `.scpm/idea-out/<variant>/`, isolated from CLI builds in 
 
 ## Cross-built modules (`ide.primary`)
 
-IntelliJ IDEA modules cannot share the same content root across multiple Scala versions at once. By default, `scpm idea` picks each module's **first variant** (the first Scala version listed). Override this per module with `ide.primary`:
+IntelliJ IDEA modules cannot share the same content root across multiple Scala versions at once. By default, `scpm ide idea` picks each module's **first variant** (the first Scala version listed). Override this per module with `ide.primary`:
 
 ```yaml
 # modules/core/scpm.yaml

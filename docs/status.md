@@ -44,7 +44,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Persisted `(path, size, mtime)` SHA-256 verdict caching for pinned helper JARs (`--verify` and metadata mismatches still re-hash in full)
 - `scpm doctor` read-only environment & workspace health diagnostics (`--json` supported)
 - Structured `.scpm/runs/*.ndjson` run logs, `--json` output mode, and automatic GitHub Actions annotations + step summaries
-- IDE integration: `scpm ide metals` (`.metals/mbt.json` with discovered `mainClasses`/`testClasses` and opt-in `--write-importer`), `scpm ide launch` (Metals v2 run/test/debug launcher), `scpm idea` (native `.idea/` with per-module `javacOptions` & bytecode target), `scpm bsp` / `scpm bsp --setup` (BSP `2.1.0` with cached workspace stamp, `ide.semanticdb`, and `debugSession/start` via `scala-debug-adapter`)
+- IDE integration: `scpm ide metals-v2` (`.metals/mbt.json` with discovered `mainClasses`/`testClasses` and opt-in `--write-importer`), `scpm run --print-command` / `scpm test --print-command` (launch command specs for editors & tooling), `scpm ide idea` (native `.idea/` with per-module `javacOptions` & bytecode target), `scpm ide bsp` / `scpm bsp` (BSP `2.1.0` with cached workspace stamp, `ide.semanticdb`, and `debugSession/start` via `scala-debug-adapter`)
 - MCP server (`scpm mcp`) with 13 read/build/dependency-write tools and 2 workspace/run resources
 
 ---

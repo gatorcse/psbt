@@ -26,7 +26,7 @@
 | Semver ranges | **Exact versions only** in manifests, catalogs, and BOMs (ranges are rejected at load time). `scpm config` preserves a `source` provenance chain (`inline`, `catalog`) with each step's `declared` string; bounded compatible upgrades belong in future `scpm outdated`/`update` commands. |
 | Agents | **`scpm mcp`** is a first-class front-end from Phase 1. It is a thin layer over `--json` and the event stream, owns a foreground worker in Phase 1 and uses the shared daemon from Phase 2, and is token-frugal by default (§9.3). |
 | Reporting | Everything is an **event stream** (NDJSON). Reporters (tty, GitHub, JUnit, JSON, SARIF, MCP) are consumers. The plugin API is mostly “subscribe to events / contribute facts”. |
-| IDE | Write **`.metals/mbt.json`** for Metals v2's fast path (Scala 2.12, 2.13 and 3; full speed needs Scala 3.3.8+ or 3.8.4+). Serve a **narrow, well-implemented BSP**. For IntelliJ, add `scpm idea` (generated `.idea` XML) early and a native ExternalSystem plugin in Phase 5, so we're not stuck with IntelliJ's weaker BSP experience (§10). |
+| IDE | Write **`.metals/mbt.json`** for Metals v2's fast path (Scala 2.12, 2.13 and 3; full speed needs Scala 3.3.8+ or 3.8.4+). Serve a **narrow, well-implemented BSP**. For IntelliJ, add `scpm ide idea` (generated `.idea` XML) early and a native ExternalSystem plugin in Phase 5, so we're not stuck with IntelliJ's weaker BSP experience (§10). |
 | Worktrees | Shared daemon + shared coursier cache + **copy-on-write seeding** of build outputs and portable Zinc analysis from a sibling worktree or the remote cache: `scpm worktree add` gives a warm incremental build. |
 
 ---
@@ -350,7 +350,7 @@ boms:                            # added to the workspace's; same coordinate →
   com.acme:platform-bom: 2026.11.0 # (workspace BOMs aren't in the merge chain: `!replace` can't drop them)
 
 javacOptions: [-parameters]
-ide: { primary: jvm-3 }          # the variant `scpm idea` makes the IntelliJ module (default: the first); §10.2
+ide: { primary: jvm-3 }          # the variant `scpm ide idea` makes the IntelliJ module (default: the first); §10.2
 generatedSources: [src_managed]  # Phase 3: dirs under ${outDir} that tasks write; compiled with the sources
 
 variants:                        # per-variant overrides, keyed by variant selector, only when needed
@@ -1520,7 +1520,7 @@ Ordered by how much we expect people to need each kind:
 
 - **Metals v2: write `.metals/mbt.json`** on `install` and whenever config changes. Metals v2's language server reads only that file, never the build files directly. It contains dependency modules (jar and sources), per-namespace sources, `dependsOn`, scalac and javac options, `javaHome`, and main and test classes. This puts us on Metals v2's fast path with no build-server round trips.
 
-**Built (M8): `scpm ide metals`.** The format matches scalameta/metals branch `main-v2` at commit `aa5a3bac` (2026-11-25, after v2.0.0-RC1): `docs/build-tools/mbt.schema.json` plus the Gson classes Metals actually reads it into (`MbtBuild`, `MbtNamespace`, `MbtDependencyModule`, `MbtMainClass`), and the namespaces its built-in Maven importer (`MbtMojoImpl`) writes.
+**Built (M8): `scpm ide metals-v2`** (originally `scpm ide metals`). The format matches scalameta/metals branch `main-v2` at commit `aa5a3bac` (2026-11-25, after v2.0.0-RC1): `docs/build-tools/mbt.schema.json` plus the Gson classes Metals actually reads it into (`MbtBuild`, `MbtNamespace`, `MbtDependencyModule`, `MbtMainClass`), and the namespaces its built-in Maven importer (`MbtMojoImpl`) writes.
 
 - **Namespaces.** Each variant is a namespace keyed by its id (`core@jvm-3`), and its tests a second namespace keyed `core@jvm-3:test`. Metals treats a namespace as a test target by that `:test` suffix, and its Maven importer writes the same pair. The test namespace `dependsOn` the main one.
 - **Fields.**
@@ -1538,12 +1538,12 @@ Ordered by how much we expect people to need each kind:
   - A failed fetch (offline, HTTP 429, …) is a warning, and nothing is recorded, so the next `scpm ide …` retries.
   - `--no-sources` uses only cached jars.
 - **When it runs.**
-  - `scpm ide metals [--output FILE] [--no-sources | --refresh-sources] [--frozen]` installs first if the lock is stale, then always writes the file (if its content changed).
+  - `scpm ide metals-v2 [--output FILE] [--no-sources | --refresh-sources] [--frozen]` installs first if the lock is stale, then always writes the file (if its content changed).
   - Automatic refreshes run after a non-frozen `scpm install` and after the install-before-run step of `compile`, `test`, `run`, `why` and `classpath` (never with `--frozen` or in CI). Config edits that don't re-lock (`scalacOptions`, sources, `release`, `mainClass`) reach the file this way too.
-  - A refresh regenerates the file only if scpm wrote its current content, which it checks against a sha256 kept in `.scpm/ide/mbt.json.sha256`, or if the workspace sets `ide: {metals: true}`. So when Metals or another importer replaces the file, scpm leaves it alone until `scpm ide metals` runs again.
+  - A refresh regenerates the file only if scpm wrote its current content, which it checks against a sha256 kept in `.scpm/ide/mbt.json.sha256`, or if the workspace sets `ide: {metals: true}`. So when Metals or another importer replaces the file, scpm leaves it alone until `scpm ide metals-v2` runs again.
   - When a Metals script importer (`*.mbt.sh`, `*.mbt.scala`, `*.mbt.java`, `*.mbt.bat`) is at the workspace root, Metals merges and writes the file itself, so refreshes skip it, with a warning if `ide.metals` is set.
   - Refreshes use cached sources jars only and write only when the content changes. A no-op refresh costs a few file reads and stats, starts no `cs` and no JVM, and returns at once in a workspace with no IDE files.
-- **`--output`** suits a Metals script importer: a `scpm.mbt.sh` at the workspace root containing `exec scpm ide metals --output "$MBT_OUTPUT_FILE"`.
+- **`--output`** suits a Metals script importer: a `scpm.mbt.sh` at the workspace root containing `exec "${SCPM:-scpm}" ide metals-v2 --output "$MBT_OUTPUT_FILE"`.
 - **Deviations from the published schema.**
   - `scalaVersion` and `classDirectories` are not in `mbt.schema.json` (which says `additionalProperties: false`), but `MbtNamespace` reads both and Metals' own importers write both. Without `scalaVersion`, every namespace would get Metals' fallback Scala version.
   - `testClasses` are not written: scpm only knows them after compiling. Metals discovers tests itself.
@@ -1577,12 +1577,12 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
 1. **A good BSP server (Phase 2)**, needed anyway for Metals v1 and other editors.
    - Implement `jvmRunEnvironment`, `jvmTestEnvironment`, `dependencySources` and `javacOptions`/`scalacOptions` carefully, since those are what drive the native runners.
    - Its compile shares the daemon's warm Zinc, so there is no double compile.
-2. **`scpm idea` (Phase 2)**, which generates `.idea/` module, library and SDK XML directly from the resolved config, like Mill's GenIdea.
+2. **`scpm ide idea` (Phase 2)**, which generates `.idea/` module, library and SDK XML directly from the resolved config, like Mill's GenIdea.
    - Gets IntelliJ's native JPS build and runners today, with no plugin.
    - Costs: re-run on config changes (the CLI can do that automatically after `install`); IDE and CLI compile separately into different output dirs; generated sources must be produced first.
    - Mill's docs call GenIdea "probably the preferred way" for polyglot or unusual projects.
 
-   **Built (M8): `scpm idea`** (also `scpm ide idea`). The XML follows Mill's GenIdea: `runner/idea/src/mill/idea/GenIdeaImpl.scala` and the expected files under `integration/feature/gen-idea/resources/`, at com-lihaoyi/mill commit `cf391cdb` (2026-11-25).
+   **Built (M8): `scpm ide idea`** (originally also aliased as `scpm idea`). The XML follows Mill's GenIdea: `runner/idea/src/mill/idea/GenIdeaImpl.scala` and the expected files under `integration/feature/gen-idea/resources/`, at com-lihaoyi/mill commit `cf391cdb` (2026-11-25).
    - **One IntelliJ module per scpm module**, written to `.idea/modules/<module>.iml`. It is built from the module's *primary* variant: the first variant (the first Scala version listed), or the one `ide: {primary: <selector>}` in the module file names. A selector that matches no variant is a config error at `ide.primary`. IntelliJ can't have two modules share a content root, so a cross-built module's other variants are not IntelliJ modules.
      - **Deviation from GenIdea:** main and test sources share one module (`isTestSource`), as Maven and Gradle imports do. GenIdea writes a separate test module instead.
    - **Dependencies come from the lock's four classpaths.**
@@ -1599,13 +1599,13 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
      - `scala_compiler.xml`;
      - `misc.xml` (project JDK named by its major version, e.g. `25`).
 
-     **An existing file is replaced only if scpm owns it:** it still carries the comment, or it is listed in `.scpm/idea-out/generated`, the files scpm wrote last time. The manifest is needed because IntelliJ drops comments when it re-saves a file. Any other existing file, such as a hand-made `util.iml` or a `scala_compiler.xml` with the user's own options, is left alone with a warning naming it; `scpm idea --force` replaces it.
+     **An existing file is replaced only if scpm owns it:** it still carries the comment, or it is listed in `.scpm/idea-out/generated`, the files scpm wrote last time. The manifest is needed because IntelliJ drops comments when it re-saves a file. Any other existing file, such as a hand-made `util.iml` or a `scala_compiler.xml` with the user's own options, is left alone with a warning naming it; `scpm ide idea --force` replaces it.
      - `misc.xml` is stricter, because the IDE keeps the project JDK there: it is written only when it doesn't exist or still carries the comment (or with `--force`).
      - Everything else in `.idea` (`workspace.xml`, run configurations, …) is never touched.
      - Modules and libraries that scpm generated before and no longer generates are deleted.
      - Two modules sharing an out-of-tree source directory (`../shared`): only the first gets it as a content root, and scpm warns.
      - Files are written `0644` (a replaced file keeps its mode), and only when their content changes.
-     - After `scpm idea` has run once (or always, with `ide: {idea: true}`), the same automatic refreshes as for Metals regenerate the files, with cached sources jars only.
+     - After `scpm ide idea` has run once (or always, with `ide: {idea: true}`), the same automatic refreshes as for Metals regenerate the files, with cached sources jars only.
    - **Not validated in IntelliJ yet.** The output is checked structurally (tests on the fixtures) and against GenIdea's shapes, but no IntelliJ instance has opened it. Javac options per module (`compiler.xml`) and generated sources are not written yet.
 3. **A native IntelliJ ExternalSystem plugin (Phase 5).** This is what Gradle, Maven and sbt (via sbt-structure) do, and the real "native" experience: IntelliJ owns the project model and sync, with a choice of JPS or scpm builds.
    - **Much cheaper for us than for sbt.** sbt's importer has to run sbt plus a plugin to extract the structure. Ours just runs `scpm config --resolved --json` (the same model `mbt.json` comes from) and watches the YAML files, so sync is instant and automatic.
@@ -1619,13 +1619,13 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
 **Built (M9): `scpm bsp`**, BSP 2.1.0 over stdio with LSP-style `Content-Length` framing. The subset is what the two clients that matter actually send. That was taken from their sources: intellij-scala `bsp-builtin/bsp` (`BspProjectResolver`, `BspResolverLogic`, `BspTask`, `BspJvmEnvironment`, `BspTestRunner`) and Metals `main` (`BuildServerConnection`, `ImportedBuild`, `Diagnostics`, `ForwardingMetalsBuildClient`, `BuildTargetClasses`).
 
 - **Connection file.**
-  - `scpm bsp --setup` writes `.bsp/scpm.json`: `name`, `version`, `bspVersion`, `languages` (`scala`, `java`), and `argv`, which is scpm plus `bsp`. Clients start that command in the workspace root.
+  - `scpm ide bsp` writes `.bsp/scpm.json`: `name`, `version`, `bspVersion`, `languages` (`scala`, `java`), and `argv`, which is scpm plus `bsp`. Clients start that command in the workspace root.
   - The binary is recorded by the path it was invoked through, made absolute but **not resolved**: `argv[0]` if it is a path, else where `PATH` finds it. A Homebrew or mise shim therefore stays a shim, and upgrades, which delete the versioned target, keep working.
   - Ownership follows the mbt.json rule. An existing file is replaced only if its sha256 matches `.scpm/ide/bsp.json.sha256` (what scpm last wrote), or with `--force`.
     - While writing, the marker lists both the old and the new hash, so a write interrupted at any step leaves the file owned and repairable.
-    - `--setup` and install refreshes hold `.scpm/ide/bsp.json.lock` from the ownership check through both writes, so a refresh can't overwrite a concurrent `--setup`.
+    - `scpm ide bsp` and install refreshes hold `.scpm/ide/bsp.json.lock` from the ownership check through both writes, so a refresh can't overwrite a concurrent `scpm ide bsp`.
   - The automatic IDE refresh after a non-frozen install only repairs an owned file. If the recorded binary no longer exists, it is re-pointed at the scpm running now. If the recorded binary is this same binary (compared after resolving symlinks), only the `version` is brought up to date. Any other scpm binary leaves it alone, so `scpm2 install` doesn't take over the workspace. The refresh never creates the file.
-  - `--setup` warns if the workspace also has native IntelliJ files from `scpm idea`, because the two setups conflict.
+  - `scpm ide bsp` warns if the workspace also has native IntelliJ files from `scpm ide idea`, because the two setups conflict.
 - **Lifecycle.**
   - `build/initialize` (every capability flag is sent explicitly, because both clients unbox them), `build/initialized`, `build/shutdown`, `build/exit` and `$/cancelRequest`.
   - Requests before `initialize` get -32002, and requests after `shutdown` get -32600, and so do builds that were still waiting for the build lock when `shutdown` came. `exit` without `shutdown` exits 1. On `exit` (or the end of input) in-flight work is cancelled, and the server waits at most 5 s for it: a request that can't be cancelled, such as a resolve in progress, doesn't hold the exit.
@@ -1641,7 +1641,7 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
   - Data:
     - `scala` for Scala variants: `scalaOrganization`, `scalaVersion`, `scalaBinaryVersion`, platform JVM, `jars` (the locked `scala-compiler@<version>` boot closure), and `jvmBuildTarget` with `javaHome` and `javaVersion`.
     - `jvm` (`jvmBuildTarget`) for Java-only variants.
-  - **Deviation:** variants of a cross-built module other than its `ide.primary` one carry the spec's `no-ide` tag. Otherwise IntelliJ would merge them into the primary's module and pick the higher Scala version, with both versions' jars on the classpath. This matches `scpm idea`. Metals honours the tag too, so like sbt's BSP it only sees one Scala version per module.
+  - **Deviation:** variants of a cross-built module other than its `ide.primary` one carry the spec's `no-ide` tag. Otherwise IntelliJ would merge them into the primary's module and pick the higher Scala version, with both versions' jars on the classpath. This matches `scpm ide idea`. Metals honours the tag too, so like sbt's BSP it only sees one Scala version per module.
 - **Queries.**
   - `buildTarget/sources`: source directories, `kind: 2`, `generated: false`, with a trailing slash (IntelliJ needs it).
   - `buildTarget/resources` and `buildTarget/inverseSources`. The latter also matches files reached through a symlinked source directory, comparing resolved paths.
@@ -1654,7 +1654,7 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
     - Scala 3: `-Xsemanticdb -sourceroot <root> -semanticdb-target <classes>`.
     - Scala 2: the `org.scalameta:semanticdb-scalac_<full>` plugin, locked as the boot entry `semanticdb@<full>+<version>`. The plugin is published per Scala patch version, and each scalameta release covers only a window of them, so scpm maps each version to the newest scalameta release publishing it (`4.17.4` for 2.13.15–18 and 2.12.18–21, older ones for older patches). A Scala 2 version outside the table (before 2.12.4, or newer than scpm knows) is an install error naming it, plus `-Yrangepos -P:semanticdb:sourceroot:<root> -P:semanticdb:targetroot:<classes> -P:semanticdb:failures:warning`.
     - The source and target roots are explicit because the compiler runs in the daemon's directory. They are absolute, so a worktree at another path recompiles once.
-    - `scpm idea` leaves these options out, since IntelliJ's own compiler must not write into scpm's outputs. Java-only modules get no SemanticDB (no semanticdb-javac yet).
+    - `scpm ide idea` leaves these options out, since IntelliJ's own compiler must not write into scpm's outputs. Java-only modules get no SemanticDB (no semanticdb-javac yet).
     - When the client is Metals (its `displayName`, or `semanticdbVersion` in the initialize data) and the setting is off, the server sends one `build/showMessage` naming the setting.
   - `buildTarget/dependencySources`: sources jars as for `scpm ide …`, cached ones plus a single `cs fetch --sources` for missing ones, with the same no-sources memory.
   - `buildTarget/dependencyModules`: `maven` data with the jar and, if cached, the `sources` artifact.
@@ -1684,7 +1684,7 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
     - Test JVMs are killed.
     - A program's process group is killed.
   - `buildTarget/cleanCache` deletes a target's classes, analysis, fingerprint and saved diagnostics, under the build lock, and answers `cleaned: true` (IntelliJ refuses to rebuild otherwise).
-- **Reloading.** The server keeps the loaded workspace and lock. The automatic IDE refresh that comes with a reload updates `.metals/mbt.json` and `.bsp/scpm.json` but **not** the native IntelliJ files of `scpm idea`, which would fight a BSP import. Before each request it stats the workspace file, the module files the `modules` globs match now (so a new or deleted module counts), the test source directories and the lock.
+- **Reloading.** The server keeps the loaded workspace and lock. The automatic IDE refresh that comes with a reload updates `.metals/mbt.json` and `.bsp/scpm.json` but **not** the native IntelliJ files of `scpm ide idea`, which would fight a BSP import. Before each request it stats the workspace file, the module files the `modules` globs match now (so a new or deleted module counts), the test source directories and the lock.
   - The stamp is taken after a load. A config file whose modification time is at or after the load's start (less 1 s, for coarse timestamps) is recorded as unknown, so an edit made while loading triggers a reload on the next request. The lock is exempt, because the load writes it itself. If one changed, it reloads, installing a stale lock as every CLI command does, and sends `buildTarget/didChange` for the targets whose answers changed (created, changed or deleted). `workspace/reload` reloads unconditionally, without waiting for a running build (builds keep the model they started with), and also notifies only on real changes: IntelliJ calls `reload` at the start of every import and re-imports on `didChange`, so always notifying would loop.
 - **Deviations and gaps.**
   - No debugging (`debugProvider` is empty, so Metals runs locally from the JVM environments).

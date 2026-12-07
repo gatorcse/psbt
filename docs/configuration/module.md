@@ -75,7 +75,7 @@ When a dependency entry is an object instead of a version string, it accepts the
 <!-- BEGIN:SCHEMA:module-ide -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `primary` | string | — | The variant `scpm idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
+| `primary` | string | — | The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
 <!-- END:SCHEMA:module-ide -->
 
 ## Single-module `ide`
@@ -85,9 +85,9 @@ When `scpm.yaml` is the root of a single-module project, `ide` combines module a
 <!-- BEGIN:SCHEMA:single-module-ide -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpm idea`) after every non-frozen install. Without it, they are regenerated only when scpm generated them before. |
+| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install. Without it, they are regenerated only when scpm generated them before. |
 | `metals` | boolean | — | Regenerate `.metals/mbt.json` (Metals v2) after every non-frozen install. Without it, the file is regenerated only when it already exists. |
-| `primary` | string | — | The variant `scpm idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
+| `primary` | string | — | The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
 | `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
 <!-- END:SCHEMA:single-module-ide -->
 

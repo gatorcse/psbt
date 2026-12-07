@@ -12,6 +12,7 @@ scpm run -- hello world
 scpm run app -- --port 8080
 scpm run app@jvm-2.13 --main com.example.AdminMain -- --dry-run
 scpm run app --debug=5005 --jvm-opt -Xmx512m
+scpm run app@jvm-3 --print-command --json -- --port 8080
 ```
 
 ## Reference
@@ -34,6 +35,7 @@ Options:
       --debug[=<PORT>]     Start the JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port)
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
+      --print-command      Print the launch command after compiling instead of running it
       --frozen             
   -h, --help               Print help
 ```

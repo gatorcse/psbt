@@ -673,7 +673,7 @@
       "type": "object",
       "properties": {
         "primary": {
-          "description": "The variant `scpm idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
+          "description": "The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
           "type": [
             "string",
             "null"
@@ -860,7 +860,7 @@
       "type": "object",
       "properties": {
         "idea": {
-          "description": "Regenerate the IntelliJ project files (`scpm idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
+          "description": "Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
           "type": [
             "boolean",
             "null"
@@ -874,7 +874,7 @@
           ]
         },
         "primary": {
-          "description": "The variant `scpm idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
+          "description": "The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
           "type": [
             "string",
             "null"
@@ -1051,7 +1051,7 @@
       "type": "object",
       "properties": {
         "idea": {
-          "description": "Regenerate the IntelliJ project files (`scpm idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
+          "description": "Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
           "type": [
             "boolean",
             "null"

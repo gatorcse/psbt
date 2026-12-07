@@ -4,17 +4,17 @@
 
 ## Setup
 
-Run `--setup` once at the workspace root:
+Run `scpm ide bsp` once at the workspace root:
 
 ```bash
-scpm bsp --setup
+scpm ide bsp
 ```
 
 This writes `.bsp/scpm.json` using the exact `scpm` path you invoked (preserving shims or symlinks). Afterwards, open/import the directory as a BSP project in your editor.
 
-- If `.bsp/scpm.json` already exists and wasn't created by `scpm`, `--setup` refuses to overwrite it unless you pass `--force`.
+- If `.bsp/scpm.json` already exists and wasn't created by `scpm`, `scpm ide bsp` refuses to overwrite it unless you pass `--force`.
 - A non-frozen `scpm install` only repairs `.bsp/scpm.json` if the recorded binary path disappeared or `scpm`'s version changed for the same binary.
-- In IntelliJ IDEA without a root module, mark `.scpm/` as excluded once. Do not combine a BSP import with `scpm idea`.
+- In IntelliJ IDEA without a root module, mark `.scpm/` as excluded once. Do not combine a BSP import with `scpm ide idea`.
 
 ## Target model
 

@@ -373,7 +373,7 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");
 }
 
-/// `scpm ide metals` fetches missing sources jars through the sidecar: base publishes one, the
+/// `scpm ide metals-v2` fetches missing sources jars through the sidecar: base publishes one, the
 /// others don't, which is no error (sources are optional).
 #[test]
 fn sources_jars_come_through_the_sidecar() {
@@ -385,7 +385,7 @@ fn sources_jars_come_through_the_sidecar() {
     workspace(ws.path(), &server, "  jdk: 25\n");
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
-    let out = scpm(ws.path(), cache.path()).args(["ide", "metals"]).assert().success();
+    let out = scpm(ws.path(), cache.path()).args(["ide", "metals-v2"]).assert().success();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     // A module the repository has no sources jar for is remembered quietly, not retried.
     assert!(!err.contains("could not fetch"), "{err}");

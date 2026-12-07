@@ -9,6 +9,7 @@ scpm test
 scpm test core --suite "*LockfileSuite"
 scpm test -t "handles empty input"
 scpm test core --debug=5005 --jvm-opt -Xmx512m
+scpm test core@jvm-3 --print-command --json --suite "*LockfileSuite"
 scpm test --timeout 120 --frozen
 ```
 
@@ -16,6 +17,7 @@ scpm test --timeout 120 --frozen
 
 - JUnit XML reports are written to `.scpm/out/<variant>/test-reports/junit.xml`.
 - If `--suite` or `-t/--test` is passed and matches zero executed tests, `scpm test` exits with a failure.
+- `--print-command` requires narrowing to a single test variant (and skips automatic IDE file refresh).
 
 ## Reference
 
@@ -38,6 +40,7 @@ Options:
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --jvm-opt <OPT>      Extra JVM option passed to the test JVM (repeatable)
       --debug[=<PORT>]     Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port)
+      --print-command      Print the test runner launch command after compiling instead of running tests
       --frozen             
   -h, --help               Print help
 ```

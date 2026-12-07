@@ -1,4 +1,5 @@
-//! `scpm ide metals` (`.metals/mbt.json`) and `scpm idea` (IntelliJ project files) on the
+//! `scpm ide metals-v2` (`.metals/mbt.json`), `scpm ide idea` (IntelliJ project files),
+//! `scpm ide bsp` (`.bsp/scpm.json`), and `--print-command` on `scpm run` / `scpm test` on the
 //! fixture workspaces. They resolve with the resolver sidecar and fetch sources jars through it,
 //! so they need the staged resolver and network access, and are skipped with a message without
 //! the resolver.
@@ -191,7 +192,7 @@ fn mbt_json_for_the_app_fixture() {
         return;
     }
     let ws = copy_fixture("app");
-    let summary = run_json(ws.path(), &["ide", "metals"]);
+    let summary = run_json(ws.path(), &["ide", "metals-v2"]);
     assert_eq!(summary["path"], ".metals/mbt.json");
     assert_eq!(summary["written"], true);
     let m = mbt(ws.path());
@@ -251,7 +252,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
         return;
     }
     let basic = locked_copy_fixture("basic");
-    scpm(basic.path()).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm(basic.path()).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let m = mbt(basic.path());
     check_mbt_shape(&m);
     let core213 = &m["namespaces"]["core@jvm-2.13"];
@@ -264,7 +265,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     assert_eq!(sorted(&m["namespaces"]["cli@jvm-3"]["dependsOn"]), ["core@jvm-3", "javalib@jvm", "util@jvm-3"]);
 
     let deps = locked_copy_fixture("deps");
-    scpm(deps.path()).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm(deps.path()).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let m = mbt(deps.path());
     check_mbt_shape(&m);
     let core = strings(&m["namespaces"]["core@jvm-3"]["dependencyModules"]);
@@ -281,7 +282,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     assert_eq!(core, locked);
 
     let java = locked_copy_fixture("java-deps");
-    scpm(java.path()).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm(java.path()).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let m = mbt(java.path());
     check_mbt_shape(&m);
     assert_eq!(strings(&m["namespaces"]["javadeps@jvm"]["sources"]), ["src/main/scala", "src/main/java"]);
@@ -295,7 +296,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     let ws = locked_copy_fixture("app");
     let cache = isolated_cache_without_sources();
     let lock = read(ws.path(), "scpm-lock.yaml");
-    scpm_with_cache(ws.path(), cache.path()).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm_with_cache(ws.path(), cache.path()).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let path = ws.path().join(".metals/mbt.json");
     let before = fs::read_to_string(&path).unwrap();
     let modified = fs::metadata(&path).unwrap().modified().unwrap();
@@ -307,7 +308,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     std::thread::sleep(std::time::Duration::from_millis(20));
 
     assert_eq!(
-        run_json_with(scpm_with_cache(ws.path(), cache.path()), &["ide", "metals", "--no-sources"])["written"],
+        run_json_with(scpm_with_cache(ws.path(), cache.path()), &["ide", "metals-v2", "--no-sources"])["written"],
         false
     );
     // A non-frozen install regenerates scpm's mbt.json, but skips the write when unchanged.
@@ -315,7 +316,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     assert!(!err.contains("mbt.json"), "{err}");
     assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified, "the file is not rewritten");
     assert_eq!(fs::read_to_string(&path).unwrap(), before);
-    scpm_with_cache(ws.path(), cache.path()).args(["idea", "--no-sources"]).assert().success();
+    scpm_with_cache(ws.path(), cache.path()).args(["ide", "idea", "--no-sources"]).assert().success();
     scpm_with_cache(ws.path(), cache.path()).arg("install").assert().success();
     assert_eq!(read(ws.path(), "scpm-lock.yaml"), lock, "IDE generation never changes the lock");
 
@@ -341,8 +342,8 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     }
     let ws = locked_copy_fixture("app");
     let dir = ws.path();
-    scpm(dir).args(["ide", "metals", "--no-sources"]).assert().success();
-    scpm(dir).args(["idea", "--no-sources"]).assert().success();
+    scpm(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
+    scpm(dir).args(["ide", "idea", "--no-sources"]).assert().success();
     let lock = read(dir, "scpm-lock.yaml");
     // scalacOptions don't re-lock anything, but they reach the IDE files through `compile`.
     let util = dir.join("modules/util/scpm.yaml");
@@ -375,7 +376,7 @@ fn install_leaves_an_mbt_json_it_did_not_write_alone() {
     let ws = copy_fixture("deps");
     let dir = ws.path();
     let append = |rel: &str, text: &str| fs::write(dir.join(rel), format!("{}{text}", read(dir, rel))).unwrap();
-    scpm(dir).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     // Metals merged several importers' output into the file: it isn't scpm's any more.
     let path = dir.join(".metals/mbt.json");
     fs::write(&path, "{\"namespaces\": {\"other\": {}}}\n").unwrap();
@@ -383,14 +384,14 @@ fn install_leaves_an_mbt_json_it_did_not_write_alone() {
     scpm(dir).arg("install").assert().success();
     assert_eq!(read(dir, ".metals/mbt.json"), "{\"namespaces\": {\"other\": {}}}\n");
     // The explicit command takes it back, and then install maintains it again.
-    scpm(dir).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let ours = read(dir, ".metals/mbt.json");
     append("modules/util/scpm.yaml", "scalacOptions: [-deprecation]\n");
     scpm(dir).arg("install").assert().success();
     assert_ne!(read(dir, ".metals/mbt.json"), ours);
 
     // With a Metals importer script, Metals writes the file: install doesn't, even when enabled.
-    fs::write(dir.join("scpm.mbt.sh"), "exec scpm ide metals --output \"$MBT_OUTPUT_FILE\"\n").unwrap();
+    fs::write(dir.join("scpm.mbt.sh"), "exec scpm ide metals-v2 --output \"$MBT_OUTPUT_FILE\"\n").unwrap();
     append("scpm-workspace.yaml", "ide: {metals: true}\n");
     let before = read(dir, ".metals/mbt.json");
     append("modules/core/scpm.yaml", "mainClass: x.Main\n");
@@ -412,7 +413,12 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
     fs::write(dir.join(".idea/scala_compiler.xml"), compiler).unwrap();
     let util = "<module type=\"JAVA_MODULE\" version=\"4\" />\n";
     fs::write(dir.join(".idea/modules/util.iml"), util).unwrap();
-    let out = scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources"]).assert().success().get_output().clone();
+    let out = scpm_with_cache(dir, cache.path())
+        .args(["ide", "idea", "--no-sources"])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("left 2 IntelliJ files that scpm didn't generate alone"), "{err}");
     assert!(err.contains(".idea/modules/util.iml") && err.contains("--force"), "{err}");
@@ -429,10 +435,10 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
     // A file scpm wrote stays scpm's even after IntelliJ re-saves it without the comment.
     let app = dir.join(".idea/modules/app.iml");
     fs::write(&app, read(dir, ".idea/modules/app.iml").replace("Generated by scpm", "x")).unwrap();
-    scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources"]).assert().success();
+    scpm_with_cache(dir, cache.path()).args(["ide", "idea", "--no-sources"]).assert().success();
     assert!(read(dir, ".idea/modules/app.iml").contains("Generated by scpm"));
 
-    scpm_with_cache(dir, cache.path()).args(["idea", "--no-sources", "--force"]).assert().success();
+    scpm_with_cache(dir, cache.path()).args(["ide", "idea", "--no-sources", "--force"]).assert().success();
     assert!(read(dir, ".idea/scala_compiler.xml").contains("Generated by scpm"));
     assert!(read(dir, ".idea/modules/util.iml").contains("Generated by scpm"));
 }
@@ -460,7 +466,7 @@ fn metals_output_flag_writes_elsewhere() {
     }
     let ws = locked_copy_fixture("java-deps");
     let out = ws.path().join("out/mbt-scpm.json");
-    scpm(ws.path()).args(["ide", "metals", "--output"]).arg(&out).assert().success();
+    scpm(ws.path()).args(["ide", "metals-v2", "--output"]).arg(&out).assert().success();
     assert!(out.is_file());
     assert!(!ws.path().join(".metals/mbt.json").exists());
 }
@@ -475,7 +481,7 @@ fn idea_project_files_for_the_app_fixture() {
     // Unrelated IntelliJ files and modules are left alone.
     fs::create_dir_all(dir.join(".idea")).unwrap();
     fs::write(dir.join(".idea/workspace.xml"), "<project version=\"4\" />\n").unwrap();
-    run_json(dir, &["idea"]);
+    run_json(dir, &["ide", "idea"]);
     // IntelliJ re-saves modules.xml with a module of its own (and without scpm's comment): the
     // file is still scpm's (it is in the manifest), and the extra module is kept.
     let saved = read(dir, ".idea/modules.xml").replace(
@@ -483,7 +489,7 @@ fn idea_project_files_for_the_app_fixture() {
         "<modules>\n      <module fileurl=\"file://$PROJECT_DIR$/tools/tools.iml\" filepath=\"$PROJECT_DIR$/tools/tools.iml\" />\n",
     );
     fs::write(dir.join(".idea/modules.xml"), saved.replace("Generated by scpm", "")).unwrap();
-    let summary = run_json(dir, &["idea"]);
+    let summary = run_json(dir, &["ide", "idea"]);
     assert_eq!(
         summary["modules"],
         serde_json::json!({"app": "app@jvm-3", "javalib": "javalib@jvm", "util": "util@jvm-3"})
@@ -537,7 +543,7 @@ fn idea_project_files_for_the_app_fixture() {
 
     // Unchanged inputs write nothing; a user's own misc.xml is never replaced.
     fs::write(dir.join(".idea/misc.xml"), "<project version=\"4\" />\n").unwrap();
-    let again = run_json(dir, &["idea"]);
+    let again = run_json(dir, &["ide", "idea"]);
     assert_eq!(again["written"], serde_json::json!([]), "{again}");
     assert_eq!(read(dir, ".idea/misc.xml"), "<project version=\"4\" />\n");
 
@@ -567,7 +573,7 @@ fn idea_primary_variant_and_scopes() {
         "scala: none\nprovidedDependencies:\n  org.slf4j:slf4j-api: 2.0.17\nruntimeDependencies:\n  com.google.code.findbugs:jsr305: 3.0.2\n",
     )
     .unwrap();
-    let out = scpm(dir).arg("idea").assert().success().get_output().clone();
+    let out = scpm(dir).args(["ide", "idea"]).assert().success().get_output().clone();
     let err = String::from_utf8(out.stderr).unwrap();
     assert!(err.contains("util@jvm-3 is not the IntelliJ module of `util`"), "{err}");
     let stdout = String::from_utf8(out.stdout).unwrap();
@@ -608,7 +614,7 @@ fn idea_writes_updates_and_removes_compiler_xml_for_javac_options() {
     let scpm_cached = |d: &Path| scpm_with_cache(d, cache.path());
 
     // Initially no custom javacOptions or non-host release: compiler.xml is not created.
-    scpm_cached(dir).args(["idea", "--no-sources"]).assert().success();
+    scpm_cached(dir).args(["ide", "idea", "--no-sources"]).assert().success();
     assert!(!dir.join(".idea/compiler.xml").exists());
 
     // Add javacOptions (including a space-containing option) and custom release to javalib.
@@ -619,7 +625,7 @@ fn idea_writes_updates_and_removes_compiler_xml_for_javac_options() {
         format!("{orig}javacOptions: [-parameters, \"-Xlint:all\", \"-Amsg=hello world\"]\nrelease: '17'\n"),
     )
     .unwrap();
-    scpm_cached(dir).args(["idea", "--no-sources"]).assert().success();
+    scpm_cached(dir).args(["ide", "idea", "--no-sources"]).assert().success();
     let xml = read(dir, ".idea/compiler.xml");
     assert!(xml.contains("Generated by scpm"), "{xml}");
     assert!(
@@ -631,7 +637,7 @@ fn idea_writes_updates_and_removes_compiler_xml_for_javac_options() {
 
     // Removing javacOptions and custom release removes .idea/compiler.xml cleanly.
     fs::write(&javalib, orig).unwrap();
-    let summary = run_json_with(scpm_cached(dir), &["idea", "--no-sources"]);
+    let summary = run_json_with(scpm_cached(dir), &["ide", "idea", "--no-sources"]);
     assert!(!dir.join(".idea/compiler.xml").exists());
     assert!(summary["removed"].as_array().unwrap().iter().any(|v| v == ".idea/compiler.xml"), "{summary}");
 }
@@ -655,8 +661,8 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
         cmd
     };
 
-    // Default `scpm ide metals` does NOT generate `scpm.mbt.sh`.
-    let summary = run_json_with(scpm_cached(dir), &["ide", "metals", "--no-sources"]);
+    // Default `scpm ide metals-v2` does NOT generate `scpm.mbt.sh`.
+    let summary = run_json_with(scpm_cached(dir), &["ide", "metals-v2", "--no-sources"]);
     assert!(!dir.join("scpm.mbt.sh").exists(), "default must not create scpm.mbt.sh");
     assert!(summary.get("importer").is_none());
 
@@ -671,7 +677,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
             let _ = scpm::testing::discover_tests_cached(&tc, v, None).unwrap();
         }
     }
-    scpm_cached(dir).args(["ide", "metals", "--no-sources"]).assert().success();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
     let m = mbt(dir);
     check_mbt_shape(&m);
     let app_ns = &m["namespaces"]["app@jvm-3"];
@@ -687,12 +693,13 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
         "cached test discovery populates testClasses: {app_test_ns}"
     );
 
-    // `scpm ide launch` for main and `:test`, plus `--print-command` and `-F` filter check.
+    // `scpm run --print-command` and `scpm test --print-command` (JSON and human output), plus `-F` filter check.
     let print_doc = run_json_with(
         scpm_cached(dir),
-        &["ide", "launch", "app@jvm-3", "--print-command", "--debug=0", "--jvm-opt=-Xmx128m", "--", "arg1"],
+        &["run", "app@jvm-3", "--print-command", "--debug=0", "--jvm-opt=-Xmx128m", "--frozen", "--", "arg1"],
     );
     assert_eq!(print_doc["ok"], true, "{print_doc:#}");
+    assert_eq!(print_doc["namespace"], "app@jvm-3", "{print_doc:#}");
     assert_eq!(print_doc["kind"], "main", "{print_doc:#}");
     assert!(print_doc.get("stdin").is_none(), "{print_doc:#}");
     let args: Vec<&str> = print_doc["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
@@ -701,26 +708,46 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
 
     let test_print_doc = run_json_with(
         scpm_cached(dir),
-        &["ide", "launch", "app@jvm-3:test", "--print-command", "--suite", "*MainSuite"],
+        &[
+            "test",
+            "app@jvm-3",
+            "--print-command",
+            "--suite",
+            "*MainSuite",
+            "-t",
+            "greets*",
+            "--timeout",
+            "30",
+            "--jvm-opt=-Xmx128m",
+            "--debug=0",
+            "--frozen",
+        ],
     );
     assert_eq!(test_print_doc["ok"], true, "{test_print_doc:#}");
+    assert_eq!(test_print_doc["namespace"], "app@jvm-3:test", "{test_print_doc:#}");
     assert_eq!(test_print_doc["kind"], "test", "{test_print_doc:#}");
     assert_eq!(test_print_doc["keepStdinOpen"], true, "{test_print_doc:#}");
     assert!(
         test_print_doc["cwd"].as_str().unwrap().ends_with("modules/app"),
         "test cwd should be module dir: {test_print_doc:#}"
     );
+    let test_args: Vec<&str> = test_print_doc["args"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+    assert!(
+        test_args.contains(&"-Xmx128m") && test_args.iter().any(|a| a.contains("address=127.0.0.1:0")),
+        "{test_args:?}"
+    );
     let stdin_text = test_print_doc["stdin"].as_str().expect("test stdin request");
     assert!(stdin_text.ends_with('\n'), "test stdin request must include trailing newline: {test_print_doc:#}");
     let stdin_req: serde_json::Value = serde_json::from_str(stdin_text).unwrap();
     assert_eq!(stdin_req["method"], "run");
     assert_eq!(stdin_req["params"]["filters"], serde_json::json!(["*MainSuite"]));
+    assert_eq!(stdin_req["params"]["testNames"], serde_json::json!(["greets*"]));
 
     #[cfg(unix)]
     {
         let main_text = String::from_utf8(
             scpm_cached(dir)
-                .args(["ide", "launch", "app@jvm-3", "--print-command", "--", "printedArg"])
+                .args(["run", "app@jvm-3", "--print-command", "--", "printedArg"])
                 .assert()
                 .success()
                 .get_output()
@@ -739,7 +766,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
 
         let test_text = String::from_utf8(
             scpm_cached(dir)
-                .args(["ide", "launch", "app@jvm-3:test", "--print-command", "--suite", "*MainSuite"])
+                .args(["test", "app@jvm-3", "--print-command", "--suite", "*MainSuite"])
                 .assert()
                 .success()
                 .get_output()
@@ -763,16 +790,15 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
         );
     }
 
-    let run_out = scpm_cached(dir).args(["ide", "launch", "app@jvm-3"]).assert().success().get_output().stdout.clone();
+    let run_out = scpm_cached(dir).args(["run", "app@jvm-3"]).assert().success().get_output().stdout.clone();
     assert!(!run_out.is_empty());
-    scpm_cached(dir).args(["ide", "launch", "app@jvm-3:test"]).assert().success();
+    scpm_cached(dir).args(["test", "app@jvm-3"]).assert().success();
 
-    let excluded =
-        scpm_cached(dir).args(["-F", "javalib", "ide", "launch", "app@jvm-3"]).assert().code(2).get_output().clone();
+    let excluded = scpm_cached(dir).args(["-F", "javalib", "run", "app@jvm-3"]).assert().code(2).get_output().clone();
     assert!(String::from_utf8_lossy(&excluded.stderr).contains("excluded by --filter"));
 
     // Opt-in `--write-importer` creates an executable `scpm.mbt.sh` and refuses clobbering user edits without --force.
-    let imp_summary = run_json_with(scpm_cached(dir), &["ide", "metals", "--no-sources", "--write-importer"]);
+    let imp_summary = run_json_with(scpm_cached(dir), &["ide", "metals-v2", "--no-sources", "--write-importer"]);
     assert_eq!(imp_summary["importer"], "scpm.mbt.sh");
     let script = dir.join("scpm.mbt.sh");
     assert!(script.is_file());
@@ -796,14 +822,14 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
     }
     fs::write(&script, "#!/bin/sh\necho custom\n").unwrap();
     fs::write(dir.join(".metals/mbt.json"), "{\"sentinel\":true}\n").unwrap();
-    scpm_cached(dir).args(["ide", "metals", "--no-sources", "--write-importer"]).assert().failure();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources", "--write-importer"]).assert().failure();
     assert_eq!(fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho custom\n");
     assert_eq!(
         fs::read_to_string(dir.join(".metals/mbt.json")).unwrap(),
         "{\"sentinel\":true}\n",
         "refused --write-importer must leave .metals/mbt.json untouched"
     );
-    scpm_cached(dir).args(["ide", "metals", "--no-sources", "--write-importer", "--force"]).assert().success();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources", "--write-importer", "--force"]).assert().success();
     let generated_script = fs::read_to_string(&script).unwrap();
     assert!(generated_script.contains("Generated by scpm"));
     assert!(fs::read_to_string(dir.join(".metals/mbt.json")).unwrap().contains("\"namespaces\""));
@@ -812,10 +838,10 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
     let edited_script = format!("{generated_script}# local tweak\n");
     fs::write(&script, &edited_script).unwrap();
     fs::write(dir.join(".metals/mbt.json"), "{\"sentinel2\":true}\n").unwrap();
-    scpm_cached(dir).args(["ide", "metals", "--no-sources", "--write-importer"]).assert().failure();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources", "--write-importer"]).assert().failure();
     assert_eq!(fs::read_to_string(&script).unwrap(), edited_script);
     assert_eq!(fs::read_to_string(dir.join(".metals/mbt.json")).unwrap(), "{\"sentinel2\":true}\n");
-    scpm_cached(dir).args(["ide", "metals", "--no-sources", "--write-importer", "--force"]).assert().success();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources", "--write-importer", "--force"]).assert().success();
     assert_eq!(fs::read_to_string(&script).unwrap(), generated_script);
 }
 
@@ -851,4 +877,99 @@ fn multi_variant_test_debug_streams_jdwp_port_and_honors_explicit_timeout() {
         err.contains("Listening for transport dt_socket at address:"),
         "expected streamed JDWP banner on stderr:\n{err}"
     );
+}
+
+#[test]
+fn print_command_skips_ide_refresh_handles_multi_variant_and_json_errors() {
+    if !resolver_available() {
+        return;
+    }
+    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
+        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
+    if !has_worker {
+        support::skip("needs worker jars (run `sbt package` in worker/)");
+        return;
+    }
+    let ws = locked_copy_fixture("app");
+    let cache = isolated_cache_without_sources();
+    let dir = ws.path();
+    let scpm_cached = |d: &Path| {
+        let mut cmd = scpm_with_cache(d, cache.path());
+        cmd.envs(shared_daemon::env());
+        cmd
+    };
+
+    // Enable `ide.metals: true` and generate `.metals/mbt.json`, then edit `scalacOptions` on
+    // `util` so an `ide::refresh` would rewrite `.metals/mbt.json`.
+    let ws_yaml = dir.join("scpm-workspace.yaml");
+    fs::write(&ws_yaml, format!("{}\nide:\n  metals: true\n", read(dir, "scpm-workspace.yaml"))).unwrap();
+    scpm_cached(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
+    let mbt_path = dir.join(".metals/mbt.json");
+    let mbt_before = fs::read_to_string(&mbt_path).unwrap();
+    let util_yaml = dir.join("modules/util/scpm.yaml");
+    let util_orig = read(dir, "modules/util/scpm.yaml");
+    fs::write(&util_yaml, format!("{util_orig}scalacOptions: [-deprecation]\n")).unwrap();
+
+    // `scpm run --print-command` and `scpm test --print-command` use `install_quietly` and must NOT refresh `.metals/mbt.json`.
+    let run_doc = run_json_with(scpm_cached(dir), &["run", "app@jvm-3", "--print-command", "--main", "app.Main"]);
+    assert_eq!(run_doc["ok"], true, "{run_doc:#}");
+    assert_eq!(fs::read_to_string(&mbt_path).unwrap(), mbt_before, "run --print-command must not mutate mbt.json");
+
+    let test_doc = run_json_with(scpm_cached(dir), &["test", "--print-command"]);
+    assert_eq!(test_doc["ok"], true, "{test_doc:#}");
+    assert_eq!(test_doc["namespace"], "app@jvm-3:test", "{test_doc:#}");
+    assert_eq!(fs::read_to_string(&mbt_path).unwrap(), mbt_before, "test --print-command must not mutate mbt.json");
+
+    // Add a second test module so `scpm test --print-command` matches 2 test variants and rejects with usage error (exit 2).
+    let app2 = dir.join("modules/app2");
+    fs::create_dir_all(app2.join("src/test/scala/app2")).unwrap();
+    fs::write(app2.join("scpm.yaml"), "testDependencies:\n  org.scalameta::munit: catalog\n").unwrap();
+    fs::write(
+        app2.join("src/test/scala/app2/App2Suite.scala"),
+        "package app2\n\nclass App2Suite extends munit.FunSuite:\n  test(\"ok\") { assertEquals(1, 1) }\n",
+    )
+    .unwrap();
+    let multi = scpm_cached(dir).args(["--json", "test", "--print-command"]).assert().code(2).get_output().clone();
+    let multi_doc: Value = serde_json::from_slice(&multi.stdout).unwrap();
+    assert_eq!(multi_doc["ok"], false, "{multi_doc:#}");
+    assert_eq!(multi_doc["error"]["kind"], "usage", "{multi_doc:#}");
+    let msg = multi_doc["error"]["message"].as_str().unwrap();
+    assert!(msg.contains("app@jvm-3") && msg.contains("app2@jvm-3"), "{msg}");
+
+    // Narrowing to one test variant works cleanly.
+    let single = run_json_with(scpm_cached(dir), &["test", "app2", "--print-command"]);
+    assert_eq!(single["namespace"], "app2@jvm-3:test", "{single:#}");
+
+    // Normal `scpm run --json` (without `--print-command`) still hands stdout to the JVM.
+    let normal_run = scpm_cached(dir).args(["--json", "run", "app@jvm-3", "--", "plainOut"]).assert().success();
+    let normal_stdout = String::from_utf8_lossy(&normal_run.get_output().stdout);
+    assert!(!normal_stdout.trim_start().starts_with('{'), "normal run stdout belongs to JVM: {normal_stdout}");
+
+    // Compile failure under `--print-command --json` emits a valid JSON error envelope.
+    fs::write(app2.join("src/test/scala/app2/App2Suite.scala"), "package app2\nclass Broken extends {\n").unwrap();
+    let bad =
+        scpm_cached(dir).args(["--json", "test", "app2", "--print-command"]).assert().code(1).get_output().clone();
+    let bad_doc: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_doc["ok"], false, "{bad_doc:#}");
+    assert!(bad_doc["errors"].as_u64().unwrap() > 0, "{bad_doc:#}");
+}
+
+#[test]
+fn dropped_cli_aliases_are_rejected_and_ide_bsp_warns_about_idea() {
+    if !resolver_available() {
+        return;
+    }
+    let ws = locked_copy_fixture("app");
+    let cache = isolated_cache_without_sources();
+    let dir = ws.path();
+    let scpm_cached = |d: &Path| scpm_with_cache(d, cache.path());
+
+    for dropped in [vec!["idea"], vec!["ide", "metals"], vec!["ide", "launch", "app@jvm-3"], vec!["bsp", "--setup"]] {
+        scpm_cached(dir).args(&dropped).assert().code(2);
+    }
+
+    scpm_cached(dir).args(["ide", "idea", "--no-sources"]).assert().success();
+    let out = scpm_cached(dir).args(["ide", "bsp"]).assert().success().get_output().clone();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("scpm ide idea"), "expected warning naming `scpm ide idea`: {err}");
 }

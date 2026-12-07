@@ -2,7 +2,7 @@
 //! Protocol"): clients such as IntelliJ and Metals find build servers by listing `.bsp/*.json`
 //! at the workspace root and start the `argv` it names.
 //!
-//! `scpm bsp --setup` writes it with the path scpm was invoked by (a shim or symlink such as
+//! `scpm ide bsp` writes it with the path scpm was invoked by (a shim or symlink such as
 //! Homebrew's or mise's stays a shim, so upgrades keep working). Afterwards the automatic IDE
 //! refresh ([`super::refresh`]) only repairs it: when the recorded binary is gone, or to update
 //! the version when it is this same binary; a different scpm binary never re-points it. As for
@@ -23,7 +23,7 @@ pub const BSP_VERSION: &str = "2.1.0";
 /// The sha256 of what scpm wrote, one per line: while a write is in progress it lists both the
 /// old and the new content, so an interrupted write leaves either one owned.
 const OWNER: &str = ".scpm/ide/bsp.json.sha256";
-/// Serializes `--setup` and install refreshes across processes.
+/// Serializes `scpm ide bsp` and install refreshes across processes.
 const LOCK: &str = ".scpm/ide/bsp.json.lock";
 
 /// The connection file's content for the scpm binary `exe`.
@@ -184,7 +184,7 @@ fn refresh_for(
     invoked: impl FnOnce() -> Result<PathBuf, IdeError>,
 ) -> Result<bool, IdeError> {
     // Cheap check first (the refresh runs after every install), then again under the lock, held
-    // through the write so a concurrent `--setup` is never overwritten.
+    // through the write so a concurrent `scpm ide bsp` is never overwritten.
     if !owned(root) {
         return Ok(false);
     }

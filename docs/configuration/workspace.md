@@ -94,7 +94,7 @@ The shorthand string `'central'` expands to Maven Central (`https://repo1.maven.
 <!-- BEGIN:SCHEMA:workspace-ide -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpm idea`) after every non-frozen install. Without it, they are regenerated only when scpm generated them before. |
+| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install. Without it, they are regenerated only when scpm generated them before. |
 | `metals` | boolean | — | Regenerate `.metals/mbt.json` (Metals v2) after every non-frozen install. Without it, the file is regenerated only when it already exists. |
 | `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
 <!-- END:SCHEMA:workspace-ide -->
