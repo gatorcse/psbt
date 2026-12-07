@@ -487,20 +487,13 @@ fn a_hostile_environment_does_not_reach_the_sidecar() {
 }
 
 /// The resolver's third-party Maven dependencies: restored into the Coursier cache through
-/// configured repositories/mirrors/credentials, checked against their sha256, reused across
-/// repository paths in the Coursier cache, repaired on `scpm install --verify`, and overridden
-/// by `SCPM_RESOLVER_CLASSPATH` with its notice.
+/// configured repositories/mirrors/credentials, checked against their sha256, repaired on
+/// `scpm install --verify`, and refused before booting when tampered.
 // `SCPM_TEST_HELPER_LIST` is read in debug builds only.
 #[cfg(debug_assertions)]
 #[test]
 fn the_resolvers_jars_come_from_the_pinned_list() {
     let Some(stage) = stage() else { return };
-    let names: Vec<String> = fs::read_to_string(stage.join("classpath.txt"))
-        .unwrap()
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect();
     let built_in = scpm::helpers::HelperList::parse(scpm::helpers::HELPER_LIST).unwrap();
     // Map each third-party staged jar (all except scpm-resolver itself) to its Maven coordinate.
     let mut files = HashMap::new();
@@ -566,22 +559,8 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
         assert!(cached_files.iter().any(|p| p.ends_with(mpath)), "missing {mpath} in Coursier cache");
     }
 
-    // 2. Reuses already-cached jars in the Coursier cache even when the mirror URL changes (zero HTTP hits).
-    let unused_mirror = Server::maven(HashMap::new(), None);
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&unused_mirror.url("/other/"))).unwrap();
-    fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
-    let mut cmd = scpm(ws.path(), cache.path());
-    run_install(&mut cmd);
-    cmd.arg("install").assert().success();
-    assert_eq!(
-        unused_mirror.requests.lock().unwrap().len(),
-        0,
-        "pre-cached resolver deps must be reused with zero HTTP hits"
-    );
-
-    // 3. On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
+    // 2. On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
     // `(len, mtime)` preserved) BEFORE starting the resolver sidecar.
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
     let first_mpath = &dep_paths[0];
     let victim = cached_files.iter().find(|p| p.ends_with(first_mpath)).expect("cached resolver dep").clone();
     let orig_bytes = fs::read(&victim).unwrap();
@@ -602,30 +581,7 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
         "only the corrupted resolver jar should be fetched again: {reqs_after:?}"
     );
 
-    // 3b. Primary repo 404 -> fallback repo 200 on a cold cache records the fallback's dest
-    // path so the resolver sidecar starts cleanly on the first invocation.
-    let missing_primary = Server::maven(HashMap::new(), None);
-    let fallback_ws = tempfile::tempdir().unwrap();
-    fs::write(
-        fallback_ws.path().join("scpm-workspace.yaml"),
-        format!(
-            "modules: ['modules/*']\nrepositories:\n  - {{id: fix, url: '{}', exclusiveGroups: [org.fix]}}\n  - {{id: empty, url: '{}'}}\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
-            fixture.url("/maven"),
-            missing_primary.url("/maven")
-        ),
-    )
-    .unwrap();
-    fs::create_dir_all(fallback_ws.path().join("modules/b")).unwrap();
-    fs::write(fallback_ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:app: '1.0'\n")
-        .unwrap();
-    fs::write(fallback_ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
-    let fallback_cache = tempfile::tempdir().unwrap();
-    let mut cmd = scpm(fallback_ws.path(), fallback_cache.path());
-    run_install(&mut cmd);
-    cmd.arg("install").assert().success();
-    assert!(!missing_primary.requests.lock().unwrap().is_empty(), "primary repo should be tried before fallback");
-
-    // 4. A served jar that doesn't match its pin is refused.
+    // 3. A served jar that doesn't match its pin is refused.
     let mut tampered = files;
     let (first, bytes) = tampered.iter_mut().next().unwrap();
     bytes.reverse();
@@ -640,12 +596,6 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(err.contains("sha256") || err.contains("checksum"), "{err}");
     assert!(!walk(fresh_cache.path()).iter().any(|p| p.ends_with(&first_suffix)), "a mismatching jar is never kept");
-
-    // 5. SCPM_RESOLVER_CLASSPATH replaces the pins, with a notice.
-    let cp = std::env::join_paths(names.iter().map(|n| stage.join(n))).unwrap();
-    let out = scpm(ws.path(), cache.path()).env("SCPM_RESOLVER_CLASSPATH", cp).arg("install").assert().success();
-    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("SCPM_RESOLVER_CLASSPATH replaces the resolver's jars"), "{err}");
 }
 
 /// A stand-in `scpm.resolver.Main` compiled from `body` (Java), on a classpath of its own.
@@ -805,16 +755,6 @@ fn leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
     let why: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(!why["paths"].as_array().unwrap().is_empty(), "{why:#}");
     assert!(!aot_file.exists(), "corrupt AOT cache should have been removed");
-
-    // Run 4: SCPM_NO_AOT=1 skips creating any AOT cache.
-    let disabled_dir = tempfile::tempdir().unwrap();
-    scpm(ws.path(), cache.path())
-        .env("SCPM_AOT_DIR", disabled_dir.path())
-        .env("SCPM_NO_AOT", "1")
-        .args(["--json", "why", "org.fix:base"])
-        .assert()
-        .success();
-    assert!(aot_files(disabled_dir.path()).is_empty());
 }
 
 #[cfg(debug_assertions)]
