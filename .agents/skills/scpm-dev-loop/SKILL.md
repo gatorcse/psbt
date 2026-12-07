@@ -9,17 +9,20 @@ description: >-
 
 # scpm Dev Loop
 
-Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier`, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`). Run them via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
+Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier`, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`, `node` 26, `aube`). Run them via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
 
 ## Commands
 - **Pre-push checks:**
   - `cargo fmt --check`
   - `cargo clippy --all-targets -- -D warnings`
-  - `cargo nextest run --no-fail-fast` (matches CI; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `ide::`, `install::`, `resolver::` in the `jvm` test-group at `max-threads = 4` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism)
-  - `cargo test --doc` (or `cargo test --no-fail-fast` if nextest is unavailable)
-  - Add `cargo clippy --release --all-targets -- -D warnings` when touching `#[cfg(...)]` or `debug_assertions`.
-- **Running a single integration suite:** All integration tests live in the single consolidated `integration` binary (`crates/scpm/tests/integration/main.rs`), e.g. `cargo nextest run -E 'test(/^compile::/)'` or `cargo test --test integration compile:: -- --nocapture`.
-- **Silent nextest check:** If `cargo nextest run` suppresses output or you need explicit per-test pass counts observed directly, verify with `cargo test --test integration -- --nocapture` (or `--lib`).
+  - `cargo nextest run --no-fail-fast --status-level pass` (matches CI; `--status-level pass` ensures per-test pass counts and summaries print in non-TTY/background task logs; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `ide::`, `import::`, `install::`, `resolver::`, `worktree::` in the `jvm` test-group at `max-threads = 4` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism)
+  - Do **not** run raw `cargo test --no-fail-fast` for the full suite: `cargo test` ignores `.config/nextest.toml`'s `jvm` concurrency cap (`max-threads = 4`) and spawns simultaneous JVMs across all cores. Only if `nextest` is unavailable, pass `cargo test --no-fail-fast -- --test-threads=4`.
+  - **Doc-tests:** `crates/scpm/src/` currently has 0 doc-tests (`cargo test --doc` spends 20–35s compiling only to report `0 passed`), so skip `cargo test --doc` locally unless you added or edited doc-test examples (CI shard 1 still runs it).
+  - **Release clippy:** Run `cargo clippy --release --all-targets -- -D warnings` **only** when touching `#[cfg(...)]` or `debug_assertions` (skip it on normal edits to avoid 15–60s extra compile/lint time and doubling the `mbx` cache footprint).
+- **Targeted iteration & docs-only edits:**
+  - All integration tests live in the single consolidated `integration` binary (`crates/scpm/tests/integration/main.rs`). During iteration, run only the relevant slice — e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass` or `cargo nextest run --lib --status-level pass` — and avoid re-running the full 251-test integration suite after docs, comment, or help-doc tweaks when no runtime logic changed.
+  - To inspect stdout/stderr or `"skipping:"` lines on a targeted run, pass `--no-capture` or `--success-output final` to `cargo nextest run` (e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass --success-output final`) rather than re-running the full suite under `cargo test -- --nocapture`.
+  - `node docs/scripts/sync-reference.mjs --check` looks for `target/debug/scpm` (or `SCPM_BIN`), so run `cargo build -p scpm` (or run after `nextest`) rather than `--schemas-only` when CLI help text changed.
 - **Workflows & scripts:** Run `jactionlint` (checks `.github/workflows` from anywhere in the repo) and `shellcheck scripts/*.sh` before pushing changes to them.
 - **Timing claims:** Measure startup / cold vs. warm timings with `hyperfine`, not a single `time` invocation.
 
@@ -50,6 +53,7 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - Set `MBX_DISABLE=1` to bypass `mbx`; for a truly uncached diagnostic build, also point `CARGO_TARGET_DIR` at a fresh directory (e.g. `CARGO_TARGET_DIR=/tmp/scpm-uncached MBX_DISABLE=1 cargo ...`) so Cargo does not reuse previously restored artifacts in `target/`.
   - CI (`.github/workflows/ci.yml`) installs `mr-boxington` via `jdx/mise-action` and caches via `jdx/mr-boxington-action`.
   - In sandboxed environments, if `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- ...` fails with `Operation not permitted` writing mise trust state, set `MISE_STATE_DIR=/tmp/mise-state` (still never run `mise trust`).
+  - If `mbx[gc]` logs that free disk space is below `gc.min_free_size` (45 GiB default) and repeatedly evicts shared cache objects (causing unexpected full rebuilds), free disk space (`git worktree prune`, stale caches/targets) or lower `gc.min_free_size` in user `mbx` config.
 
 ## JSON Schemas
 After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
