@@ -111,6 +111,7 @@ enum Dispatch {
 
 pub struct Server {
     start: Mutex<PathBuf>,
+    client_root: Mutex<Option<PathBuf>>,
     out: Out,
     slot: Arc<WorkerSlot>,
     resolver: Arc<ResolverSlot>,
@@ -150,6 +151,7 @@ impl Server {
     pub fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
         Server {
             start: Mutex::new(start),
+            client_root: Mutex::new(None),
             out: Arc::new(Mutex::new(out)),
             slot: Arc::new(WorkerSlot::default()),
             resolver: Arc::new(ResolverSlot::default()),
@@ -304,10 +306,12 @@ impl Server {
         self.metals.store(metals, Ordering::SeqCst);
         // Clients start the server in the workspace root; `rootUri` helps when they don't.
         let start = lock(&self.start).clone();
-        if workspace::find_root(&start).is_err()
-            && let Some(root) = params["rootUri"].as_str().and_then(uri_to_path).filter(|p| p.is_dir())
-        {
-            *lock(&self.start) = root;
+        if let Some(root) = params["rootUri"].as_str().and_then(uri_to_path).filter(|p| p.is_dir()) {
+            let normalized: PathBuf = root.components().collect();
+            *lock(&self.client_root) = Some(normalized.clone());
+            if workspace::find_root(&start).is_err() {
+                *lock(&self.start) = normalized;
+            }
         }
         let languages = json!({"languageIds": ["scala", "java"]});
         json!({
@@ -402,14 +406,14 @@ impl Server {
                 let dirs = if r.test { &v.test_sources } else { &v.sources };
                 let sources: Vec<Value> = dirs
                     .iter()
-                    .map(|d| json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2, "generated": false}))
+                    .map(|d| json!({"uri": protocol::dir_uri(&m.display_root.join(d)), "kind": 2, "generated": false}))
                     .collect();
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
                 let dirs = if r.test { &v.test_resources } else { &v.resources };
-                let uris: Vec<String> = dirs.iter().map(|d| protocol::dir_uri(&m.ws.root.join(d))).collect();
+                let uris: Vec<String> = dirs.iter().map(|d| protocol::dir_uri(&m.display_root.join(d))).collect();
                 Ok(json!({"target": {"uri": r.uri}, "resources": uris}))
             }),
             "buildTarget/outputPaths" => self.per_target(params, |m, r| {
@@ -419,11 +423,11 @@ impl Server {
                 if at_root {
                     let dirs: Vec<Value> = [".scpm", ".metals", ".bsp"]
                         .iter()
-                        .map(|d| json!({"uri": protocol::dir_uri(&m.ws.root.join(d)), "kind": 2}))
+                        .map(|d| json!({"uri": protocol::dir_uri(&m.display_root.join(d)), "kind": 2}))
                         .collect();
                     return Ok(json!({"target": {"uri": r.uri}, "outputPaths": dirs}));
                 }
-                let out = m.ws.root.join(".scpm/out").join(&r.variant);
+                let out = m.display_root.join(".scpm/out").join(&r.variant);
                 Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": protocol::dir_uri(&out), "kind": 2}]}))
             }),
             "buildTarget/inverseSources" => self.inverse_sources(params),

@@ -35,7 +35,7 @@ trait CompileService:
  * Runs Zinc incremental compilations. One instance serves all requests of the worker.
  * Fatal JVM errors ([[VirtualMachineError]]) propagate; everything else becomes a result.
  */
-final class ZincCompiler extends CompileService:
+final class ZincCompiler(jdkFeatureOf: Option[String] => String = ZincCompiler.jdkFeature) extends CompileService:
   private val incremental = IncrementalCompilerImpl()
   private val scalaCompilers = ScalaCompilers()
   private val analyses = AnalysisCache()
@@ -92,6 +92,7 @@ final class ZincCompiler extends CompileService:
       compiledSources: CompiledSources,
       emit: Event => Unit
   ): (xsbti.compile.CompileResult, Boolean) =
+    val jdk = jdkFeatureOf(params.javaHome)
     val converter = MappedFileConverter(params.rootPaths.map((k, v) => k -> Path.of(v)), allowMachinePath = true)
     def virtual(xs: Seq[String]): Array[VirtualFile] = xs.map(x => converter.toVirtualFile(Path.of(x))).toArray
     val logger = EventLogger(id, params.target, emit)
@@ -144,7 +145,7 @@ final class ZincCompiler extends CompileService:
         reporter = reporter,
         progress = Some(ProgressReporter(id, params.target, cancelled, emit)),
         earlyAnalysisStore = None,
-        extra = Array.empty
+        extra = Array(sbt.util.InterfaceUtil.t2("scpm.jdk" -> jdk))
       )
       val inputs = incremental.inputs(
         // The output directory comes first: an incremental run compiles only some sources, and
@@ -175,6 +176,26 @@ final class ZincCompiler extends CompileService:
   end run
 
 object ZincCompiler:
+  /** Feature/major version of the JDK compiling the target (`25` from `25.0.5`, `8` from `1.8.0`). */
+  def jdkFeature(javaHome: Option[String]): String =
+    javaHome
+      .flatMap(h => parseReleaseFeature(Path.of(h).resolve("release")))
+      .getOrElse(Runtime.version().feature().toString)
+
+  private def parseReleaseFeature(releaseFile: Path): Option[String] =
+    if !Files.isRegularFile(releaseFile) then None
+    else
+      val lines = Files.readAllLines(releaseFile)
+      import scala.jdk.CollectionConverters.*
+      lines.asScala.collectFirst {
+        case l if l.trim.startsWith("JAVA_VERSION=") =>
+          val raw = l.trim.stripPrefix("JAVA_VERSION=").trim.stripPrefix("\"").stripSuffix("\"").trim
+          raw.split("[.\\-+]").toList match
+            case "1" :: minor :: _ if minor.nonEmpty && minor.forall(_.isDigit) => minor
+            case major :: _ if major.nonEmpty && major.forall(_.isDigit)        => major
+            case _                                                              => ""
+      }.filter(_.nonEmpty)
+
   /** Waits for the target's lock, giving up as soon as the request is cancelled. */
   @tailrec
   private def lockUnlessCancelled(lock: ReentrantLock, cancelled: AtomicBoolean): Boolean =

@@ -51,8 +51,6 @@ struct Tasks {
     server: Arc<Server>,
     model: Arc<Model>,
     origin: Value,
-    /// The request's own task, parent of the per-target ones.
-    parent: String,
     /// The request's cancellation flag: tasks that stop because of it finish as cancelled.
     cancelled: Arc<AtomicBool>,
     state: Mutex<TaskState>,
@@ -69,7 +67,6 @@ struct TaskState {
     diagnostics: HashMap<String, Vec<Diagnostic>>,
     /// Test counts per test task: passed, failed, ignored, cancelled, skipped.
     tests: HashMap<String, [u64; 5]>,
-    done: u64,
 }
 
 impl Tasks {
@@ -97,7 +94,7 @@ impl Tasks {
             _ => (None, format!("Running {task}")),
         };
         let mut params = json!({
-            "taskId": {"id": id, "parents": [self.parent]},
+            "taskId": {"id": id},
             "originId": self.origin, "eventTime": now_millis(), "message": message,
         });
         if let Some((kind, data)) = data_kind {
@@ -130,7 +127,7 @@ impl Tasks {
                 self.server.notify("build/logMessage", params);
             }
             Event::TestCase(t) => {
-                let parent = lock(&self.state).ids.get(&t.task).cloned().unwrap_or_else(|| self.parent.clone());
+                let parent = lock(&self.state).ids.get(&t.task).cloned();
                 let slot = match t.status.as_str() {
                     "passed" | "success" => 0,
                     "failed" | "error" => 1,
@@ -145,9 +142,12 @@ impl Tasks {
                     let file = f.file.as_ref()?;
                     let line = f.line.unwrap_or(1).saturating_sub(1);
                     let pos = json!({"line": line, "character": 0});
-                    Some(json!({"uri": file_uri(&self.model.ws.root.join(file)), "range": {"start": pos, "end": pos}}))
+                    Some(json!({"uri": file_uri(&self.model.display_root.join(file)), "range": {"start": pos, "end": pos}}))
                 });
-                let task_id = json!({"id": id, "parents": [parent]});
+                let task_id = match parent {
+                    Some(p) => json!({"id": id, "parents": [p]}),
+                    None => json!({"id": id}),
+                };
                 self.server.notify(
                     "build/taskStart",
                     json!({"taskId": task_id, "originId": self.origin, "eventTime": now_millis(),
@@ -198,8 +198,8 @@ impl Tasks {
         };
         let code = match status {
             TaskStatus::Ok | TaskStatus::UpToDate => STATUS_OK,
-            TaskStatus::Cancelled => STATUS_CANCELLED,
-            TaskStatus::Failed | TaskStatus::Crashed | TaskStatus::Skipped => STATUS_ERROR,
+            TaskStatus::Cancelled | TaskStatus::Skipped => STATUS_CANCELLED,
+            TaskStatus::Failed | TaskStatus::Crashed => STATUS_ERROR,
         };
         let text = match status {
             TaskStatus::Ok => format!("{task} done"),
@@ -214,7 +214,7 @@ impl Tasks {
         {
             self.server.log_message(MSG_ERROR, format!("{task} crashed: {m}"), Some(&self.origin));
         }
-        let mut params = json!({"taskId": {"id": id, "parents": [self.parent]}, "originId": self.origin,
+        let mut params = json!({"taskId": {"id": id}, "originId": self.origin,
                                 "eventTime": now_millis(), "message": text, "status": code});
         match target {
             Some((uri, "compile")) => {
@@ -229,7 +229,7 @@ impl Tasks {
                 if let Some(diags) = diags {
                     errors = diags.iter().filter(|d| d.severity == Severity::Error).count();
                     warnings = diags.iter().filter(|d| d.severity == Severity::Warning).count();
-                    self.server.publish(&self.model.ws.root, &uri, &self.origin, &diags);
+                    self.server.publish(&self.model.display_root, &uri, &self.origin, &diags);
                 }
                 params["dataKind"] = "compile-report".into();
                 params["data"] = json!({"target": {"uri": uri}, "originId": self.origin, "errors": errors,
@@ -244,16 +244,6 @@ impl Tasks {
             _ => {}
         }
         self.server.notify("build/taskFinish", params);
-        let done = {
-            let mut s = lock(&self.state);
-            s.done += 1;
-            s.done
-        };
-        self.server.notify(
-            "build/taskProgress",
-            json!({"taskId": {"id": self.parent}, "originId": self.origin, "eventTime": now_millis(),
-                   "message": text, "progress": done, "unit": "tasks"}),
-        );
     }
 
     /// Diagnostics `scpm compile` saved for an up-to-date task.
@@ -325,7 +315,7 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
             Some((k.to_string(), v.to_string()))
         }));
     }
-    let cwd = params["workingDirectory"].as_str().map(uri_or_path).unwrap_or_else(|| model.ws.root.clone());
+    let cwd = params["workingDirectory"].as_str().map(uri_or_path).unwrap_or_else(|| model.display_root.clone());
     Ok(RunSpec { variant, main, args, jvm_options, env, cwd })
 }
 
@@ -357,8 +347,7 @@ pub(super) fn kill_group(pid: u32) {
 
 impl Server {
     /// Runs a build: one at a time, on the shared worker, holding the workspace's build lock,
-    /// with a `build/taskStart`/`taskFinish` pair around it and run events turned into BSP
-    /// notifications. Returns a `StatusCode`.
+    /// with run events turned into per-target BSP notifications. Returns a `StatusCode`.
     pub(super) fn build(
         self: &Arc<Self>,
         key: &str,
@@ -380,18 +369,12 @@ impl Server {
             let Some(_ws_lock) = compile::workspace_lock_unless(&model.ws.root, flag).map_err(internal)? else {
                 return Ok(STATUS_CANCELLED);
             };
-            let parent = self.task_id();
-            self.notify(
-                "build/taskStart",
-                json!({"taskId": {"id": parent}, "originId": origin, "eventTime": now_millis(), "message": title}),
-            );
             let run = format!("{}-{}-bsp", now_millis(), std::process::id());
             let reporter = Arc::new(Reporter::new(Mode::Quiet, &model.ws.root, &run));
             let tasks = Arc::new(Tasks {
                 server: self.clone(),
                 model: model.clone(),
                 origin: origin.clone(),
-                parent: parent.clone(),
                 cancelled: flag.clone(),
                 state: Mutex::new(TaskState::default()),
             });
@@ -435,12 +418,6 @@ impl Server {
             } else {
                 STATUS_ERROR
             };
-            self.notify(
-                "build/taskFinish",
-                json!({"taskId": {"id": parent}, "originId": origin, "eventTime": now_millis(),
-                       "message": format!("{title}: {}", match status { STATUS_OK => "ok", STATUS_CANCELLED => "cancelled", _ => "failed" }),
-                       "status": status}),
-            );
             Ok(status)
         })();
         *lock(&self.current) = None;

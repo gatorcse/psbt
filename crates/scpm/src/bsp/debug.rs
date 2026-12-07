@@ -187,14 +187,21 @@ fn merge_env(target: &mut HashMap<String, String>, v: &Value) {
 
 fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
     let refs = Server::refs(model, &params["targets"], true)?;
-    let Some(target) = refs.into_iter().next() else {
-        return Err((INVALID_PARAMS, "`targets` must contain at least one build target".into()));
-    };
+    let target = match params["dataKind"].as_str() {
+        Some("scala-test-suites" | "scala-test-suites-selection") => {
+            refs.iter().find(|r| r.test).cloned().or_else(|| refs.into_iter().next())
+        }
+        _ => refs.into_iter().next(),
+    }
+    .ok_or_else(|| (INVALID_PARAMS, "`targets` must contain at least one build target".into()))?;
     let v = model.variant(&target);
     let mut env: HashMap<String, String> = v.env.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
     merge_env(&mut env, &params["environmentVariables"]);
-    let module_dir =
-        model.ws.module(&v.module).map(|m| model.ws.root.join(&m.dir)).unwrap_or_else(|| model.ws.root.clone());
+    let module_dir = model
+        .ws
+        .module(&v.module)
+        .map(|m| model.display_root.join(&m.dir))
+        .unwrap_or_else(|| model.display_root.clone());
 
     match params["dataKind"].as_str() {
         Some("scala-attach-remote") => Ok(LaunchConfig {
@@ -204,7 +211,7 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
             arguments: Vec::new(),
             jvm_options: Vec::new(),
             env,
-            working_directory: model.ws.root.clone(),
+            working_directory: model.display_root.clone(),
             test_filters: Vec::new(),
             test_names: Vec::new(),
         }),
@@ -234,7 +241,7 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
                 .as_str()
                 .or_else(|| params["workingDirectory"].as_str())
                 .map(uri_or_path)
-                .unwrap_or_else(|| model.ws.root.clone());
+                .unwrap_or_else(|| model.display_root.clone());
             Ok(LaunchConfig {
                 mode: "main",
                 target,
@@ -321,7 +328,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
     let mut unmanaged_entries = Vec::new();
     let push_resources = |dirs: &[PathBuf], out: &mut Vec<String>| {
         for d in dirs {
-            let abs = model.ws.root.join(d);
+            let abs = model.display_root.join(d);
             if abs.is_dir() {
                 let s = java_path(&abs);
                 if !out.contains(&s) {
@@ -338,8 +345,8 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
             name: format!("{}:test", v.id),
             scala_version: v.scala.as_ref().map(|s| s.full.clone()),
             scalac_options: test_opts.scalac,
-            classes_dir: java_path(&test_classes_dir(&model.ws.root, &v.id)),
-            source_dirs: v.test_sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+            classes_dir: java_path(&model.display_path(&test_classes_dir(&model.ws.root, &v.id))),
+            source_dirs: v.test_sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
         });
     }
 
@@ -349,8 +356,8 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         name: v.id.clone(),
         scala_version: v.scala.as_ref().map(|s| s.full.clone()),
         scalac_options: main_opts.scalac,
-        classes_dir: java_path(&classes_dir(&model.ws.root, &v.id)),
-        source_dirs: v.sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+        classes_dir: java_path(&model.display_path(&classes_dir(&model.ws.root, &v.id))),
+        source_dirs: v.sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
     });
 
     for up_id in install::upstream_variants(&model.graph, &v.id, kind) {
@@ -361,8 +368,8 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
                 name: up.id.clone(),
                 scala_version: up.scala.as_ref().map(|s| s.full.clone()),
                 scalac_options: up_opts.scalac,
-                classes_dir: java_path(&classes_dir(&model.ws.root, &up.id)),
-                source_dirs: up.sources.iter().map(|d| java_path(&model.ws.root.join(d))).collect(),
+                classes_dir: java_path(&model.display_path(&classes_dir(&model.ws.root, &up.id))),
+                source_dirs: up.sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
             });
         }
     }
@@ -402,7 +409,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
     let runtime_classpath = testing::runtime_classpath_unchecked(tc, v, is_test)
         .map_err(internal)?
         .into_iter()
-        .map(|p| java_path(&p))
+        .map(|p| java_path(&model.display_path(&p)))
         .collect();
 
     let test_runner_classpath = if cfg.mode == "test" {
@@ -413,7 +420,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
 
     let test_run = (cfg.mode == "test").then(|| TestRunSpec {
         target: v.id.clone(),
-        test_classes_dirs: vec![java_path(&test_classes_dir(&model.ws.root, &v.id))],
+        test_classes_dirs: vec![java_path(&model.display_path(&test_classes_dir(&model.ws.root, &v.id)))],
         filters: cfg.test_filters.clone(),
         test_names: cfg.test_names.clone(),
     });
@@ -722,5 +729,57 @@ impl Server {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
         Ok(json!({"uri": uri}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bsp::model::test_model;
+
+    #[test]
+    fn test_launch_config_prefers_test_target_and_uses_display_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_dir = dir.path().join("src/test/scala");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: \"3.9.0\"\n").unwrap();
+        std::fs::write(src_dir.join("MainSuite.scala"), "class MainSuite\n").unwrap();
+
+        let (mut model, _) = test_model(dir.path());
+        let display_link = dir.path().join("client-link");
+        model.display_root = display_link.clone();
+        let main_uri = model.uri("demo@jvm-3", false).expect("main target").clone();
+        let test_uri = model.uri("demo@jvm-3", true).expect("test target").clone();
+
+        let suites_cfg = parse_launch_config(
+            &model,
+            &json!({
+                "targets": [{"uri": main_uri}, {"uri": test_uri}],
+                "dataKind": "scala-test-suites",
+                "data": ["MainSuite"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(suites_cfg.mode, "test");
+        assert!(suites_cfg.target.test);
+        assert_eq!(suites_cfg.target.uri, test_uri);
+        assert_eq!(suites_cfg.test_filters, vec!["MainSuite"]);
+        assert!(suites_cfg.working_directory.starts_with(&display_link));
+
+        let selection_cfg = parse_launch_config(
+            &model,
+            &json!({
+                "targets": [{"uri": main_uri}, {"uri": test_uri}],
+                "dataKind": "scala-test-suites-selection",
+                "data": {"suites": [{"className": "MainSuite", "tests": ["works"]}]}
+            }),
+        )
+        .unwrap();
+        assert_eq!(selection_cfg.mode, "test");
+        assert!(selection_cfg.target.test);
+        assert_eq!(selection_cfg.target.uri, test_uri);
+        assert_eq!(selection_cfg.test_filters, vec!["MainSuite"]);
+        assert_eq!(selection_cfg.test_names, vec!["works"]);
+        assert!(selection_cfg.working_directory.starts_with(&display_link));
     }
 }
