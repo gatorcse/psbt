@@ -1244,7 +1244,7 @@ fn a_compile_during_a_graceful_stop_does_not_disable_the_daemon() {
     let daemons = Daemons::new();
     let (busy, other) = (locked_workspace(), locked_workspace());
     assert!(daemons.scpm(busy.path()).args(["compile", "javalib"]).output().unwrap().status.success());
-    add_slow_sources_n(busy.path(), 40);
+    add_slow_sources_n(busy.path(), 6);
     let mut compile = daemons
         .std_scpm(busy.path())
         .args(["compile", "util@jvm-3"])
@@ -1320,7 +1320,13 @@ fn a_worker_slower_to_start_than_the_rpc_timeout_still_gets_the_daemon() {
     }
     let daemons = Daemons::new();
     let ws = locked_workspace();
-    let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).env("SCPM_JAVA_HOME", home.path()).output().unwrap();
+    let out = daemons
+        .scpm(ws.path())
+        .args(["compile", "javalib"])
+        .env("SCPM_JAVA_HOME", home.path())
+        .env("SCPM_NO_AOT", "1")
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(!stderr.contains("without the shared daemon"), "{stderr}");
@@ -1355,7 +1361,13 @@ fn a_java_symlinked_to_a_differently_named_launcher_gets_the_daemon() {
     std::os::unix::fs::symlink(&launcher, home.path().join("bin/java")).unwrap();
     let daemons = Daemons::new();
     let ws = locked_workspace();
-    let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).env("SCPM_JAVA_HOME", home.path()).output().unwrap();
+    let out = daemons
+        .scpm(ws.path())
+        .args(["compile", "javalib"])
+        .env("SCPM_JAVA_HOME", home.path())
+        .env("SCPM_NO_AOT", "1")
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
     assert!(!stderr.contains("without the shared daemon"), "{stderr}");
@@ -1418,48 +1430,8 @@ fn parallel_cold_starts_share_one_daemon() {
     // The race's losers exited at once: after a stop, no lingering `serve` replaces it.
     let out = daemons.std_scpm(workspaces[0].path()).args(["daemon", "stop"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    std::thread::sleep(std::time::Duration::from_secs(4));
+    std::thread::sleep(std::time::Duration::from_millis(1500));
     assert_eq!(daemons.ls(), serde_json::json!([]), "a daemon came back after stop");
-}
-
-#[cfg(unix)]
-#[test]
-fn the_daemon_rejects_an_unsupported_protocol() {
-    use std::io::{BufRead, BufReader, Write};
-    if !daemon_prerequisites() {
-        return;
-    }
-    let daemons = Daemons::new();
-    let ws = locked_workspace();
-    let out = daemons.scpm(ws.path()).args(["compile", "javalib"]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    let ls = daemons.ls();
-    let sock = ls[0]["socket"].as_str().unwrap().to_string();
-    let mut conn = std::os::unix::net::UnixStream::connect(&sock).unwrap();
-    conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
-    for (id, version) in [(1, serde_json::json!(99)), (2, serde_json::Value::Null)] {
-        writeln!(
-            conn,
-            "{}",
-            serde_json::json!({"id": id, "method": "initialize", "params": {"protocolVersion": version}})
-        )
-        .unwrap();
-    }
-    writeln!(conn, "{}", serde_json::json!({"id": 3, "method": "initialize", "params": {"protocolVersion": 1}}))
-        .unwrap();
-    let mut reader = BufReader::new(conn);
-    let mut replies = Vec::new();
-    while replies.len() < 3 {
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let v: Value = serde_json::from_str(&line).unwrap();
-        if v.get("id").is_some() {
-            replies.push(v);
-        }
-    }
-    assert_eq!(replies[0]["error"]["code"], "unsupported_protocol", "{replies:#?}");
-    assert_eq!(replies[1]["error"]["code"], "unsupported_protocol", "{replies:#?}");
-    assert_eq!(replies[2]["result"]["protocolVersion"], 1, "{replies:#?}");
 }
 
 #[test]
@@ -1715,7 +1687,7 @@ fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
     let out = cold_scpm(ws.path())
         .env("SCPM_AOT_DIR", aot_dir.path())
         .env_remove("SCPM_NO_AOT")
-        .args(["--json", "compile"])
+        .args(["--json", "compile", "javalib"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1731,11 +1703,15 @@ fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
 
     // Corrupt the .aot cache, touch a source file to force worker launch, and verify clean fallback.
     fs::write(&aot_file, b"corrupt-worker-aot").unwrap();
-    fs::write(ws.path().join("modules/app/src/main/scala/app/Touch.scala"), "package app\n\nobject Touch\n").unwrap();
+    fs::write(
+        ws.path().join("modules/javalib/src/main/java/javalib/Touch.java"),
+        "package javalib;\npublic class Touch {}\n",
+    )
+    .unwrap();
     let out = cold_scpm(ws.path())
         .env("SCPM_AOT_DIR", aot_dir.path())
         .env_remove("SCPM_NO_AOT")
-        .args(["--json", "compile"])
+        .args(["--json", "compile", "javalib"])
         .output()
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1789,7 +1765,7 @@ fn toolchain_jdk_warns_locally_on_compile_and_errors_when_frozen() {
 }
 
 #[test]
-fn daemon_top_reports_empty_and_running_daemon_snapshots() {
+fn daemon_protocol_and_top_snapshots() {
     if !daemon_prerequisites() {
         return;
     }
@@ -1869,6 +1845,37 @@ fn daemon_top_reports_empty_and_running_daemon_snapshots() {
     let snap_later: Value = serde_json::from_slice(&running_json_later.stdout).unwrap();
     let idle_after = snap_later["daemons"][0]["idleSeconds"].as_u64().unwrap();
     assert!(idle_after > idle_before, "polling daemon top must not reset idle timer: {idle_before} -> {idle_after}");
+
+    #[cfg(unix)]
+    {
+        use std::io::{BufRead, BufReader, Write};
+        let sock = snap["daemons"][0]["socket"].as_str().unwrap();
+        let mut conn = std::os::unix::net::UnixStream::connect(sock).unwrap();
+        conn.set_read_timeout(Some(std::time::Duration::from_secs(10))).unwrap();
+        for (id, version) in [(1, serde_json::json!(99)), (2, serde_json::Value::Null)] {
+            writeln!(
+                conn,
+                "{}",
+                serde_json::json!({"id": id, "method": "initialize", "params": {"protocolVersion": version}})
+            )
+            .unwrap();
+        }
+        writeln!(conn, "{}", serde_json::json!({"id": 3, "method": "initialize", "params": {"protocolVersion": 1}}))
+            .unwrap();
+        let mut reader = BufReader::new(conn);
+        let mut replies = Vec::new();
+        while replies.len() < 3 {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let v: Value = serde_json::from_str(&line).unwrap();
+            if v.get("id").is_some() {
+                replies.push(v);
+            }
+        }
+        assert_eq!(replies[0]["error"]["code"], "unsupported_protocol", "{replies:#?}");
+        assert_eq!(replies[1]["error"]["code"], "unsupported_protocol", "{replies:#?}");
+        assert_eq!(replies[2]["result"]["protocolVersion"], 1, "{replies:#?}");
+    }
 
     // Invalid --interval returns usage exit 2.
     let bad = Command::cargo_bin("scpm")

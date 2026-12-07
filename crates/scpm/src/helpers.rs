@@ -972,16 +972,25 @@ mod tests {
 
     fn spawn_http_repo(
         body: Option<&'static [u8]>,
-    ) -> (String, std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::mpsc::Sender<()>,
+        std::thread::JoinHandle<()>,
+    ) {
         use std::io::{Read as _, Write as _};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             while stop_rx.try_recv().is_err() {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
+                        hits_bg.fetch_add(1, Ordering::SeqCst);
                         let _ = stream.set_nonblocking(false);
                         let mut buf = [0u8; 1024];
                         let _ = stream.read(&mut buf);
@@ -1008,11 +1017,54 @@ mod tests {
                 }
             }
         });
-        (format!("http://{addr}/maven/"), stop_tx, handle)
+        (format!("http://{addr}/maven/"), hits, stop_tx, handle)
     }
 
     fn test_repo(id: &str, url: String) -> Repo {
         Repo { id: id.to_string(), url, ..Repo::central() }
+    }
+
+    #[test]
+    fn restore_resolver_deps_reuses_cached_jar_across_mirror_url_changes_without_http() {
+        const BYTES: &[u8] = b"cached-across-mirrors-bytes";
+        let sha = fetch::hex(&sha2::Sha256::digest(BYTES));
+        let coord = "org.example:mirror-reuse-dep:1.0.0";
+        let mpath = crate::cache::maven_path(coord).unwrap();
+        let deps = vec![PinnedJar { sha256: sha, size: BYTES.len() as u64, coord: coord.to_string() }];
+
+        let cache = tempfile::tempdir().unwrap();
+        let old_cached = cache.path().join("https/old-mirror.example/maven2").join(&mpath);
+        fs::create_dir_all(old_cached.parent().unwrap()).unwrap();
+        fs::write(&old_cached, BYTES).unwrap();
+
+        let (fresh_url, hits, stop, handle) = spawn_http_repo(None);
+        let repos = vec![test_repo("fresh-mirror", fresh_url)];
+        let machine = Machine::none();
+
+        let paths = restore_resolver_deps_in(&deps, &repos, &machine, cache.path(), false).unwrap();
+        let _ = stop.send(());
+        let _ = handle.join();
+
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "pre-cached resolver dep must be reused with zero HTTP hits"
+        );
+        assert_eq!(paths, vec![old_cached]);
+    }
+
+    #[test]
+    fn from_env_resolver_replaces_jars_with_notice() {
+        let jars = [PathBuf::from("/tmp/scpm-resolver-a.jar"), PathBuf::from("/tmp/scpm-resolver-b.jar")];
+        let joined = std::env::join_paths(&jars).unwrap();
+        let expected_notice = "SCPM_RESOLVER_CLASSPATH replaces the resolver's jars, which are then not checked against the sha256 values built into scpm";
+
+        for released in [false, true] {
+            let resolved = from_env(Helper::Resolver, &joined, released).unwrap();
+            assert_eq!(resolved.paths, jars);
+            assert_eq!(resolved.notice.as_deref(), Some(expected_notice));
+            assert!(resolved.pinned.is_none());
+        }
     }
 
     #[test]
@@ -1023,8 +1075,8 @@ mod tests {
         let mpath = crate::cache::maven_path(coord).unwrap();
         let deps = vec![PinnedJar { sha256: sha, size: BYTES.len() as u64, coord: coord.to_string() }];
 
-        let (url_primary, stop1, h1) = spawn_http_repo(None);
-        let (url_fallback, stop2, h2) = spawn_http_repo(Some(BYTES));
+        let (url_primary, _, stop1, h1) = spawn_http_repo(None);
+        let (url_fallback, _, stop2, h2) = spawn_http_repo(Some(BYTES));
         let repos = vec![test_repo("primary", url_primary), test_repo("fallback", url_fallback.clone())];
         let cache = tempfile::tempdir().unwrap();
         let machine = Machine::none();
@@ -1081,7 +1133,7 @@ mod tests {
         let stamp = fetch::file_stamp(&old_cached).unwrap();
         fetch::write_verdict(&old_cached, &stamp, &sha);
 
-        let (url_repo, stop, handle) = spawn_http_repo(Some(BYTES));
+        let (url_repo, _, stop, handle) = spawn_http_repo(Some(BYTES));
         let repos = vec![test_repo("repair", url_repo.clone())];
         let report_repaired = verify_cached_in(&deps, Some(&repos), &machine, None, cache.path()).unwrap();
         assert!(old_cached.exists(), "foreign repo root jar must be preserved non-destructively");
