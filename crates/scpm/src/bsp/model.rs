@@ -58,7 +58,7 @@ impl Model {
         if self.display_root != self.ws.root
             && let Ok(rel) = path.strip_prefix(&self.ws.root)
         {
-            return self.display_root.join(rel);
+            return if rel.as_os_str().is_empty() { self.display_root.clone() } else { self.display_root.join(rel) };
         }
         path.to_path_buf()
     }
