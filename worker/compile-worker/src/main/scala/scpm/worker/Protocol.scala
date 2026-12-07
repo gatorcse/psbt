@@ -123,6 +123,106 @@ final case class CancelParams(requestId: Long)
 object CancelParams:
   given JsonValueCodec[CancelParams] = JsonCodecMaker.make
 
+final case class LinkJsParams(
+    target: String,
+    linkerClasspath: List[String],
+    classpath: List[String] = Nil,
+    outputDir: String,
+    mainClass: Option[String] = None,
+    args: List[String] = Nil,
+    test: Boolean = false,
+    moduleKind: String = "commonjs",
+    optimizer: Boolean = false,
+    sourceMap: Boolean = true
+)
+object LinkJsParams:
+  given JsonValueCodec[LinkJsParams] =
+    JsonCodecMaker.make(CodecMakerConfig.withTransientEmpty(false).withRequireCollectionFields(true))
+
+  private final case class RequiredLists(
+      linkerClasspath: Option[List[String]] = None,
+      classpath: Option[List[String]] = None
+  )
+  private given JsonValueCodec[RequiredLists] = JsonCodecMaker.make
+
+  def nullLists(raw: RawJson): List[String] =
+    val lists = raw.decode[RequiredLists]
+    List(
+      "linkerClasspath" -> lists.linkerClasspath,
+      "classpath" -> lists.classpath
+    ).collect { case (field, None) => s"$field: must be an array, not null" }
+
+final case class LinkNativeParams(
+    target: String,
+    linkerClasspath: List[String],
+    classpath: List[String] = Nil,
+    baseDir: String,
+    moduleName: String,
+    mainClass: Option[String] = None,
+    test: Boolean = false,
+    mode: String = "debug",
+    lto: String = "none",
+    gc: String = "immix"
+)
+object LinkNativeParams:
+  given JsonValueCodec[LinkNativeParams] =
+    JsonCodecMaker.make(CodecMakerConfig.withTransientEmpty(false).withRequireCollectionFields(true))
+
+  private final case class RequiredLists(
+      linkerClasspath: Option[List[String]] = None,
+      classpath: Option[List[String]] = None
+  )
+  private given JsonValueCodec[RequiredLists] = JsonCodecMaker.make
+
+  def nullLists(raw: RawJson): List[String] =
+    val lists = raw.decode[RequiredLists]
+    List(
+      "linkerClasspath" -> lists.linkerClasspath,
+      "classpath" -> lists.classpath
+    ).collect { case (field, None) => s"$field: must be an array, not null" }
+
+final case class LinkResult(
+    status: CompileStatus,
+    durationMs: Long,
+    outputPath: Option[String] = None,
+    message: Option[String] = None
+)
+object LinkResult:
+  given JsonValueCodec[LinkResult] = JsonCodecMaker.make(CodecMakerConfig.withDiscriminatorFieldName(None))
+
+final case class PlatformRunParams(
+    target: String,
+    platform: String,
+    linkerClasspath: List[String],
+    linkedArtifact: String,
+    nodeExecutable: Option[String] = None,
+    testClassesDirs: List[String],
+    classpath: List[String] = Nil,
+    frameworks: List[String] = Nil,
+    filters: List[String] = Nil,
+    testNames: List[String] = Nil
+)
+object PlatformRunParams:
+  given JsonValueCodec[PlatformRunParams] = JsonCodecMaker.make
+
+final case class PlatformTestFailure(
+    message: Option[String] = None,
+    file: Option[String] = None,
+    line: Option[Int] = None,
+    stackTrace: Option[String] = None
+)
+
+final case class PlatformRunResult(
+    status: String,
+    passed: Int,
+    failed: Int,
+    skipped: Int,
+    durationMs: Long,
+    message: Option[String] = None
+)
+object PlatformRunResult:
+  given JsonValueCodec[PlatformRunResult] = JsonCodecMaker.make
+
 final case class Empty()
 object Empty:
   given JsonValueCodec[Empty] = JsonCodecMaker.make

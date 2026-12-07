@@ -6,14 +6,15 @@ import sbt.io.IO
 import xsbti.compile.{
   APIChange,
   AnalysisContents,
+  AuxiliaryClassFileExtension,
+  AuxiliaryClassFiles,
+  ClassFileManager as XClassFileManager,
   CompileOrder,
   CompileProgress,
   DefaultExternalHooks,
   IncOptions,
   InvalidationProfiler,
   RunProfiler,
-  AuxiliaryClassFiles,
-  ClassFileManager as XClassFileManager,
   TastyFiles
 }
 import xsbti.{ VirtualFile, VirtualFileRef }
@@ -116,8 +117,11 @@ final class ZincCompiler extends CompileService:
     var kept = false
     try
       Files.createDirectories(classesDir)
-      // Scala 3 writes a .tasty file next to each class; they must go when their source does.
-      val auxiliaryFiles: Array[AuxiliaryClassFiles] = if toolchain.isScala3 then Array(TastyFiles.instance) else Array()
+      // Scala 3 writes .tasty, Scala.js writes .sjsir, and Scala Native writes .nir alongside .class files.
+      val platformAux: Array[AuxiliaryClassFiles] =
+        Array(new AuxiliaryClassFileExtension("sjsir"), new AuxiliaryClassFileExtension("nir"))
+      val auxiliaryFiles: Array[AuxiliaryClassFiles] =
+        if toolchain.isScala3 then TastyFiles.instance +: platformAux else platformAux
       // Failed and cancelled runs restore the previous class files from this backup, on the same volume.
       val backup = Files.createTempDirectory(classesDir.toAbsolutePath.getParent, ".scpm-backup-")
       val classFiles = RollbackOnCancel(

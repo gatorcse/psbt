@@ -20,9 +20,11 @@ use crate::graph::Graph;
 use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind, InstallError};
 use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::platform::{DEFAULT_SCALA_JS, DEFAULT_SCALA_NATIVE, Platform};
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity, TaskStatus};
 use crate::rpc::compile::{
-    Action, CompileEvent, CompileParams, CompileResult, CompileStatus, Pos, Range as RpcRange, UpstreamAnalysis,
+    Action, CompileEvent, CompileParams, CompileResult, CompileStatus, LinkJsParams, LinkNativeParams, LinkResult, Pos,
+    Range as RpcRange, UpstreamAnalysis,
 };
 use crate::worker::{self, Worker, WorkerError};
 use crate::workspace::Workspace;
@@ -167,6 +169,12 @@ pub fn compiler_options(
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     // Relative `-Xplugin:` paths resolve against the workspace root (daemon and foreground alike).
     let mut scalac = absolute_plugins(&ws.root, &v.scalac_options);
+    if v.platform == Platform::Js
+        && v.scala.as_ref().is_some_and(|s| s.binary == "3")
+        && !scalac.iter().any(|o| o == "-scalajs")
+    {
+        scalac.push("-scalajs".into());
+    }
     let plugins: Vec<PathBuf> = vlock
         .compiler_plugins
         .common()
@@ -1065,11 +1073,27 @@ impl<'a> WorkerHandle<'a> {
     /// Sends a compile request. One that reaches a daemon while it stops (after its idle
     /// timeout, or `scpm daemon stop`) is retried once on a new connection.
     fn compile(&self, params: &CompileParams) -> Result<CompileResult, WorkerError> {
+        self.request_with_retry("compile", params)
+    }
+
+    fn link_js(&self, params: &LinkJsParams) -> Result<LinkResult, WorkerError> {
+        self.request_with_retry("linkJs", params)
+    }
+
+    fn link_native(&self, params: &LinkNativeParams) -> Result<LinkResult, WorkerError> {
+        self.request_with_retry("linkNative", params)
+    }
+
+    fn request_with_retry<P: serde::Serialize, R: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: &P,
+    ) -> Result<R, WorkerError> {
         let w = self.get().map_err(WorkerError::Setup)?;
-        match w.request_typed("compile", params) {
+        match w.request_typed(method, params) {
             Err(WorkerError::Remote { code, .. }) if code == "unavailable" => {
                 self.slot.discard(&w);
-                self.get().map_err(WorkerError::Setup)?.request_typed("compile", params)
+                self.get().map_err(WorkerError::Setup)?.request_typed(method, params)
             }
             reply => reply,
         }
@@ -1081,6 +1105,279 @@ impl<'a> WorkerHandle<'a> {
             self.slot.shutdown();
         }
     }
+}
+
+/// Boot classpath of the linker & test adapter for a JS or Native variant.
+pub fn linker_classpath(tc: &Toolchain, v: &crate::workspace::Variant) -> Result<Vec<PathBuf>, CompileError> {
+    match v.platform {
+        Platform::Jvm => Ok(Vec::new()),
+        Platform::Js => {
+            let sjs = v.scala_js.as_deref().unwrap_or(DEFAULT_SCALA_JS);
+            tc.boot(&install::scalajs_linker_boot(sjs))
+        }
+        Platform::Native => {
+            let sn = v.scala_native.as_deref().unwrap_or(DEFAULT_SCALA_NATIVE);
+            tc.boot(&install::scalanative_tools_boot(sn))
+        }
+    }
+}
+
+struct LinkCachePlan {
+    linker_cp: Vec<PathBuf>,
+    cp: Vec<PathBuf>,
+    fp: String,
+    link_dir: PathBuf,
+    stamp_file: PathBuf,
+    cached_output: Option<PathBuf>,
+}
+
+fn prepare_link_plan(
+    tc: &Toolchain,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+) -> Result<LinkCachePlan, CompileError> {
+    if v.platform == Platform::Jvm {
+        return Err(CompileError::Setup(format!("{} is a JVM variant and does not require linking", v.id)));
+    }
+    let linker_cp = linker_classpath(tc, v)?;
+    let cp = crate::testing::runtime_classpath(tc, v, test)?;
+    let js_args = if v.platform == Platform::Js && !test { main_args } else { &[] };
+    let fp = link_fingerprint(&tc.ws.root, v, test, main_class, js_args, &linker_cp, &cp)?;
+    let link_dir = tc.ws.root.join(".scpm/out").join(&v.id).join(match (v.platform, test) {
+        (Platform::Js, false) => "js",
+        (Platform::Js, true) => "js-test",
+        (Platform::Native, false) => "native",
+        (Platform::Native, true) => "native-test",
+        (Platform::Jvm, _) => unreachable!(),
+    });
+    let stamp_file = link_dir.join(".scpm-link-stamp");
+    let cached_output = fs::read_to_string(&stamp_file)
+        .ok()
+        .and_then(|text| text.split_once('\n').map(|(old_fp, out)| (old_fp.to_string(), out.trim().to_string())))
+        .filter(|(old_fp, _)| old_fp == &fp)
+        .map(|(_, out)| PathBuf::from(out))
+        .filter(|p| p.is_file());
+    Ok(LinkCachePlan { linker_cp, cp, fp, link_dir, stamp_file, cached_output })
+}
+
+/// Links any JS or Native variants in `variants` for test execution, caching results by input
+/// fingerprint. Individual link task failures emit `TaskEnd` and are excluded from the returned
+/// runnable list without aborting other variants; `all_ok` is `false` if any link failed.
+pub fn link_tests<'a>(
+    tc: &Toolchain,
+    variants: &[&'a crate::workspace::Variant],
+    worker: &WorkerHandle,
+    reporter: &Arc<Reporter>,
+) -> Result<(Vec<&'a crate::workspace::Variant>, bool), CompileError> {
+    let mut runnable = Vec::with_capacity(variants.len());
+    let mut all_ok = true;
+    for &v in variants {
+        if v.platform == Platform::Jvm {
+            runnable.push(v);
+        } else {
+            match link_variant_task(tc, v, true, None, &[], worker, reporter) {
+                Ok(Ok(_)) => runnable.push(v),
+                // `link_variant_task` already emitted `TaskEnd` for linker and worker failures;
+                // record a synthetic JUnit error report and keep linking/testing remaining variants.
+                Ok(Err(msg)) => {
+                    all_ok = false;
+                    let _ = crate::testing::write_link_error_junit(&tc.ws.root, v, &msg);
+                }
+                Err(CompileError::Worker(e)) => {
+                    all_ok = false;
+                    let _ = crate::testing::write_link_error_junit(&tc.ws.root, v, &e.to_string());
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok((runnable, all_ok))
+}
+
+/// Links a single JS or Native variant (`test = false` for `scpm run` with `main_class`, or
+/// `test = true` for `scpm test`), returning the linked JS entry file or native executable path.
+pub fn link_variant(
+    tc: &Toolchain,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+    worker: &WorkerHandle,
+    reporter: &Arc<Reporter>,
+) -> Result<PathBuf, CompileError> {
+    match link_variant_task(tc, v, test, main_class, main_args, worker, reporter)? {
+        Ok(path) => Ok(path),
+        Err(msg) => Err(CompileError::Setup(msg)),
+    }
+}
+
+/// Runs one link task. Returns `Ok(Ok(path))` on success, `Ok(Err(msg))` when linking ran and
+/// already emitted `Event::TaskEnd` with a non-OK status, or `Err(...)` on setup/worker errors.
+fn link_variant_task(
+    tc: &Toolchain,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+    worker: &WorkerHandle,
+    reporter: &Arc<Reporter>,
+) -> Result<Result<PathBuf, String>, CompileError> {
+    let plan = prepare_link_plan(tc, v, test, main_class, main_args)?;
+    if let Some(cached) = plan.cached_output {
+        return Ok(Ok(cached));
+    }
+
+    let task = format!("{}#{}", v.id, if test { "link-test" } else { "link" });
+    reporter.emit(Event::TaskStart { task: task.clone() });
+    let started = Instant::now();
+    // Clear any previous stamp before relinking so a cancelled or partial output cannot match old inputs.
+    let _ = fs::remove_file(&plan.stamp_file);
+
+    let res = match v.platform {
+        Platform::Js => worker.link_js(&LinkJsParams {
+            target: task.clone(),
+            linker_classpath: plan.linker_cp,
+            classpath: plan.cp,
+            output_dir: plan.link_dir.clone(),
+            main_class: main_class.map(str::to_string),
+            args: if test { Vec::new() } else { main_args.to_vec() },
+            test,
+            module_kind: "commonjs".to_string(),
+            optimizer: false,
+            source_map: true,
+        }),
+        Platform::Native => worker.link_native(&LinkNativeParams {
+            target: task.clone(),
+            linker_classpath: plan.linker_cp,
+            classpath: plan.cp,
+            base_dir: plan.link_dir.clone(),
+            module_name: v.module.clone(),
+            main_class: main_class.map(str::to_string),
+            test,
+            mode: "debug".to_string(),
+            lto: "none".to_string(),
+            gc: "immix".to_string(),
+        }),
+        Platform::Jvm => unreachable!(),
+    };
+
+    match res {
+        Ok(r) if r.status == CompileStatus::Ok => {
+            let Some(out_path) = r.output_path else {
+                let msg = format!("{task}: linker succeeded without returning an output path");
+                reporter.emit(Event::TaskEnd {
+                    task,
+                    status: TaskStatus::Crashed,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    message: Some(msg.clone()),
+                    compiled_sources: None,
+                });
+                return Ok(Err(msg));
+            };
+            let _ = fs::create_dir_all(&plan.link_dir);
+            let _ = fs::write(&plan.stamp_file, format!("{}\n{}", plan.fp, out_path.display()));
+            reporter.emit(Event::TaskEnd {
+                task,
+                status: TaskStatus::Ok,
+                duration_ms: r.duration_ms,
+                message: None,
+                compiled_sources: None,
+            });
+            Ok(Ok(out_path))
+        }
+        Ok(r) => {
+            let task_status = match r.status {
+                CompileStatus::Failed => TaskStatus::Failed,
+                CompileStatus::Cancelled => TaskStatus::Cancelled,
+                CompileStatus::Crashed | CompileStatus::Ok => TaskStatus::Crashed,
+            };
+            let msg = r.message.unwrap_or_else(|| format!("linking {} failed", v.id));
+            reporter.emit(Event::TaskEnd {
+                task,
+                status: task_status,
+                duration_ms: r.duration_ms,
+                message: Some(msg.clone()),
+                compiled_sources: None,
+            });
+            Ok(Err(msg))
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            reporter.emit(Event::TaskEnd {
+                task,
+                status: TaskStatus::Crashed,
+                duration_ms: started.elapsed().as_millis() as u64,
+                message: Some(msg.clone()),
+                compiled_sources: None,
+            });
+            Err(CompileError::Worker(e))
+        }
+    }
+}
+
+/// Ensures a JS or Native variant's main or test artifact is linked, spawning a temporary worker
+/// only when the cached link stamp is absent or stale.
+pub fn ensure_linked(
+    tc: &Toolchain,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+    reporter: &Arc<Reporter>,
+) -> Result<PathBuf, CompileError> {
+    let plan = prepare_link_plan(tc, v, test, main_class, main_args)?;
+    if let Some(cached) = plan.cached_output {
+        return Ok(cached);
+    }
+    let handle = WorkerHandle::new(tc, reporter.clone());
+    let res = link_variant(tc, v, test, main_class, main_args, &handle, reporter);
+    handle.shutdown();
+    res
+}
+
+fn link_fingerprint(
+    root: &Path,
+    v: &crate::workspace::Variant,
+    test: bool,
+    main_class: Option<&str>,
+    main_args: &[String],
+    linker_cp: &[PathBuf],
+    cp: &[PathBuf],
+) -> Result<String, CompileError> {
+    let mut h = Sha256::new();
+    h.update(format!("link-v1\n{}\n{}\n{test}\n{:?}\n{:?}\n", v.id, v.platform, main_class, main_args));
+    for j in linker_cp {
+        h.update(format!("linker {}\n", portable_path(root, j)));
+    }
+    for entry in cp {
+        if entry.is_dir() {
+            let mut files = Vec::new();
+            for walk in ignore::WalkBuilder::new(entry).standard_filters(false).hidden(false).build() {
+                let walk = walk.map_err(|e| CompileError::Setup(format!("{}: {e}", entry.display())))?;
+                if walk.path().is_file() {
+                    files.push(walk.into_path());
+                }
+            }
+            files.sort();
+            h.update(format!("dir {} {}\n", portable_path(root, entry), files.len()));
+            for f in files {
+                let meta = fs::metadata(&f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
+                h.update(format!("f {} {} {}\n", portable_path(root, &f), meta.len(), modified_nanos(&meta)));
+            }
+        } else if entry.is_file() {
+            let meta = fs::metadata(entry).map_err(|e| CompileError::Setup(format!("{}: {e}", entry.display())))?;
+            h.update(format!("jar {} {} {}\n", portable_path(root, entry), meta.len(), modified_nanos(&meta)));
+        } else {
+            h.update(format!("missing {}\n", portable_path(root, entry)));
+        }
+    }
+    Ok(fetch::hex(&h.finalize()))
+}
+
+fn modified_nanos(meta: &fs::Metadata) -> u128 {
+    meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())
 }
 
 /// What to build for a set of targets.

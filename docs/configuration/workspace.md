@@ -59,6 +59,8 @@ Setting `toolchain.jdk` (e.g. `temurin:25`) sets the default JDK major version u
 |---|---|---|---|
 | `jdk` | string | — | JDK, e.g. `temurin:25`. |
 | `scala` | string \| integer | — | Default Scala version (or `catalog:`/`catalog:<name>`, looked up under the key `scala`). |
+| `scalaJs` | string \| integer | — | Scala.js version (e.g. `1.23.0`). Defaults to `1.23.0` when any variant targets `js`. |
+| `scalaNative` | string \| integer | — | Scala Native version (e.g. `0.5.13`). Defaults to `0.5.13` when any variant targets `native`. |
 <!-- END:SCHEMA:workspace-toolchain -->
 
 ## `lock`

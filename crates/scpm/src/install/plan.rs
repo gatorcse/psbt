@@ -7,7 +7,7 @@ use crate::coord::Coord;
 use crate::fetch;
 use crate::graph::Graph;
 use crate::lockfile::{ClasspathEntry, Lockfile};
-use crate::platform::Platform;
+use crate::platform::{DEFAULT_SCALA_JS, DEFAULT_SCALA_NATIVE, Platform};
 use crate::repo::Repo;
 use crate::resolver::ResolveRequest;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
@@ -68,6 +68,10 @@ struct VariantInputs<'a> {
     id: &'a str,
     platform: Platform,
     scala: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scala_js: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scala_native: Option<&'a str>,
     dependencies: Vec<DependencyInput<'a>>,
     compiler_plugins: Vec<DependencyInput<'a>>,
     boms: Vec<DependencyInput<'a>>,
@@ -82,6 +86,10 @@ struct UpstreamInputs<'a> {
     id: &'a str,
     platform: Platform,
     scala: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scala_js: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scala_native: Option<&'a str>,
     dependencies: Vec<DependencyInput<'a>>,
     boms: Vec<DependencyInput<'a>>,
 }
@@ -118,6 +126,8 @@ fn variant_inputs(v: &Variant) -> VariantInputs<'_> {
         id: &v.id,
         platform: v.platform,
         scala: v.scala.as_ref().map(|s| s.full.as_str()),
+        scala_js: v.scala_js.as_deref(),
+        scala_native: v.scala_native.as_deref(),
         dependencies: v.dependencies.iter().map(DependencyInput::from).collect(),
         compiler_plugins: v.compiler_plugins.iter().map(DependencyInput::from).collect(),
         boms: v.boms.iter().map(DependencyInput::from).collect(),
@@ -130,6 +140,8 @@ fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
         id: &v.id,
         platform: v.platform,
         scala: v.scala.as_ref().map(|s| s.full.as_str()),
+        scala_js: v.scala_js.as_deref(),
+        scala_native: v.scala_native.as_deref(),
         dependencies: v
             .dependencies
             .iter()
@@ -223,14 +235,85 @@ fn cs_dependency(variant: &Variant, dep: &Dependency) -> String {
     s
 }
 
-/// The Scala library a variant compiles against; it is forced to the variant's version.
-pub(super) fn scala_library(variant: &Variant) -> Option<String> {
-    let s = variant.scala.as_ref()?;
-    Some(if s.binary == "3" {
-        format!("org.scala-lang:scala3-library_3:{}", s.full)
-    } else {
-        format!("org.scala-lang:scala-library:{}", s.full)
-    })
+/// Platform standard library and test runtime artifacts forced to the variant's Scala / platform
+/// toolchain versions.
+pub(super) fn platform_libraries(variant: &Variant, kind: ClasspathKind) -> Vec<String> {
+    let Some(s) = variant.scala.as_ref() else { return Vec::new() };
+    let is_test = matches!(kind, ClasspathKind::TestCompile | ClasspathKind::TestRuntime);
+    let mut libs = Vec::new();
+    match variant.platform {
+        Platform::Jvm => {
+            if s.binary == "3" {
+                libs.push(format!("org.scala-lang:scala3-library_3:{}", s.full));
+            } else {
+                libs.push(format!("org.scala-lang:scala-library:{}", s.full));
+            }
+        }
+        Platform::Js => {
+            let sjs = variant.scala_js.as_deref().unwrap_or(DEFAULT_SCALA_JS);
+            if s.binary == "3" {
+                libs.push(format!("org.scala-lang:scala3-library_sjs1_3:{}", s.full));
+                libs.push(format!("org.scala-js:scalajs-library_2.13:{sjs}"));
+            } else {
+                libs.push(format!("org.scala-js:scalajs-library_{}:{sjs}", s.binary));
+                libs.push(format!("org.scala-js:scalajs-scalalib_{}:{}+{sjs}", s.binary, s.full));
+                libs.push(format!("org.scala-lang:scala-library:{}", s.full));
+            }
+            if is_test {
+                let bridge_bin = if s.binary == "2.12" { "2.12" } else { "2.13" };
+                libs.push(format!("org.scala-js:scalajs-test-bridge_{bridge_bin}:{sjs}"));
+            }
+        }
+        Platform::Native => {
+            let sn = variant.scala_native.as_deref().unwrap_or(DEFAULT_SCALA_NATIVE);
+            if s.binary == "3" {
+                libs.push(format!("org.scala-native:scala3lib_native0.5_3:{}+{sn}", s.full));
+                libs.push(format!("org.scala-native:javalib_native0.5_3:{sn}"));
+            } else {
+                libs.push(format!("org.scala-native:scalalib_native0.5_{}:{}+{sn}", s.binary, s.full));
+                libs.push(format!("org.scala-native:javalib_native0.5_{}:{sn}", s.binary));
+                libs.push(format!("org.scala-lang:scala-library:{}", s.full));
+            }
+            if is_test {
+                libs.push(format!("org.scala-native:test-interface_native0.5_{}:{sn}", s.binary));
+            }
+        }
+    }
+    libs
+}
+
+/// Platform compiler plugin resolved intransitively unless already declared in `compilerPlugins`.
+fn platform_plugin_intransitive(v: &Variant) -> Option<String> {
+    let s = v.scala.as_ref()?;
+    match v.platform {
+        Platform::Jvm => None,
+        Platform::Js => {
+            if s.binary == "3" {
+                // Scala 3 compiles JS IR via the built-in `-scalajs` compiler flag.
+                return None;
+            }
+            let explicit =
+                v.compiler_plugins.iter().any(|p| p.coord.org == "org.scala-js" && p.coord.name == "scalajs-compiler");
+            if explicit {
+                return None;
+            }
+            let sjs = v.scala_js.as_deref().unwrap_or(DEFAULT_SCALA_JS);
+            Some(format!("org.scala-js:scalajs-compiler_{}:{sjs}", s.full))
+        }
+        Platform::Native => {
+            let explicit =
+                v.compiler_plugins.iter().any(|p| p.coord.org == "org.scala-native" && p.coord.name == "nscplugin");
+            if explicit {
+                return None;
+            }
+            let sn = v.scala_native.as_deref().unwrap_or(DEFAULT_SCALA_NATIVE);
+            Some(format!("org.scala-native:nscplugin_{}:{sn}", s.full))
+        }
+    }
+}
+
+pub(super) fn needs_plugin_resolve(v: &Variant) -> bool {
+    !v.compiler_plugins.is_empty() || platform_plugin_intransitive(v).is_some()
 }
 
 fn workspace_forced_overrides(ws: &Workspace, v: &Variant) -> Vec<String> {
@@ -245,6 +328,9 @@ pub(crate) fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveR
     let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
     for p in &v.compiler_plugins {
         add_dependency(&mut req, v, p);
+    }
+    if let Some(platform_plugin) = platform_plugin_intransitive(v) {
+        req.intransitive.push(platform_plugin);
     }
     let mut seen = BTreeSet::new();
     for bom in &v.boms {
@@ -289,9 +375,12 @@ pub(crate) fn classpath_request(
         }
     }
     let mut forced = workspace_forced_overrides(ws, v);
-    if let Some(lib) = scala_library(v) {
-        req.dependencies.insert(0, lib.clone());
-        forced.push(lib);
+    let platform_libs = platform_libraries(v, kind);
+    if !platform_libs.is_empty() {
+        for lib in platform_libs.iter().rev() {
+            req.dependencies.insert(0, lib.clone());
+        }
+        forced.extend(platform_libs);
     }
     req.boms = boms;
     req.forced = forced;
@@ -548,6 +637,50 @@ pub(super) fn helper_roots() -> Vec<BootRoot> {
         BootRoot { name: worker_boot(), roots: lines(crate::worker::COMPILE_WORKER_DEPS), transitive: true },
         BootRoot { name: test_runner_boot(), roots: lines(crate::worker::TEST_RUNNER_DEPS), transitive: true },
     ]
+}
+
+fn scalajs_linker_roots(scala_js: &str) -> Vec<String> {
+    vec![
+        format!("org.scala-js:scalajs-linker_3:{scala_js}"),
+        format!("org.scala-js:scalajs-sbt-test-adapter_3:{scala_js}"),
+        "org.scala-js:scalajs-env-nodejs_3:1.7.0".to_string(),
+    ]
+}
+
+fn scalanative_tools_roots(scala_native: &str) -> Vec<String> {
+    vec![format!("org.scala-native:tools_3:{scala_native}"), format!("org.scala-native:test-runner_3:{scala_native}")]
+}
+
+/// Boot entry name of the Scala.js linker + NodeJSEnv + sbt test adapter closure.
+pub fn scalajs_linker_boot(scala_js: &str) -> String {
+    helper_boot_name(&format!("scalajs-linker@{scala_js}"), &scalajs_linker_roots(scala_js).join("\n"))
+}
+
+/// Boot entry name of the Scala Native build tools + test runner closure.
+pub fn scalanative_tools_boot(scala_native: &str) -> String {
+    helper_boot_name(&format!("scalanative-tools@{scala_native}"), &scalanative_tools_roots(scala_native).join("\n"))
+}
+
+/// Platform linker/test-adapter closures needed by JS and Native variants in the workspace.
+pub(super) fn platform_boot_roots(ws: &Workspace) -> Vec<BootRoot> {
+    let mut sjs_versions = BTreeSet::new();
+    let mut sn_versions = BTreeSet::new();
+    for v in ws.variants() {
+        if let Some(sjs) = &v.scala_js {
+            sjs_versions.insert(sjs.as_str());
+        }
+        if let Some(sn) = &v.scala_native {
+            sn_versions.insert(sn.as_str());
+        }
+    }
+    let mut out = Vec::new();
+    for sjs in sjs_versions {
+        out.push(BootRoot { name: scalajs_linker_boot(sjs), roots: scalajs_linker_roots(sjs), transitive: true });
+    }
+    for sn in sn_versions {
+        out.push(BootRoot { name: scalanative_tools_boot(sn), roots: scalanative_tools_roots(sn), transitive: true });
+    }
+    out
 }
 
 pub(super) fn tool_roots(ws: &Workspace) -> Vec<BootRoot> {

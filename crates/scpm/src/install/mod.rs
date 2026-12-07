@@ -14,7 +14,6 @@ use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::graph::Graph;
 use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock};
 use crate::machine::Machine;
-use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{ResolveRequest, ResolvedArtifact};
 use crate::workspace::{Scope, Workspace};
@@ -27,7 +26,8 @@ pub use fetch::{classpath_files, fetch_items};
 pub(crate) use plan::classpath_request;
 pub use plan::{
     JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, repl_boot, scala3_uses_repl_artifact,
-    semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot, worker_boot,
+    scalajs_linker_boot, scalanative_tools_boot, semanticdb_boot, semanticdb_enabled, semanticdb_version,
+    test_runner_boot, worker_boot,
 };
 
 use fetch::{fetch_items_of, restore_keys};
@@ -35,7 +35,7 @@ use lock::{LazySidecar, native_notes, record_artifacts, resolve_with_sidecar};
 pub(crate) use plan::plugin_request;
 use plan::{
     BootRoot, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots, host_native_warnings,
-    inputs_hash, semanticdb_roots, tool_roots,
+    inputs_hash, needs_plugin_resolve, platform_boot_roots, semanticdb_roots, tool_roots,
 };
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
@@ -527,13 +527,6 @@ fn install_moving(
     } else {
         (ws, graph)
     };
-    let unsupported: Vec<&str> = ws.variants().filter(|v| v.platform != Platform::Jvm).map(|v| v.id.as_str()).collect();
-    if !unsupported.is_empty() {
-        return Err(InstallError::Unsupported(format!(
-            "locking Scala.js/Native variants is not supported yet (planned for Phase 2): {}",
-            unsupported.join(", ")
-        )));
-    }
     let (repos, machine) = repositories(ws)?;
     let cache = cache::cache_dir();
     let mut warnings = machine.warnings.clone();
@@ -581,7 +574,13 @@ fn install_moving(
     let mut boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
-        scala_versions.iter().flat_map(|v| boot_roots(v)).chain(helper_roots()).chain(semanticdb_roots(ws)?).collect()
+        scala_versions
+            .iter()
+            .flat_map(|v| boot_roots(v))
+            .chain(helper_roots())
+            .chain(semanticdb_roots(ws)?)
+            .chain(platform_boot_roots(ws))
+            .collect()
     };
     boot.extend(tool_roots(ws));
     let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
@@ -663,7 +662,7 @@ fn install_moving(
             labels.push((req.clone(), format!("the {} classpath of {id}", kind.name())));
             requests.insert((id.clone(), kind), req);
         }
-        if !v.compiler_plugins.is_empty() {
+        if needs_plugin_resolve(v) {
             let req = plugin_request(ws, v, &ctx.jdk);
             labels.push((req.clone(), format!("the compiler plugins of {id}")));
             plugin_requests.insert(id.clone(), req);

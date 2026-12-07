@@ -7,7 +7,6 @@ use serde_yaml_ng::Value;
 use crate::config::{GeneratorDef, ModuleFile, RunCommand, ToolDef};
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest};
-use crate::platform::Platform;
 use crate::selector::VariantSelector;
 use crate::version::VersionSpec;
 
@@ -123,6 +122,59 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         && let Err(d) = resolve_scala_versions(ctx, std::slice::from_ref(scala))
     {
         diags.push(ctx.in_ws(d.at_key("toolchain.scala")));
+    }
+    if let Some(scala_js) = &config.toolchain.scala_js {
+        let supported = |v: &str| -> bool {
+            let mut parts = v.split(['.', '-']);
+            matches!(
+                (
+                    parts.next().and_then(|p| p.parse::<u32>().ok()),
+                    parts.next().and_then(|p| p.parse::<u32>().ok())
+                ),
+                (Some(1), Some(m)) if m >= 22
+            )
+        };
+        match VersionSpec::parse(scala_js.as_str()) {
+            Ok(VersionSpec::Exact { version }) if supported(&version) => {}
+            Ok(VersionSpec::Exact { .. }) => diags.push(
+                ctx.in_ws(
+                    Diagnostic::new(format!("unsupported Scala.js version `{}`", scala_js.as_str()))
+                        .at_key("toolchain.scalaJs")
+                        .with_help("use a Scala.js 1.22+ version, e.g. `1.23.0`"),
+                ),
+            ),
+            Ok(_) => diags.push(
+                ctx.in_ws(
+                    Diagnostic::new("`toolchain.scalaJs` must be an exact version")
+                        .at_key("toolchain.scalaJs")
+                        .with_help("use a Scala.js 1.22+ version, e.g. `1.23.0`"),
+                ),
+            ),
+            Err(e) => {
+                diags.push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key("toolchain.scalaJs").with_help(e.help())))
+            }
+        }
+    }
+    if let Some(scala_native) = &config.toolchain.scala_native {
+        match VersionSpec::parse(scala_native.as_str()) {
+            Ok(VersionSpec::Exact { version }) if version.starts_with("0.5.") => {}
+            Ok(VersionSpec::Exact { .. }) => diags.push(
+                ctx.in_ws(
+                    Diagnostic::new(format!("unsupported Scala Native version `{}`", scala_native.as_str()))
+                        .at_key("toolchain.scalaNative")
+                        .with_help("use a Scala Native 0.5.x version, e.g. `0.5.13`"),
+                ),
+            ),
+            Ok(_) => diags.push(
+                ctx.in_ws(
+                    Diagnostic::new("`toolchain.scalaNative` must be an exact version")
+                        .at_key("toolchain.scalaNative")
+                        .with_help("use a Scala Native 0.5.x version, e.g. `0.5.13`"),
+                ),
+            ),
+            Err(e) => diags
+                .push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key("toolchain.scalaNative").with_help(e.help()))),
+        }
     }
     if let Some(jdk) = &config.toolchain.jdk
         && crate::install::jdk_major(jdk).and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m == 0)
@@ -290,9 +342,7 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
             }
         }
     }
-    if let Some(p) = m.platforms.iter().find(|p| **p != Platform::Jvm) {
-        out.push(not_supported(at("platforms"), &format!("the `{p}` platform"), 2));
-    }
+    // No `platforms` gate: `jvm`, `js`, and `native` are all supported.
     for (gen_name, gen_def) in &m.generators {
         out.extend(generator_checks(gen_name, gen_def, &at(&format!("generators.{gen_name}")), depth));
     }

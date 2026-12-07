@@ -178,6 +178,12 @@ pub struct Toolchain {
     /// Default Scala version (or `catalog:`/`catalog:<name>`, looked up under the key `scala`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scala: Option<Ver>,
+    /// Scala.js version (e.g. `1.23.0`). Defaults to `1.23.0` when any variant targets `js`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scala_js: Option<Ver>,
+    /// Scala Native version (e.g. `0.5.13`). Defaults to `0.5.13` when any variant targets `native`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scala_native: Option<Ver>,
 }
 
 /// A repository: a well-known name (`central`) or a full definition.

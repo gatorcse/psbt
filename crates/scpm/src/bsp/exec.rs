@@ -550,8 +550,10 @@ impl Server {
                 b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
                 return Ok(true);
             }
-            let mut ok = true;
-            for v in with_tests {
+            let (runnable, link_ok) =
+                compile::link_tests(b.tc, &with_tests, b.handle, b.reporter).map_err(|e| e.to_string())?;
+            let mut ok = link_ok;
+            for v in runnable {
                 if b.flag.load(Ordering::SeqCst) {
                     return Ok(false);
                 }
@@ -587,6 +589,10 @@ impl Server {
             let scope = compile::Scope { tests: false, runtime: true };
             if !compile::compile(b.tc, &b.model.graph, &target_set, scope, b.handle).map_err(|e| e.to_string())? {
                 return Ok(false);
+            }
+            if v.platform != crate::platform::Platform::Jvm {
+                compile::link_variant(b.tc, v, false, Some(&spec.main), &spec.args, b.handle, b.reporter)
+                    .map_err(|e| e.to_string())?;
             }
             let task = format!("{}#run", v.id);
             b.reporter.emit(Event::TaskStart { task: task.clone() });
@@ -636,7 +642,8 @@ impl Server {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start java: {e}"))?;
+        let program = cmd.get_program().to_string_lossy().into_owned();
+        let mut child = cmd.spawn().map_err(|e| format!("cannot start {program}: {e}"))?;
         *lock(&self.program) = Some(child.id());
         // A cancel that came before the program was registered.
         if b.flag.load(Ordering::SeqCst) {

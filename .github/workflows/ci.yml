@@ -69,7 +69,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          install_args: rust mr-boxington coursier java sbt
+          install_args: rust mr-boxington coursier java sbt node
+      - name: Ensure clang is installed for Scala Native tests
+        run: |
+          if ! command -v clang++ >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y clang
+          fi
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: test

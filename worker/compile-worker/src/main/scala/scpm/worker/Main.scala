@@ -17,7 +17,7 @@ object Main:
     // plugins, Zinc) goes to stderr, which the CLI keeps as a log.
     val protocolOut = FileOutputStream(FileDescriptor.out)
     System.setOut(System.err)
-    Server(Output(protocolOut), ZincCompiler(), System.exit).serve(System.in)
+    Server(Output(protocolOut), ZincCompiler(), System.exit, LinkerLoader()).serve(System.in)
     System.exit(0)
 
 /**
@@ -25,7 +25,7 @@ object Main:
  * is answered `crashed`; any other fatal JVM error is answered `crashed` and then ends the process
  * through `exit`, since the worker is shared and cannot be trusted afterwards.
  */
-final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
+final class Server(out: Output, compiler: CompileService, exit: Int => Unit, linkers: LinkerLoader = LinkerLoader()):
   private final class Job(val thread: Thread, val cancelled: AtomicBoolean)
 
   private val jobs = ConcurrentHashMap[Long, Job]()
@@ -81,6 +81,22 @@ final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
           CompileParams.nullLists(request.params) ++ Validation.compile(params) match
             case Nil      => startCompile(id, params)
             case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
+        case "linkJs" =>
+          val params = request.params.decode[LinkJsParams]
+          LinkJsParams.nullLists(request.params) ++ Validation.linkJs(params) match
+            case Nil =>
+              startLink(id, params.target) { cancelled =>
+                linkers.useJs(params.linkerClasspath)(_.link(id, params, cancelled, out.event))
+              }
+            case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
+        case "linkNative" =>
+          val params = request.params.decode[LinkNativeParams]
+          LinkNativeParams.nullLists(request.params) ++ Validation.linkNative(params) match
+            case Nil =>
+              startLink(id, params.target) { cancelled =>
+                linkers.useNative(params.linkerClasspath)(_.link(id, params, cancelled, out.event))
+              }
+            case problems => out.error(Some(id), "bad_request", problems.mkString("; "))
         case "cancel" =>
           Option(jobs.get(request.params.decode[CancelParams].requestId)).foreach(_.cancelled.set(true))
           out.result(id, Empty())
@@ -106,6 +122,28 @@ final class Server(out: Output, compiler: CompileService, exit: Int => Unit):
         out.result(id, CompileResult(CompileStatus.Crashed, elapsedMs(start), 0, noop = false, Some(e.toString)))
       case e: VirtualMachineError =>
         try out.result(id, CompileResult(CompileStatus.Crashed, elapsedMs(start), 0, noop = false, Some(e.toString)))
+        finally exit(3)
+      case e: Throwable =>
+        e.printStackTrace()
+        out.error(Some(id), "internal", e.toString)
+    finally jobs.remove(id)
+
+  private def startLink(id: Long, target: String)(run: AtomicBoolean => LinkResult): Unit =
+    val cancelled = AtomicBoolean()
+    val thread = Thread(null, () => runLink(id, cancelled)(run), s"link-$id-$target", Server.StackSize)
+    if jobs.putIfAbsent(id, Job(thread, cancelled)) != null then
+      out.error(Some(id), "bad_request", s"request id $id is already running")
+    else thread.start()
+
+  private def runLink(id: Long, cancelled: AtomicBoolean)(run: AtomicBoolean => LinkResult): Unit =
+    val start = System.nanoTime()
+    try out.result(id, run(cancelled))
+    catch
+      case e: StackOverflowError =>
+        e.printStackTrace()
+        out.result(id, LinkResult(CompileStatus.Crashed, elapsedMs(start), message = Some(e.toString)))
+      case e: VirtualMachineError =>
+        try out.result(id, LinkResult(CompileStatus.Crashed, elapsedMs(start), message = Some(e.toString)))
         finally exit(3)
       case e: Throwable =>
         e.printStackTrace()

@@ -3,7 +3,7 @@
 `scpm` is a **Cargo-like build and workspace tool for Scala**. Instead of compiling and executing a Scala meta-build just to understand your project, `scpm` reads declarative YAML manifests (`scpm-workspace.yaml` and `scpm.yaml`), locks dependencies into `scpm-lock.yaml`, and orchestrates Coursier, Zinc, and test runners from a native Rust CLI.
 
 ::: warning Pre-Alpha Status
-`scpm` is under heavy active development. Core JVM dependency locking, incremental compilation, `generators:`, forked testing, `scpm console`, `scpm add`/`update`, CI reporting, `scpm doctor`, IDE generation, BSP, and MCP work today; Scala.js/Native, portable remote compile caching, and `scpm publish` are still on the roadmap. Read [Current Status & Roadmap](/status) for the full breakdown.
+`scpm` is under heavy active development. Core JVM, Scala.js, and Scala Native dependency locking, incremental compilation and linking, `generators:`, forked testing, `scpm console`, `scpm add`/`update`, CI reporting, `scpm doctor`, IDE generation, BSP, and MCP work today; portable remote compile caching and `scpm publish` are still on the roadmap. Read [Current Status & Roadmap](/status) for the full breakdown.
 :::
 
 ## What makes `scpm` different in Scala

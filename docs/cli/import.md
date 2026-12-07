@@ -44,7 +44,7 @@ scpm import sbt --from-export sbt-export.json --dry-run
 | `sbt-scalafmt`, `sbt-scalafix` | Warned; run standalone `scalafmt` / `scalafix` via `mise` |
 | `sbt-buildinfo`, `sbt-protoc`, `smithy4s`, `sbt-twirl` | Warned with detected hints (migrate to declarative `generators:`) |
 | `sbt-assembly`, `sbt-native-packager` | Warned with recipe using `scpm classpath --kind runtime` / `mise` |
-| `ScalaJSPlugin`, `ScalaNativePlugin`, `scalajs-bundler` | Skips non-JVM targets with warning (`platforms: [js, native]` planned in Phase 2, `#46`) |
+| `ScalaJSPlugin`, `ScalaNativePlugin`, `scalajs-bundler` | Skips non-JVM targets with warning (`platforms: [js, native]` auto-import is not implemented yet) |
 | `sbt-ci-release`, `sbt-pgp`, `sbt-sonatype`, `sbt-dynver`, `sbt-mima` | Preserves `publish:` & `versionScheme:`; warns (`scpm publish` / `change` planned in Phase 4, `#54`) |
 | `sbt-updates`, `sbt-dependency-check` | Warned (planned `scpm outdated`/`update` and `scpm audit`) |
 | Unrecognized AutoPlugins | Warned by plugin FQCN and affected modules |

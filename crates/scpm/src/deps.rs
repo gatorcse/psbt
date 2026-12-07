@@ -20,7 +20,6 @@ use crate::ide;
 use crate::install::{self, ClasspathKind, InstallError, InstallOptions, InstallSummary, classpath_request};
 use crate::journal::Writer;
 use crate::lockfile::Lockfile;
-use crate::platform::Platform;
 use crate::repo::Repo;
 use crate::resolver::{ResolverSlot, Sidecar};
 use crate::semver::MavenVersion;
@@ -1153,7 +1152,7 @@ fn collect_variant_metadata(
         }
     };
     for v in ws.variants() {
-        if !selected.contains(&v.id) || v.platform != Platform::Jvm {
+        if !selected.contains(&v.id) {
             continue;
         }
         let mut reqs = Vec::new();
