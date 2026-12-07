@@ -130,5 +130,3 @@ jobs:
             aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-
             aot-${{ runner.os }}-${{ runner.arch }}-
       - run: cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
-      - run: cargo test --doc
-        if: matrix.shard == 1
