@@ -32,14 +32,6 @@ abstract class PlatformTestRunnerBase extends PlatformTestRunnerService:
       candidateNames: List[String]
   )(f: List[Framework] => A): A
 
-  override def discover(params: PlatformRunParams, out: PlatformTestOutput): PlatformDiscoverResult =
-    withRunContext(params, out) { (frameworks, discoveryLoader) =>
-      val suites = discoverSuites(params, frameworks, discoveryLoader).map { (fw, taskDefs) =>
-        PlatformDiscoveredSuite(fw.name(), taskDefs.map(_.fullyQualifiedName()))
-      }
-      PlatformDiscoverResult("ok", suites)
-    }
-
   override def run(params: PlatformRunParams, out: PlatformTestOutput): PlatformRunResult =
     val startNanos = System.nanoTime()
     var passed = 0

@@ -11,8 +11,8 @@ import scala.util.control.NonFatal
 /**
  * Forked test runner for Scala.js (`NodeJSEnv` + `TestAdapter`) and Scala Native (`TestAdapter`).
  *
- * Speaks the exact same JSON-line protocol on stdin/stdout as `scpm.testrunner.Main` (`run`,
- * `discover`, `test.suite.start`, `test.case`, `test.suite.end`, `log`).
+ * Speaks the JSON-line protocol on stdin/stdout matching `scpm.testrunner.Main` for `run`
+ * (`test.suite.start`, `test.case`, `test.suite.end`, `log`).
  */
 object PlatformTestMain:
   private final case class FailurePayload(
@@ -34,7 +34,6 @@ object PlatformTestMain:
   private final case class LogEvent(t: String = "log", level: String, message: String)
   private final case class EventNotification(method: String = "event", params: RawJson)
   private final case class RunResponse(id: Long, result: PlatformRunResult)
-  private final case class DiscoverResponse(id: Long, result: PlatformDiscoverResult)
   private final case class TestErrorResponse(id: Option[Long], error: ErrorBody)
 
   private given JsonValueCodec[TestCaseEvent] =
@@ -48,7 +47,6 @@ object PlatformTestMain:
   private given JsonValueCodec[EventNotification] =
     JsonCodecMaker.make(CodecMakerConfig.withTransientDefault(false))
   private given JsonValueCodec[RunResponse] = JsonCodecMaker.make
-  private given JsonValueCodec[DiscoverResponse] = JsonCodecMaker.make
   private given JsonValueCodec[TestErrorResponse] =
     JsonCodecMaker.make(CodecMakerConfig.withTransientNone(false))
 
@@ -67,14 +65,12 @@ object PlatformTestMain:
       }
 
     var reqId: Long = 0L
-    var method: String = ""
     var params: PlatformRunParams = null
     try
       val req = readFromString[Request](line, RawJson.readerConfig)
       reqId = req.id
-      method = req.method
-      if method != "run" && method != "discover" then
-        writeJson(TestErrorResponse(Some(reqId), ErrorBody("unknown_method", s"unknown method: $method")))
+      if req.method != "run" then
+        writeJson(TestErrorResponse(Some(reqId), ErrorBody("unknown_method", s"unknown method: ${req.method}")))
         System.exit(2)
       params = req.params.decode[PlatformRunParams]
     catch
@@ -143,30 +139,17 @@ object PlatformTestMain:
     watcher.start()
 
     val loader = LinkerLoader(capacity = 1)
-    if method == "discover" then
-      val res =
-        try loader.useTestRunner(params.platform, params.linkerClasspath)(_.discover(params, out))
-        catch
-          case e: Throwable =>
-            e.printStackTrace()
-            PlatformDiscoverResult("crashed", Nil, Some(Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)))
-      stdout.close()
-      stderr.close()
-      answered.set(true)
-      writeJson(DiscoverResponse(reqId, res))
-      System.exit(0)
-    else
-      val res =
-        try loader.useTestRunner(params.platform, params.linkerClasspath)(_.run(params, out))
-        catch
-          case e: Throwable =>
-            e.printStackTrace()
-            PlatformRunResult("crashed", 0, 0, 0, 0L, Some(Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)))
-      stdout.close()
-      stderr.close()
-      answered.set(true)
-      writeJson(RunResponse(reqId, res))
-      System.exit(0)
+    val res =
+      try loader.useTestRunner(params.platform, params.linkerClasspath)(_.run(params, out))
+      catch
+        case e: Throwable =>
+          e.printStackTrace()
+          PlatformRunResult("crashed", 0, 0, 0, 0L, Some(Option(e.getMessage).filter(_.nonEmpty).getOrElse(e.toString)))
+    stdout.close()
+    stderr.close()
+    answered.set(true)
+    writeJson(RunResponse(reqId, res))
+    System.exit(0)
 
   private def failBadRequest(protocol: PrintStream, id: Option[Long], message: String): Unit =
     val bytes = writeToArray(TestErrorResponse(id, ErrorBody("bad_request", message)))

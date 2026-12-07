@@ -333,6 +333,15 @@ class GreetingSuite extends munit.FunSuite {
         scpm(tmp.path(), &cache).args(["why", "-F", "app@js-3", "org.scala-js:scalajs-library_2.13"]).output().unwrap();
     assert!(why.status.success(), "why stderr: {}", String::from_utf8_lossy(&why.stderr));
 
+    // `scpm ide launch app@js-3:test --print-command` preserves the run log and outputs `PlatformTestMain`.
+    let launch_test = scpm(tmp.path(), &cache)
+        .args(["--json", "ide", "launch", "app@js-3:test", "--print-command"])
+        .output()
+        .unwrap();
+    assert!(launch_test.status.success(), "ide launch stderr: {}", String::from_utf8_lossy(&launch_test.stderr));
+    let launch_doc: Value = serde_json::from_slice(&launch_test.stdout).unwrap();
+    assert!(launch_doc["args"].as_array().is_some_and(|a| a.iter().any(|x| x == "scpm.worker.PlatformTestMain")));
+
     // Frozen `scpm ci` passes across JS & JVM variants.
     let ci = scpm(tmp.path(), &cache).args(["ci"]).output().unwrap();
     assert!(ci.status.success(), "ci stderr: {}", String::from_utf8_lossy(&ci.stderr));

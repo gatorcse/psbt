@@ -223,15 +223,6 @@ final case class PlatformRunResult(
 object PlatformRunResult:
   given JsonValueCodec[PlatformRunResult] = JsonCodecMaker.make
 
-final case class PlatformDiscoveredSuite(framework: String, classes: List[String])
-final case class PlatformDiscoverResult(
-    status: String,
-    suites: List[PlatformDiscoveredSuite],
-    message: Option[String] = None
-)
-object PlatformDiscoverResult:
-  given JsonValueCodec[PlatformDiscoverResult] = JsonCodecMaker.make
-
 final case class Empty()
 object Empty:
   given JsonValueCodec[Empty] = JsonCodecMaker.make

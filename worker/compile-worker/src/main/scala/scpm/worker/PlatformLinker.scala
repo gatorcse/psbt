@@ -28,7 +28,6 @@ trait PlatformTestOutput:
 /** Implemented in `scpm.worker.linker` and loaded dynamically with JS/Native test-adapter jars. */
 trait PlatformTestRunnerService:
   def run(params: PlatformRunParams, out: PlatformTestOutput): PlatformRunResult
-  def discover(params: PlatformRunParams, out: PlatformTestOutput): PlatformDiscoverResult
 
 /**
  * Caches isolated linker class loaders keyed by `linkerClasspath` so multiple workspaces or

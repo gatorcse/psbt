@@ -411,21 +411,7 @@ fn fork_runner(
         run_with_watchdog(spec, on_event, &params, opts.timeout, cancel)?
     } else {
         let linked = ensure_linked(tc, v, true, None, &[], reporter)?;
-        let node_exe = (v.platform == Platform::Js).then(node_executable).transpose()?;
-        let linker_cp = linker_classpath(tc, v)?;
-        let runtime_cp = runtime_classpath(tc, v, true)?;
-        let params = PlatformRunParams {
-            target: v.id.clone(),
-            platform: v.platform.as_str().to_string(),
-            linker_classpath: linker_cp,
-            linked_artifact: linked,
-            node_executable: node_exe,
-            test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
-            classpath: runtime_cp,
-            frameworks: Vec::new(),
-            filters: opts.filters.clone(),
-            test_names: opts.test_names.clone(),
-        };
+        let params = platform_run_params(tc, v, linked, opts.filters.clone(), opts.test_names.clone())?;
         run_with_watchdog(spec, on_event, &params, opts.timeout, cancel)?
     };
     let remaining = opts.timeout.map(|t| t.saturating_sub(run.started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
@@ -488,6 +474,31 @@ fn run_with_watchdog<P: serde::Serialize>(
         let _ = w.join();
     }
     Ok(WatchdogRun { runner, result, started })
+}
+
+/// Builds the `PlatformRunParams` payload sent to `scpm.worker.PlatformTestMain`.
+pub fn platform_run_params(
+    tc: &Toolchain,
+    v: &Variant,
+    linked_artifact: PathBuf,
+    filters: Vec<String>,
+    test_names: Vec<String>,
+) -> Result<PlatformRunParams, CompileError> {
+    let node_executable = (v.platform == Platform::Js).then(node_executable).transpose()?;
+    let linker_classpath = linker_classpath(tc, v)?;
+    let classpath = runtime_classpath(tc, v, true)?;
+    Ok(PlatformRunParams {
+        target: v.id.clone(),
+        platform: v.platform.as_str().to_string(),
+        linker_classpath,
+        linked_artifact,
+        node_executable,
+        test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
+        classpath,
+        frameworks: Vec::new(),
+        filters,
+        test_names,
+    })
 }
 
 /// `.scpm/out/<id>/test-reports/junit.xml`, one `<testsuite>` per suite. A crashed or timed-out
