@@ -90,7 +90,8 @@ fn scpm_with_daemon(dir: &Path, daemon_dir: &Path) -> Command {
         .env("SCPM_WORKER_JAR", worker_jar())
         .env("SCPM_DAEMON_DIR", daemon_dir)
         .env("SCPM_DAEMON_FALLBACK_DIR", daemon_dir)
-        .env("SCPM_DAEMON_IDLE_SECS", "120")
+        .env("SCPM_DAEMON_IDLE_SECS", "60")
+        .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP)
         .env_remove("SCPM_NO_DAEMON")
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
@@ -106,6 +107,7 @@ fn scpm_plain(dir: &Path, daemon_dir: &Path) -> Command {
         .env("SCPM_DAEMON_DIR", daemon_dir)
         .env("SCPM_DAEMON_FALLBACK_DIR", daemon_dir)
         .env("SCPM_NO_DAEMON", "1")
+        .env("SCPM_WORKER_HEAP", shared_daemon::HEAP)
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .timeout(std::time::Duration::from_secs(120));

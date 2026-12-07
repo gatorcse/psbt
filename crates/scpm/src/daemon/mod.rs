@@ -271,7 +271,7 @@ pub(super) fn jvm_options() -> Result<Vec<String>, WorkerError> {
 }
 
 /// `4g` → bytes. At least 16 MB.
-fn parse_size(s: &str) -> Option<u64> {
+pub(crate) fn parse_size(s: &str) -> Option<u64> {
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let n: u64 = s[..digits].parse().ok()?;
     let unit = match s[digits..].to_ascii_lowercase().as_str() {

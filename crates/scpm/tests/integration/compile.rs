@@ -84,7 +84,7 @@ fn scpm(dir: &Path) -> Command {
 /// (and a few others, to keep it covered) take.
 fn cold_scpm(dir: &Path) -> Command {
     let mut cmd = scpm(dir);
-    cmd.env("SCPM_NO_DAEMON", "1");
+    cmd.env("SCPM_NO_DAEMON", "1").env("SCPM_WORKER_HEAP", shared_daemon::HEAP);
     cmd
 }
 
@@ -855,7 +855,8 @@ fn shared_daemon_serves_compiles_and_routes_diagnostics() {
         cmd.env_remove("SCPM_NO_DAEMON")
             .env("SCPM_DAEMON_DIR", daemons.path())
             .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
-            .env("SCPM_DAEMON_IDLE_SECS", "300");
+            .env("SCPM_DAEMON_IDLE_SECS", "60")
+            .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP);
         cmd.args(args).output().unwrap()
     };
     let status = || -> Value {
@@ -940,7 +941,8 @@ impl Daemons {
         cmd.env_remove("SCPM_NO_DAEMON")
             .env("SCPM_DAEMON_DIR", self.path())
             .env("SCPM_DAEMON_FALLBACK_DIR", self.path())
-            .env("SCPM_DAEMON_IDLE_SECS", "300");
+            .env("SCPM_DAEMON_IDLE_SECS", "60")
+            .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP);
         cmd
     }
 
@@ -956,7 +958,9 @@ impl Daemons {
             .env_remove("SCPM_NO_DAEMON")
             .env("SCPM_DAEMON_DIR", self.path())
             .env("SCPM_DAEMON_FALLBACK_DIR", self.path())
-            .env("SCPM_DAEMON_IDLE_SECS", "300");
+            .env("SCPM_DAEMON_IDLE_SECS", "60")
+            .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP)
+            .env("SCPM_WORKER_HEAP", shared_daemon::HEAP);
         cmd
     }
 
@@ -1180,7 +1184,8 @@ fn a_too_long_daemon_dir_falls_back_to_a_short_one() {
         .env_remove("SCPM_NO_DAEMON")
         .env("SCPM_DAEMON_DIR", &long)
         .env("SCPM_DAEMON_FALLBACK_DIR", short.path())
-        .env("SCPM_DAEMON_IDLE_SECS", "300")
+        .env("SCPM_DAEMON_IDLE_SECS", "60")
+        .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP)
         .output()
         .unwrap();
     let elapsed = started.elapsed();

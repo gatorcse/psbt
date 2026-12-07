@@ -18,7 +18,11 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// How long the shared daemon outlives the last compile.
-const IDLE_SECS: &str = "120";
+const IDLE_SECS: &str = "45";
+
+/// Heap limit shared across test compile daemons and non-daemon workers so they converge on one
+/// Leyden AOT cache key instead of minting separate `.aot` files.
+pub const HEAP: &str = "768m";
 
 /// Whether tests use the shared daemon.
 pub fn enabled() -> bool {
@@ -37,7 +41,7 @@ pub fn dir() -> PathBuf {
 /// off). Apply after the defaults: it overrides `SCPM_NO_DAEMON`.
 pub fn env() -> Vec<(&'static str, OsString)> {
     if !enabled() {
-        return vec![("SCPM_NO_DAEMON", "1".into())];
+        return vec![("SCPM_NO_DAEMON", "1".into()), ("SCPM_WORKER_HEAP", HEAP.into())];
     }
     let dir = dir().into_os_string();
     let mut env = vec![
@@ -46,6 +50,8 @@ pub fn env() -> Vec<(&'static str, OsString)> {
         // Never the user's own `/tmp/scpm-<uid>`.
         ("SCPM_DAEMON_FALLBACK_DIR", dir),
         ("SCPM_DAEMON_IDLE_SECS", IDLE_SECS.into()),
+        ("SCPM_DAEMON_HEAP", HEAP.into()),
+        ("SCPM_WORKER_HEAP", HEAP.into()),
     ];
     // The worker jar's path is part of the daemon key (and of compile fingerprints): spell it
     // the same way in every test (an `scpm` that looks for the jar itself may spell it
