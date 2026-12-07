@@ -1,0 +1,40 @@
+.github/workflows/ci.yml
+  h_1f1269b1d0739b 132
+crates/scpm/src/bsp/mod.rs
+  h_1f1269b1d0739b 834-835,837
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 129,1020
+crates/scpm/tests/integration/cli.rs
+  h_1f1269b1d0739b 31,871,1294
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 953,1319-1325,1360-1366,1393,1556-1561,1583
+crates/scpm/tests/integration/deps.rs
+  h_1f1269b1d0739b 36,529
+crates/scpm/tests/integration/fixture_lock.rs
+  h_1f1269b1d0739b 53
+crates/scpm/tests/integration/ide.rs
+  h_1f1269b1d0739b 66-71,791
+crates/scpm/tests/integration/import.rs
+  h_1f1269b1d0739b 20
+crates/scpm/tests/integration/install.rs
+  h_1f1269b1d0739b 60-65,978,1070,1290,1578
+crates/scpm/tests/integration/resolver.rs
+  h_1f1269b1d0739b 36,161,264,280,555-557,652-657,702,719,732-737,1171,1292,1394-1395
+crates/scpm/tests/integration/shared_daemon.rs
+  h_1f1269b1d0739b 39,41,50
+crates/scpm/tests/integration/test_cache.rs
+  h_1f1269b1d0739b 1,4-8,16,20,31-39,42,75-90,170-193
+crates/scpm/tests/integration/worktree.rs
+  h_1f1269b1d0739b 90,107,488
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c55a4267c47004a1aa4fd2d20c3786225e3a9aba",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
