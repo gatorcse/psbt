@@ -1,0 +1,19 @@
+crates/scpm/src/rpc.rs
+  s_49bfd43707a9d4::t_1ae2d4aa13522b 135-142,448-453,833-835,846-848,853-856
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5870aef4ee1e75f0c22a4b160733505c2ac757a8",
+  "prompts": {},
+  "sessions": {
+    "s_49bfd43707a9d4": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "855d9350-bcff-40d6-b78a-7e00490cbb8a",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
