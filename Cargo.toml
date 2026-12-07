@@ -17,6 +17,12 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Opt-in profile for interactive debugger sessions (`cargo build --profile debugging`);
+# inherits `dev`'s dependency `debug = false` override while enabling full debuginfo for scpm.
+[profile.debugging]
+inherits = "dev"
+debug = true
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
