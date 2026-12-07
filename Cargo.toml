@@ -9,6 +9,14 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/gatorcse/scpm"
 rust-version = "1.100"
 
+# Line tables keep full file:line panic backtraces in scpm and tests while
+# avoiding massive DWARF info on dependencies that slows linking and bloats target/.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [profile.release]
 lto = "thin"
 codegen-units = 1
