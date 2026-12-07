@@ -27,6 +27,9 @@ pub(super) struct TargetRef {
 /// The workspace as the server last loaded it, with the build targets derived from it.
 pub(super) struct Model {
     pub(super) ws: Workspace,
+    /// Workspace root formatted as the BSP client named it (`rootUri`), preserving any
+    /// symlinks when it canonicalizes to `ws.root`; otherwise `ws.root`.
+    pub(super) display_root: PathBuf,
     pub(super) graph: Graph,
     pub(super) lock: Lockfile,
     /// Config and lock files with their modification time and size when loaded.
@@ -47,6 +50,17 @@ impl Model {
 
     pub(super) fn uri(&self, variant: &str, test: bool) -> Option<&String> {
         self.uris.get(&(variant.to_string(), test))
+    }
+
+    /// Rewrites workspace-internal paths from canonical `ws.root` to `display_root`, leaving
+    /// external paths (e.g. Coursier cache jars) unchanged.
+    pub(super) fn display_path(&self, path: &Path) -> PathBuf {
+        if self.display_root != self.ws.root
+            && let Ok(rel) = path.strip_prefix(&self.ws.root)
+        {
+            return self.display_root.join(rel);
+        }
+        path.to_path_buf()
     }
 }
 
@@ -261,10 +275,20 @@ pub(super) struct LoadFailure {
 /// change.
 const TRANSIENT_RETRY: std::time::Duration = std::time::Duration::from_secs(30);
 
+fn resolve_display_root(ws_root: &Path, client_root: Option<&Path>) -> PathBuf {
+    if let Some(cr) = client_root
+        && cr.canonicalize().is_ok_and(|canon| canon == ws_root)
+    {
+        return cr.to_path_buf();
+    }
+    ws_root.to_path_buf()
+}
+
 /// Loads the workspace, installs (re-locking a stale lock, as every CLI command does) and
 /// derives the build targets. Warnings go to `warn`.
 fn load_model(
     start: &Path,
+    client_root: Option<&Path>,
     resolver: Arc<crate::resolver::ResolverSlot>,
     warn: &dyn Fn(String),
 ) -> Result<(Model, StampCache), LoadError> {
@@ -272,6 +296,7 @@ fn load_model(
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
+    let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
     let graph = Graph::build(&ws).map_err(config)?;
     let (lock, summary) =
@@ -297,7 +322,7 @@ fn load_model(
     // What the test target decisions saw, so the stamp can't record something else.
     let mut observed: HashMap<PathBuf, bool> = HashMap::new();
     for m in &ws.modules {
-        let base = ws.root.join(&m.dir);
+        let base = display_root.join(&m.dir);
         for v in &m.variants {
             for test in [false, true] {
                 if test && !has_test_target(&ws, v, &mut observed) {
@@ -350,7 +375,7 @@ fn load_model(
         let target = json!({
             "id": {"uri": uri},
             "displayName": id,
-            "baseDirectory": dir_uri(&ws.root.join(&m.dir)),
+            "baseDirectory": dir_uri(&display_root.join(&m.dir)),
             "tags": tags,
             "languageIds": languages,
             "dependencies": deps,
@@ -373,7 +398,7 @@ fn load_model(
     }
     drop(tc);
     let (stamp, cache) = stamp_after_load(&ws, started, &observed, lock_seen);
-    Ok((Model { ws, graph, lock, stamp, targets, by_uri, uris, signatures }, cache))
+    Ok((Model { ws, display_root, graph, lock, stamp, targets, by_uri, uris, signatures }, cache))
 }
 
 impl Server {
@@ -474,29 +499,31 @@ impl Server {
             lock(&self.stamp_stats).load_calls += 1;
         }
         let start = lock(&self.start).clone();
+        let client_root = lock(&self.client_root).clone();
         let before = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
-        let (model, cache) =
-            match load_model(&start, self.resolver.clone(), &|w| self.log_message(MSG_WARNING, w, None)) {
-                Ok((m, cache)) => (Arc::new(m), cache),
-                Err(LoadError { message: e, transient }) => {
-                    // The revision that failed: if the files changed during the attempt, the new
-                    // revision stays eligible for the next request.
-                    let after = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
-                    let stamp = before.filter(|b| Some(b) == after.as_ref());
-                    let mut failed = lock(&self.failed);
-                    if explicit || failed.as_ref().is_none_or(|f| f.error != e) {
-                        let kept = if previous.is_some() { " (still serving the last good configuration)" } else { "" };
-                        let message = format!("scpm: cannot load the workspace{kept}:\n{e}");
-                        eprintln!("scpm bsp: {message}");
-                        self.notify("build/showMessage", json!({"type": MSG_ERROR, "message": message}));
-                    }
-                    *failed = Some(LoadFailure { stamp, error: e.clone(), at: std::time::Instant::now(), transient });
-                    return match previous {
-                        Some(m) if !explicit => Ok(m),
-                        _ => Err(internal(e)),
-                    };
+        let (model, cache) = match load_model(&start, client_root.as_deref(), self.resolver.clone(), &|w| {
+            self.log_message(MSG_WARNING, w, None)
+        }) {
+            Ok((m, cache)) => (Arc::new(m), cache),
+            Err(LoadError { message: e, transient }) => {
+                // The revision that failed: if the files changed during the attempt, the new
+                // revision stays eligible for the next request.
+                let after = previous.as_ref().map(|m| self.current_stamp(&m.ws, Freshness::Fresh));
+                let stamp = before.filter(|b| Some(b) == after.as_ref());
+                let mut failed = lock(&self.failed);
+                if explicit || failed.as_ref().is_none_or(|f| f.error != e) {
+                    let kept = if previous.is_some() { " (still serving the last good configuration)" } else { "" };
+                    let message = format!("scpm: cannot load the workspace{kept}:\n{e}");
+                    eprintln!("scpm bsp: {message}");
+                    self.notify("build/showMessage", json!({"type": MSG_ERROR, "message": message}));
                 }
-            };
+                *failed = Some(LoadFailure { stamp, error: e.clone(), at: std::time::Instant::now(), transient });
+                return match previous {
+                    Some(m) if !explicit => Ok(m),
+                    _ => Err(internal(e)),
+                };
+            }
+        };
         #[cfg(test)]
         {
             let mut stats = lock(&self.stamp_stats);
@@ -571,5 +598,6 @@ pub(super) fn test_model(start: &Path) -> (Model, StampCache) {
     }
     let lock_seen = stat_meta(&ws.root.join(LOCK_FILE));
     let (stamp, cache) = stamp_after_load(&ws, started, &observed, lock_seen);
-    (Model { ws, graph, lock, stamp, targets, by_uri, uris, signatures: BTreeMap::new() }, cache)
+    let display_root = ws.root.clone();
+    (Model { ws, display_root, graph, lock, stamp, targets, by_uri, uris, signatures: BTreeMap::new() }, cache)
 }

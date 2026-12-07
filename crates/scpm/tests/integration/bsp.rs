@@ -115,8 +115,13 @@ impl Client {
 
     /// [`Client::start`] with the client's `displayName` (Metals gets a SemanticDB hint).
     fn start_as(ws: &Path, daemons: Daemon, name: &str) -> Client {
-        let root = ws.canonicalize().unwrap();
-        let stderr = root.join(".bsp-test-stderr.log");
+        Client::start_with_root(&ws.canonicalize().unwrap(), daemons, name)
+    }
+
+    /// Starts the server using `root` verbatim as `rootUri` (preserving symlinks).
+    fn start_with_root(root: &Path, daemons: Daemon, name: &str) -> Client {
+        let root = root.to_path_buf();
+        let stderr = root.canonicalize().unwrap_or_else(|_| root.clone()).join(".bsp-test-stderr.log");
         let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
         cmd.arg("bsp")
             .current_dir(&root)
@@ -538,7 +543,7 @@ fn targets_options_and_environments() {
     let ids = |method: &str| -> Vec<String> {
         let mut ids: Vec<String> = notes
             .iter()
-            .filter(|n| n["method"] == method && n["params"]["taskId"]["parents"].is_array())
+            .filter(|n| n["method"] == method)
             .map(|n| n["params"]["taskId"]["id"].as_str().unwrap().to_string())
             .collect();
         ids.sort();
@@ -550,6 +555,14 @@ fn targets_options_and_environments() {
     deduped.dedup();
     assert_eq!(deduped, finishes, "a task finished twice: {notes:#?}");
     assert_eq!(finishes.len(), 4, "{notes:#?}");
+    assert!(
+        notes
+            .iter()
+            .filter(|n| matches!(n["method"].as_str(), Some("build/taskStart" | "build/taskFinish")))
+            .all(|n| n["params"]["taskId"].get("parents").is_none()),
+        "{notes:#?}"
+    );
+    assert!(!notes.iter().any(|n| n["method"] == "build/taskProgress"), "{notes:#?}");
 
     let cleaned = c.ok("buildTarget/cleanCache", json!({"targets": [t_test]}));
     assert_eq!(cleaned["cleaned"], true);
@@ -599,7 +612,17 @@ fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
         .iter()
         .find(|n| n["params"]["dataKind"] == "compile-report" && n["params"]["data"]["target"] == t_app)
         .unwrap();
-    assert_eq!(app_report["params"]["status"], 2, "app is skipped after util failed");
+    assert_eq!(
+        (app_report["params"]["status"].as_u64(), app_report["params"]["data"]["errors"].as_u64()),
+        (Some(3), Some(0)),
+        "app is skipped (cancelled, 0 errors) after util failed"
+    );
+    assert_eq!(
+        notes.iter().filter(|n| n["method"] == "build/taskFinish" && n["params"]["status"] == 2).count(),
+        1,
+        "only util should finish with STATUS_ERROR: {notes:#?}"
+    );
+    assert!(!notes.iter().any(|n| n["method"] == "build/taskProgress"), "{notes:#?}");
     assert!(!c.stderr_text().contains("without the shared daemon"), "{}", c.stderr_text());
 
     // Fixed: the file's diagnostics are cleared with an empty reset.
@@ -623,6 +646,38 @@ fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
             .iter()
             .filter(|n| n["params"]["dataKind"] == "compile-report")
             .all(|n| n["params"]["data"]["noOp"] == true)
+    );
+
+    // Compiling main + test while main has 1 error reports STATUS_ERROR on main only and
+    // STATUS_CANCELLED on test (S2: no umbrella error or skipped-task error inflation).
+    let t_test = c.target("app@jvm-3:test");
+    let broken_app = ws.path().join("modules/app/src/main/scala/app/BrokenApp.scala");
+    fs::write(&broken_app, "package app\n\nval bad: Int = \"nope\"\n").unwrap();
+    let r = c.ok("buildTarget/compile", json!({"targets": [t_app, t_test], "originId": "c3"}));
+    assert_eq!(r["statusCode"], 2, "{r}");
+    let notes = c.take_notifications();
+    let app_report = notes
+        .iter()
+        .find(|n| n["params"]["dataKind"] == "compile-report" && n["params"]["data"]["target"] == t_app)
+        .unwrap();
+    assert_eq!(
+        (app_report["params"]["status"].as_u64(), app_report["params"]["data"]["errors"].as_u64()),
+        (Some(2), Some(1)),
+        "{app_report:#}"
+    );
+    let test_report = notes
+        .iter()
+        .find(|n| n["params"]["dataKind"] == "compile-report" && n["params"]["data"]["target"] == t_test)
+        .unwrap();
+    assert_eq!(
+        (test_report["params"]["status"].as_u64(), test_report["params"]["data"]["errors"].as_u64()),
+        (Some(3), Some(0)),
+        "{test_report:#}"
+    );
+    assert_eq!(
+        notes.iter().filter(|n| n["method"] == "build/taskFinish" && n["params"]["status"] == 2).count(),
+        1,
+        "only failing target finishes with STATUS_ERROR: {notes:#?}"
     );
     c.shutdown();
 }
@@ -912,10 +967,23 @@ fn semanticdb_for_metals() {
     c.ok("workspace/buildTargets", json!({}));
     let hint = c.wait_notification(Duration::from_secs(5), |n| n["method"] == "build/showMessage");
     assert!(hint["params"]["message"].as_str().unwrap().contains("semanticdb: true"), "{hint}");
-    c.shutdown();
+    c.take_notifications();
 
     let ws_yaml = ws.path().join("scpm-workspace.yaml");
     fs::write(&ws_yaml, fs::read_to_string(&ws_yaml).unwrap() + "ide:\n  semanticdb: true\n").unwrap();
+    c.ok("workspace/reload", json!({}));
+    let notes = c.take_notifications();
+    assert!(
+        notes.iter().any(|n| {
+            n["method"] == "build/logMessage"
+                && n["params"]["type"] == 3
+                && n["params"]["message"].as_str().is_some_and(|m| m.contains("SemanticDB is now enabled"))
+        }),
+        "expected info log when SemanticDB enabled via reload: {notes:#?}"
+    );
+    assert!(!notes.iter().any(|n| n["method"] == "build/showMessage"), "{notes:#?}");
+    c.shutdown();
+
     let mut c = Client::start_as(ws.path(), Daemon::Shared, "Metals");
     let (t_app, t_util2) = (c.target("app@jvm-3"), c.target("util@jvm-2.13"));
     let scalac = c.ok("buildTarget/scalacOptions", json!({"targets": [t_app, t_util2]}));
@@ -1475,4 +1543,89 @@ fn debug_session_cleaned_up_on_shutdown() {
         assert!(Instant::now() < deadline, "debug adapter still listening on {addr} after BSP shutdown");
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_root_uri_preserves_client_paths() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let canon = ws.path().canonicalize().unwrap();
+    let link_parent = tempfile::tempdir().unwrap();
+    let link = link_parent.path().canonicalize().unwrap().join("ws-link");
+    std::os::unix::fs::symlink(&canon, &link).unwrap();
+
+    let link_prefix = scpm::ide::file_uri(&link);
+    let canon_str = canon.display().to_string();
+
+    let mut c = Client::start_with_root(&link, Daemon::Shared, "IntelliJ");
+    let (t_app, t_test) = (c.target("app@jvm-3"), c.target("app@jvm-3:test"));
+
+    let targets = c.ok("workspace/buildTargets", json!({}));
+    let app_target = targets["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == t_app)
+        .unwrap_or_else(|| panic!("missing {t_app}: {targets:#}"));
+    let base_dir = app_target["baseDirectory"].as_str().unwrap();
+    assert!(base_dir.starts_with(&link_prefix), "{base_dir} vs {link_prefix}");
+    assert!(!base_dir.contains(&canon_str), "{base_dir}");
+
+    let sources = c.ok("buildTarget/sources", json!({"targets": [t_app]}));
+    let src_uri = items(&sources)[0]["sources"][0]["uri"].as_str().unwrap();
+    assert!(src_uri.starts_with(&link_prefix), "{src_uri}");
+
+    let resources = c.ok("buildTarget/resources", json!({"targets": [t_app]}));
+    let res_uris = strings(&items(&resources)[0]["resources"]);
+    assert!(res_uris.iter().all(|u| u.starts_with(&link_prefix)), "{res_uris:?}");
+
+    let outputs = c.ok("buildTarget/outputPaths", json!({"targets": [t_app]}));
+    let out_uri = items(&outputs)[0]["outputPaths"][0]["uri"].as_str().unwrap();
+    assert!(out_uri.starts_with(&link_prefix), "{out_uri}");
+
+    let scalac = c.ok("buildTarget/scalacOptions", json!({"targets": [t_app]}));
+    let scalac_item = &items(&scalac)[0];
+    let class_dir = scalac_item["classDirectory"].as_str().unwrap();
+    assert!(class_dir.starts_with(&link_prefix), "{class_dir}");
+    let scalac_cp = strings(&scalac_item["classpath"]);
+    assert!(scalac_cp.iter().any(|u| u.starts_with(&link_prefix)), "{scalac_cp:?}");
+    assert!(!scalac_cp.iter().any(|u| u.contains(&canon_str)), "{scalac_cp:?}");
+
+    let run_env = c.ok("buildTarget/jvmRunEnvironment", json!({"targets": [t_app]}));
+    let run_item = &items(&run_env)[0];
+    assert!(run_item["workingDirectory"].as_str().unwrap().starts_with(&link_prefix), "{run_item:#}");
+    let run_cp = strings(&run_item["classpath"]);
+    assert!(run_cp.iter().any(|u| u.starts_with(&link_prefix)), "{run_cp:?}");
+    assert!(!run_cp.iter().any(|u| u.contains(&canon_str)), "{run_cp:?}");
+
+    let test_env = c.ok("buildTarget/jvmTestEnvironment", json!({"targets": [t_test]}));
+    let test_item = &items(&test_env)[0];
+    assert!(test_item["workingDirectory"].as_str().unwrap().starts_with(&link_prefix), "{test_item:#}");
+    let test_cp = strings(&test_item["classpath"]);
+    assert!(test_cp.iter().any(|u| u.starts_with(&link_prefix)), "{test_cp:?}");
+    assert!(!test_cp.iter().any(|u| u.contains(&canon_str)), "{test_cp:?}");
+
+    let inv = c.ok(
+        "buildTarget/inverseSources",
+        json!({"textDocument": {"uri": c.uri("modules/app/src/main/scala/app/Main.scala")}}),
+    );
+    assert_eq!(inv["targets"], json!([t_app]), "{inv:#}");
+
+    let broken = ws.path().join("modules/util/src/main/scala-3/util/Broken.scala");
+    fs::write(&broken, "package util\n\nval broken: Int = \"nope\"\n").unwrap();
+    let r = c.ok("buildTarget/compile", json!({"targets": [t_app], "originId": "sym1"}));
+    assert_eq!(r["statusCode"], 2, "{r}");
+    let notes = c.take_notifications();
+    let diag = notes
+        .iter()
+        .find(|n| n["method"] == "build/publishDiagnostics")
+        .unwrap_or_else(|| panic!("expected publishDiagnostics: {notes:#?}"));
+    let diag_uri = diag["params"]["textDocument"]["uri"].as_str().unwrap();
+    assert!(diag_uri.starts_with(&link_prefix), "{diag_uri} vs {link_prefix}");
+    assert!(!diag_uri.contains(&canon_str), "{diag_uri}");
+
+    c.shutdown();
 }

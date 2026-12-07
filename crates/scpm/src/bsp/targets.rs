@@ -15,7 +15,7 @@ use crate::testing::{self, DiscoveryOutcome, test_classes_dir};
 
 use super::model::{Model, TargetRef};
 use super::protocol::{bsp_diagnostic, classpath_uri, dir_uri, internal, uri_to_path};
-use super::{INVALID_PARAMS, MSG_ERROR, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
+use super::{INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
 
 pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
     let v = model.variant(r);
@@ -32,11 +32,14 @@ pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
 impl Server {
     pub(super) fn semanticdb_hint(&self, model: &Model) {
         let scala = model.ws.variants().any(|v| v.scala.is_some());
-        if self.metals.load(Ordering::SeqCst)
-            && scala
-            && !install::semanticdb_enabled(&model.ws)
-            && !self.semanticdb_hinted.swap(true, Ordering::SeqCst)
-        {
+        if !self.metals.load(Ordering::SeqCst) || !scala {
+            return;
+        }
+        if install::semanticdb_enabled(&model.ws) {
+            if self.semanticdb_hinted.swap(false, Ordering::SeqCst) {
+                self.log_message(MSG_INFO, "SemanticDB is now enabled".to_string(), None);
+            }
+        } else if !self.semanticdb_hinted.swap(true, Ordering::SeqCst) {
             self.notify(
                 "build/showMessage",
                 json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.ws.settings_file())}),
@@ -111,8 +114,8 @@ impl Server {
             items.push(json!({
                 "target": {"uri": r.uri},
                 "options": if scala { opts.scalac } else { opts.javac },
-                "classpath": classpath.iter().map(|p| classpath_uri(p)).collect::<Vec<_>>(),
-                "classDirectory": dir_uri(&out),
+                "classpath": classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
+                "classDirectory": dir_uri(&model.display_path(&out)),
             }));
         }
         Ok(json!({"items": items}))
@@ -218,9 +221,13 @@ impl Server {
             let test = tests || r.test;
             let classpath = testing::runtime_classpath_unchecked(&tc, v, test).map_err(internal)?;
             let cwd = if tests {
-                model.ws.module(&v.module).map(|m| model.ws.root.join(&m.dir)).unwrap_or_else(|| model.ws.root.clone())
+                model
+                    .ws
+                    .module(&v.module)
+                    .map(|m| model.display_root.join(&m.dir))
+                    .unwrap_or_else(|| model.display_root.clone())
             } else {
-                model.ws.root.clone()
+                model.display_root.clone()
             };
             let main_classes: Vec<Value> = if tests {
                 Vec::new()
@@ -229,7 +236,7 @@ impl Server {
             };
             items.push(json!({
                 "target": {"uri": r.uri},
-                "classpath": classpath.iter().map(|p| classpath_uri(p)).collect::<Vec<_>>(),
+                "classpath": classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
                 "jvmOptions": v.jvm_options,
                 "workingDirectory": file_uri(&cwd),
                 "environmentVariables": v.env,
