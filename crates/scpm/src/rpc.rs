@@ -134,6 +134,14 @@ pub mod compile {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(rename_all = "camelCase")]
+    pub struct StatsResult {
+        pub heap_used_bytes: u64,
+        pub heap_committed_bytes: u64,
+        pub heap_max_bytes: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
     pub struct Pos {
         pub line: u64,
         pub col: u64,
@@ -436,6 +444,12 @@ pub mod daemon {
         pub workspaces: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub heap: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub heap_used_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub heap_committed_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub heap_max_bytes: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub jvm_options: Option<Vec<String>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -816,6 +830,9 @@ mod tests {
             clients_total: Some(4),
             workspaces: Some(vec!["/ws".into()]),
             heap: Some("2g".into()),
+            heap_used_bytes: Some(310 * 1024 * 1024),
+            heap_committed_bytes: Some(512 * 1024 * 1024),
+            heap_max_bytes: Some(2 * 1024 * 1024 * 1024),
             jvm_options: Some(vec!["-Xmx2g".into()]),
             worker_pid: Some(5678),
             worker_rss_kb: Some(409600),
@@ -826,9 +843,16 @@ mod tests {
         };
         let wire = serde_json::to_value(&running).unwrap();
         assert_eq!(wire["activeRequests"], 1);
+        assert_eq!(wire["heapUsedBytes"], 310_u64 * 1024 * 1024);
+        assert_eq!(wire["heapCommittedBytes"], 512_u64 * 1024 * 1024);
+        assert_eq!(wire["heapMaxBytes"], 2_u64 * 1024 * 1024 * 1024);
         assert_eq!(wire["workerRssKb"], 409600);
         assert_eq!(wire.get("error"), None);
         assert_eq!(serde_json::from_value::<daemon::DaemonStatus>(wire).unwrap(), running);
+
+        let minimal: daemon::DaemonStatus = serde_json::from_str(r#"{"key":"k0","state":"running"}"#).unwrap();
+        assert_eq!(minimal.heap_used_bytes, None);
+        assert_eq!(minimal.heap_max_bytes, None);
 
         let stop_res: daemon::StopResult = serde_json::from_str(r#"{"activeRequests":3}"#).unwrap();
         assert_eq!(stop_res.active_requests, 3);

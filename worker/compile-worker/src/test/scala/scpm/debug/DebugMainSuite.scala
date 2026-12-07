@@ -212,3 +212,31 @@ class DebugMainSuite extends FunSuite:
       Await.result(handle.future, 5.seconds)
     finally handle.cancel()
   }
+
+  test("ScpmDebuggee refuses to launch when adapter is already closing") {
+    val spec = DebugSpec(
+      mode = "main",
+      name = "closing-test",
+      scalaVersion = Some("3.9.0"),
+      javaHome = Some(System.getProperty("java.home")),
+      javaBin = "java",
+      workingDirectory = System.getProperty("user.dir"),
+      mainClass = Some("unused.Main")
+    )
+    val logger = new Logger:
+      def debug(msg: => String): Unit = ()
+      def info(msg: => String): Unit = ()
+      def warn(msg: => String): Unit = ()
+      def error(msg: => String): Unit = ()
+      def trace(t: => Throwable): Unit = ()
+    val listener = new DebuggeeListener:
+      def onListening(address: InetSocketAddress): Unit = ()
+      def out(line: String): Unit = ()
+      def err(line: String): Unit = ()
+      def testResult(data: ch.epfl.scala.debugadapter.testing.TestSuiteSummary): Unit = ()
+    var registered = false
+    val handle = new ScpmDebuggee(spec, logger, _ => registered = true, _ => (), () => true).run(listener)
+    val err = Await.result(handle.future.failed, 5.seconds)
+    assert(err.getMessage.contains("shutting down"), s"unexpected error: ${err.getMessage}")
+    assert(!registered)
+  }

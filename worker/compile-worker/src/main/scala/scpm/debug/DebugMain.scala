@@ -195,21 +195,41 @@ object DebugMain:
       override def trace(t: => Throwable): Unit =
         sendLine(writeToString(AdapterLogEvent("error", s"${t.getClass.getName}: ${t.getMessage}")))
 
-    val activeProcess = new AtomicReference[Process]()
-    val debuggee = new ScpmDebuggee(spec, logger, p => activeProcess.set(p))
-    val toolsResolver = new ScpmToolsResolver(spec, resolveDeps)
-    val server = LoopbackDebugServer(debuggee, toolsResolver, logger, DebugConfig.default.copy(gracePeriod = 30.seconds))
-    val localUri = server.uri.toString
+    val closing = new AtomicBoolean(false)
+    val activeProcesses = ConcurrentHashMap.newKeySet[Process]()
 
-    Runtime.getRuntime.addShutdownHook(new Thread(() => {
-      server.close()
-      val p = activeProcess.get()
+    def destroyProcess(p: Process): Unit =
       if p != null && p.isAlive then
         try
           p.descendants().forEach(_.destroyForcibly())
           p.destroyForcibly()
+          p.waitFor(2, TimeUnit.SECONDS)
+          ()
         catch case _: Throwable => ()
-    }))
+
+    def destroyActiveProcesses(): Unit =
+      activeProcesses.forEach(p => destroyProcess(p))
+      activeProcesses.clear()
+
+    val debuggee = new ScpmDebuggee(
+      spec,
+      logger,
+      p => activeProcesses.add(p),
+      p => activeProcesses.remove(p),
+      () => closing.get()
+    )
+    val toolsResolver = new ScpmToolsResolver(spec, resolveDeps)
+    val server = LoopbackDebugServer(debuggee, toolsResolver, logger, DebugConfig.default.copy(gracePeriod = 30.seconds))
+    val localUri = server.uri.toString
+
+    def shutdownAll(): Unit =
+      closing.set(true)
+      destroyActiveProcesses()
+      try server.close()
+      catch case _: Throwable => ()
+      destroyActiveProcesses()
+
+    Runtime.getRuntime.addShutdownHook(new Thread(() => shutdownAll()))
 
     val stdinThread = new Thread(
       () => {
@@ -232,28 +252,27 @@ object DebugMain:
             p.tryFailure(new RuntimeException("debug adapter stdin closed"))
             ()
           }
-          server.close()
+          shutdownAll()
       },
       "scpm-debug-stdin"
     )
     stdinThread.setDaemon(true)
     stdinThread.start()
 
+    var exitCode = 0
     try
       sendLine(writeToString(ListeningEvent(localUri)))
       val running = server.run()
       Await.result(running, Duration.Inf)
+    catch
+      case _: Throwable if closing.get() => ()
+      case t: Throwable =>
+        exitCode = 1
+        sendLine(writeToString(AdapterLogEvent("error", s"scpm debug adapter failed: ${t.getMessage}")))
     finally
-      server.close()
-      val p = activeProcess.get()
-      if p != null && p.isAlive then
-        try
-          p.descendants().forEach(_.destroyForcibly())
-          p.destroyForcibly()
-          p.waitFor(2, TimeUnit.SECONDS)
-        catch case _: Throwable => ()
+      shutdownAll()
       executor.shutdownNow()
-    System.exit(0)
+    System.exit(exitCode)
 
   /** Parses the bound JDWP TCP port from a HotSpot `dt_socket` listening banner line. */
   def parseJdwpPort(line: String): Option[Int] =
@@ -325,7 +344,13 @@ private final class ScpmToolsResolver(
   override def resolveDecoder(sv: ScalaVersion): Try[Seq[Path]] =
     resolveCached(List(s"${BuildInfo.organization}:${BuildInfo.decoderName}_3:${BuildInfo.version}"))
 
-private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProcess: Process => Unit) extends Debuggee:
+private final class ScpmDebuggee(
+    spec: DebugSpec,
+    logger: Logger,
+    registerProcess: Process => Unit,
+    unregisterProcess: Process => Unit = _ => (),
+    isClosed: () => Boolean = () => false
+) extends Debuggee:
   override def name: String = spec.name
 
   override def scalaVersion: ScalaVersion =
@@ -407,6 +432,12 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProces
       if Files.isDirectory(root) then pb.directory(root.toFile)
     spec.env.foreach { case (k, v) => pb.environment().put(k, v) }
 
+    if isClosed() then
+      promise.tryFailure(new RuntimeException("debug adapter is shutting down"))
+      return new CancelableFuture[Unit]:
+        override def future: Future[Unit] = promise.future
+        override def cancel(): Unit = ()
+
     val process =
       try pb.start()
       catch
@@ -417,6 +448,16 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProces
             override def cancel(): Unit = ()
 
     registerProcess(process)
+    if isClosed() then
+      try
+        process.descendants().forEach(_.destroyForcibly())
+        process.destroyForcibly()
+      catch case _: Throwable => ()
+      unregisterProcess(process)
+      promise.tryFailure(new RuntimeException("debug adapter is shutting down"))
+      return new CancelableFuture[Unit]:
+        override def future: Future[Unit] = promise.future
+        override def cancel(): Unit = ()
     val stdinWriter = new BufferedWriter(new OutputStreamWriter(process.getOutputStream, UTF_8))
 
     def handleBanner(line: String): Boolean =
@@ -552,6 +593,7 @@ private final class ScpmDebuggee(spec: DebugSpec, logger: Logger, registerProces
           case e: Throwable =>
             promise.tryFailure(e)
         finally
+          unregisterProcess(process)
           try stdinWriter.close()
           catch case _: Throwable => ()
         ()

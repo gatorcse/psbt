@@ -1835,7 +1835,35 @@ fn daemon_top_reports_empty_and_running_daemon_snapshots() {
     assert!(running_json.status.success());
     let snap: Value = serde_json::from_slice(&running_json.stdout).unwrap();
     assert_eq!(snap["daemons"].as_array().unwrap().len(), 1, "{snap:#}");
-    assert_eq!(snap["daemons"][0]["state"], "running", "{snap:#}");
+    let d0 = &snap["daemons"][0];
+    assert_eq!(d0["state"], "running", "{snap:#}");
+    assert!(d0["heapUsedBytes"].as_u64().is_some_and(|n| n > 0), "{snap:#}");
+    assert!(d0["heapMaxBytes"].as_u64().is_some_and(|max| max >= d0["heapUsedBytes"].as_u64().unwrap()), "{snap:#}");
+    let data_line = table.lines().nth(1).expect("daemon top data row");
+    let heap_col = data_line.split_whitespace().nth(5).expect("HEAP column");
+    let (used_part, max_part) = heap_col
+        .split_once('/')
+        .unwrap_or_else(|| panic!("expected used/max in HEAP column, got {heap_col:?} in:\n{table}"));
+    assert!(
+        used_part.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && max_part.chars().next().is_some_and(|c| c.is_ascii_digit()),
+        "expected numeric used/max in HEAP column, got {heap_col:?} in:\n{table}"
+    );
+
+    // Polling `daemon top` / `daemon/status` must not reset the daemon's idle timer.
+    let idle_before = d0["idleSeconds"].as_u64().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1200));
+    let running_json_later = Command::cargo_bin("scpm")
+        .unwrap()
+        .args(["--json", "daemon", "top"])
+        .env("SCPM_DAEMON_DIR", daemons.path())
+        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+        .output()
+        .unwrap();
+    assert!(running_json_later.status.success());
+    let snap_later: Value = serde_json::from_slice(&running_json_later.stdout).unwrap();
+    let idle_after = snap_later["daemons"][0]["idleSeconds"].as_u64().unwrap();
+    assert!(idle_after > idle_before, "polling daemon top must not reset idle timer: {idle_before} -> {idle_after}");
 
     // Invalid --interval returns usage exit 2.
     let bad = Command::cargo_bin("scpm")

@@ -20,7 +20,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 #[cfg(unix)]
-use crate::rpc::compile::{CancelParams, InitializeParams};
+use crate::rpc::compile::{CancelParams, InitializeParams, StatsResult};
 #[cfg(unix)]
 use crate::rpc::daemon::{DaemonStatus, PruneWorkspacesResult, StopParams, StopResult};
 #[cfg(unix)]
@@ -108,14 +108,25 @@ struct State {
 }
 
 #[cfg(unix)]
+const WORKER_STATS_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[cfg(unix)]
 impl State {
     fn touch(&self) {
         *crate::lock(&self.last_activity) = Instant::now();
     }
 
+    fn worker_stats(&self) -> Option<StatsResult> {
+        if self.stopping.load(Ordering::SeqCst) || !self.worker.is_alive() {
+            return None;
+        }
+        self.worker.request_typed_timeout("stats", &Empty {}, Some(WORKER_STATS_TIMEOUT)).ok()
+    }
+
     fn status(&self) -> DaemonStatus {
         let heap = self.jvm_options.iter().find_map(|o| o.strip_prefix("-Xmx")).unwrap_or_default().to_string();
         let active = self.active.load(Ordering::SeqCst);
+        let stats = self.worker_stats();
         DaemonStatus {
             key: self.key.clone(),
             state: "running".into(),
@@ -130,6 +141,9 @@ impl State {
             clients_total: Some(self.clients_total.load(Ordering::SeqCst)),
             workspaces: Some(crate::lock(&self.workspaces).iter().cloned().collect()),
             heap: Some(heap),
+            heap_used_bytes: stats.map(|s| s.heap_used_bytes),
+            heap_committed_bytes: stats.map(|s| s.heap_committed_bytes),
+            heap_max_bytes: stats.map(|s| s.heap_max_bytes),
             jvm_options: Some(self.jvm_options.clone()),
             worker_pid: self.init["pid"].as_u64(),
             worker_rss_kb: None,

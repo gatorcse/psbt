@@ -1,8 +1,12 @@
 package scpm.worker
 
-import java.io.{ ByteArrayInputStream, ByteArrayOutputStream }
+import com.github.plokhotnyuk.jsoniter_scala.core.*
+
+import java.io.{ ByteArrayInputStream, ByteArrayOutputStream, PipedInputStream, PipedOutputStream }
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.Files
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ServerSuite extends munit.FunSuite:
@@ -77,4 +81,41 @@ class ServerSuite extends munit.FunSuite:
     val (responses, exits) = serve(compile(1, "oom"))
     assert(responses(0).startsWith("""{"id":1,"result":{"status":"crashed""""), responses(0))
     assertEquals(exits, List(3))
+  }
+
+  test("answers stats immediately even while a compile is running") {
+    val compileStarted = CountDownLatch(1)
+    val releaseCompile = CountDownLatch(1)
+    val blockingCompiler = new CompileService:
+      def compile(id: Long, params: CompileParams, cancelled: AtomicBoolean, emit: Event => Unit): CompileResult =
+        compileStarted.countDown()
+        releaseCompile.await(5, TimeUnit.SECONDS)
+        CompileResult(CompileStatus.Ok, 1, 0, noop = false)
+
+    val inWriter = PipedOutputStream()
+    val inReader = PipedInputStream(inWriter)
+    val out = ByteArrayOutputStream()
+    val serverThread = Thread(() => Server(Output(out), blockingCompiler, _ => ()).serve(inReader), "test-server")
+    serverThread.start()
+    try
+      inWriter.write((compile(1, "slow") + "\n").getBytes(UTF_8))
+      inWriter.flush()
+      assert(compileStarted.await(5, TimeUnit.SECONDS))
+      inWriter.write("""{"id":2,"method":"stats"}""" .getBytes(UTF_8))
+      inWriter.write('\n')
+      inWriter.flush()
+
+      val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+      while !out.toString(UTF_8).contains(""""id":2""") && System.nanoTime() < deadline do Thread.sleep(10)
+      val statsLine = out.toString(UTF_8).linesIterator.find(_.contains(""""id":2""")).getOrElse(fail("missing stats response"))
+      val stats = readFromString[ResultResponse](statsLine).result.decode[StatsResult]
+      assert(stats.heapCommittedBytes > 0L, stats.toString)
+      assert(stats.heapMaxBytes >= stats.heapCommittedBytes, stats.toString)
+      assert(stats.heapUsedBytes >= 0L && stats.heapUsedBytes <= stats.heapCommittedBytes, stats.toString)
+    finally
+      releaseCompile.countDown()
+      inWriter.write("""{"id":3,"method":"shutdown"}""" .getBytes(UTF_8))
+      inWriter.write('\n')
+      inWriter.close()
+      serverThread.join(5000)
   }

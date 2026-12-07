@@ -54,3 +54,10 @@ class ProtocolSuite extends munit.FunSuite:
         """"range":null,"code":null,"message":"boom","rendered":null,"actions":[]},"method":"event"}"""
     )
   }
+
+  test("stats result encodes heap metrics") {
+    val stats = StatsResult(heapUsedBytes = 1024L, heapCommittedBytes = 2048L, heapMaxBytes = 4096L)
+    val encoded = writeToString(stats)
+    assertEquals(encoded, """{"heapUsedBytes":1024,"heapCommittedBytes":2048,"heapMaxBytes":4096}""")
+    assertEquals(readFromString[StatsResult](encoded), stats)
+  }

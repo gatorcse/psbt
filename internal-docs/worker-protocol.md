@@ -122,6 +122,12 @@ different targets run in parallel), unless it finished first, in which case its 
 response stands. Cancelling an unknown or already-completed request is a no-op and still
 returns `{}`; no request ever gets a second response.
 
+### `stats`
+
+`params`: `{}` → `result`: `{"heapUsedBytes": ..., "heapCommittedBytes": ..., "heapMaxBytes": ...}`.
+Returns current JVM `Runtime.getRuntime` heap metrics immediately on the worker's stdin loop
+without triggering GC or blocking running compilations.
+
 ### `shutdown`
 
 `params`: `{}` → `result`: `{}`, then the process exits 0. Compilations still running are
