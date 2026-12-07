@@ -17,6 +17,29 @@ use super::model::{Model, TargetRef};
 use super::protocol::{bsp_diagnostic, classpath_uri, dir_uri, internal, uri_to_path};
 use super::{INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
 
+fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String> {
+    if model.display_root == model.ws.root {
+        return options;
+    }
+    let rewrite = |value: &str| model.display_path(Path::new(value)).display().to_string();
+    let mut i = 0;
+    while i < options.len() {
+        if matches!(options[i].as_str(), "-sourceroot" | "-semanticdb-target") && i + 1 < options.len() {
+            options[i + 1] = rewrite(&options[i + 1]);
+            i += 2;
+            continue;
+        }
+        for prefix in ["-P:semanticdb:sourceroot:", "-P:semanticdb:targetroot:", "-Xplugin:"] {
+            if let Some(rest) = options[i].strip_prefix(prefix) {
+                options[i] = format!("{prefix}{}", rewrite(rest));
+                break;
+            }
+        }
+        i += 1;
+    }
+    options
+}
+
 pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
     let v = model.variant(r);
     let mut classes: Vec<String> = if r.test { Vec::new() } else { v.main_class.iter().cloned().collect() };
@@ -113,7 +136,7 @@ impl Server {
             };
             items.push(json!({
                 "target": {"uri": r.uri},
-                "options": if scala { opts.scalac } else { opts.javac },
+                "options": if scala { display_scalac_options(&model, opts.scalac) } else { opts.javac },
                 "classpath": classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
                 "classDirectory": dir_uri(&model.display_path(&out)),
             }));

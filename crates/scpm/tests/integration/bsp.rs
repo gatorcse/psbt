@@ -1552,16 +1552,19 @@ fn symlinked_root_uri_preserves_client_paths() {
         return;
     }
     let ws = locked_workspace("app");
+    let ws_yaml = ws.path().join("scpm-workspace.yaml");
+    fs::write(&ws_yaml, fs::read_to_string(&ws_yaml).unwrap() + "ide:\n  semanticdb: true\n").unwrap();
     let canon = ws.path().canonicalize().unwrap();
     let link_parent = tempfile::tempdir().unwrap();
     let link = link_parent.path().canonicalize().unwrap().join("ws-link");
     std::os::unix::fs::symlink(&canon, &link).unwrap();
 
+    let link_str = link.display().to_string();
     let link_prefix = scpm::ide::file_uri(&link);
     let canon_str = canon.display().to_string();
 
     let mut c = Client::start_with_root(&link, Daemon::Shared, "IntelliJ");
-    let (t_app, t_test) = (c.target("app@jvm-3"), c.target("app@jvm-3:test"));
+    let (t_app, t_util2, t_test) = (c.target("app@jvm-3"), c.target("util@jvm-2.13"), c.target("app@jvm-3:test"));
 
     let targets = c.ok("workspace/buildTargets", json!({}));
     let app_target = targets["targets"]
@@ -1586,13 +1589,29 @@ fn symlinked_root_uri_preserves_client_paths() {
     let out_uri = items(&outputs)[0]["outputPaths"][0]["uri"].as_str().unwrap();
     assert!(out_uri.starts_with(&link_prefix), "{out_uri}");
 
-    let scalac = c.ok("buildTarget/scalacOptions", json!({"targets": [t_app]}));
+    let scalac = c.ok("buildTarget/scalacOptions", json!({"targets": [t_app, t_util2]}));
     let scalac_item = &items(&scalac)[0];
     let class_dir = scalac_item["classDirectory"].as_str().unwrap();
     assert!(class_dir.starts_with(&link_prefix), "{class_dir}");
     let scalac_cp = strings(&scalac_item["classpath"]);
     assert!(scalac_cp.iter().any(|u| u.starts_with(&link_prefix)), "{scalac_cp:?}");
     assert!(!scalac_cp.iter().any(|u| u.contains(&canon_str)), "{scalac_cp:?}");
+    let app_opts = strings(&scalac_item["options"]);
+    assert!(app_opts.windows(2).any(|w| w == ["-sourceroot", link_str.as_str()]), "{app_opts:?}");
+    assert!(
+        app_opts
+            .windows(2)
+            .any(|w| w == ["-semanticdb-target".to_string(), format!("{link_str}/.scpm/out/app@jvm-3/classes")]),
+        "{app_opts:?}"
+    );
+    assert!(!app_opts.iter().any(|o| o.contains(&canon_str)), "{app_opts:?}");
+    let util2_opts = strings(&items(&scalac)[1]["options"]);
+    assert!(util2_opts.contains(&format!("-P:semanticdb:sourceroot:{link_str}")), "{util2_opts:?}");
+    assert!(
+        util2_opts.contains(&format!("-P:semanticdb:targetroot:{link_str}/.scpm/out/util@jvm-2.13/classes")),
+        "{util2_opts:?}"
+    );
+    assert!(!util2_opts.iter().any(|o| o.contains(&canon_str)), "{util2_opts:?}");
 
     let run_env = c.ok("buildTarget/jvmRunEnvironment", json!({"targets": [t_app]}));
     let run_item = &items(&run_env)[0];
