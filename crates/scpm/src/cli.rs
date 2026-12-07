@@ -1564,8 +1564,7 @@ fn compile_variant_for_launch(
     let _guard = compile::workspace_lock(&tc.ws.root).map_err(|e| Failure::Command(e.to_string()))?;
     let started = std::time::Instant::now();
     // Build output goes to stderr only; stdout belongs to the launched program or `--print-command`.
-    let mode = if json_on_error { Mode::Json } else { Mode::Text };
-    let reporter = std::sync::Arc::new(Reporter::new(mode, &tc.ws.root, &run_id()));
+    let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &tc.ws.root, &run_id()));
     if json_on_error {
         reporter.emit(Event::RunStart { run: run_id(), command: command.into() });
     }
@@ -1576,7 +1575,8 @@ fn compile_variant_for_launch(
     handle.shutdown();
     if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
         if json_on_error {
-            reporter.finish(command, false, started.elapsed().as_millis() as u64, None);
+            let doc = reporter.finish(command, false, started.elapsed().as_millis() as u64, None);
+            print_json(&doc)?;
         }
         return Err(Failure::Silent);
     }
