@@ -501,6 +501,12 @@ pub fn platform_run_params(
     })
 }
 
+/// Writes a synthetic `junit.xml` error case when test linking fails so JUnit consumers do not
+/// silently omit the failed variant after [`clear_reports_of`] removed any previous report.
+pub(crate) fn write_link_error_junit(root: &Path, v: &Variant, message: &str) -> std::io::Result<()> {
+    write_junit(root, v, "junit.xml", &[], TaskStatus::Crashed, Some(message))
+}
+
 /// `.scpm/out/<id>/test-reports/junit.xml`, one `<testsuite>` per suite. A crashed or timed-out
 /// run adds a synthetic error case so CI never shows it as green.
 fn write_junit(

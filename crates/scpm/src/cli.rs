@@ -1139,6 +1139,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 &reporter,
             )?;
             let mut extra_jvm_options = jvm_opts;
+            if !extra_jvm_options.is_empty() && v.platform != crate::platform::Platform::Jvm {
+                eprintln!("warning: ignoring --jvm-opt for {} variant `{}`", v.platform, v.id);
+            }
             if let Some(port) = debug {
                 extra_jvm_options.push(testing::jdwp_option(port));
             }

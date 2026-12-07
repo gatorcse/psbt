@@ -1180,8 +1180,15 @@ pub fn link_tests<'a>(
             match link_variant_task(tc, v, true, None, &[], worker, reporter) {
                 Ok(Ok(_)) => runnable.push(v),
                 // `link_variant_task` already emitted `TaskEnd` for linker and worker failures;
-                // continue linking and testing the remaining variants rather than aborting the run.
-                Ok(Err(_)) | Err(CompileError::Worker(_)) => all_ok = false,
+                // record a synthetic JUnit error report and keep linking/testing remaining variants.
+                Ok(Err(msg)) => {
+                    all_ok = false;
+                    let _ = crate::testing::write_link_error_junit(&tc.ws.root, v, &msg);
+                }
+                Err(CompileError::Worker(e)) => {
+                    all_ok = false;
+                    let _ = crate::testing::write_link_error_junit(&tc.ws.root, v, &e.to_string());
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -1225,6 +1232,8 @@ fn link_variant_task(
     let task = format!("{}#{}", v.id, if test { "link-test" } else { "link" });
     reporter.emit(Event::TaskStart { task: task.clone() });
     let started = Instant::now();
+    // Clear any previous stamp before relinking so a cancelled or partial output cannot match old inputs.
+    let _ = fs::remove_file(&plan.stamp_file);
 
     let res = match v.platform {
         Platform::Js => worker.link_js(&LinkJsParams {

@@ -519,4 +519,7 @@ testDependencies:
     );
     let jvm_junit = tmp.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
     assert!(jvm_junit.is_file(), "JVM tests did not run when JS link failed: {doc}");
+    let js_junit = tmp.path().join(".scpm/out/app@js-3/test-reports/junit.xml");
+    assert!(js_junit.is_file(), "failed JS link must record an error junit.xml: {doc}");
+    assert!(fs::read_to_string(&js_junit).unwrap().contains("<error "), "{js_junit:?}");
 }
