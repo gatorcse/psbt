@@ -141,9 +141,10 @@ impl Client {
                     .env("SCPM_DAEMON_DIR", dir)
                     // Never the user's own `/tmp/scpm-<uid>` when the temp path is too long for sockets.
                     .env("SCPM_DAEMON_FALLBACK_DIR", dir)
-                    .env("SCPM_DAEMON_IDLE_SECS", "300")
+                    .env("SCPM_DAEMON_IDLE_SECS", "60")
+                    .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP)
             }
-            Daemon::Off => cmd.env("SCPM_NO_DAEMON", "1"),
+            Daemon::Off => cmd.env("SCPM_NO_DAEMON", "1").env("SCPM_WORKER_HEAP", shared_daemon::HEAP),
         };
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
@@ -1018,6 +1019,7 @@ fn semanticdb_for_metals() {
         .env("COURSIER_CACHE", test_cache::coursier_cache())
         .env("SCPM_WORKER_JAR", scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).unwrap())
         .env("SCPM_NO_DAEMON", "1")
+        .env("SCPM_WORKER_HEAP", shared_daemon::HEAP)
         .env_remove("CI")
         .output()
         .unwrap();
