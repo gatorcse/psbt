@@ -40,8 +40,9 @@ pub fn dir() -> PathBuf {
 /// Environment for a command that should use the shared daemon (or no daemon, when sharing is
 /// off). Apply after the defaults: it overrides `SCPM_NO_DAEMON`.
 pub fn env() -> Vec<(&'static str, OsString)> {
+    let aot_dir = crate::test_cache::aot_dir().into_os_string();
     if !enabled() {
-        return vec![("SCPM_NO_DAEMON", "1".into()), ("SCPM_WORKER_HEAP", HEAP.into())];
+        return vec![("SCPM_NO_DAEMON", "1".into()), ("SCPM_WORKER_HEAP", HEAP.into()), ("SCPM_AOT_DIR", aot_dir)];
     }
     let dir = dir().into_os_string();
     let mut env = vec![
@@ -52,6 +53,7 @@ pub fn env() -> Vec<(&'static str, OsString)> {
         ("SCPM_DAEMON_IDLE_SECS", IDLE_SECS.into()),
         ("SCPM_DAEMON_HEAP", HEAP.into()),
         ("SCPM_WORKER_HEAP", HEAP.into()),
+        ("SCPM_AOT_DIR", aot_dir),
     ];
     // The worker jar's path is part of the daemon key (and of compile fingerprints): spell it
     // the same way in every test (an `scpm` that looks for the jar itself may spell it

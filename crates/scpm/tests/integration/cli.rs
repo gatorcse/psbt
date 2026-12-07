@@ -28,7 +28,7 @@ fn scpm(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     // Never the developer's own machine settings: an empty user config.
     let config = test_cache::empty_user_config();
-    cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config);
+    cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config).env("SCPM_AOT_DIR", test_cache::aot_dir());
     cmd
 }
 
@@ -868,6 +868,7 @@ fn path_selectors_are_relative_to_the_invocation_directory() {
         .unwrap()
         .current_dir(dir.path())
         .args(["-C", "modules/b", "ls", "-F", "."])
+        .env("SCPM_AOT_DIR", test_cache::aot_dir())
         .assert()
         .success()
         .get_output()
@@ -1290,6 +1291,7 @@ fn write_errors_fail_the_command() {
             .arg("-C")
             .arg(dir.path())
             .args(args)
+            .env("SCPM_AOT_DIR", test_cache::aot_dir())
             .stdout(fs::File::create("/dev/full").unwrap())
             .output()
             .unwrap();

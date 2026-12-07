@@ -33,6 +33,7 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
     cmd.arg("-C")
         .arg(dir)
         .env("COURSIER_CACHE", cache)
+        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env_remove("CI")
@@ -157,6 +158,7 @@ fn a_mapped_native_jar_the_repository_lacks() {
         let out = scpm(ws.path(), cache.path())
             .env_remove("SCPM_JAVA")
             .env("SCPM_JAVA_HOME", &arm)
+            .env("SCPM_NO_AOT", "1")
             .args(args)
             .assert()
             .success();
@@ -259,6 +261,7 @@ fn one_lock_holds_every_systems_classpath() {
     scpm(ws.path(), empty.path())
         .env_remove("SCPM_JAVA")
         .env("SCPM_JAVA_HOME", &linux)
+        .env("SCPM_NO_AOT", "1")
         .args(["install", "--frozen"])
         .assert()
         .success();
@@ -274,6 +277,7 @@ fn one_lock_holds_every_systems_classpath() {
     scpm(ws.path(), empty.path())
         .env_remove("SCPM_JAVA")
         .env("SCPM_JAVA_HOME", &linux)
+        .env("SCPM_NO_AOT", "1")
         .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .args(["install", "--frozen"])
         .assert()
@@ -541,7 +545,9 @@ fn the_resolvers_jars_come_from_the_pinned_list() {
 
     let cache = tempfile::tempdir().unwrap();
     let run_install = |cmd: &mut Command| {
-        cmd.env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt")).env("SCPM_TEST_SKIP_BOOT", "1");
+        cmd.env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt"))
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env("SCPM_NO_AOT", "1");
     };
 
     // 1. Fetches all 19 third-party jars from the configured Maven mirror with credentials.
@@ -638,6 +644,7 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
         let started = std::time::Instant::now();
         let out = scpm(ws.path(), cache.path())
             .env("SCPM_RESOLVER_CLASSPATH", &classes)
+            .env("SCPM_NO_AOT", "1")
             .env("SCPM_TEST_RESOLVER_TIMEOUT_MS", "1500")
             .arg("install")
             .assert()
@@ -654,6 +661,7 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     let started = std::time::Instant::now();
     let out = scpm(ws.path(), cache.path())
         .env("SCPM_RESOLVER_CLASSPATH", &classes)
+        .env("SCPM_NO_AOT", "1")
         .env("SCPM_TEST_RESOLVER_TIMEOUT_MS", "1500")
         .arg("install")
         .assert()
@@ -666,7 +674,12 @@ fn a_sidecar_that_does_not_answer_is_stopped() {
     let stale_v1 = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
         System.out.println(\"{\\\"id\\\":1,\\\"error\\\":{\\\"code\\\":\\\"unsupported_protocol\\\",\\\"message\\\":\\\"the resolver speaks protocol 1, not 2\\\"}}\"); System.out.flush();";
     let Some(classes) = fake_resolver(&ws.path().join("stale-v1"), stale_v1) else { return };
-    let out = scpm(ws.path(), cache.path()).env("SCPM_RESOLVER_CLASSPATH", &classes).arg("install").assert().failure();
+    let out = scpm(ws.path(), cache.path())
+        .env("SCPM_RESOLVER_CLASSPATH", &classes)
+        .env("SCPM_NO_AOT", "1")
+        .arg("install")
+        .assert()
+        .failure();
     let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
     assert!(
         err.contains("expected protocol 2") && err.contains("resolver/stage"),
@@ -1090,6 +1103,7 @@ fn mcp_reuses_persistent_resolver_sidecar_and_recovers_from_crash() {
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
         .args(["-C", ws.path().to_str().unwrap(), "mcp"])
         .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
@@ -1210,6 +1224,7 @@ fn mcp_persistent_resolver_sidecar_stops_on_idle_timeout() {
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
         .args(["-C", ws.path().to_str().unwrap(), "mcp"])
         .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env("SCPM_TEST_RESOLVER_IDLE_MS", "500")
@@ -1311,6 +1326,8 @@ fn resolver_slot_restarts_when_helper_classpath_changes() {
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
         .args(["-C", ws.path().to_str().unwrap(), "mcp"])
         .env("COURSIER_CACHE", cache.path())
+        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
+        .env("SCPM_NO_AOT", "1")
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env("SCPM_RESOLVER_CLASSPATH", &cp_env)

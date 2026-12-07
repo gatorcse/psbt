@@ -846,9 +846,10 @@ mod tests {
         assert_eq!(stats().source_dir_scans, before_ttl.source_dir_scans + 1);
 
         // Editing a known `scpm.yaml` triggers reload immediately on a read-only query without
-        // waiting for `STAMP_TTL`.
+        // waiting for `STAMP_TTL`. Use an invalid key so `load()` fails fast in `workspace::load`
+        // without starting a resolver sidecar or touching user caches.
         let before_edit = stats();
-        std::fs::write(root.join("modules/app/scpm.yaml"), "scala: none\njavacOptions: [-Xlint]\n").unwrap();
+        std::fs::write(root.join("modules/app/scpm.yaml"), "scala: none\nunknownKey: true\n").unwrap();
         let _ = server.route("buildTarget/javacOptions", &target_params, "q", &flag);
         assert_eq!(stats().load_calls, before_edit.load_calls + 1);
         // `load()` runs `before` and `after` fresh checks on failure (+2).

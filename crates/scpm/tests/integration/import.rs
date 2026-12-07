@@ -17,7 +17,7 @@ use crate::{support, test_cache};
 fn scpm(dir: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     let config = test_cache::empty_user_config();
-    cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config);
+    cmd.arg("-C").arg(dir).env("SCPM_CONFIG", config).env("SCPM_AOT_DIR", test_cache::aot_dir());
     cmd
 }
 

@@ -50,6 +50,7 @@ pub fn seed_lock(fixture: &str, fixture_src: &Path, ws_dir: &Path, coursier_cach
         .arg("install")
         .env("COURSIER_CACHE", coursier_cache)
         .env("SCPM_CONFIG", &empty_cfg)
+        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
         .env_remove("CI")
         .env_remove("GITHUB_ACTIONS")
         .env_remove("COURSIER_CREDENTIALS")

@@ -63,7 +63,12 @@ fn scpm(dir: &Path) -> Command {
 
 fn scpm_with_cache(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
-    cmd.arg("-C").arg(dir).env("COURSIER_CACHE", cache).env_remove("CI").env_remove("COURSIER_CREDENTIALS");
+    cmd.arg("-C")
+        .arg(dir)
+        .env("COURSIER_CACHE", cache)
+        .env("SCPM_AOT_DIR", test_cache::aot_dir())
+        .env_remove("CI")
+        .env_remove("COURSIER_CREDENTIALS");
     cmd
 }
 
@@ -783,6 +788,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
             .env("SCPM", &bin)
             .env("MBT_OUTPUT_FILE", &out_file)
             .env("COURSIER_CACHE", cache.path())
+            .env("SCPM_AOT_DIR", test_cache::aot_dir())
             .env_remove("CI")
             .status()
             .unwrap();
