@@ -20,7 +20,9 @@ test-group = 'jvm'
 
 # Quick local iteration profile (`cargo nextest run -P fast`) that inherits the
 # `default` profile settings (including `jvm` throttling and pass output)
-# and skips the slowest redundant E2E variants while retaining coverage for each subsystem.
+# and skips the 15 slowest redundant E2E/stress variants while retaining core
+# coverage for each subsystem (including main-class & test-suite DAP debugging,
+# Scala 3 REPL, and filtered `ci`).
 [profile.fast]
 default-filter = '''
 not (
@@ -34,7 +36,6 @@ not (
     | test(=compile::console_single_module_omits_target_inherits_cwd_and_loads_provided_and_runtime_deps)
     | test(=bsp::debug_session_attach_remote)
     | test(=bsp::debug_session_cleaned_up_on_abnormal_eof)
-    | test(=bsp::debug_session_test_suites_selection_and_multi_suite_results)
     | test(=compile::ci_needs_no_resolver_with_an_up_to_date_lock)
     | test(=compile::ci_reports_test_failures_without_starting_a_daemon)
     | test(=compile::a_client_killed_mid_compile_has_its_compile_cancelled)

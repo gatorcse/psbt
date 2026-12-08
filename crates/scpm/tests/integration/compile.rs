@@ -118,7 +118,8 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
     if !prerequisites() {
         return;
     }
-    // On the cold path on purpose: its own worker JVM, and no daemon (as in CI by default).
+    // Steps 1-2 run on the cold path on purpose (own worker JVM, no daemon, as in CI by default)
+    // from a seeded lock.
     let ws = locked_workspace();
     let (ok, doc) = cold_compile_json(ws.path(), &["--tests"]);
     assert!(ok, "{doc:#}");
@@ -146,7 +147,8 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
     assert!(statuses(&doc).iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
     assert_eq!(fs::metadata(&log).map(|m| m.len()).unwrap_or(0), before, "the worker must not start");
 
-    // Changing a Scala 3-only source recompiles util@jvm-3 (and checks app) but not 2.13.
+    // Changing a Scala 3-only source recompiles util@jvm-3 (and checks app) but not 2.13
+    // (reusing shared_daemon to avoid a second cold Scala 3 JVM).
     let platform = ws.path().join("modules/util/src/main/scala-3/util/Platform.scala");
     fs::write(&platform, "package util\n\nobject Platform:\n  def name: String = \"scala 3!\"\n").unwrap();
     let (ok, doc) = compile_json(ws.path(), &[]);
@@ -420,13 +422,21 @@ fn ci_builds_and_tests_only_what_the_filter_selects() {
 
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
     fixture_lock::seed_lock("app", &src, ws.path(), &test_cache::coursier_cache());
+    let out = scpm(ws.path()).args(["--json", "-F", "app", "ci"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success(), "{doc:#}");
+    // app and what it depends on; not util's Scala 2.13 variant.
+    assert_eq!(
+        task_names(&doc),
+        ["app@jvm-3#compile", "app@jvm-3#test", "app@jvm-3#test-compile", "javalib@jvm#compile", "util@jvm-3#compile"]
+    );
+    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
+
     // A selection without tests compiles only that, and passes.
     let out = scpm(ws.path()).args(["--json", "-F", "javalib", "ci"]).output().unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(out.status.success(), "{doc:#}");
     assert_eq!(task_names(&doc), ["javalib@jvm#compile"]);
-    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
-    assert!(!ws.path().join(".scpm/out/app@jvm-3").exists());
 }
 
 #[test]
@@ -460,8 +470,6 @@ fn ci_reports_test_failures_without_starting_a_daemon() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("ci: FAILED") && err.contains("tests: 2 passed, 1 failed"), "{err}");
-    assert!(ws.path().join(".scpm/out/app@jvm-3").is_dir());
-    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
     let junit = fs::read_to_string(ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml")).unwrap();
     assert!(junit.contains(r#"<testsuite name="app.FailSuite" tests="1" failures="1""#), "{junit}");
 }
@@ -1241,7 +1249,7 @@ fn a_compile_during_a_graceful_stop_does_not_disable_the_daemon() {
     let daemons = Daemons::new();
     let (busy, other) = (locked_workspace(), locked_workspace());
     assert!(daemons.scpm(busy.path()).args(["compile", "javalib"]).output().unwrap().status.success());
-    add_slow_sources_n(busy.path(), 2);
+    add_slow_sources_n(busy.path(), 6);
     let mut compile = daemons
         .std_scpm(busy.path())
         .args(["compile", "util@jvm-3"])
