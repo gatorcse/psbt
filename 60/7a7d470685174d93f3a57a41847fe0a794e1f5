@@ -1,0 +1,76 @@
+README.md
+  h_1f1269b1d0739b 70-71,75,77
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 139-141,169-171,207-208,234-235,470,486-489,491,883,917-933,1000,1008-1015,1085,1091-1095,1098-1105,1110-1120,1248,1555-1569,1571-1578,1580,1582-1583,1585-1598,1600,1602-1626,1628-1635
+crates/scpm/src/config.rs
+  h_1f1269b1d0739b 129,146
+crates/scpm/src/ide/bsp.rs
+  h_1f1269b1d0739b 5,26,187
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 1,42-43,71,83,91
+crates/scpm/src/ide/metals.rs
+  h_1f1269b1d0739b 44,64,332,339,352
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 424-425,454
+crates/scpm/src/import/plugins.rs
+  h_1f1269b1d0739b 130,137
+crates/scpm/src/workspace/mod.rs
+  h_1f1269b1d0739b 57
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 333,335,356
+crates/scpm/tests/integration/ide.rs
+  h_1f1269b1d0739b 1-2,195,255,268,285,299,311,319,345-346,379,387,394,416-421,438,441,469,484,492,546,576,617,628,640,665-666,681,697,700,703,712-725,728,735-739,745,751,770,794,796,798,802,826,833,842,845,882-976
+crates/scpm/tests/integration/resolver.rs
+  h_1f1269b1d0739b 376,388
+docs/cli/bsp.md
+  h_1f1269b1d0739b 3,10-15,22
+docs/cli/ide.md
+  h_1f1269b1d0739b 3,5,10-14,25,30-33,43,48,64,67,69,73,80,83,85,89,91-92
+docs/cli/import.md
+  h_1f1269b1d0739b 43
+docs/cli/index.md
+  h_1f1269b1d0739b 28,32,71,75,96
+docs/cli/run.md
+  h_1f1269b1d0739b 15,38
+docs/cli/test.md
+  h_1f1269b1d0739b 12,20,43
+docs/configuration/module.md
+  h_1f1269b1d0739b 78,88,90
+docs/configuration/workspace.md
+  h_1f1269b1d0739b 97
+docs/ide/bsp.md
+  h_1f1269b1d0739b 7,10,15,17
+docs/ide/index.md
+  h_1f1269b1d0739b 9-11,14
+docs/ide/intellij.md
+  h_1f1269b1d0739b 5,8,23
+docs/ide/metals.md
+  h_1f1269b1d0739b 5,10,19,24,26,28,31-34,37,56,65
+docs/scripts/sync-reference.mjs
+  h_1f1269b1d0739b 249
+docs/status.md
+  h_1f1269b1d0739b 47
+docs/what-is-scpm.md
+  h_1f1269b1d0739b 16
+internal-docs/design.md
+  h_1f1269b1d0739b 29,353,1523,1541,1543,1546,1580,1585,1602,1608,1622,1626,1628,1644,1657,1687
+internal-docs/roadmap.md
+  h_1f1269b1d0739b 67
+schema/module.json
+  h_1f1269b1d0739b 295
+schema/single-module.json
+  h_1f1269b1d0739b 676,863,877,1054
+schema/workspace.json
+  h_1f1269b1d0739b 504,847
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "607a7d470685174d93f3a57a41847fe0a794e1f5",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
