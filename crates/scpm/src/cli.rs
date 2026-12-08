@@ -1573,14 +1573,29 @@ fn compile_variant_for_launch(
     let compiled = compile::compile(tc, graph, &target, scope, &handle);
     // Stop the compile worker handle before launching or printing the command.
     handle.shutdown();
-    if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
-        if json_on_error {
-            let doc = reporter.finish(command, false, started.elapsed().as_millis() as u64, None);
-            print_json(&doc)?;
+    let elapsed = started.elapsed().as_millis() as u64;
+    match compiled {
+        Ok(true) => {
+            if json_on_error {
+                reporter.finish(command, true, elapsed, None);
+            }
+            Ok(())
         }
-        return Err(Failure::Silent);
+        Ok(false) => {
+            if json_on_error {
+                let doc = reporter.finish(command, false, elapsed, None);
+                print_json(&doc)?;
+            }
+            Err(Failure::Silent)
+        }
+        Err(e) => {
+            if json_on_error {
+                let err = run_error_from_compile(&e);
+                reporter.finish(command, false, elapsed, Some(&err));
+            }
+            Err(Failure::Command(e.to_string()))
+        }
     }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
