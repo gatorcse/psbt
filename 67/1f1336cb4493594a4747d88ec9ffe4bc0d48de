@@ -1,0 +1,18 @@
+.config/nextest.toml
+  h_1f1269b1d0739b 23-25
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 121-122,150-151,425-434,1252
+crates/scpm/tests/integration/shared_daemon.rs
+  h_1f1269b1d0739b 21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "671f1336cb4493594a4747d88ec9ffe4bc0d48de",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
