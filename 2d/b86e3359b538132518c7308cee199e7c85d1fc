@@ -1,0 +1,14 @@
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 44-45,48-51,692,719,948-954
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2db86e3359b538132518c7308cee199e7c85d1fc",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
