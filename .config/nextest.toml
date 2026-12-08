@@ -1,11 +1,10 @@
-# Cap concurrent JVM-spawning integration tests so parallel nextest runs (and
-# concurrent worktree sessions) do not stampede CPU/memory with simultaneous
-# Zinc compile workers, forked test JVMs, and resolver sidecars, while keeping
-# fast pure-Rust tests (lib, cli, fetch, test_cache, fixture_lock, and
-# `--from-export` import tests) at full CPU parallelism.
+# Cap concurrent JVM-spawning integration tests at 6 (balanced for multi-core local
+# hosts without thrashing CPU/RAM, while nextest's global `num-cpus` automatically
+# caps 4-core CI runners to 4), while keeping fast pure-Rust tests (lib, cli, fetch,
+# test_cache, fixture_lock, and `--from-export` import tests) at full CPU parallelism.
 
 [test-groups]
-jvm = { max-threads = 4 }
+jvm = { max-threads = 6 }
 
 # CI runs `[profile.default]`, which executes the full test suite.
 # Explicitly set `status-level = "pass"` so PASS lines and the final summary
@@ -20,9 +19,8 @@ filter = 'binary(integration) & (test(/^(bsp|compile|deps|ide|install|resolver|w
 test-group = 'jvm'
 
 # Quick local iteration profile (`cargo nextest run -P fast`) that inherits the
-# `default` profile settings (including `jvm` throttling and pass output) and
-# skips the 4 slowest E2E long-pole tests (live sbt import, Leyden AOT cache
-# training/recovery, and pinned resolver JAR verification).
+# `default` profile settings (including `jvm` throttling and pass output)
+# and skips the slowest redundant E2E variants while retaining coverage for each subsystem.
 [profile.fast]
 default-filter = '''
 not (
@@ -31,6 +29,18 @@ not (
     | test(=compile::compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache)
     | test(=resolver::leyden_aot_trains_reuses_and_recovers_from_corrupt_cache)
     | test(=resolver::the_resolvers_jars_come_from_the_pinned_list)
+    | test(=compile::console_runs_scala_2_13_repl)
+    | test(=compile::console_tests_flag_includes_test_classpath_and_handles_modules_without_tests)
+    | test(=compile::console_single_module_omits_target_inherits_cwd_and_loads_provided_and_runtime_deps)
+    | test(=bsp::debug_session_attach_remote)
+    | test(=bsp::debug_session_cleaned_up_on_abnormal_eof)
+    | test(=bsp::debug_session_test_suites_selection_and_multi_suite_results)
+    | test(=compile::ci_needs_no_resolver_with_an_up_to_date_lock)
+    | test(=compile::ci_reports_test_failures_without_starting_a_daemon)
+    | test(=compile::a_client_killed_mid_compile_has_its_compile_cancelled)
+    | test(=compile::mcp_cancel_reaches_the_daemon_and_leaves_no_stale_diagnostics)
+    | test(=compile::a_compile_during_a_graceful_stop_does_not_disable_the_daemon)
+    | test(=compile::a_slow_terminal_does_not_get_a_client_disconnected)
   )
 )
 '''

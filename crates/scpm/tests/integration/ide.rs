@@ -250,7 +250,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     if !resolver_available() {
         return;
     }
-    let basic = copy_fixture("basic");
+    let basic = locked_copy_fixture("basic");
     scpm(basic.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(basic.path());
     check_mbt_shape(&m);
@@ -263,7 +263,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
     // Upstream variants are transitive, as on the locked classpath.
     assert_eq!(sorted(&m["namespaces"]["cli@jvm-3"]["dependsOn"]), ["core@jvm-3", "javalib@jvm", "util@jvm-3"]);
 
-    let deps = copy_fixture("deps");
+    let deps = locked_copy_fixture("deps");
     scpm(deps.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(deps.path());
     check_mbt_shape(&m);
@@ -280,7 +280,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
         .collect();
     assert_eq!(core, locked);
 
-    let java = copy_fixture("java-deps");
+    let java = locked_copy_fixture("java-deps");
     scpm(java.path()).args(["ide", "metals", "--no-sources"]).assert().success();
     let m = mbt(java.path());
     check_mbt_shape(&m);
@@ -458,7 +458,7 @@ fn metals_output_flag_writes_elsewhere() {
     if !resolver_available() {
         return;
     }
-    let ws = copy_fixture("java-deps");
+    let ws = locked_copy_fixture("java-deps");
     let out = ws.path().join("out/mbt-scpm.json");
     scpm(ws.path()).args(["ide", "metals", "--output"]).arg(&out).assert().success();
     assert!(out.is_file());
@@ -648,10 +648,9 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
         return;
     }
     let ws = locked_copy_fixture("app");
-    let cache = isolated_cache_without_sources();
     let dir = ws.path();
     let scpm_cached = |d: &Path| {
-        let mut cmd = scpm_with_cache(d, cache.path());
+        let mut cmd = scpm(d);
         cmd.envs(shared_daemon::env());
         cmd
     };
@@ -666,7 +665,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
     let loaded_ws = scpm::workspace::load(dir).unwrap();
     let lock = scpm::lockfile::Lockfile::read(dir).unwrap().unwrap();
     let (lock, _) = scpm::install::host_projection(&lock).unwrap();
-    let tc = scpm::compile::Toolchain::with_cache(&loaded_ws, &lock, cache.path()).unwrap();
+    let tc = scpm::compile::Toolchain::with_cache(&loaded_ws, &lock, &shared_cache()).unwrap();
     for v in loaded_ws.variants() {
         if !v.test_sources.is_empty() {
             let _ = scpm::testing::discover_tests_cached(&tc, v, None).unwrap();
@@ -787,7 +786,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
             .current_dir(dir)
             .env("SCPM", &bin)
             .env("MBT_OUTPUT_FILE", &out_file)
-            .env("COURSIER_CACHE", cache.path())
+            .env("COURSIER_CACHE", shared_cache())
             .env("SCPM_AOT_DIR", test_cache::aot_dir())
             .env_remove("CI")
             .status()

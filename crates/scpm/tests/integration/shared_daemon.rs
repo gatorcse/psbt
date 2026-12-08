@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 /// How long the shared daemon outlives the last compile.
-const IDLE_SECS: &str = "45";
+const IDLE_SECS: &str = "180";
 
 /// Heap limit shared across test compile daemons and non-daemon workers so they converge on one
 /// Leyden AOT cache key instead of minting separate `.aot` files.

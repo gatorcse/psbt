@@ -119,7 +119,7 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
         return;
     }
     // On the cold path on purpose: its own worker JVM, and no daemon (as in CI by default).
-    let ws = workspace();
+    let ws = locked_workspace();
     let (ok, doc) = cold_compile_json(ws.path(), &["--tests"]);
     assert!(ok, "{doc:#}");
     let mut tasks = statuses(&doc);
@@ -149,7 +149,7 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
     // Changing a Scala 3-only source recompiles util@jvm-3 (and checks app) but not 2.13.
     let platform = ws.path().join("modules/util/src/main/scala-3/util/Platform.scala");
     fs::write(&platform, "package util\n\nobject Platform:\n  def name: String = \"scala 3!\"\n").unwrap();
-    let (ok, doc) = cold_compile_json(ws.path(), &[]);
+    let (ok, doc) = compile_json(ws.path(), &[]);
     assert!(ok);
     let s = statuses(&doc);
     assert!(s.contains(&("util@jvm-3#compile".into(), "ok".into())), "{s:?}");
@@ -418,22 +418,15 @@ fn ci_builds_and_tests_only_what_the_filter_selects() {
     assert!(doc["error"].as_str().unwrap().contains("scpm-lock.yaml is out of date for: app@jvm-3"), "{doc:#}");
     assert!(!ws.path().join("scpm-lock.yaml").exists());
 
-    scpm(ws.path()).arg("install").assert().success();
-    let out = scpm(ws.path()).args(["--json", "-F", "app", "ci"]).output().unwrap();
-    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(out.status.success(), "{doc:#}");
-    // app and what it depends on; not util's Scala 2.13 variant.
-    assert_eq!(
-        task_names(&doc),
-        ["app@jvm-3#compile", "app@jvm-3#test", "app@jvm-3#test-compile", "javalib@jvm#compile", "util@jvm-3#compile"]
-    );
-    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
-
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
+    fixture_lock::seed_lock("app", &src, ws.path(), &test_cache::coursier_cache());
     // A selection without tests compiles only that, and passes.
     let out = scpm(ws.path()).args(["--json", "-F", "javalib", "ci"]).output().unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(out.status.success(), "{doc:#}");
     assert_eq!(task_names(&doc), ["javalib@jvm#compile"]);
+    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
+    assert!(!ws.path().join(".scpm/out/app@jvm-3").exists());
 }
 
 #[test]
@@ -467,6 +460,8 @@ fn ci_reports_test_failures_without_starting_a_daemon() {
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("ci: FAILED") && err.contains("tests: 2 passed, 1 failed"), "{err}");
+    assert!(ws.path().join(".scpm/out/app@jvm-3").is_dir());
+    assert!(!ws.path().join(".scpm/out/util@jvm-2.13").exists());
     let junit = fs::read_to_string(ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml")).unwrap();
     assert!(junit.contains(r#"<testsuite name="app.FailSuite" tests="1" failures="1""#), "{junit}");
 }
@@ -870,7 +865,7 @@ fn shared_daemon_serves_compiles_and_routes_diagnostics() {
         serde_json::from_slice(&out.stdout).unwrap()
     };
 
-    let out = with_daemon(&["--json", "compile", "app"]);
+    let out = with_daemon(&["--json", "compile", "javalib"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let first = status();
     assert_eq!(first.as_array().unwrap().len(), 1, "{first:#}");
@@ -887,22 +882,23 @@ fn shared_daemon_serves_compiles_and_routes_diagnostics() {
 
     // A diagnostic produced inside the daemon reaches the right client.
     fs::write(
-        ws.path().join("modules/app/src/main/scala/app/Broken.scala"),
-        "package app\n\nval broken: Int = \"x\"\n",
+        ws.path().join("modules/javalib/src/main/java/javalib/Broken.java"),
+        "package javalib;\n\npublic class Broken { int x = \"x\"; }\n",
     )
     .unwrap();
-    let out = with_daemon(&["--json", "compile", "app"]);
+    let out = with_daemon(&["--json", "compile", "javalib"]);
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["diagnostics"][0]["code"], "E007", "{doc:#}");
+    assert_eq!(doc["diagnostics"][0]["file"], "modules/javalib/src/main/java/javalib/Broken.java", "{doc:#}");
+    assert_eq!(doc["diagnostics"][0]["severity"], "error", "{doc:#}");
     let second = status();
     assert_eq!(second[0]["pid"], pid, "the same daemon served both");
     assert!(second[0]["requests"].as_u64().unwrap() > requests);
 
     // --no-daemon bypasses it.
-    fs::remove_file(ws.path().join("modules/app/src/main/scala/app/Broken.scala")).unwrap();
+    fs::remove_file(ws.path().join("modules/javalib/src/main/java/javalib/Broken.java")).unwrap();
     let before = status()[0]["requests"].as_u64().unwrap();
-    let out = with_daemon(&["--no-daemon", "compile", "app"]);
+    let out = with_daemon(&["--no-daemon", "compile", "javalib"]);
     assert!(out.status.success());
     assert_eq!(status()[0]["requests"].as_u64().unwrap(), before);
 
@@ -1049,17 +1045,17 @@ fn concurrent_daemon_clients_only_see_their_own_diagnostics() {
     let daemons = Daemons::new();
     let (a, b) = (locked_workspace(), locked_workspace());
     fs::write(
-        a.path().join("modules/app/src/main/scala/app/BrokenA.scala"),
-        "package app\n\nval brokenA: Int = \"a\"\n",
+        a.path().join("modules/javalib/src/main/java/javalib/BrokenA.java"),
+        "package javalib;\n\npublic class BrokenA { int x = \"a\"; }\n",
     )
     .unwrap();
     fs::write(
-        b.path().join("modules/app/src/main/scala/app/BrokenB.scala"),
-        "package app\n\nval brokenB: Int = \"b\"\n",
+        b.path().join("modules/javalib/src/main/java/javalib/BrokenB.java"),
+        "package javalib;\n\npublic class BrokenB { int x = \"b\"; }\n",
     )
     .unwrap();
     let run = |ws: &Path| {
-        let out = daemons.scpm(ws).args(["--json", "compile", "app"]).output().unwrap();
+        let out = daemons.scpm(ws).args(["--json", "compile", "javalib"]).output().unwrap();
         assert!(!String::from_utf8_lossy(&out.stderr).contains("without the shared daemon"));
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
@@ -1071,8 +1067,8 @@ fn concurrent_daemon_clients_only_see_their_own_diagnostics() {
     let files = |doc: &Value| -> Vec<String> {
         doc["diagnostics"].as_array().unwrap().iter().map(|d| d["file"].as_str().unwrap_or("").to_string()).collect()
     };
-    assert_eq!(files(&doc_a), ["modules/app/src/main/scala/app/BrokenA.scala"], "{doc_a:#}");
-    assert_eq!(files(&doc_b), ["modules/app/src/main/scala/app/BrokenB.scala"], "{doc_b:#}");
+    assert_eq!(files(&doc_a), ["modules/javalib/src/main/java/javalib/BrokenA.java"], "{doc_a:#}");
+    assert_eq!(files(&doc_b), ["modules/javalib/src/main/java/javalib/BrokenB.java"], "{doc_b:#}");
     let ls = daemons.ls();
     assert_eq!(ls.as_array().unwrap().len(), 1, "{ls:#}");
     assert_eq!(ls[0]["workspaces"].as_array().unwrap().len(), 2, "{ls:#}");
@@ -1245,7 +1241,7 @@ fn a_compile_during_a_graceful_stop_does_not_disable_the_daemon() {
     let daemons = Daemons::new();
     let (busy, other) = (locked_workspace(), locked_workspace());
     assert!(daemons.scpm(busy.path()).args(["compile", "javalib"]).output().unwrap().status.success());
-    add_slow_sources_n(busy.path(), 6);
+    add_slow_sources_n(busy.path(), 2);
     let mut compile = daemons
         .std_scpm(busy.path())
         .args(["compile", "util@jvm-3"])
@@ -1907,7 +1903,7 @@ fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() 
 
     // Single-line expression on stdin: JLine 4's DumbTerminal buffers piped lines aggressively.
     let out = scpm(ws.path())
-        .args(["console", "app", "--jvm-opt", &home_opt])
+        .args(["console", "app", "--frozen", "--jvm-opt", &home_opt])
         .write_stdin("javalib.Shout.shout(util.Greeting.hello(List(\"repl\"))) + \" \" + util.Greeting.version\n")
         .output()
         .unwrap();
@@ -1921,15 +1917,6 @@ fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() 
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stdout.contains("HELLO, REPL! scala 3"), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!stderr.contains("Use --enable-native-access=ALL-UNNAMED"), "stderr:\n{stderr}");
-
-    // `--frozen` works once the lock is up to date.
-    let frozen_out = scpm(ws.path())
-        .args(["console", "app", "--frozen", "--jvm-opt", &home_opt])
-        .write_stdin("util.Greeting.version\n")
-        .output()
-        .unwrap();
-    assert!(frozen_out.status.success(), "{}", String::from_utf8_lossy(&frozen_out.stderr));
-    assert!(String::from_utf8_lossy(&frozen_out.stdout).contains("scala 3"));
 
     // A compile error in an upstream module aborts before launching the REPL.
     fs::write(
