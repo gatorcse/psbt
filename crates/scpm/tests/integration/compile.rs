@@ -118,9 +118,8 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
     if !prerequisites() {
         return;
     }
-    // Steps 1-2 run on the cold path on purpose (own worker JVM, no daemon, as in CI by default)
-    // from a seeded lock.
-    let ws = locked_workspace();
+    // Steps 1-2 run on the cold path on purpose (own worker JVM, no daemon, as in CI by default).
+    let ws = workspace();
     let (ok, doc) = cold_compile_json(ws.path(), &["--tests"]);
     assert!(ok, "{doc:#}");
     let mut tasks = statuses(&doc);
