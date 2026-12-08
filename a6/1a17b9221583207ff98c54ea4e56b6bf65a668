@@ -1,0 +1,24 @@
+.agents/skills/scpm-dev-loop/SKILL.md
+  h_1f1269b1d0739b 18-19
+.config/nextest.toml
+  h_1f1269b1d0739b 1-4,7,22-23,32-43
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 19,347,563,838,872,1275,1319-1329,1331-1339,1343,1349-1355,1357,1359-1367,1371,1399-1427
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 122,152,421-422,428-429,463-464,868,885-886,889,892-893,899,901,1048-1049,1053-1054,1058,1070-1071,1244,1906
+crates/scpm/tests/integration/ide.rs
+  h_1f1269b1d0739b 253,266,283,461,653,668,789
+crates/scpm/tests/integration/shared_daemon.rs
+  h_1f1269b1d0739b 21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a61a17b9221583207ff98c54ea4e56b6bf65a668",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
