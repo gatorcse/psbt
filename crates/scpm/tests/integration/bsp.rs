@@ -16,11 +16,9 @@ use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// Which compile daemon a test's server uses.
 #[derive(Clone, Copy)]
-enum Daemon<'a> {
+enum Daemon {
     /// The warm daemon shared by the tests (see `shared_daemon`).
     Shared,
-    /// The test's own daemon directory.
-    Own(&'a Path),
     /// None: the server starts its own cold worker.
     Off,
 }
@@ -137,14 +135,6 @@ impl Client {
         }
         match daemons {
             Daemon::Shared => cmd.envs(shared_daemon::env()),
-            Daemon::Own(dir) => {
-                cmd.env_remove("SCPM_NO_DAEMON")
-                    .env("SCPM_DAEMON_DIR", dir)
-                    // Never the user's own `/tmp/scpm-<uid>` when the temp path is too long for sockets.
-                    .env("SCPM_DAEMON_FALLBACK_DIR", dir)
-                    .env("SCPM_DAEMON_IDLE_SECS", "60")
-                    .env("SCPM_DAEMON_HEAP", shared_daemon::HEAP)
-            }
             Daemon::Off => cmd.env("SCPM_NO_DAEMON", "1").env("SCPM_WORKER_HEAP", shared_daemon::HEAP),
         };
         let mut child = cmd.spawn().unwrap();
@@ -288,19 +278,6 @@ impl Drop for Client {
     }
 }
 
-/// Stops a test's private daemons even if an assertion fails.
-struct DaemonGuard(tempfile::TempDir);
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        let _ = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
-            .args(["daemon", "stop", "--force"])
-            .env("SCPM_DAEMON_DIR", self.0.path())
-            .env("SCPM_DAEMON_FALLBACK_DIR", self.0.path())
-            .output();
-    }
-}
-
 fn items(result: &Value) -> &Vec<Value> {
     result["items"].as_array().unwrap()
 }
@@ -367,7 +344,7 @@ fn targets_options_and_environments() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("app");
+    let ws = locked_workspace("app");
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let targets = c.ok("workspace/buildTargets", json!({}))["targets"].as_array().unwrap().clone();
     let find = |name: &str| {
@@ -581,10 +558,9 @@ fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
         return;
     }
     let ws = locked_workspace("app");
-    let daemons = DaemonGuard(tempfile::tempdir().unwrap());
     let broken = ws.path().join("modules/util/src/main/scala-3/util/Broken.scala");
     fs::write(&broken, "package util\n\nval broken: Int = \"nope\"\n").unwrap();
-    let mut c = Client::start(ws.path(), Daemon::Own(daemons.0.path()));
+    let mut c = Client::start(ws.path(), Daemon::Shared);
     let (t_app, t_util) = (c.target("app@jvm-3"), c.target("util@jvm-3"));
     let file = c.uri("modules/util/src/main/scala-3/util/Broken.scala");
 
@@ -859,7 +835,7 @@ fn java_only_and_preset_workspaces() {
     if !prerequisites() {
         return;
     }
-    let ws = workspace("java-deps");
+    let ws = locked_workspace("java-deps");
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let targets = c.ok("workspace/buildTargets", json!({}))["targets"].clone();
     assert_eq!(targets.as_array().unwrap().len(), 1, "no test sources, no test target: {targets:#}");
@@ -893,7 +869,7 @@ fn java_only_and_preset_workspaces() {
     assert!(c.take_notifications().iter().any(|n| n["params"]["message"] == "hihi"));
     c.shutdown();
 
-    let ws = workspace("basic");
+    let ws = locked_workspace("basic");
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let targets = c.ok("workspace/buildTargets", json!({}))["targets"].clone();
     let core = targets
@@ -1296,7 +1272,7 @@ fn debug_session_main_class_breakpoints_variables_and_output() {
     let res = c.ok(
         "debugSession/start",
         json!({
-            "targets": [t_app],
+            "targets": [t_app.clone()],
             "dataKind": "scala-main-class",
             "data": {"class": "app.Main", "arguments": ["world"]}
         }),
@@ -1340,22 +1316,59 @@ fn debug_session_main_class_breakpoints_variables_and_output() {
     dap.wait_event("output", |e| e["body"]["output"].as_str().unwrap_or_default().contains("HELLO, WORLD!"));
     dap.wait_event("terminated", |_| true);
     drop(dap);
+
+    let cleanup_res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_app],
+            "dataKind": "scala-main-class",
+            "data": {"class": "app.Main", "arguments": ["cleanup"]}
+        }),
+    );
+    let cleanup_addr =
+        cleanup_res["uri"].as_str().expect("uri").strip_prefix("tcp://").expect("tcp:// URI").to_string();
     c.shutdown();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if std::net::TcpStream::connect(&cleanup_addr).is_err() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "debug adapter still listening on {cleanup_addr} after BSP shutdown");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[test]
-fn debug_session_test_suite_selection_and_test_result() {
+fn debug_session_test_suites_selection_and_multi_suite_results() {
     if !prerequisites() {
         return;
     }
     let ws = locked_workspace("app");
     let suite_file = ws.path().join("modules/app/src/test/scala/app/MainSuite.scala").canonicalize().unwrap();
+    let extra_suite = ws.path().join("modules/app/src/test/scala/app/ExtraSuite.scala");
+    fs::write(
+        &extra_suite,
+        "package app\n\nclass ExtraSuite extends munit.FunSuite:\n  test(\"extra\") { assertEquals(2 + 2, 4) }\n",
+    )
+    .unwrap();
+
     let mut c = Client::start(ws.path(), Daemon::Shared);
+    let t_main = c.target("app@jvm-3");
     let t_test = c.target("app@jvm-3:test");
+    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_test.clone()]}))["statusCode"], 1);
+
+    let discovered = c.ok("buildTarget/scalaTestClasses", json!({"targets": [t_main, t_test.clone()]}));
+    let disc_items = items(&discovered);
+    assert_eq!(disc_items.len(), 1, "only test targets should return classes: {discovered:#}");
+    let classes = strings(&disc_items[0]["classes"]);
+    assert!(classes.contains(&"app.MainSuite".to_string()), "{classes:?}");
+    assert!(classes.contains(&"app.ExtraSuite".to_string()), "{classes:?}");
+
     let res = c.ok(
         "debugSession/start",
         json!({
-            "targets": [t_test],
+            "targets": [t_test.clone()],
             "dataKind": "scala-test-suites-selection",
             "data": {"suites": [{"className": "app.MainSuite", "tests": ["greets"]}]}
         }),
@@ -1383,6 +1396,35 @@ fn debug_session_test_suite_selection_and_test_result() {
     let other = tests.iter().find(|t| t["testName"] == "knows its platform").expect("knows its platform entry");
     assert_eq!(other["kind"], "skipped", "unselected test should be skipped: {test_result:#}");
 
+    dap.wait_event("terminated", |_| true);
+    drop(dap);
+
+    // Metals sends `scala-test-suites` with a list of suite class names when `supportsTestSelection` is false.
+    let res = c.ok(
+        "debugSession/start",
+        json!({
+            "targets": [t_test],
+            "dataKind": "scala-test-suites",
+            "data": ["app.MainSuite", "app.ExtraSuite"]
+        }),
+    );
+    let uri = res["uri"].as_str().expect("uri");
+    let mut dap = DapClient::connect(uri);
+    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
+    dap.request("launch", json!({"noDebug": true}));
+    dap.wait_event("initialized", |_| true);
+    dap.request("configurationDone", json!({}));
+
+    let mut seen_suites = Vec::new();
+    while seen_suites.len() < 2 {
+        let ev = dap.wait_event("testResult", |_| true);
+        let suite = ev["body"]["data"]["suiteName"].as_str().unwrap().to_string();
+        let tests = ev["body"]["data"]["tests"].as_array().unwrap();
+        assert!(tests.iter().all(|t| t["kind"] == "passed"), "expected all passed in {suite}: {ev:#}");
+        seen_suites.push(suite);
+    }
+    seen_suites.sort();
+    assert_eq!(seen_suites, vec!["app.ExtraSuite", "app.MainSuite"]);
     dap.wait_event("terminated", |_| true);
     drop(dap);
     c.shutdown();
@@ -1517,36 +1559,6 @@ fn debug_session_attach_remote() {
 
     drop(dap);
     c.shutdown();
-}
-
-#[test]
-fn debug_session_cleaned_up_on_shutdown() {
-    if !prerequisites() {
-        return;
-    }
-    let ws = locked_workspace("app");
-    let mut c = Client::start(ws.path(), Daemon::Shared);
-    let t_app = c.target("app@jvm-3");
-    let res = c.ok(
-        "debugSession/start",
-        json!({
-            "targets": [t_app],
-            "dataKind": "scala-main-class",
-            "data": {"class": "app.Main", "arguments": ["cleanup"]}
-        }),
-    );
-    let uri = res["uri"].as_str().expect("uri").to_string();
-    let addr = uri.strip_prefix("tcp://").expect("tcp:// URI").to_string();
-    c.shutdown();
-
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if std::net::TcpStream::connect(&addr).is_err() {
-            break;
-        }
-        assert!(Instant::now() < deadline, "debug adapter still listening on {addr} after BSP shutdown");
-        std::thread::sleep(Duration::from_millis(50));
-    }
 }
 
 #[cfg(unix)]
@@ -1718,60 +1730,4 @@ fn debug_session_cleaned_up_on_abnormal_eof() {
     }
 
     drop(dap);
-}
-
-#[test]
-fn debug_session_test_suites_runs_multiple_suites_and_reports_results() {
-    if !prerequisites() {
-        return;
-    }
-    let ws = locked_workspace("app");
-    let extra_suite = ws.path().join("modules/app/src/test/scala/app/ExtraSuite.scala");
-    fs::write(
-        &extra_suite,
-        "package app\n\nclass ExtraSuite extends munit.FunSuite:\n  test(\"extra\") { assertEquals(2 + 2, 4) }\n",
-    )
-    .unwrap();
-
-    let mut c = Client::start(ws.path(), Daemon::Shared);
-    let t_main = c.target("app@jvm-3");
-    let t_test = c.target("app@jvm-3:test");
-    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_test.clone()]}))["statusCode"], 1);
-
-    let discovered = c.ok("buildTarget/scalaTestClasses", json!({"targets": [t_main, t_test.clone()]}));
-    let disc_items = items(&discovered);
-    assert_eq!(disc_items.len(), 1, "only test targets should return classes: {discovered:#}");
-    let classes = strings(&disc_items[0]["classes"]);
-    assert!(classes.contains(&"app.MainSuite".to_string()), "{classes:?}");
-    assert!(classes.contains(&"app.ExtraSuite".to_string()), "{classes:?}");
-
-    // Metals sends `scala-test-suites` with a list of suite class names when `supportsTestSelection` is false.
-    let res = c.ok(
-        "debugSession/start",
-        json!({
-            "targets": [t_test],
-            "dataKind": "scala-test-suites",
-            "data": ["app.MainSuite", "app.ExtraSuite"]
-        }),
-    );
-    let uri = res["uri"].as_str().expect("uri");
-    let mut dap = DapClient::connect(uri);
-    dap.request("initialize", json!({"adapterID": "scpm-test", "linesStartAt1": true, "columnsStartAt1": true}));
-    dap.request("launch", json!({"noDebug": true}));
-    dap.wait_event("initialized", |_| true);
-    dap.request("configurationDone", json!({}));
-
-    let mut seen_suites = Vec::new();
-    while seen_suites.len() < 2 {
-        let ev = dap.wait_event("testResult", |_| true);
-        let suite = ev["body"]["data"]["suiteName"].as_str().unwrap().to_string();
-        let tests = ev["body"]["data"]["tests"].as_array().unwrap();
-        assert!(tests.iter().all(|t| t["kind"] == "passed"), "expected all passed in {suite}: {ev:#}");
-        seen_suites.push(suite);
-    }
-    seen_suites.sort();
-    assert_eq!(seen_suites, vec!["app.ExtraSuite", "app.MainSuite"]);
-    dap.wait_event("terminated", |_| true);
-    drop(dap);
-    c.shutdown();
 }
