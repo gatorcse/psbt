@@ -6,12 +6,12 @@
 
 | Editor | Mode | Command | Output | Best for |
 |---|---|---|---|---|
-| **Metals v2** | Native MBT JSON | `scpm ide metals` | `.metals/mbt.json` | Metals v2 (`main-v2` / `v2.0+`), fast zero-BSP import |
-| **IntelliJ IDEA** | Native `.idea/` files | `scpm idea` (or `scpm ide idea`) | `.idea/` | Native IntelliJ indexing & compile into `.scpm/idea-out/` |
-| **Metals v1 / IntelliJ BSP / Bloop alternatives** | BSP 2.1.0 server | `scpm bsp --setup` | `.bsp/scpm.json` | Compiling, testing, and running via `scpm` on the shared daemon |
+| **Metals v2** | Native MBT JSON | `scpm ide metals-v2` | `.metals/mbt.json` | Metals v2 (`main-v2` / `v2.0+`), fast zero-BSP import |
+| **IntelliJ IDEA** | Native `.idea/` files | `scpm ide idea` | `.idea/` | Native IntelliJ indexing & compile into `.scpm/idea-out/` |
+| **Metals v1 / IntelliJ BSP / Bloop alternatives** | BSP 2.1.0 server | `scpm ide bsp` | `.bsp/scpm.json` | Compiling, testing, and running via `scpm` on the shared daemon |
 
 ::: warning Don't Mix BSP and Native `.idea/` in IntelliJ
-Choose **either** `scpm idea` (native `.idea/` files) **or** `scpm bsp --setup` (BSP import) in IntelliJ. `scpm bsp --setup` warns if `scpm idea` files are already present.
+Choose **either** `scpm ide idea` (native `.idea/` files) **or** `scpm ide bsp` (BSP import) in IntelliJ. `scpm ide bsp` warns if `scpm ide idea` files are already present.
 :::
 
 ## How automatic refresh works

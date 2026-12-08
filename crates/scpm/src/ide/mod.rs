@@ -421,8 +421,8 @@ pub struct Refreshed {
 ///
 /// - `.metals/mbt.json` when scpm wrote its current content (or the workspace sets
 ///   `ide.metals: true`), unless a Metals importer script (`*.mbt.sh`, …) owns it.
-/// - The IntelliJ files when `scpm idea` ran before (or the workspace sets `ide.idea: true`).
-/// - `.bsp/scpm.json` when scpm wrote it (`scpm bsp --setup`), so it names the current binary.
+/// - The IntelliJ files when `scpm ide idea` ran before (or the workspace sets `ide.idea: true`).
+/// - `.bsp/scpm.json` when scpm wrote it (`scpm ide bsp`), so it names the current binary.
 ///
 /// Only cached sources jars are used, so no resolver starts; failures become warnings and
 /// never fail the command. With no file in play, it returns after a few small reads.
@@ -451,7 +451,7 @@ pub fn refresh_with(ws: &Workspace, lock: &Lockfile, what: RefreshOptions) -> Re
         metals = false;
         if ide.metals == Some(true) {
             out.warnings.push(format!(
-                "not updating {}: Metals runs the importer `{script}`, which writes it; have the script run `scpm ide metals --output \"$MBT_OUTPUT_FILE\"`",
+                "not updating {}: Metals runs the importer `{script}`, which writes it; have the script run `scpm ide metals-v2 --output \"$MBT_OUTPUT_FILE\"`",
                 metals::MBT_JSON
             ));
         }

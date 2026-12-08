@@ -307,9 +307,9 @@ fn lifecycle_framing_and_setup_without_resolution() {
     assert_eq!(unknown["error"]["code"], -32601);
     c.shutdown();
 
-    // `--setup` writes the connection file once, pointing at this binary.
+    // `scpm ide bsp` writes the connection file once, pointing at this binary.
     let bin = assert_cmd::cargo::cargo_bin("scpm");
-    let setup = || StdCommand::new(&bin).args(["bsp", "--setup"]).current_dir(ws.path()).output().unwrap();
+    let setup = || StdCommand::new(&bin).args(["ide", "bsp"]).current_dir(ws.path()).output().unwrap();
     let out = setup();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("Wrote .bsp/scpm.json"));
@@ -330,7 +330,7 @@ fn lifecycle_framing_and_setup_without_resolution() {
         let shim_dir = tempfile::tempdir().unwrap();
         let shim = shim_dir.path().join("scpm-shim");
         std::os::unix::fs::symlink(&bin, &shim).unwrap();
-        let out = StdCommand::new(&shim).args(["bsp", "--setup", "--force"]).current_dir(ws.path()).output().unwrap();
+        let out = StdCommand::new(&shim).args(["ide", "bsp", "--force"]).current_dir(ws.path()).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         let conn: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".bsp/scpm.json")).unwrap()).unwrap();
         let recorded = Path::new(conn["argv"][0].as_str().unwrap());

@@ -127,14 +127,14 @@ fn lookup_plugin(fqcn: &str) -> Option<PluginSpec<'_>> {
         "bloop.integrations.sbt.BloopPlugin" => Some(PluginSpec {
             display_name: "sbt-bloop",
             kind: PluginMappingKind::Mapped,
-            summary: "replaced by `scpm ide metals`, `scpm idea`, and `scpm bsp --setup`",
+            summary: "replaced by `scpm ide metals-v2`, `scpm ide idea`, and `scpm ide bsp`",
             help: None,
             warn: false,
         }),
         "scala.meta.metals.MetalsPlugin" => Some(PluginSpec {
             display_name: "sbt-metals",
             kind: PluginMappingKind::Mapped,
-            summary: "replaced by `scpm ide metals` (Metals v2) and `scpm bsp --setup` (Metals v1)",
+            summary: "replaced by `scpm ide metals-v2` (Metals v2) and `scpm ide bsp` (Metals v1)",
             help: None,
             warn: false,
         }),

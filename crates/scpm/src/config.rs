@@ -126,7 +126,7 @@ pub struct WorkspaceIde {
     /// the file is regenerated only when it already exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metals: Option<bool>,
-    /// Regenerate the IntelliJ project files (`scpm idea`) after every non-frozen install.
+    /// Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install.
     /// Without it, they are regenerated only when scpm generated them before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idea: Option<bool>,
@@ -143,7 +143,7 @@ pub struct WorkspaceIde {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ModuleIde {
-    /// The variant `scpm idea` turns into this module's IntelliJ module, as a variant selector
+    /// The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector
     /// (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built
     /// module gets one IntelliJ module. Default: the first variant (the first Scala version
     /// listed).

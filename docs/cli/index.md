@@ -25,12 +25,11 @@ Commands:
   console    Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s)
   daemon     Manage the shared compile daemon
   mcp        Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm)
-  bsp        Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `--setup` writes that file)
+  bsp        Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `scpm ide bsp` writes that file)
   why        Explain why an artifact is on the classpath (`org::name`, `org:name_3` or `name`)
   classpath  Print a variant's classpath (installs first if the lockfile is stale)
   schema     Print the JSON Schema of a configuration file
-  ide        Generate IDE project files from the workspace and the lockfile (installs first if the lock is stale). A non-frozen `scpm install` keeps generated files up to date
-  idea       Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`)
+  ide        Set up IDE integration (Metals v2, BSP, or native IntelliJ `.idea/` files). A non-frozen `scpm install` keeps generated files up to date
   doctor     Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health
   worktree   Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs
   add        Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
@@ -69,12 +68,11 @@ Options:
 | [`scpm console`](/cli/console) | Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s) |
 | [`scpm daemon`](/cli/daemon) | Manage the shared compile daemon |
 | [`scpm mcp`](/cli/mcp) | Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm) |
-| [`scpm bsp`](/cli/bsp) | Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `--setup` writes that file) |
+| [`scpm bsp`](/cli/bsp) | Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpm.json`; `scpm ide bsp` writes that file) |
 | [`scpm why`](/cli/why) | Explain why an artifact is on the classpath (`org::name`, `org:name_3` or `name`) |
 | [`scpm classpath`](/cli/classpath) | Print a variant's classpath (installs first if the lockfile is stale) |
 | [`scpm schema`](/cli/schema) | Print the JSON Schema of a configuration file |
-| [`scpm ide`](/cli/ide) | Generate IDE project files from the workspace and the lockfile (installs first if the lock is stale). A non-frozen `scpm install` keeps generated files up to date |
-| [`scpm idea`](/cli/idea) | Generate native IntelliJ project files in `.idea/` (same as `scpm ide idea`) |
+| [`scpm ide`](/cli/ide) | Set up IDE integration (Metals v2, BSP, or native IntelliJ `.idea/` files). A non-frozen `scpm install` keeps generated files up to date |
 | [`scpm doctor`](/cli/doctor) | Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health |
 | [`scpm worktree`](/cli/worktree) | Manage git worktrees with copy-on-write seeding of `.scpm/out/` build outputs |
 | [`scpm add`](/cli/add) | Add dependencies to a module (and optionally a workspace catalog) and update the lockfile |
@@ -95,7 +93,7 @@ Options:
 
 ## `--json` error envelope
 
-When `--json` is set, normal `scpm` commands emit a single JSON document on stdout (excluding `--help`, `--version`, and CLI parse output handled before command dispatch, `scpm run` and `scpm console` which hand stdout to the launched JVM program, and the stdio protocol servers `scpm mcp` and `scpm bsp` in serving mode; `scpm bsp --setup` and pre-launch errors from `scpm run` and `scpm console` still emit JSON, except compilation failures which are reported on stderr):
+When `--json` is set, normal `scpm` commands emit a single JSON document on stdout (excluding `--help`, `--version`, and CLI parse output handled before command dispatch, `scpm run` and `scpm console` without `--print-command` which hand stdout to the launched JVM program, and the stdio protocol servers `scpm mcp` and `scpm bsp`; `scpm run --print-command`, `scpm test --print-command`, `scpm ide bsp`, and pre-launch errors from `scpm run` and `scpm console` emit JSON, except compilation failures on normal `scpm run`/`scpm console` which are reported on stderr):
 - Config error (exit `2`): `{"ok": false, "error": {"kind": "config", "diagnostics": [...]}}`
 - Usage error (exit `2`): `{"ok": false, "error": {"kind": "usage", "message": "..."}}`
 - Command error (exit `1`): `{"ok": false, "error": {"kind": "command", "message": "..."}}`

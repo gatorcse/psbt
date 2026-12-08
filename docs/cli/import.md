@@ -40,7 +40,7 @@ scpm import sbt --from-export sbt-export.json --dry-run
 | `SemanticdbPlugin` | Mapped to `ide.semanticdb: true` when enabled |
 | `JUnitXmlReportPlugin`, `DependencyTreePlugin` | Built into `scpm test`, `scpm graph`, and `scpm why` |
 | `sbt-tpolecat`, `sbt-typelevel-settings`, `sbt-wartremover` | Evaluated `scalacOptions` and compiler plugins imported directly |
-| `sbt-bloop`, `sbt-metals` | Replaced by `scpm ide metals`, `scpm idea`, and `scpm bsp --setup` |
+| `sbt-bloop`, `sbt-metals` | Replaced by `scpm ide metals-v2`, `scpm ide idea`, and `scpm ide bsp` |
 | `sbt-scalafmt`, `sbt-scalafix` | Warned; run standalone `scalafmt` / `scalafix` via `mise` |
 | `sbt-buildinfo`, `sbt-protoc`, `smithy4s`, `sbt-twirl` | Warned with detected hints (planned `generators:` in Phase 2, `#51`) |
 | `sbt-assembly`, `sbt-native-packager` | Warned with recipe using `scpm classpath --kind runtime` / `mise` |
