@@ -22,7 +22,7 @@ use crate::journal::Writer;
 use crate::lockfile::Lockfile;
 use crate::platform::Platform;
 use crate::repo::Repo;
-use crate::resolver::{ResolverSlot, Sidecar};
+use crate::resolver::Resolver;
 use crate::semver::MavenVersion;
 use crate::version::VersionSpec;
 use crate::version_scheme::{self, scheme_name};
@@ -167,7 +167,6 @@ fn parse_exact_or_catalog(ver: &str) -> Result<VersionSpec, DepsError> {
     Ok(spec)
 }
 
-/// Lazy one-shot or persistent sidecar handle so a single command reuses one resolver JVM.
 fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), DepsError> {
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(DepsError::Command("was stopped (request cancelled)".into()));
@@ -175,50 +174,19 @@ fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), DepsError> {
     Ok(())
 }
 
-struct SidecarSession<'a> {
-    slot: Option<&'a ResolverSlot>,
-    oneshot: std::cell::OnceCell<Sidecar>,
-    machine: &'a crate::machine::Machine,
-    repos: &'a [Repo],
-    cancel: Option<Arc<AtomicBool>>,
-}
-
-impl<'a> SidecarSession<'a> {
-    fn new(
-        slot: Option<&'a ResolverSlot>,
-        machine: &'a crate::machine::Machine,
-        repos: &'a [Repo],
-        cancel: Option<Arc<AtomicBool>>,
-    ) -> Self {
-        SidecarSession { slot, oneshot: std::cell::OnceCell::new(), machine, repos, cancel }
-    }
-
-    fn run<T>(&self, mut f: impl FnMut(&Sidecar) -> Result<T, crate::resolver::ResolverError>) -> Result<T, DepsError> {
-        check_cancelled(self.cancel.as_deref())?;
-        if let Some(p) = &self.machine.proxy {
-            for r in self.repos {
-                p.route(r.fetch_url())
-                    .map_err(|e| DepsError::Install(InstallError::Repo(crate::repo::RepoError::Config(e))))?;
-            }
-        }
-        if let Some(slot) = self.slot {
-            return slot.run(self.machine, self.repos, f).map_err(|e| DepsError::Install(e.into()));
-        }
-        let s = match self.oneshot.get() {
-            Some(s) => s,
-            None => {
-                let started = Sidecar::start(self.machine, self.repos).map_err(|e| DepsError::Install(e.into()))?;
-                self.oneshot.get_or_init(|| started)
-            }
-        };
-        f(s).map_err(|e| DepsError::Install(e.into()))
-    }
-
-    fn finish(self) {
-        if let Some(s) = self.oneshot.into_inner() {
-            s.shutdown();
+fn check_resolver_access(
+    machine: &crate::machine::Machine,
+    repos: &[Repo],
+    cancel: Option<&AtomicBool>,
+) -> Result<(), DepsError> {
+    check_cancelled(cancel)?;
+    if let Some(p) = &machine.proxy {
+        for r in repos {
+            p.route(r.fetch_url())
+                .map_err(|e| DepsError::Install(InstallError::Repo(crate::repo::RepoError::Config(e))))?;
         }
     }
+    Ok(())
 }
 
 /// Selects modules targeted by `add`/`remove`, defaulting to the lone module or current directory.
@@ -301,7 +269,6 @@ fn commit_edits(
     ws_root: &Path,
     edits: &BTreeMap<PathBuf, String>,
     no_install: bool,
-    resolver: Option<Arc<ResolverSlot>>,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Option<InstallSummary>, Vec<String>), DepsError> {
     check_cancelled(cancel)?;
@@ -332,7 +299,7 @@ fn commit_edits(
         writer.undo();
         return Err(e);
     }
-    let opts = InstallOptions { frozen: false, resolver, ..Default::default() };
+    let opts = InstallOptions { frozen: false, ..Default::default() };
     let (res, written_lock) = install::install_tracking_lock(&new_ws, &new_graph, opts);
     let mut summary = match res {
         Ok(s) => s,
@@ -399,7 +366,7 @@ pub struct AddReport {
     pub warnings: Vec<String>,
 }
 
-pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>) -> Result<AddReport, DepsError> {
+pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to add".into()));
     }
@@ -414,7 +381,6 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
     // Pre-parse all arguments and resolve bare versions before touching files.
     let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
     for raw in &opts.dependencies {
@@ -497,7 +463,14 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
                             };
                             let version = match existing {
                                 Some(v) => v.0.clone(),
-                                None => resolve_latest_stable(&session, &repos, &cache, &coord, &targets)?,
+                                None => resolve_latest_stable(
+                                    machine,
+                                    &repos,
+                                    &cache,
+                                    &coord,
+                                    &targets,
+                                    opts.cancel.as_deref(),
+                                )?,
                             };
                             let cat_ref =
                                 if cat == "default" { "catalog".to_string() } else { format!("catalog:{cat}") };
@@ -508,7 +481,14 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
                             if ws.config.catalog.contains_key(&coord_str) {
                                 ("catalog".to_string(), None)
                             } else {
-                                let latest = resolve_latest_stable(&session, &repos, &cache, &coord, &targets)?;
+                                let latest = resolve_latest_stable(
+                                    machine,
+                                    &repos,
+                                    &cache,
+                                    &coord,
+                                    &targets,
+                                    opts.cancel.as_deref(),
+                                )?;
                                 (latest, None)
                             }
                         }
@@ -561,13 +541,12 @@ pub fn add(start: &Path, opts: &AddOptions, resolver: Option<Arc<ResolverSlot>>)
         }
         Ok(())
     })();
-    session.finish();
     res?;
 
     if opts.dry_run {
         return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
-    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
+    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
     Ok(AddReport { ok: true, dry_run: false, changes, install, warnings })
 }
 
@@ -583,11 +562,12 @@ fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<Strin
 }
 
 fn resolve_latest_stable(
-    session: &SidecarSession<'_>,
+    machine: &crate::machine::Machine,
     repos: &[Repo],
     cache: &Path,
     coord: &Coord,
     targets: &[&Module],
+    cancel: Option<&AtomicBool>,
 ) -> Result<String, DepsError> {
     let mut maven_modules = BTreeSet::new();
     for m in targets {
@@ -607,7 +587,10 @@ fn resolve_latest_stable(
     }
     let mut common_versions: Option<Vec<String>> = None;
     for mm in &maven_modules {
-        let versions = session.run(|s| s.list_versions_with_refresh(mm, repos, cache, true))?;
+        check_resolver_access(machine, repos, cancel)?;
+        let versions = Resolver::shared()
+            .list_versions_with_refresh(machine, mm, repos, cache, true)
+            .map_err(|e| DepsError::Install(e.into()))?;
         common_versions = Some(match common_versions {
             None => versions,
             Some(prev) => prev.into_iter().filter(|v| versions.contains(v)).collect(),
@@ -670,11 +653,7 @@ pub struct RemoveReport {
     pub warnings: Vec<String>,
 }
 
-pub fn remove(
-    start: &Path,
-    opts: &RemoveOptions,
-    resolver: Option<Arc<ResolverSlot>>,
-) -> Result<RemoveReport, DepsError> {
+pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsError> {
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to remove".into()));
     }
@@ -746,7 +725,7 @@ pub fn remove(
     if opts.dry_run {
         return Ok(RemoveReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
-    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
+    let (install, warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
     Ok(RemoveReport { ok: true, dry_run: false, changes, install, warnings })
 }
 
@@ -1090,14 +1069,20 @@ struct VariantMetadata {
     pom_schemes: HashMap<String, VersionScheme>,
 }
 
+struct ResolverCtx<'a> {
+    machine: &'a crate::machine::Machine,
+    repos: &'a [Repo],
+    cache: &'a Path,
+    cancel: Option<&'a AtomicBool>,
+}
+
 /// Fetches resolved graph versions and POM `info.versionScheme` metadata for `selected` JVM
 /// variants (dependencies, BOMs, and compiler plugins).
 fn collect_variant_metadata(
     ws: &Workspace,
     graph: &Graph,
     selected: &BTreeSet<String>,
-    session: &SidecarSession<'_>,
-    cache: &Path,
+    ctx: &ResolverCtx<'_>,
     strict_errors: bool,
     warnings: &mut Vec<String>,
 ) -> Result<VariantMetadata, DepsError> {
@@ -1134,7 +1119,11 @@ fn collect_variant_metadata(
             reqs.push(install::plugin_request(ws, v, &jdk));
         }
         for req in reqs {
-            match session.run(|s| s.graph(&req, &host, &jdk, session.repos, cache)) {
+            check_resolver_access(ctx.machine, ctx.repos, ctx.cancel)?;
+            match Resolver::shared()
+                .graph(ctx.machine, &req, &host, &jdk, ctx.repos, ctx.cache)
+                .map_err(|e| DepsError::Install(e.into()))
+            {
                 Ok(dg) => ingest(dg),
                 Err(e) if strict_errors => return Err(e),
                 Err(e) => warnings.push(format!(
@@ -1147,11 +1136,7 @@ fn collect_variant_metadata(
     Ok(VariantMetadata { resolved_versions, pom_schemes })
 }
 
-pub fn outdated(
-    start: &Path,
-    opts: &OutdatedOptions,
-    resolver: Option<Arc<ResolverSlot>>,
-) -> Result<OutdatedReport, DepsError> {
+pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, DepsError> {
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
@@ -1163,7 +1148,6 @@ pub fn outdated(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
     let mut warnings = ws.warnings.clone();
 
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
@@ -1175,7 +1159,8 @@ pub fn outdated(
         let pom_schemes = if opts.scheme.is_some() {
             HashMap::new()
         } else {
-            collect_variant_metadata(&ws, &graph, &selected, &session, &cache, false, &mut warnings)?.pom_schemes
+            let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+            collect_variant_metadata(&ws, &graph, &selected, &rctx, false, &mut warnings)?.pom_schemes
         };
         for g in groups {
             checked += 1;
@@ -1184,7 +1169,10 @@ pub fn outdated(
                 let list = match versions_cache.get(mm) {
                     Some(v) => v.clone(),
                     None => {
-                        let fetched = session.run(|s| s.list_versions_with_refresh(mm, &repos, &cache, true))?;
+                        check_resolver_access(machine, &repos, opts.cancel.as_deref())?;
+                        let fetched = Resolver::shared()
+                            .list_versions_with_refresh(machine, mm, &repos, &cache, true)
+                            .map_err(|e| DepsError::Install(e.into()))?;
                         versions_cache.insert(mm.clone(), fetched.clone());
                         fetched
                     }
@@ -1221,7 +1209,6 @@ pub fn outdated(
         }
         Ok(())
     })();
-    session.finish();
     res?;
 
     Ok(OutdatedReport { ok: true, outdated: outdated_list, checked, up_to_date, warnings })
@@ -1262,11 +1249,7 @@ pub struct UpdateReport {
     pub warnings: Vec<String>,
 }
 
-pub fn update(
-    start: &Path,
-    opts: &UpdateOptions,
-    resolver: Option<Arc<ResolverSlot>>,
-) -> Result<UpdateReport, DepsError> {
+pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
@@ -1307,14 +1290,12 @@ pub fn update(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, opts.cancel.clone());
     let mut warnings = ws.warnings.clone();
 
     let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
 
     if !explicit_pins.is_empty() {
-        session.finish();
         for g in &groups {
             let coord_str = g.coord.to_string();
             let Some(new_ver) = explicit_pins.get(&coord_str) else { continue };
@@ -1337,8 +1318,8 @@ pub fn update(
             let pom_schemes = if opts.scheme.is_some() {
                 HashMap::new()
             } else {
-                collect_variant_metadata(&ws, &graph, &selected, &session, &cache, strict_schemes, &mut warnings)?
-                    .pom_schemes
+                let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+                collect_variant_metadata(&ws, &graph, &selected, &rctx, strict_schemes, &mut warnings)?.pom_schemes
             };
             for g in &groups {
                 let mut common: Option<Vec<String>> = None;
@@ -1346,7 +1327,10 @@ pub fn update(
                     let list = match versions_cache.get(mm) {
                         Some(v) => v.clone(),
                         None => {
-                            let fetched = session.run(|s| s.list_versions_with_refresh(mm, &repos, &cache, true))?;
+                            check_resolver_access(machine, &repos, opts.cancel.as_deref())?;
+                            let fetched = Resolver::shared()
+                                .list_versions_with_refresh(machine, mm, &repos, &cache, true)
+                                .map_err(|e| DepsError::Install(e.into()))?;
                             versions_cache.insert(mm.clone(), fetched.clone());
                             fetched
                         }
@@ -1367,7 +1351,6 @@ pub fn update(
             }
             Ok(())
         })();
-        session.finish();
         res?;
     }
 
@@ -1377,8 +1360,7 @@ pub fn update(
     if opts.dry_run {
         return Ok(UpdateReport { ok: true, dry_run: true, changes, install: None, warnings });
     }
-    let (install, mut commit_warnings) =
-        commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, opts.cancel.as_deref())?;
+    let (install, mut commit_warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
     for w in warnings {
         if !commit_warnings.contains(&w) {
             commit_warnings.insert(0, w);
@@ -1632,11 +1614,7 @@ pub struct DedupeReport {
     pub warnings: Vec<String>,
 }
 
-pub fn dedupe(
-    start: &Path,
-    opts: &DedupeOptions,
-    resolver: Option<Arc<ResolverSlot>>,
-) -> Result<DedupeReport, DepsError> {
+pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
@@ -1655,12 +1633,10 @@ pub fn dedupe(
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
-    let session = SidecarSession::new(resolver.as_deref(), machine, &repos, None);
     let mut warnings = ws.warnings.clone();
 
-    let meta = collect_variant_metadata(&ws, &graph, &selected, &session, &cache, false, &mut warnings);
-    session.finish();
-    let meta = meta?;
+    let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: None };
+    let meta = collect_variant_metadata(&ws, &graph, &selected, &rctx, false, &mut warnings)?;
     let resolved_versions = meta.resolved_versions;
     let pom_schemes = meta.pom_schemes;
 
@@ -1744,7 +1720,7 @@ pub fn dedupe(
     if opts.dry_run || changes.is_empty() {
         return Ok(DedupeReport { ok: true, dry_run: opts.dry_run, changes, conflicts, install: None, warnings });
     }
-    let (install, mut commit_warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, resolver, None)?;
+    let (install, mut commit_warnings) = commit_edits(&ws.root, &file_bufs, opts.no_install, None)?;
     for c in &conflicts {
         warnings.push(c.message.clone());
     }

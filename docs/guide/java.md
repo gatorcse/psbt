@@ -1,6 +1,6 @@
 # Configuring Java
 
-`scpm` requires **JDK 17 or newer** to run its JVM helpers (`compile-worker`, `test-runner`, and the `resolver` sidecar). **JDK 25 or newer** is strongly recommended so `scpm` can use Project Leyden ahead-of-time (AOT) caching automatically.
+`scpm` requires **JDK 17 or newer** to run its JVM helpers (`compile-worker` and `test-runner`; dependency locking and restore run in pure Rust and need no JDK). **JDK 25 or newer** is strongly recommended so `scpm` can use Project Leyden ahead-of-time (AOT) caching automatically.
 
 ## How `scpm` finds your JDK
 
@@ -49,7 +49,7 @@ release: 17
 
 ## JDK 25+ Project Leyden AOT caching
 
-On **JDK 25 or newer**, `scpm` automatically trains and uses Project Leyden `.aot` archives (`-XX:AOTCacheOutput` / `-XX:AOTCache`) for `compile-worker` and the `resolver` sidecar, cutting cold JVM startup latency noticeably.
+On **JDK 25 or newer**, `scpm` automatically trains and uses Project Leyden `.aot` archives (`-XX:AOTCacheOutput` / `-XX:AOTCache`) for `compile-worker`, cutting cold JVM startup latency noticeably.
 
 - Cache directory: `<cache>/scpm/aot/` (override with `SCPM_AOT_DIR`)
 - Opt out: set `SCPM_NO_AOT=1`

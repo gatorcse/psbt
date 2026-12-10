@@ -33,9 +33,7 @@ The shared daemon currently runs on Unix systems (macOS, Linux, BSD). On Windows
 
 ## Project Leyden AOT caching (JDK 25+)
 
-When running on **JDK 25 or newer**, `scpm` automatically generates and uses Project Leyden ahead-of-time caches (`-XX:AOTCacheOutput` / `-XX:AOTCache`) for:
-- `compile-worker`
-- `resolver` sidecar
+When running on **JDK 25 or newer**, `scpm` automatically generates and uses Project Leyden ahead-of-time caches (`-XX:AOTCacheOutput` / `-XX:AOTCache`) for `compile-worker`.
 
 The cache lives in `<cache>/scpm/aot/` (overridable via `SCPM_AOT_DIR`). If a cached archive becomes incompatible (or conflicting JVM flags like `-javaagent:` or `-Xshare:` are present), `scpm` invalidates the stale archive or skips AOT automatically.
 

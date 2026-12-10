@@ -4,7 +4,7 @@
 //!
 //! Neither generator resolves anything: classpaths are the lock's, and jars resolve into the
 //! coursier cache exactly as for `scpm compile`. Sources jars are not in the lock (design §5.4):
-//! the explicit `scpm ide …` commands fetch missing ones through the resolver sidecar, which
+//! the explicit `scpm ide …` commands fetch missing ones through the resolver, which
 //! verifies them against the repository's checksums. Nothing about them is recorded except a
 //! local list of modules that publish none (`.scpm/ide/no-sources`), tagged with a fingerprint
 //! of the repositories and credentials it was made with. The automatic refresh after installs
@@ -291,7 +291,7 @@ fn sources_fingerprint(ws: &Workspace) -> String {
 }
 
 /// Sources jars for the artifacts `keys` (lock keys), by [`sources_module`]: jars already in the
-/// cache next to the artifact, plus (with `opts.fetch`) whatever the resolver sidecar downloads
+/// cache next to the artifact, plus (with `opts.fetch`) whatever the resolver downloads
 /// (one intransitive `sources` request per module). Failures to fetch are warnings, never
 /// errors: sources are optional.
 pub fn sources_jars(
@@ -300,32 +300,14 @@ pub fn sources_jars(
     opts: SourcesOptions,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
-    sources_jars_with_resolver(tc, keys, opts, None, warnings)
-}
-
-/// [`sources_jars`] using an optional persistent [`crate::resolver::ResolverSlot`].
-pub fn sources_jars_with_resolver(
-    tc: &Toolchain,
-    keys: &BTreeSet<String>,
-    opts: SourcesOptions,
-    resolver: Option<&crate::resolver::ResolverSlot>,
-    warnings: &mut Vec<String>,
-) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
         let host = crate::system::host().system.clone();
-        let got = match resolver {
-            Some(slot) => slot.run(machine, &repos, |s| s.sources(modules, &host, &tc.lock.jdk, &repos, &cache)),
-            None => {
-                let sidecar = crate::resolver::Sidecar::start(machine, &repos).map_err(|e| e.to_string())?;
-                let got = sidecar.sources(modules, &host, &tc.lock.jdk, &repos, &cache);
-                sidecar.shutdown();
-                got
-            }
-        };
-        got.map_err(|e| e.to_string())
+        crate::resolver::Resolver::shared()
+            .sources(machine, modules, &host, &tc.lock.jdk, &repos, &cache)
+            .map_err(|e| e.to_string())
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };
     find_sources(&tc.ws.root, &jars, &fingerprint, opts, fetch, warnings)

@@ -1,6 +1,5 @@
-//! `scpm install` against real Maven Central (and local HTTP servers). Tests that resolve
-//! need a JDK and the staged resolver (`sbt resolver/stage` in worker/); they are skipped with
-//! a message otherwise. Cache interop tests also need the coursier CLI (`cs`).
+//! `scpm install` against real Maven Central (and local HTTP servers). Cache interop tests
+//! need the coursier CLI (`cs`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -11,16 +10,6 @@ use serde_json::Value;
 
 use crate::support::{self, HELLO_JAR_PATH, Server, hello_repo_files};
 use crate::test_cache;
-
-fn resolver_available() -> bool {
-    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
-    let has_java = scpm::worker::java().is_ok();
-    if !(has_resolver && has_java) {
-        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
-        return false;
-    }
-    true
-}
 
 fn cs_available() -> bool {
     let ok = StdCommand::new("cs").arg("version").output().is_ok_and(|o| o.status.success());
@@ -94,9 +83,6 @@ fn strings(v: &Value) -> Vec<String> {
 
 #[test]
 fn install_locks_joint_classpaths() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     scpm(ws.path(), &shared_cache()).arg("install").assert().success();
     let l = lock(ws.path());
@@ -143,9 +129,6 @@ fn install_locks_joint_classpaths() {
 
 #[test]
 fn stale_lock_is_an_error_when_frozen_and_relocks_only_affected_variants() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let util = ws.path().join("modules/util/scpm.yaml");
@@ -185,7 +168,7 @@ fn stale_lock_is_an_error_when_frozen_and_relocks_only_affected_variants() {
 
 #[test]
 fn frozen_install_restores_into_an_empty_cache_without_poms() {
-    if !resolver_available() || !cs_available() {
+    if !cs_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -220,9 +203,6 @@ fn frozen_install_restores_into_an_empty_cache_without_poms() {
 
 #[test]
 fn tampered_checksum_is_rejected() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("java-deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
@@ -248,9 +228,6 @@ fn tampered_checksum_is_rejected() {
 
 #[test]
 fn why_and_classpath() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     let why = scpm_no_boot(ws.path(), &shared_cache())
         .args(["why", "cats-kernel", "-F", "util@jvm-3"])
@@ -359,9 +336,6 @@ fn stderr_of(cmd: &mut Command) -> String {
 
 #[test]
 fn changing_repositories_rederives_repo_ids() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     let lib = "dependencies:\n  org.slf4j:slf4j-api: 2.0.17\n";
     java_workspace(ws.path(), "repositories:\n  - {id: apache, url: 'https://repo.maven.apache.org/maven2'}\n", lib);
@@ -382,9 +356,6 @@ fn changing_repositories_rederives_repo_ids() {
 
 #[test]
 fn declared_classifiers_and_types_are_locked() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     java_workspace(
         ws.path(),
@@ -412,14 +383,13 @@ fn declared_classifiers_and_types_are_locked() {
     // A declared classifier that doesn't exist is an error.
     java_workspace(ws.path(), "", "dependencies:\n  org.slf4j:slf4j-api: {version: '2.0.17', classifier: nope}\n");
     let err = stderr_of(scpm_no_boot(ws.path(), &shared_cache()).arg("install"));
-    // (`cs` says "…-nope.jar: not found", the sidecar "not found: …-nope.jar".)
     assert!(err.contains("slf4j-api-2.0.17-nope.jar") && err.contains("not found"), "{err}");
     assert!(err.contains("classpath of lib@jvm"), "{err}");
 }
 
 #[test]
 fn configured_credentials_work_for_resolve_and_restore() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -473,9 +443,6 @@ fn configured_credentials_work_for_resolve_and_restore() {
 
 #[test]
 fn coursier_credentials_are_ignored_and_reported() {
-    if !resolver_available() {
-        return;
-    }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret")));
     let ws = tempfile::tempdir().unwrap();
     let props = ws.path().join("coursier-credentials.properties");
@@ -548,7 +515,7 @@ fn coursier_credentials_are_ignored_and_reported() {
 
 #[test]
 fn user_config_credentials_work_for_resolve_and_restore() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     let server = Server::maven(hello_repo_files(b"hello jar"), Some(("alice", "s3cret-pass")));
@@ -606,7 +573,7 @@ fn moved(files: std::collections::HashMap<String, Vec<u8>>, dir: &str) -> std::c
 
 #[test]
 fn one_origin_shares_its_credentials_on_both_paths() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     // Only the mirror path holds the artifact, behind the same login as the private repository.
@@ -701,7 +668,7 @@ fn one_origin_shares_its_credentials_on_both_paths() {
 
 #[test]
 fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     let renamed = |name: &str| -> std::collections::HashMap<String, Vec<u8>> {
@@ -757,7 +724,7 @@ fn relocking_through_a_catch_all_mirror_keeps_repository_ids() {
 
 #[test]
 fn an_internal_name_found_in_a_public_repository_is_not_locked() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     // Dependency confusion: com.example belongs to acme, which lacks hello; public has a copy.
@@ -782,7 +749,7 @@ fn an_internal_name_found_in_a_public_repository_is_not_locked() {
 
 #[test]
 fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     // acme is for com.acme, but its URL is a combined one that also proxies public artifacts.
@@ -803,7 +770,7 @@ fn a_public_name_served_by_a_grouped_repository_is_not_locked() {
 
 #[test]
 fn groups_keep_internal_artifacts_away_from_other_repositories() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     // `public` is declared first and has nothing; `com.example` belongs to `acme` alone.
@@ -838,7 +805,7 @@ fn groups_keep_internal_artifacts_away_from_other_repositories() {
 
 #[test]
 fn mirrors_serve_both_paths_and_never_reach_the_lock() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     let real = Server::maven(hello_repo_files(b"hello jar"), None);
@@ -890,7 +857,7 @@ fn mirrors_serve_both_paths_and_never_reach_the_lock() {
 
 #[test]
 fn both_paths_use_exactly_the_resolved_proxy() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     // A forward proxy for a repository whose host doesn't resolve: requests arrive in absolute form.
@@ -910,9 +877,9 @@ fn both_paths_use_exactly_the_resolved_proxy() {
     fs::write(&config, format!("proxy:\n  http: '127.0.0.1:{}'\n", proxy.port)).unwrap();
     let dead = "http://127.0.0.1:1";
     let jar = |cache: &Path| cache.join("http/repo.scpm-test.invalid/maven/com/example/hello/1.0/hello-1.0.jar");
-    // Every other way a proxy could reach the resolver points at the dead one: Maven's
-    // settings.xml, the JVM option variables, coursier's cache server, and a checksum policy only
-    // SHA-512 satisfies (which fails on this repository, since it serves no checksum files).
+    // Every other way a proxy or ambient setting could affect resolution or fetching points at
+    // broken targets: Maven's settings.xml, coursier's cache server, a checksum policy only
+    // SHA-512 satisfies (the repository serves no checksum files), offline mode, and zero TTL.
     let m2 = ws.path().join("hostile-m2");
     fs::create_dir_all(&m2).unwrap();
     fs::write(
@@ -921,20 +888,17 @@ fn both_paths_use_exactly_the_resolved_proxy() {
          <host>127.0.0.1</host><port>1</port></proxy></proxies></settings>",
     )
     .unwrap();
-    let dead_properties = "-Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1 -Dhttp.nonProxyHosts=nothing";
-    let hostile_jvm = |cmd: &mut Command| {
+    let hostile_env = |cmd: &mut Command| {
         cmd.env("CS_MAVEN_HOME", &m2).env("MAVEN_HOME", &m2).env("HOME", ws.path());
         cmd.env("COURSIER_CACHE_SERVER", dead).env("COURSIER_CACHE_SERVER_USER", "u");
         cmd.env("COURSIER_CACHE_SERVER_PASSWORD", "p").env("COURSIER_CHECKSUMS", "SHA-512");
-        for var in ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "JAVA_OPTS"] {
-            cmd.env(var, dead_properties);
-        }
+        cmd.env("COURSIER_MODE", "offline").env("COURSIER_TTL", "0s");
     };
 
     // The user config's proxy wins over the environment's, for the resolver and for the fetcher.
     let cache = tempfile::tempdir().unwrap();
     let mut cmd = scpm_no_boot(ws.path(), cache.path());
-    hostile_jvm(&mut cmd);
+    hostile_env(&mut cmd);
     cmd.env("SCPM_CONFIG", &config).env("HTTP_PROXY", dead).arg("install").assert().success();
     let empty = tempfile::tempdir().unwrap();
     scpm_no_boot(ws.path(), empty.path())
@@ -998,9 +962,6 @@ fn both_paths_use_exactly_the_resolved_proxy() {
 
 #[test]
 fn concurrent_installs_all_succeed() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("java-deps");
     let children: Vec<_> = (0..4)
         .map(|_| {
@@ -1034,10 +995,6 @@ fn concurrent_installs_with_different_edits_both_land() {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::Duration;
     use support::Reply;
-
-    if !resolver_available() {
-        return;
-    }
 
     let pom = |artifact: &str| -> Vec<u8> {
         format!(
@@ -1168,9 +1125,6 @@ fn concurrent_installs_with_different_edits_both_land() {
 
 #[test]
 fn upstream_test_dependencies_do_not_relock_downstream_variants() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let util = ws.path().join("modules/util/scpm.yaml");
@@ -1182,9 +1136,6 @@ fn upstream_test_dependencies_do_not_relock_downstream_variants() {
 
 #[test]
 fn corrupt_or_conflicted_locks() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("java-deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let path = ws.path().join("scpm-lock.yaml");
@@ -1206,9 +1157,6 @@ fn corrupt_or_conflicted_locks() {
 
 #[test]
 fn boot_entries_follow_their_inputs() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     scpm(ws.path(), &shared_cache()).arg("install").assert().success();
     let full = strings(&lock(ws.path())["boot"]["scala-compiler@3.9.0"]);
@@ -1237,9 +1185,6 @@ fn boot_entries_follow_their_inputs() {
 
 #[test]
 fn removed_variants_prune_lock_and_unused_boot() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("deps");
     let first = json_install(ws.path(), &shared_cache(), &[]);
     assert_eq!(first["relocked"].as_array().unwrap().len(), 3, "{first}");
@@ -1259,9 +1204,6 @@ fn removed_variants_prune_lock_and_unused_boot() {
 
 #[test]
 fn verify_repairs_corrupted_cached_jars() {
-    if !resolver_available() {
-        return;
-    }
     let ws = copy_fixture("java-deps");
     scpm_no_boot(ws.path(), &shared_cache()).arg("install").assert().success();
     let cache = tempfile::tempdir().unwrap();
@@ -1279,9 +1221,6 @@ fn verify_repairs_corrupted_cached_jars() {
 
 #[test]
 fn lock_is_identical_whether_built_incrementally_or_from_scratch() {
-    if !resolver_available() {
-        return;
-    }
     let scratch = copy_fixture("deps");
     scpm_no_boot(scratch.path(), &shared_cache()).arg("install").assert().success();
 
@@ -1302,7 +1241,7 @@ fn lock_is_identical_whether_built_incrementally_or_from_scratch() {
 
 #[test]
 fn cs_and_scpm_share_an_empty_cache_concurrently() {
-    if !resolver_available() || !cs_available() {
+    if !cs_available() {
         return;
     }
     let ws = copy_fixture("java-deps");
@@ -1344,9 +1283,6 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
 
 #[test]
 fn editing_an_exact_catalog_version_relocks_to_it() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     let lib = "dependencies:\n  org.slf4j:slf4j-api: catalog\n";
     java_workspace(ws.path(), "catalog:\n  org.slf4j:slf4j-api: 2.0.17\n", lib);
@@ -1367,9 +1303,6 @@ fn editing_an_exact_catalog_version_relocks_to_it() {
 
 #[test]
 fn pom_packaged_dependencies_resolve_to_their_dependencies() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     // groovy-all is a <packaging>pom</packaging> aggregator: no jar of its own.
     java_workspace(ws.path(), "", "dependencies:\n  org.apache.groovy:groovy-all: 4.0.24\n");
@@ -1415,7 +1348,7 @@ fn hostile_coursier_env(dir: &Path, from: &str, to: &str) -> Vec<(&'static str, 
 
 #[test]
 fn foreign_mirror_settings_do_not_redirect_resolver() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) {
         return;
     }
     let server = Server::maven(hello_repo_files(b"the real jar"), None);
@@ -1483,9 +1416,6 @@ fn foreign_mirror_settings_do_not_redirect_resolver() {
 
 #[test]
 fn bom_versions_come_from_catalogs_and_are_locked() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     // jackson-databind 2.17.0 depends on jackson-core 2.17.0; the BOM manages it.
     let lib = "dependencies:\n  com.fasterxml.jackson.core:jackson-databind: 2.17.0\n";
@@ -1540,9 +1470,6 @@ fn jackson_core(l: &Value, variant: &str) -> String {
 
 #[test]
 fn joint_resolution_applies_one_version_per_bom() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     let a = "dependencies:\n  com.fasterxml.jackson.core:jackson-databind: 2.17.0\nboms:\n  com.fasterxml.jackson:jackson-bom: 2.17.3\n";
     // b's own BOM wins over its upstream's, whatever the versions' string order.
@@ -1565,9 +1492,6 @@ fn joint_resolution_applies_one_version_per_bom() {
 
 #[test]
 fn a_topology_change_that_reorders_bom_owners_relocks() {
-    if !resolver_available() {
-        return;
-    }
     let ws = tempfile::tempdir().unwrap();
     fs::write(ws.path().join("scpm-workspace.yaml"), "modules: ['modules/*']\n").unwrap();
     let module = |name: &str, body: &str| {
@@ -1615,9 +1539,6 @@ fn scpm_on(dir: &Path, cache: &Path, jdk: &Path) -> Command {
 
 #[test]
 fn locks_are_version_1_and_restores_use_the_host_systems_projection() {
-    if !resolver_available() {
-        return;
-    }
     let server = Server::maven(hello_repo_files(b"hello jar"), None);
     let ws = tempfile::tempdir().unwrap();
     let repos = format!(
@@ -1707,9 +1628,6 @@ fn make_unreadable(path: &Path) -> Option<RestoreMode> {
 
 #[test]
 fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
-    if !resolver_available() {
-        return;
-    }
     let main = Server::maven(Default::default(), None);
     let acme = Server::maven(hello_repo_files(b"hello jar"), None);
     let ws = tempfile::tempdir().unwrap();

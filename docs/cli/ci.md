@@ -12,7 +12,7 @@ scpm ci --timeout 300 --json
 
 ## Notes
 
-- When `scpm-lock.yaml` is up to date, `scpm ci` needs only a JDK 17+ (no resolver sidecar or `cs` binary).
+- `scpm ci` needs only a JDK 17+ (no external `cs` binary or resolver JVM).
 - Automatically emits GitHub Actions annotations and `$GITHUB_STEP_SUMMARY` when `GITHUB_ACTIONS=true`.
 
 ## Reference

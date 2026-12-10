@@ -31,7 +31,6 @@ use serde_json::{Value, json};
 use crate::compile::WorkerSlot;
 use crate::ide::bsp::BSP_VERSION;
 use crate::lock;
-use crate::resolver::ResolverSlot;
 use crate::testing::CancelToken;
 use crate::workspace;
 
@@ -114,7 +113,6 @@ pub struct Server {
     client_root: Mutex<Option<PathBuf>>,
     out: Out,
     slot: Arc<WorkerSlot>,
-    resolver: Arc<ResolverSlot>,
     model: Mutex<Option<Arc<Model>>>,
     stamp_cache: Mutex<Option<model::StampCache>>,
     #[cfg(test)]
@@ -155,7 +153,6 @@ impl Server {
             client_root: Mutex::new(None),
             out: Arc::new(Mutex::new(out)),
             slot: Arc::new(WorkerSlot::default()),
-            resolver: Arc::new(ResolverSlot::default()),
             model: Mutex::new(None),
             stamp_cache: Mutex::new(None),
             #[cfg(test)]
@@ -220,19 +217,7 @@ impl Server {
             }
         }
         server.slot.shutdown();
-        server.resolver.shutdown_for_exit(std::time::Duration::from_secs(1));
         Ok(if server.shutdown.load(Ordering::SeqCst) { 0 } else { 1 })
-    }
-
-    /// Configures the idle timeout of this server's persistent resolver sidecar (for tests).
-    pub fn with_resolver_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.resolver = Arc::new(ResolverSlot::with_idle_timeout(timeout));
-        self
-    }
-
-    /// The OS PID of this server's persistent resolver sidecar, if currently running.
-    pub fn resolver_pid(&self) -> Option<u32> {
-        self.resolver.pid()
     }
 
     fn dispatch(&self, msg: Value) -> Dispatch {
@@ -847,7 +832,7 @@ mod tests {
 
         // Editing a known `scpm.yaml` triggers reload immediately on a read-only query without
         // waiting for `STAMP_TTL`. Use an invalid key so `load()` fails fast in `workspace::load`
-        // without starting a resolver sidecar or touching user caches.
+        // without invoking the resolver or touching user caches.
         let before_edit = stats();
         std::fs::write(root.join("modules/app/scpm.yaml"), "scala: none\nunknownKey: true\n").unwrap();
         let _ = server.route("buildTarget/javacOptions", &target_params, "q", &flag);

@@ -11,61 +11,14 @@ use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
 use super::fetch::repos_for_url;
 use super::{InstallError, LockContext, Resolution};
 
-/// The resolver sidecar, started at the first request that needs it and used for the rest of
-/// the command (design §5.2.1, "Lifecycle"), or borrowed from a persistent [`ResolverSlot`] in
-/// `scpm bsp` / `scpm mcp` (issue #61).
-pub(super) struct LazySidecar<'a> {
-    machine: &'a Machine,
-    repos: &'a [Repo],
-    slot: Option<&'a crate::resolver::ResolverSlot>,
-    verify: bool,
-    cell: std::cell::OnceCell<crate::resolver::Sidecar>,
-}
-
-impl<'a> LazySidecar<'a> {
-    pub(super) fn new(
-        machine: &'a Machine,
-        repos: &'a [Repo],
-        slot: Option<&'a crate::resolver::ResolverSlot>,
-        verify: bool,
-    ) -> Self {
-        LazySidecar { machine, repos, slot, verify, cell: std::cell::OnceCell::new() }
-    }
-
-    fn check_proxies(&self) -> Result<(), InstallError> {
-        // A repository that needs an unusable environment proxy fails up front.
-        if let Some(p) = &self.machine.proxy {
-            for r in self.repos {
-                p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn run<T>(
-        &self,
-        mut f: impl FnMut(&crate::resolver::Sidecar) -> Result<T, crate::resolver::ResolverError>,
-    ) -> Result<T, InstallError> {
-        self.check_proxies()?;
-        if let Some(slot) = self.slot {
-            return slot.run_with_verify(self.machine, self.repos, self.verify, f).map_err(InstallError::from);
-        }
-        let s = match self.cell.get() {
-            Some(s) => s,
-            None => {
-                let started = crate::resolver::Sidecar::start_with_verify(self.machine, self.repos, self.verify)?;
-                self.cell.get_or_init(|| started)
-            }
-        };
-        f(s).map_err(InstallError::from)
-    }
-
-    /// Stops the one-shot sidecar if one was started; a persistent slot stays alive.
-    pub(super) fn finish(self) {
-        if let Some(sidecar) = self.cell.into_inner() {
-            sidecar.shutdown();
+/// Checks that every repository in `repos` can be routed under the machine's proxy config.
+pub(super) fn check_proxies(machine: &Machine, repos: &[Repo]) -> Result<(), InstallError> {
+    if let Some(p) = &machine.proxy {
+        for r in repos {
+            p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
         }
     }
+    Ok(())
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -74,7 +27,7 @@ pub(super) struct NativeFindings {
     /// it, or a version older than its native jars): expected, so a note.
     pub(super) notes: Vec<String>,
     /// A built-in row maps the system, but the repository answered 404 or 403 for the jar (the
-    /// sidecar leaves it out, as coursier skips an optional artifact on either). The table
+    /// resolver leaves it out, as coursier skips an optional artifact on either). The table
     /// follows Maven Central, so this is a proxy's negative cache, a mirror without the
     /// classifiers, or the like: a warning.
     pub(super) warnings: Vec<String>,
@@ -173,23 +126,31 @@ pub(super) fn interval_contains(interval: &str, version: &str) -> bool {
     lo_ok && hi_ok
 }
 
-/// Resolves every request in one sidecar call (it runs them concurrently, each for every
+/// Resolves every request in one resolver batch (it runs them concurrently, each for every
 /// system of the lock). `labels` names what each request is for, in errors.
-pub(super) fn resolve_with_sidecar<'a>(
-    sidecar: &LazySidecar<'_>,
+pub(super) fn resolve_requests<'a>(
+    machine: &Machine,
     requests: &[&'a ResolveRequest],
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
     repos: &[Repo],
     cache: &Path,
 ) -> Result<HashMap<&'a ResolveRequest, (Resolution, Vec<EvictionInfo>)>, InstallError> {
+    check_proxies(machine, repos)?;
     let mut distinct: Vec<&ResolveRequest> = Vec::new();
     for r in requests {
         if !distinct.contains(r) {
             distinct.push(r);
         }
     }
-    let results = sidecar.run(|s| s.resolve_detailed(&distinct, &ctx.systems, &ctx.jdk, repos, cache))?;
+    let results = crate::resolver::Resolver::shared().resolve_detailed(
+        machine,
+        &distinct,
+        &ctx.systems,
+        &ctx.jdk,
+        repos,
+        cache,
+    )?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {
@@ -202,10 +163,10 @@ pub(super) fn resolve_with_sidecar<'a>(
     Ok(out)
 }
 
-/// Why the sidecar didn't look where a module may be, when `exclusiveGroups` or `alsoServes`
+/// Why the resolver didn't look where a module may be, when `exclusiveGroups` or `alsoServes`
 /// decided it (design §5.4): it routes inside resolution, so a module of an exclusive group was
 /// asked only of its own repositories, and one no exclusive rule covers only of unrestricted
-/// repositories plus those whose `alsoServes` covers it. The sidecar only reports what it didn't
+/// repositories plus those whose `alsoServes` covers it. The resolver only reports what it didn't
 /// find. Empty when no repository restricts its groups.
 fn groups_hint(msg: &str, repos: &[Repo]) -> String {
     if repos.iter().all(|r| !r.is_scoped()) {

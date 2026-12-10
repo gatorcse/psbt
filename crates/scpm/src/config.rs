@@ -156,7 +156,7 @@ pub struct ModuleIde {
 pub struct LockSettings {
     /// The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every
     /// classpath is locked for; each machine uses its own. Unset: scpm's default set, which the
-    /// lock's header then records. More than one system needs the resolver sidecar.
+    /// lock's header then records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1))]
     pub systems: Option<Vec<String>>,
@@ -518,7 +518,7 @@ pub struct DepDetails {
     /// System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`),
     /// replacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole
     /// inherited map); systems not listed get no native jar, and `{}`
-    /// turns the mapping off. Needs the resolver sidecar.
+    /// turns the mapping off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub natives: Option<std::collections::BTreeMap<String, String>>,
 }

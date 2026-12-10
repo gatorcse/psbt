@@ -1,6 +1,6 @@
 # `scpm install`
 
-Lock stale variants into `scpm-lock.yaml` (using the resolver sidecar) and restore locked artifacts into the shared Coursier cache over HTTP/2 in Rust.
+Lock stale variants into `scpm-lock.yaml` in pure Rust using `rustier` and restore locked artifacts into the shared Coursier cache over HTTP/2.
 
 ## Examples
 

@@ -23,7 +23,6 @@ use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::report::{Event, Mode, Reporter, TaskStatus};
-use crate::resolver::ResolverSlot;
 use crate::testing::{self, CancelToken};
 use crate::workspace::{self, Workspace};
 
@@ -50,7 +49,6 @@ struct ActiveCall {
 pub struct Server {
     start: PathBuf,
     slot: Arc<WorkerSlot>,
-    resolver: Arc<ResolverSlot>,
     out: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Serializes calls that build or write the lock.
     build_lock: Mutex<()>,
@@ -112,7 +110,6 @@ impl Server {
         Server {
             start,
             slot: Arc::new(WorkerSlot::default()),
-            resolver: Arc::new(ResolverSlot::default()),
             out: Arc::new(Mutex::new(out)),
             build_lock: Mutex::new(()),
             current: Mutex::new(None),
@@ -120,17 +117,6 @@ impl Server {
             cancelled_ids: Mutex::new(std::collections::HashSet::new()),
             closing: AtomicBool::new(false),
         }
-    }
-
-    /// Configures the idle timeout of this server's persistent resolver sidecar (for tests).
-    pub fn with_resolver_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.resolver = Arc::new(ResolverSlot::with_idle_timeout(timeout));
-        self
-    }
-
-    /// The OS PID of this server's persistent resolver sidecar, if currently running.
-    pub fn resolver_pid(&self) -> Option<u32> {
-        self.resolver.pid()
     }
 
     fn send(&self, msg: &Value) {
@@ -182,7 +168,6 @@ impl Server {
             Ok(())
         })?;
         server.slot.shutdown();
-        server.resolver.shutdown();
         Ok(())
     }
 
@@ -415,12 +400,7 @@ impl Server {
             &graph,
             // An explicit install, as `scpm install` is: it may move the lock to the current
             // default system set.
-            install::InstallOptions {
-                frozen: frozen || install::in_ci(),
-                upgrade_systems: true,
-                resolver: Some(self.resolver.clone()),
-                ..Default::default()
-            },
+            install::InstallOptions { frozen: frozen || install::in_ci(), upgrade_systems: true, ..Default::default() },
         )?;
         summary.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(summary)?)
@@ -433,7 +413,7 @@ impl Server {
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
-        let (lock, _) = install::ensure_with_resolver(&ws, &graph, false, Some(self.resolver.clone()))?;
+        let (lock, _) = install::ensure(&ws, &graph, false)?;
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let run = format!("{millis}-{}-mcp", std::process::id());
         let reporter = Arc::new(Reporter::new(Mode::Quiet, &ws.root, &run));
@@ -580,11 +560,9 @@ impl Server {
         let (ws, graph) = self.load()?;
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let (lock, _, _) =
-            install::ensure_without_restore_with_resolver(&ws, &graph, false, None, Some(self.resolver.clone()))?;
+        let (lock, _, _) = install::ensure_without_restore(&ws, &graph, false, None)?;
         let host = &crate::system::host().system;
-        let mut report =
-            crate::why::why_with_resolver(&ws, &graph, &lock, artifact, &selected, host, Some(&self.resolver))?;
+        let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
         report.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -602,7 +580,7 @@ impl Server {
             "test-runtime" => ClasspathKind::TestRuntime,
             _ => ClasspathKind::Compile,
         };
-        let (lock, _) = install::ensure_with_resolver(&ws, &graph, false, Some(self.resolver.clone()))?;
+        let (lock, _) = install::ensure(&ws, &graph, false)?;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);
@@ -621,7 +599,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::add(&self.start, &opts, Some(self.resolver.clone()))?;
+        let report = crate::deps::add(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
@@ -636,7 +614,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::remove(&self.start, &opts, Some(self.resolver.clone()))?;
+        let report = crate::deps::remove(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
@@ -652,7 +630,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::update(&self.start, &opts, Some(self.resolver.clone()))?;
+        let report = crate::deps::update(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
@@ -665,7 +643,7 @@ impl Server {
             scheme,
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::outdated(&self.start, &opts, Some(self.resolver.clone()))?;
+        let report = crate::deps::outdated(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 

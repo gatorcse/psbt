@@ -1,6 +1,6 @@
 # Dependencies, Catalogs & BOMs
 
-`scpm` resolves Maven and Scala dependencies through Coursier (`2.1.27`) inside its resolver sidecar, using familiar coordinate syntax and centralized version management.
+`scpm` resolves Maven and Scala dependencies in pure Rust using [`rustier`](https://github.com/gatorcse/rustier) (Coursier-compatible semantics), with familiar coordinate syntax and centralized version management.
 
 ## Coordinate syntax
 

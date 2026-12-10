@@ -64,7 +64,7 @@ When a dependency entry is an object instead of a version string, it accepts the
 |---|---|---|---|
 | `classifier` | string | — | — |
 | `exclude` | string[] | — | `org:name` patterns; `*` allowed in either part. |
-| `natives` | object | — | System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`), replacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole inherited map); systems not listed get no native jar, and `{}` turns the mapping off. Needs the resolver sidecar. |
+| `natives` | object | — | System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`), replacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole inherited map); systems not listed get no native jar, and `{}` turns the mapping off. |
 | `transitive` | boolean | — | Default `true`. |
 | `type` | string | — | Artifact type, default `jar`. |
 | `version` | string \| integer | required | — |

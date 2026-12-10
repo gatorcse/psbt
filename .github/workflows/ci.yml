@@ -81,7 +81,7 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: ~/.cache/scpm/test-cache
-          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm/src/lockfile.rs', 'crates/scpm/src/natives.rs', 'crates/scpm/src/system.rs', 'worker/helpers.txt', 'worker/deps/**') }}
+          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm/src/lockfile.rs', 'crates/scpm/src/natives.rs', 'crates/scpm/src/system.rs', 'worker/deps/**') }}
           restore-keys: |
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-
@@ -98,24 +98,14 @@ jobs:
         working-directory: worker
         # sbt 2 leaves the jars as symlinks into its own cache, which the cache step would save
         # as dangling links: replace them with the files they point to.
-        # `resolver/stage` copies the resolver sidecar's closure into target/out/jvm, where the
-        # scpm binary of this checkout finds it (tests/integration/resolver.rs, which fail in CI without it);
-        # `resolver/testFull` runs all of its own tests (sbt 2's `test` is `testQuick`), which
-        # need no network. `helperList` rewrites helpers.txt with the resolver's third-party Maven
-        # dependencies, which must match worker/build.sbt / worker/deps/resolver.txt.
         run: |
-          sbt --server -batch "package; resolver/stage; resolver/testFull; helperList"
-          if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::helpers.txt doesn't match worker/build.sbt / worker/deps/resolver.txt: run scripts/helper-list.sh (or apply the diff above) and commit the result"
-            exit 1
-          fi
-          test -f target/out/jvm/resolver-stage/classpath.txt
+          sbt --server -batch package
           find target/out/jvm -type l -print0 | while IFS= read -r -d '' link; do
             cp --remove-destination "$(readlink -f "$link")" "$link"
           done
           test -z "$(find target/out/jvm -type l)"
           find target/out/jvm -name '*.jar' | grep -q .
-      # Project Leyden AOT caches for resolver and compile-worker (JDK 25+), keyed by runner
+      # Project Leyden AOT caches for compile-worker (JDK 25+), keyed by runner
       # OS/arch, resolved JDK release file, and worker inputs.
       - id: jdk-id
         run: |

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Ensures worker/target/out/jvm has valid helper JARs (compile-worker, test-runner, resolver),
+# Ensures worker/target/out/jvm has valid helper JARs (compile-worker, test-runner),
 # reusing dereferenced artifacts from the shared dev-helpers cache or a matching sibling git
-# worktree when worker/ is clean, and falling back to `sbt --server -batch "package; resolver/stage"`.
+# worktree when worker/ is clean, and falling back to `sbt --server -batch package`.
 #
 # Usage:
 #   scripts/ensure-helpers.sh [--rebuild] [--print-env]
@@ -18,8 +18,8 @@ for arg in "$@"; do
 Usage: scripts/ensure-helpers.sh [--rebuild] [--print-env]
 
   --rebuild    Ignore cached/sibling helper JARs and rebuild locally with sbt.
-  --print-env  Print shell exports for SCPM_WORKER_JAR, SCPM_TEST_RUNNER_JAR,
-               and SCPM_RESOLVER_CLASSPATH to stdout (for eval).
+  --print-env  Print shell exports for SCPM_WORKER_JAR and SCPM_TEST_RUNNER_JAR
+               to stdout (for eval).
 EOF
       exit 0
       ;;
@@ -64,42 +64,18 @@ find_jar() {
   printf '%s\n' "$found"
 }
 
-build_resolver_classpath() {
-  local stage=$1 sep=":" line cp=""
-  [[ -f "$stage/classpath.txt" ]] || return 1
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*) sep=";" ;;
-  esac
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line=${line#"${line%%[![:space:]]*}"}
-    line=${line%"${line##*[![:space:]]}"}
-    [[ -n "$line" ]] || continue
-    [[ -f "$stage/$line" ]] || return 1
-    if [[ -z "$cp" ]]; then
-      cp="$stage/$line"
-    else
-      cp="$cp$sep$stage/$line"
-    fi
-  done < "$stage/classpath.txt"
-  [[ -n "$cp" ]] || return 1
-  printf '%s\n' "$cp"
-}
-
 valid_helpers_dir() {
   local dir=$1
   find_jar "$dir" "scpm-compile-worker" >/dev/null || return 1
   find_jar "$dir" "scpm-test-runner" >/dev/null || return 1
-  build_resolver_classpath "$dir/resolver-stage" >/dev/null || return 1
 }
 
 emit_env() {
-  local dir=$1 worker_jar runner_jar resolver_cp
+  local dir=$1 worker_jar runner_jar
   worker_jar=$(find_jar "$dir" "scpm-compile-worker")
   runner_jar=$(find_jar "$dir" "scpm-test-runner")
-  resolver_cp=$(build_resolver_classpath "$dir/resolver-stage")
   printf 'export SCPM_WORKER_JAR=%s\n' "$(shell_quote "$worker_jar")"
   printf 'export SCPM_TEST_RUNNER_JAR=%s\n' "$(shell_quote "$runner_jar")"
-  printf 'export SCPM_RESOLVER_CLASSPATH=%s\n' "$(shell_quote "$resolver_cp")"
 }
 
 worker_is_clean() {
@@ -171,9 +147,9 @@ populate_cache() {
 run_sbt_build() {
   echo "ensure-helpers: building worker helpers via sbt..." >&2
   if command -v sbt >/dev/null 2>&1; then
-    (cd "$root/worker" && sbt --server -batch "package; resolver/stage") >&2
+    (cd "$root/worker" && sbt --server -batch package) >&2
   else
-    (cd "$root/worker" && MISE_TRUSTED_CONFIG_PATHS="$root/mise.toml" mise exec -- sbt --server -batch "package; resolver/stage") >&2
+    (cd "$root/worker" && MISE_TRUSTED_CONFIG_PATHS="$root/mise.toml" mise exec -- sbt --server -batch package) >&2
   fi
 }
 

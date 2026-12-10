@@ -31,18 +31,18 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
 - Set `SCPM_TEST_CACHE_DIR` to override the shared root; if the user cache directory is unavailable or read-only (such as inside a restricted sandbox), tests automatically fall back to `CARGO_TARGET_TMPDIR`. Tests that specifically verify cold/no-sources behavior still use isolated per-test tempdirs.
 
 ## JVM Helpers (`worker/`)
-- Rust integration tests run this checkout's own helper jars. In a fresh worktree that does not modify `worker/`, run `scripts/ensure-helpers.sh` instead of rebuilding from scratch: when `worker/` is clean it reuses dereferenced helper JARs from the shared dev-helpers cache (`SCPM_DEV_HELPERS_CACHE`, defaulting to `<user-cache-dir>/scpm/dev-helpers`) or a matching clean sibling worktree (using APFS reflinks on macOS), and falls back to `sbt --server -batch "package; resolver/stage"` when needed.
-  - Pass `--rebuild` to force a fresh local `sbt` build, or `--print-env` (e.g. `eval "$(scripts/ensure-helpers.sh --print-env)"`) to export `SCPM_WORKER_JAR`, `SCPM_TEST_RUNNER_JAR`, and `SCPM_RESOLVER_CLASSPATH` directly.
+- **JVM Helpers (`worker/`):**
+  - Rust integration tests run this checkout's own helper jars. In a fresh worktree that does not modify `worker/`, run `scripts/ensure-helpers.sh` instead of rebuilding from scratch: when `worker/` is clean it reuses dereferenced helper JARs from the shared dev-helpers cache (`SCPM_DEV_HELPERS_CACHE`, defaulting to `<user-cache-dir>/scpm/dev-helpers`) or a matching clean sibling worktree (using APFS reflinks on macOS), and falls back to `sbt --server -batch package` when needed.
+  - Pass `--rebuild` to force a fresh local `sbt` build, or `--print-env` (e.g. `eval "$(scripts/ensure-helpers.sh --print-env)"`) to export `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR` directly.
 - After any change under `worker/`, or after switching to a branch that changed `worker/`, rebuild from the repository root before running Rust tests:
   ```bash
-  MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- sh -c 'cd worker && sbt --server -batch "package; resolver/stage"'
+  MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- sh -c 'cd worker && sbt --server -batch package'
   ```
   Stale jars cause failures that look like Rust bugs (e.g., BSP "unknown method").
 - **sbt 2 quirks:**
   - Pass multiple commands as one quoted string (`sbt -batch package testFull` fails with `"Expected whitespace character"`).
-  - `test` runs `testQuick`; use `testFull` or `resolver/testFull`.
+  - `test` runs `testQuick`; use `testFull`.
   - Prefer `sbt --server -batch "…"` (runs in foreground and leaves no daemon). Plain `sbt -batch` starts a background server that outlives the command and ignores updated environment variables; stop one with `sbt -batch shutdown`.
-- Changed resolver dependencies in `worker/`? Re-pin `worker/helpers.txt` in the same commit (see the `scpm-helper-jars` skill).
 
 ## Cross-Worktree Rust Caching (`mr-boxington` / `mbx`)
 - `mr-boxington` (`mbx`) is configured project-scoped in `mise.toml` (`rust = { ..., mr_boxington = true }` and a pinned `mr-boxington` version):
@@ -66,7 +66,7 @@ done
 
 ## Running `scpm` by Hand
 - Use a scratch workspace, a private `SCPM_DAEMON_DIR`, and `SCPM_NO_DAEMON=1` for one-shot runs.
-- **Java lookup order:** `SCPM_JAVA`, then `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`. `mise exec` sets `JAVA_HOME`. A fake JDK in tests must be a JDK home directory containing `bin/java` and a `release` file (not just a wrapper on `PATH`); the resolver sidecar refuses a `java` without a JDK home.
+- **Java lookup order:** `SCPM_JAVA`, then `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`. `mise exec` sets `JAVA_HOME`. A fake JDK in tests must be a JDK home directory containing `bin/java` and a `release` file (not just a wrapper on `PATH`).
 - `CI=true` forces frozen installs and disables the shared daemon; unset it (`env -u CI`) when testing commands that write `scpm-lock.yaml`.
 
 ## Reading Failures

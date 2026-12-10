@@ -4,24 +4,14 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::BufRead;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command as StdCommand;
 use std::sync::{Arc, RwLock};
 
 use assert_cmd::Command;
 use serde_json::Value;
 
-use crate::support::{Reply, Server, skip};
-
-fn stage() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");
-    if dir.join("classpath.txt").is_file() {
-        Some(dir)
-    } else {
-        skip("the resolver's jars are not built (run `sbt resolver/stage` in worker/)");
-        None
-    }
-}
+use crate::support::{Reply, Server};
 
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
@@ -38,8 +28,7 @@ fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
         .env("SCPM_CONFIG", &config)
         .env("SCPM_DAEMON_DIR", &daemon_dir)
         .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER_CLASSPATH");
+        .env_remove("COURSIER_CREDENTIALS");
     cmd
 }
 
@@ -184,9 +173,6 @@ impl Drop for Mcp {
 
 #[test]
 fn add_and_remove_preserve_comments_catalog_workspace_and_rollback() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:lib:1.0.0", &[], Some("early-semver"))
         .module("org.fix:lib:1.2.0", &[], Some("early-semver"))
@@ -282,9 +268,6 @@ fn add_and_remove_preserve_comments_catalog_workspace_and_rollback() {
 
 #[test]
 fn single_module_add_outdated_update_remove() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:solo:1.0.0", &[], Some("early-semver"))
         .module("org.fix:solo:1.2.0", &[], Some("early-semver"))
@@ -316,9 +299,6 @@ fn single_module_add_outdated_update_remove() {
 
 #[test]
 fn outdated_and_update_respect_version_scheme_pre_and_refresh() {
-    if stage().is_none() {
-        return;
-    }
     let repo = Arc::new(RwLock::new(Repo::default()));
     {
         let mut r = repo.write().unwrap();
@@ -391,9 +371,6 @@ fn outdated_and_update_respect_version_scheme_pre_and_refresh() {
 
 #[test]
 fn dedupe_aligns_compatible_versions_and_blocks_incompatible_without_force() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:shared:1.0.0", &[], Some("early-semver"))
         .module("org.fix:shared:1.2.0", &[], Some("early-semver"))
@@ -448,9 +425,6 @@ fn dedupe_aligns_compatible_versions_and_blocks_incompatible_without_force() {
 
 #[test]
 fn policy_version_conflicts_error_warn_off_and_overrides() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:leaf:1.0.0", &[], Some("early-semver"))
         .module("org.fix:leaf:2.0.0", &[], Some("early-semver"))
@@ -503,9 +477,6 @@ fn policy_version_conflicts_error_warn_off_and_overrides() {
 
 #[test]
 fn mcp_write_tools_and_outdated() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:lib:1.0.0", &[], Some("early-semver"))
         .module("org.fix:lib:1.2.0", &[], Some("early-semver"))
@@ -531,8 +502,7 @@ fn mcp_write_tools_and_outdated() {
         .env("SCPM_CONFIG", &config)
         .env("SCPM_DAEMON_DIR", ws.path().join(".scpm-daemon"))
         .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER_CLASSPATH");
+        .env_remove("COURSIER_CREDENTIALS");
     let mut mcp = Mcp::spawn(cmd);
 
     mcp.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}}));
@@ -578,9 +548,6 @@ fn renovate_preset_and_lock_fixup_action_parse() {
 
 #[test]
 fn policy_version_conflicts_change_invalidates_existing_lock() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:leaf:1.0.0", &[], Some("early-semver"))
         .module("org.fix:leaf:2.0.0", &[], Some("early-semver"))
@@ -617,9 +584,6 @@ fn policy_version_conflicts_change_invalidates_existing_lock() {
 
 #[test]
 fn workspace_boms_presets_variants_and_ambiguous_remove_handling() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:bom:1.0.0", &[], Some("early-semver"))
         .module("org.fix:bom:1.2.0", &[], Some("early-semver"))

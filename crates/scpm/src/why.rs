@@ -2,8 +2,8 @@
 //!
 //! The lock records classpaths, not the dependency graph (which would depend on the order
 //! variants were locked in), so `why` asks coursier: it rebuilds the variant's widest
-//! resolution request (the test runtime classpath) at the locked versions and asks the resolver
-//! sidecar for that request's graph on the system being explained (`graph`, design §5.2.1),
+//! resolution request (the test runtime classpath) at the locked versions and queries the
+//! resolver's dependency graph on the system being explained (`graph`, design §5.2.1),
 //! computing chains from it.
 
 use std::collections::BTreeSet;
@@ -172,25 +172,10 @@ pub fn why(
     selected: &[String],
     system: &str,
 ) -> Result<WhyReport, InstallError> {
-    why_with_resolver(ws, graph, lock, pattern, selected, system, None)
-}
-
-/// [`why`] using an optional persistent [`crate::resolver::ResolverSlot`].
-pub fn why_with_resolver(
-    ws: &Workspace,
-    graph: &Graph,
-    lock: &Lockfile,
-    pattern: &str,
-    selected: &[String],
-    system: &str,
-    resolver: Option<&crate::resolver::ResolverSlot>,
-) -> Result<WhyReport, InstallError> {
     let (repos, machine) = crate::install::repositories(ws)?;
     let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
-    // Started on the first variant that needs it, and stopped at the end (when one-shot).
-    let sidecar: std::cell::OnceCell<crate::resolver::Sidecar> = std::cell::OnceCell::new();
-    let mut ran_sidecar = false;
+    let mut ran_resolver = false;
     for id in selected {
         let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variants.get(id)) else { continue };
         let found: Vec<&str> = ClasspathKind::TestRuntime
@@ -210,21 +195,10 @@ pub fn why_with_resolver(
         let mut owners = vec![id.clone()];
         owners.extend(upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
-        ran_sidecar = true;
-        let dependency_graph = match resolver {
-            Some(slot) => slot.run(machine, &repos, |s| s.graph(&req, system, &lock.jdk, &repos, &cache)),
-            None => {
-                let s = match sidecar.get() {
-                    Some(s) => s,
-                    None => {
-                        let started = crate::resolver::Sidecar::start(machine, &repos)?;
-                        sidecar.get_or_init(|| started)
-                    }
-                };
-                s.graph(&req, system, &lock.jdk, &repos, &cache)
-            }
-        }
-        .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
+        ran_resolver = true;
+        let dependency_graph = crate::resolver::Resolver::shared()
+            .graph(machine, &req, system, &lock.jdk, &repos, &cache)
+            .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
         for module in &modules {
             let result = dependency_graph.chains_to(module);
             if result.chains.is_empty() {
@@ -278,10 +252,7 @@ pub fn why_with_resolver(
         }
     }
     // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
-    if let Some(s) = sidecar.into_inner() {
-        s.shutdown();
-    }
-    if ran_sidecar {
+    if ran_resolver {
         report.notices.extend(crate::foreign::take_notice(&repos, true));
     }
     Ok(report)

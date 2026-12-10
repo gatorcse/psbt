@@ -4,9 +4,8 @@
 //! `cargo-nextest` runs each integration test in its own process, so an in-memory cache would only
 //! help within one test binary. Instead, the first test process that needs a locked fixture runs
 //! `scpm install` once under a file lock and stores the resulting `scpm-lock.yaml` keyed by the
-//! fixture manifests, `helpers.txt`, lock-determining source inputs, and target platform; every
-//! subsequent test (across worktrees) copies that lockfile into its workspace instead of paying a
-//! cold resolver JVM startup.
+//! fixture manifests, `Cargo.lock`, lock-determining source inputs, and target platform; every
+//! subsequent test (across worktrees) copies that lockfile into its workspace instead of re-resolving.
 
 #![allow(dead_code)]
 
@@ -137,17 +136,19 @@ fn cache_key(fixture: &str, fixture_src: &Path) -> String {
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     for rel in [
-        "../../worker/helpers.txt",
+        "../../Cargo.lock",
         "../../worker/deps/compile-worker.txt",
         "../../worker/deps/test-runner.txt",
-        "../../worker/deps/resolver.txt",
         "src/lockfile.rs",
         "src/install/lock.rs",
         "src/install/plan.rs",
         "src/install/mod.rs",
         "src/natives.rs",
         "src/system.rs",
-        "src/resolver.rs",
+        "src/resolver/mod.rs",
+        "src/resolver/routing.rs",
+        "src/resolver/merge.rs",
+        "src/resolver/engine.rs",
         "src/repo.rs",
         "src/coord.rs",
         "src/platform.rs",

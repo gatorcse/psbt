@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 use serde::Serialize;
@@ -30,7 +29,7 @@ pub use plan::{
 };
 
 use fetch::{fetch_items_of, restore_keys};
-use lock::{LazySidecar, native_notes, record_artifacts, resolve_with_sidecar};
+use lock::{native_notes, record_artifacts, resolve_requests};
 pub(crate) use plan::plugin_request;
 use plan::{
     BootRoot, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots, host_native_warnings,
@@ -54,9 +53,6 @@ pub struct InstallOptions {
     /// Move a lock whose header came from an older default set to the current one (an explicit
     /// `scpm install`, not the install before `compile`, `test` or `run`); never when frozen.
     pub upgrade_systems: bool,
-    /// Optional persistent resolver sidecar shared across requests in `scpm bsp` / `scpm mcp`
-    /// (design §5.2.1, issue #61). When `None`, a one-shot sidecar is used for this command.
-    pub resolver: Option<Arc<crate::resolver::ResolverSlot>>,
 }
 
 /// Which systems' files a restore downloads.
@@ -121,9 +117,9 @@ pub enum InstallError {
     /// The system set, the host system or a JDK's system doesn't allow the command (design §5.4).
     #[error("{0}")]
     Systems(String),
-    /// Starting or talking to the resolver sidecar failed (design §5.2.1).
+    /// Dependency resolution setup or execution failed.
     #[error(transparent)]
-    Sidecar(#[from] crate::resolver::ResolverError),
+    Resolver(#[from] crate::resolver::ResolverError),
     #[error("{0}")]
     Fetch(net_fetch::FetchFailure),
     /// The user config is invalid (design §5.9).
@@ -307,18 +303,7 @@ pub struct ChosenSystems {
 }
 
 pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
-    ensure_with_resolver(ws, graph, frozen, None)
-}
-
-/// [`ensure`] using a persistent [`crate::resolver::ResolverSlot`] (for `scpm bsp` / `scpm mcp`).
-pub fn ensure_with_resolver(
-    ws: &Workspace,
-    graph: &Graph,
-    frozen: bool,
-    resolver: Option<Arc<crate::resolver::ResolverSlot>>,
-) -> Result<(Lockfile, InstallSummary), InstallError> {
-    let opts =
-        InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::Host, resolver, ..Default::default() };
+    let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::Host, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
     let (lock, _) = projection(&lock, &crate::system::host().system)?;
@@ -354,19 +339,7 @@ pub fn ensure_without_restore(
     frozen: bool,
     system: Option<&str>,
 ) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
-    ensure_without_restore_with_resolver(ws, graph, frozen, system, None)
-}
-
-/// [`ensure_without_restore`] using a persistent [`crate::resolver::ResolverSlot`].
-pub fn ensure_without_restore_with_resolver(
-    ws: &Workspace,
-    graph: &Graph,
-    frozen: bool,
-    system: Option<&str>,
-    resolver: Option<Arc<crate::resolver::ResolverSlot>>,
-) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
-    let opts =
-        InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::None, resolver, ..Default::default() };
+    let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::None, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
     let system = system.unwrap_or(&crate::system::host().system);
@@ -616,11 +589,10 @@ fn install_moving(
     if relocks {
         repo::shared_credentials(&repos, &|var| std::env::var(var).ok(), &mut Vec::new())?;
     }
-    // Re-hash cached helper jars before starting the resolver sidecar or writing the lockfile,
-    // so `--verify` catches/repairs tampered resolver jars before they are executed.
+    // Re-hash cached helper jars before using or writing the lockfile,
+    // so `--verify` catches/repairs tampered embedded jars.
     if opts.verify {
-        let helper_report = crate::helpers::verify_cached(Some(&repos), machine).map_err(|e| match e {
-            crate::helpers::HelperError::Fetch(f) => with_notice(InstallError::Fetch(f), &repos, false),
+        let helper_report = crate::helpers::verify_cached().map_err(|e| match e {
             crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
         })?;
         if helper_report.repaired > 0 {
@@ -646,8 +618,6 @@ fn install_moving(
         artifacts: previous.artifacts.clone(),
     };
     lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
-
-    let sidecar = LazySidecar::new(machine, &repos, opts.resolver.as_deref(), opts.verify);
 
     // Build every resolution request (labelled for error messages), then run them concurrently.
     let mut requests: BTreeMap<(String, ClasspathKind), ResolveRequest> = BTreeMap::new();
@@ -685,7 +655,7 @@ fn install_moving(
     let results = if all.is_empty() {
         Ok(HashMap::new())
     } else {
-        resolve_with_sidecar(&sidecar, &all, &labels, &ctx, &repos, &cache)
+        resolve_requests(machine, &all, &labels, &ctx, &repos, &cache)
     }
     .map_err(|e| with_notice(e, &repos, true))?;
 
@@ -819,7 +789,6 @@ fn install_moving(
         *slot = std::fs::read(ws.root.join(crate::lockfile::LOCK_FILE)).ok();
     }
     drop(_install_lock);
-    sidecar.finish();
 
     // Re-locking contacted the repositories.
     let resolved_any = !stale.is_empty() || !missing_boot.is_empty();
@@ -860,7 +829,7 @@ fn install_moving(
 
 /// Adds the notice about ignored settings of other tools to an error from contacting the
 /// repositories: one of them may be why it failed (design §5.9). `ran_resolver`: whether the
-/// command ran the resolver sidecar.
+/// command ran dependency resolution.
 pub(super) fn with_notice(e: InstallError, repos: &[Repo], ran_resolver: bool) -> InstallError {
     // A configuration error was found before any repository was contacted.
     if matches!(e, InstallError::Repo(repo::RepoError::CredentialClash(_))) {

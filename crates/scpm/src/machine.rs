@@ -1,7 +1,7 @@
 //! Machine-local settings (design §5.9): credentials, mirrors and proxies that decide how the
 //! bytes are reached, never what is resolved. They come from scpm's user config
 //! (`<config dir>/scpm/config.yaml`, or the file `SCPM_CONFIG` names) and the standard proxy
-//! variables, and both download paths (the resolver sidecar and the Rust fetcher) get the same
+//! variables, and both download paths (the `rustier` resolver and the Rust fetcher) get the same
 //! resolved values.
 
 use std::collections::BTreeMap;

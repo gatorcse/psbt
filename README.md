@@ -3,7 +3,7 @@
 # scpm
 
 A fast, package-manager-first workspace tool for Scala. It is shaped like pnpm and aube,
-uses coursier underneath, and is built for CI and agents.
+uses Coursier-compatible in-process resolution (`rustier`) underneath, and is built for CI and agents.
 
 Status: early implementation in progress (M1–M6 and M8–M9 landed on `main`; see below).
 
@@ -24,25 +24,23 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   settings too (catalog, repositories, toolchain, lock, …), and `scpm convert workspace` turns
   it into a workspace when it needs more modules, keeping its lock.
 - **M2:** dependencies: `scpm install [--frozen]` locks every variant into
-  `scpm-lock.yaml` with coursier (joint resolution, ranges, catalog selections, BOMs,
+  `scpm-lock.yaml` using Coursier-compatible semantics (joint resolution, ranges, catalog selections, BOMs,
   exclusions, compiler boot closures) and restores locked jars into the coursier cache with
-  the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in scpm's resolver sidecar
-  (a JVM on the coursier API), which locks every standard system at once: `linux-aarch64`,
+  the Rust fetcher; `scpm why`, `scpm classpath`. Resolution runs in-process via
+  `rustier` without starting a JVM, locking every standard system at once: `linux-aarch64`,
   `linux-x86_64`, `macos-aarch64`, `macos-x86_64` and `windows-x86_64` (`lock.systems` narrows
   the set, or extends it, e.g. with `windows-aarch64`). `scpm why [--system S]` explains any
-  system's classpath from the sidecar's dependency graph, and the IDE commands and BSP fetch
-  sources jars through it, so nothing needs the coursier CLI; `tests/integration/install.rs` runs on the
-  sidecar (and verifies Coursier cache interoperability against `cs`).
+  system's classpath from the resolved dependency graph, and the IDE commands and BSP fetch
+  sources jars in-process, so nothing needs the coursier CLI; `tests/integration/install.rs`
+  verifies Coursier cache interoperability against `cs`.
 - **M3:** `scpm compile [--tests]`: variants compile in dependency order on the Zinc
   worker (`worker/`), unchanged variants are skipped by a Rust fingerprint without
   starting a JVM, and every run writes `.scpm/runs/*.ndjson`. Output is text, GitHub
   Actions annotations plus a step summary (automatic under `GITHUB_ACTIONS`), or `--json`.
-  A release binary embeds `scpm`'s own 3 helper JARs (`compile-worker`, `test-runner`,
-  `resolver`) and fetches the resolver's third-party Maven dependencies from configured Maven
-  repositories/mirrors into the Coursier cache; a build from a checkout uses the checkout's own,
-  so build it first: `cd worker && sbt "package; resolver/stage"` (the resolver sidecar too), or
-  set `SCPM_WORKER_JAR` and `SCPM_RESOLVER_CLASSPATH` (both are needed to lock and compile a new
-  project).
+  A release binary embeds `scpm`'s own 2 helper JARs (`compile-worker`, `test-runner`); a
+  build from a checkout uses the checkout's own, so build them first: `cd worker && sbt package`
+  (or `./scripts/ensure-helpers.sh`), or set `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`
+  (needed to compile and test a project).
 - **M4:** `scpm test [targets] [--suite GLOB] [-t NAME]` runs each variant's tests in a forked
   JVM (sbt test-interface: munit, ScalaTest, weaver, ZIO Test, utest, specs2, JUnit), with
   a timeout, JUnit XML in `.scpm/out/<id>/test-reports/`, failures as GitHub annotations
@@ -69,7 +67,7 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
 - **M8:** IDE support, part 1.
   - `scpm ide metals-v2 [--output FILE] [--no-sources | --refresh-sources]` writes `.metals/mbt.json` for Metals v2.
   - `scpm ide idea [--force]` writes native IntelliJ project files into `.idea/`: one module per scpm module (`ide: {primary: <selector>}` picks the variant of a cross-built module), libraries, Scala SDKs and the project JDK. IntelliJ compiles into `.scpm/idea-out/`. Existing IntelliJ files scpm didn't generate are left alone unless you pass `--force`.
-  - Classpaths come from the lock. Sources jars are fetched on demand by the `scpm ide …` commands through the resolver sidecar and are never locked.
+  - Classpaths come from the lock. Sources jars are fetched on demand by the `scpm ide …` commands and are never locked.
   - A non-frozen `scpm install`, and the install step before `compile`, `test` and `run`, refresh the IDE files scpm still owns, or that are enabled with `ide: {metals: true, idea: true}`. Enabled files are still subject to the ownership checks: an `mbt.json` written by a Metals importer script and IntelliJ files scpm didn't generate are left alone. Refreshes use only cached sources jars and write only when the content changed.
 - **M9:** `scpm bsp`, a narrow Build Server Protocol 2.1 server for IntelliJ, Metals v1 and other BSP clients.
   - Run `scpm ide bsp` once in the workspace. It writes `.bsp/scpm.json`, which starts scpm by the path you invoked it through (a shim stays a shim). Then import the directory as a BSP project. The file is replaced only if scpm wrote it (`--force` overrides that). A non-frozen install repairs it only when the recorded binary is gone.
@@ -93,22 +91,21 @@ mkdir -p ~/.local/bin
 tar -xzf scpm-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz scpm && mv scpm ~/.local/bin/
 ```
 
-A release binary embeds its own 3 JVM helper JARs directly in the binary (materialized into
-`<cache>/scpm/helpers/<sha256>.jar` on first use) and fetches the resolver's third-party Maven
-dependencies from your configured Maven repositories/mirrors into the Coursier cache. It needs
-only a JDK (17 or newer, found through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a `java` on
-`PATH` inside one). [internal-docs/releasing.md](internal-docs/releasing.md) describes how a
-release is made.
+A release binary embeds its own 2 JVM helper JARs (`compile-worker` and `test-runner`) directly in
+the binary (materialized into `<cache>/scpm/helpers/<sha256>.jar` on first use), and dependency
+resolution runs in-process via `rustier`. Compiling and testing need only a JDK (17 or newer, found
+through a JDK home: `SCPM_JAVA_HOME`, `JAVA_HOME`, or a `java` on `PATH` inside one).
+[internal-docs/releasing.md](internal-docs/releasing.md) describes how a release is made.
 
 ## Try it from a checkout
 
-A development build finds its JVM helpers (compile worker, test
-runner, resolver) in the checkout's `worker/` build output, so build both:
+A development build finds its JVM helpers (compile worker and test runner) in the checkout's
+`worker/` build output, so build both:
 
 ```bash
 mise install
 cargo build --release
-(cd worker && sbt "package; resolver/stage")
+(cd worker && sbt package)
 export PATH="$PWD/target/release:$PATH"   # or symlink target/release/scpm onto your PATH
 ```
 
@@ -126,9 +123,8 @@ The lock covers the standard systems (`linux-aarch64`, `linux-x86_64`, `macos-aa
 `macos-x86_64` and `windows-x86_64`) unless `lock: {systems: [linux-x86_64, macos-aarch64]}` in
 `scpm-workspace.yaml` (or `scpm.yaml`) names a set of its own; Windows on arm64 has to be added
 there (`windows-aarch64`). A lock made before that default (one system) moves to it at the next
-non-frozen `scpm install` on the resolver sidecar, which says so. The installs before `compile`,
-`test` and `run` leave it alone, unless the lock was written without `fullContext`, which the
-sidecar re-locks whole anyway.
+non-frozen `scpm install`, which says so. The installs before `compile`, `test` and `run` leave
+it alone, unless the lock was written without `fullContext`, which re-locks whole anyway.
 
 ## Development
 

@@ -1,29 +1,16 @@
-//! The resolver sidecar (design §5.2.1) against local fixture repositories. These need its
-//! jars built in this checkout (`sbt resolver/stage` in worker/) and a JDK; they are skipped with
-//! a message otherwise.
+//! In-process `rustier` resolver tests against local fixture repositories.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command as StdCommand;
 
 use assert_cmd::Command;
 use serde_json::Value;
 
-use crate::support::{Server, skip};
+use crate::support::Server;
 
-fn stage() -> Option<PathBuf> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../worker/target/out/jvm/resolver-stage");
-    if dir.join("classpath.txt").is_file() {
-        Some(dir)
-    } else {
-        skip("the resolver's jars are not built (run `sbt resolver/stage` in worker/)");
-        None
-    }
-}
-
-/// `scpm` with the sidecar, no boot entries (the fixture repositories can't serve them), an
-/// empty user config and a private cache home.
+/// `scpm` with no boot entries (the fixture repositories can't serve them), an empty user config
+/// and a private cache home.
 fn scpm(dir: &Path, cache: &Path) -> Command {
     let mut cmd = Command::cargo_bin("scpm").unwrap();
     let config = dir.join(".user-config.yaml");
@@ -37,8 +24,7 @@ fn scpm(dir: &Path, cache: &Path) -> Command {
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("SCPM_CONFIG", &config)
         .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER_CLASSPATH");
+        .env_remove("COURSIER_CREDENTIALS");
     cmd
 }
 
@@ -136,9 +122,6 @@ fn fixture_with(epoll_classifiers: &[&str]) -> Server {
 /// user wrote (most likely a typo in the classifier).
 #[test]
 fn a_mapped_native_jar_the_repository_lacks() {
-    if stage().is_none() {
-        return;
-    }
     // Built-in row: epoll 4.1.115 maps linux-aarch64 to `linux-aarch_64`, which isn't served.
     let server = fixture_with(&["linux-x86_64"]);
     let ws = tempfile::tempdir().unwrap();
@@ -218,9 +201,6 @@ fn fake_jdk(dir: &Path, os: &str, arch: &str) -> PathBuf {
 
 #[test]
 fn one_lock_holds_every_systems_classpath() {
-    if stage().is_none() {
-        return;
-    }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, FOUR);
@@ -273,15 +253,20 @@ fn one_lock_holds_every_systems_classpath() {
         !paths.iter().any(|p| p.contains("osx") || p.contains("winonly") || p.contains("aarch") || p.ends_with(".pom")),
         "{paths:?}"
     );
-    // And it never starts the sidecar: an unusable resolver classpath doesn't matter.
+    // Frozen restore from cache doesn't hit the repositories again.
+    let requests_after_first = server.requests.lock().unwrap().len();
     scpm(ws.path(), empty.path())
         .env_remove("SCPM_JAVA")
         .env("SCPM_JAVA_HOME", &linux)
         .env("SCPM_NO_AOT", "1")
-        .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .args(["install", "--frozen"])
         .assert()
         .success();
+    assert_eq!(
+        server.requests.lock().unwrap().len(),
+        requests_after_first,
+        "warm frozen install should make zero HTTP requests"
+    );
 
     // Unchanged, the lock is fresh.
     let again = json_install(ws.path(), cache.path());
@@ -291,9 +276,6 @@ fn one_lock_holds_every_systems_classpath() {
 
 #[test]
 fn mapping_table_changes_relock_only_affected_variants() {
-    if stage().is_none() {
-        return;
-    }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
@@ -341,13 +323,10 @@ fn mapping_table_changes_relock_only_affected_variants() {
     assert!(summary["notes"].to_string().contains("mapping table 7, this scpm has 1"), "{summary}");
 }
 
-/// `why` explains any system's classpath from the sidecar's `graph` (design §5.2.1): the
+/// `why` explains any system's classpath from the resolver's `graph` (design §5.2.1): the
 /// Windows-only dependency is explained on Windows and absent elsewhere.
 #[test]
-fn why_explains_any_system_from_the_sidecars_graph() {
-    if stage().is_none() {
-        return;
-    }
+fn why_explains_any_system_from_the_resolvers_graph() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, FOUR);
@@ -373,13 +352,10 @@ fn why_explains_any_system_from_the_sidecars_graph() {
     assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");
 }
 
-/// `scpm ide metals-v2` fetches missing sources jars through the sidecar: base publishes one, the
-/// others don't, which is no error (sources are optional).
+/// `scpm ide metals-v2` fetches missing sources jars through the resolver: base publishes one,
+/// the others don't, which is no error (sources are optional).
 #[test]
-fn sources_jars_come_through_the_sidecar() {
-    if stage().is_none() {
-        return;
-    }
+fn sources_jars_are_fetched_by_the_resolver() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, "  jdk: 25\n");
@@ -409,15 +385,11 @@ fn sources_jars_come_through_the_sidecar() {
     assert!(paths.iter().any(|p| p.ends_with("base-1.0-sources.jar")), "{paths:?}");
 }
 
-/// The resolver sidecar is the default, and a new lock gets the standard system set (default set
-/// 1). A lock whose header came from an older default set (version 0) keeps it through the install
-/// before other commands and through a frozen one, until an explicit `scpm install` moves it, once,
-/// with a note (design §5.2.1, "As implemented (M2)").
+/// A new lock gets the standard system set (default set 1). A lock whose header came from an older
+/// default set (version 0) keeps it through the install before other commands and through a frozen
+/// one, until an explicit `scpm install` moves it, once, with a note (design §5.2.1).
 #[test]
 fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
-    if stage().is_none() {
-        return;
-    }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, "  jdk: 25\n");
@@ -463,317 +435,43 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
     assert!(!summary["notes"].to_string().contains("moved the lock"), "{summary}");
 }
 
-/// The sidecar starts with a cleared environment (design §5.2.1): JVM option variables and
-/// coursier's own variables never reach it, so this resolves exactly as without them.
+/// The in-process resolver and fetcher ignore ambient `rustier` / Coursier / proxy environment
+/// variables when explicit settings (`proxy: {}`, workspace repositories) are in effect.
 #[test]
-fn a_hostile_environment_does_not_reach_the_sidecar() {
-    if stage().is_none() {
-        return;
-    }
+fn a_hostile_environment_does_not_reach_the_resolver() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
     let cache = tempfile::tempdir().unwrap();
     let mirrors = ws.path().join("mirrors.properties");
     fs::write(&mirrors, format!("m.from={}\nm.to=https://127.0.0.1:1/nowhere\n", server.url("/maven"))).unwrap();
+    let config_dir = ws.path().join("coursier-cfg");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::copy(&mirrors, config_dir.join("mirror.properties")).unwrap();
+    fs::write(config_dir.join("credentials.properties"), "127.0.0.1.user=bad\n127.0.0.1.password=pass\n").unwrap();
+    // Explicit empty proxy overrides HTTP_PROXY/HTTPS_PROXY so ambient dead proxies cannot interfere.
+    fs::write(ws.path().join(".user-config.yaml"), "proxy: {}\n").unwrap();
     scpm(ws.path(), cache.path())
-        .env("JAVA_TOOL_OPTIONS", "-Dcoursier.mode=offline -Dhttp.proxyHost=127.0.0.1 -Dhttp.proxyPort=1")
-        .env("_JAVA_OPTIONS", "-Dcoursier.repositories=https://127.0.0.1:1/x")
-        .env("JDK_JAVA_OPTIONS", "-Djava.net.useSystemProxies=true")
+        .env("HTTP_PROXY", "http://127.0.0.1:1")
+        .env("HTTPS_PROXY", "http://127.0.0.1:1")
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("https_proxy", "http://127.0.0.1:1")
+        .env("NO_PROXY", "")
         .env("COURSIER_MODE", "offline")
         .env("COURSIER_REPOSITORIES", "https://127.0.0.1:1/x")
         .env("COURSIER_MIRRORS", &mirrors)
+        .env("COURSIER_EXTRA_MIRRORS", &mirrors)
+        .env("COURSIER_CONFIG_DIR", &config_dir)
+        .env("COURSIER_CREDENTIALS", "127.0.0.1 bad:pass")
+        .env("COURSIER_TTL", "0s")
+        .env("COURSIER_CHECKSUMS", "SHA-512")
         .env("COURSIER_CACHE_SERVER", "https://127.0.0.1:1/")
+        .env("COURSIER_JDK_VERSION", "8")
+        .env("JAVA_VERSION", "8")
         .arg("install")
         .assert()
         .success();
     assert_eq!(lock(ws.path())["artifacts"]["org.fix:app:1.0"]["repo"], "local");
-}
-
-/// The resolver's third-party Maven dependencies: restored into the Coursier cache through
-/// configured repositories/mirrors/credentials, checked against their sha256, repaired on
-/// `scpm install --verify`, and refused before booting when tampered.
-// `SCPM_TEST_HELPER_LIST` is read in debug builds only.
-#[cfg(debug_assertions)]
-#[test]
-fn the_resolvers_jars_come_from_the_pinned_list() {
-    let Some(stage) = stage() else { return };
-    let built_in = scpm::helpers::HelperList::parse(scpm::helpers::HELPER_LIST).unwrap();
-    // Map each third-party staged jar (all except scpm-resolver itself) to its Maven coordinate.
-    let mut files = HashMap::new();
-    let mut list = String::new();
-    let mut dep_paths = Vec::new();
-    for dep in &built_in.deps {
-        let mpath = scpm::cache::maven_path(&dep.coord).unwrap();
-        let jar_name = mpath.rsplit('/').next().unwrap();
-        let bytes = fs::read(stage.join(jar_name)).unwrap();
-        let sha = scpm::fetch::hex(&sha2_digest(&bytes));
-        list.push_str(&format!("{sha} {} {}\n", bytes.len(), dep.coord));
-        files.insert(format!("/maven/{mpath}"), bytes);
-        dep_paths.push(mpath);
-    }
-    let jars = Server::maven(files.clone(), None);
-    let fixture = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    // Workspace uses `central`, redirected via user-config `mirrors:` to our local Maven server.
-    fs::write(
-        ws.path().join("scpm-workspace.yaml"),
-        "modules: ['modules/*']\nrepositories:\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
-    )
-    .unwrap();
-    fs::create_dir_all(ws.path().join("modules/b")).unwrap();
-    fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:app: '1.0'\n").unwrap();
-    // Also mirror central for the fixture's own artifacts? No, use a second repository for the fixture
-    // and mirror `central` for the resolver's third-party Maven deps!
-    fs::write(
-        ws.path().join("scpm-workspace.yaml"),
-        format!(
-            "modules: ['modules/*']\nrepositories:\n  - {{id: fix, url: '{}', exclusiveGroups: [org.fix]}}\n  - central\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\n",
-            fixture.url("/maven")
-        ),
-    )
-    .unwrap();
-    fs::write(ws.path().join("list.txt"), &list).unwrap();
-    let origin = jars.url("/");
-    let user_config = |mirror: &str| {
-        format!(
-            "mirrors:\n  - {{url: '{mirror}', mirrorOf: [central], allowInsecureCredentials: true}}\n\
-             credentials:\n  - {{url: '{origin}', user: alice, password: s3cret}}\n"
-        )
-    };
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&jars.url("/maven/"))).unwrap();
-
-    let cache = tempfile::tempdir().unwrap();
-    let run_install = |cmd: &mut Command| {
-        cmd.env("SCPM_TEST_HELPER_LIST", ws.path().join("list.txt"))
-            .env("SCPM_TEST_SKIP_BOOT", "1")
-            .env("SCPM_NO_AOT", "1");
-    };
-
-    // 1. Fetches all 19 third-party jars from the configured Maven mirror with credentials.
-    let mut cmd = scpm(ws.path(), cache.path());
-    run_install(&mut cmd);
-    cmd.arg("install").assert().success();
-    let reqs = jars.requests.lock().unwrap().clone();
-    assert_eq!(reqs.iter().filter(|r| r.method == "GET").count(), dep_paths.len(), "{reqs:?}");
-    assert!(
-        reqs.iter().all(|r| r.authorization.as_deref().is_some_and(|a| a.starts_with("Basic "))),
-        "configured mirror credentials apply via standard repo pipeline: {reqs:?}"
-    );
-    let cached_files = walk(cache.path());
-    for mpath in &dep_paths {
-        assert!(cached_files.iter().any(|p| p.ends_with(mpath)), "missing {mpath} in Coursier cache");
-    }
-
-    // 2. On a stale/missing lock, `scpm install --verify` repairs a corrupted resolver jar (even with
-    // `(len, mtime)` preserved) BEFORE starting the resolver sidecar.
-    let first_mpath = &dep_paths[0];
-    let victim = cached_files.iter().find(|p| p.ends_with(first_mpath)).expect("cached resolver dep").clone();
-    let orig_bytes = fs::read(&victim).unwrap();
-    let orig_mtime = fs::metadata(&victim).unwrap().modified().unwrap();
-    let mut corrupt = orig_bytes.clone();
-    corrupt.reverse();
-    fs::write(&victim, &corrupt).unwrap();
-    fs::OpenOptions::new().write(true).open(&victim).unwrap().set_modified(orig_mtime).unwrap();
-    fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
-    let mut cmd = scpm(ws.path(), cache.path());
-    run_install(&mut cmd);
-    cmd.args(["install", "--verify"]).assert().success();
-    assert_eq!(fs::read(&victim).unwrap(), orig_bytes, "--verify repairs corrupted resolver jar before startup");
-    let reqs_after = jars.requests.lock().unwrap().clone();
-    assert_eq!(
-        reqs_after.iter().filter(|r| r.method == "GET").count(),
-        dep_paths.len() + 1,
-        "only the corrupted resolver jar should be fetched again: {reqs_after:?}"
-    );
-
-    // 3. A served jar that doesn't match its pin is refused.
-    let mut tampered = files;
-    let (first, bytes) = tampered.iter_mut().next().unwrap();
-    bytes.reverse();
-    let first_suffix = first.trim_start_matches("/maven/").to_string();
-    let tampered = Server::maven(tampered, None);
-    fs::write(ws.path().join(".user-config.yaml"), user_config(&tampered.url("/maven/"))).unwrap();
-    fs::remove_file(ws.path().join("scpm-lock.yaml")).unwrap();
-    let fresh_cache = tempfile::tempdir().unwrap();
-    let mut cmd = scpm(ws.path(), fresh_cache.path());
-    run_install(&mut cmd);
-    let out = cmd.arg("install").assert().failure();
-    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("sha256") || err.contains("checksum"), "{err}");
-    assert!(!walk(fresh_cache.path()).iter().any(|p| p.ends_with(&first_suffix)), "a mismatching jar is never kept");
-}
-
-/// A stand-in `scpm.resolver.Main` compiled from `body` (Java), on a classpath of its own.
-fn fake_resolver(dir: &Path, body: &str) -> Option<PathBuf> {
-    let Some(home) = scpm::worker::detected_java_home() else {
-        skip("no JDK home to compile a fake resolver with");
-        return None;
-    };
-    let src = dir.join("src/scpm/resolver/Main.java");
-    fs::create_dir_all(src.parent().unwrap()).unwrap();
-    fs::write(
-        &src,
-        format!(
-            "package scpm.resolver;\nimport java.io.*;\npublic class Main {{ public static void main(String[] a) throws Exception {{ {body} }} }}\n"
-        ),
-    )
-    .unwrap();
-    let classes = dir.join("classes");
-    let javac = home.join("bin").join(if cfg!(windows) { "javac.exe" } else { "javac" });
-    let ok = StdCommand::new(javac).arg("-d").arg(&classes).arg(&src).status().is_ok_and(|s| s.success());
-    assert!(ok, "javac failed");
-    Some(classes)
-}
-
-/// A sidecar that doesn't answer is stopped after its timeout, and the command fails saying
-/// so: at start-up (`initialize`), and in a request (`resolve`).
-#[test]
-fn a_sidecar_that_does_not_answer_is_stopped() {
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  jdk: 25\n");
-    let cache = tempfile::tempdir().unwrap();
-    let silent = "Thread.sleep(Long.MAX_VALUE);";
-    // Answers `initialize` (id 1), then nothing.
-    let init_only = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
-        System.out.println(\"{\\\"id\\\":1,\\\"result\\\":{\\\"protocolVersion\\\":2,\\\"resolverVersion\\\":\\\"fake\\\",\\\"coursierVersion\\\":\\\"fake\\\",\\\"javaVersion\\\":\\\"25\\\",\\\"pid\\\":1}}\"); System.out.flush(); \
-        Thread.sleep(Long.MAX_VALUE);";
-    for (name, body, method) in [("silent", silent, "initialize"), ("init-only", init_only, "resolve")] {
-        let Some(classes) = fake_resolver(&ws.path().join(name), body) else { return };
-        let started = std::time::Instant::now();
-        let out = scpm(ws.path(), cache.path())
-            .env("SCPM_RESOLVER_CLASSPATH", &classes)
-            .env("SCPM_NO_AOT", "1")
-            .env("SCPM_TEST_RESOLVER_TIMEOUT_MS", "1500")
-            .arg("install")
-            .assert()
-            .failure();
-        let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-        assert!(err.contains(&format!("did not answer `{method}`")), "{name}: {err}");
-        assert!(started.elapsed() < std::time::Duration::from_secs(60), "{name}: stopped in time");
-    }
-    // A request bigger than the pipe's buffer, to a process that stopped reading: the write
-    // itself blocks, and the deadline (which starts before it) still stops the process.
-    let deps: String = (0..600).map(|i| format!("  org.many:artifact-number-{i:04}: '1.0.{i}'\n")).collect();
-    fs::write(ws.path().join("modules/b/scpm.yaml"), format!("scala: none\ndependencies:\n{deps}")).unwrap();
-    let Some(classes) = fake_resolver(&ws.path().join("deaf"), init_only) else { return };
-    let started = std::time::Instant::now();
-    let out = scpm(ws.path(), cache.path())
-        .env("SCPM_RESOLVER_CLASSPATH", &classes)
-        .env("SCPM_NO_AOT", "1")
-        .env("SCPM_TEST_RESOLVER_TIMEOUT_MS", "1500")
-        .arg("install")
-        .assert()
-        .failure();
-    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(err.contains("did not answer `resolve`"), "{err}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(60), "stopped in time");
-
-    // A stale protocol-v1 helper is rejected at initialize with a restaging diagnostic.
-    let stale_v1 = "BufferedReader in = new BufferedReader(new InputStreamReader(System.in)); in.readLine(); \
-        System.out.println(\"{\\\"id\\\":1,\\\"error\\\":{\\\"code\\\":\\\"unsupported_protocol\\\",\\\"message\\\":\\\"the resolver speaks protocol 1, not 2\\\"}}\"); System.out.flush();";
-    let Some(classes) = fake_resolver(&ws.path().join("stale-v1"), stale_v1) else { return };
-    let out = scpm(ws.path(), cache.path())
-        .env("SCPM_RESOLVER_CLASSPATH", &classes)
-        .env("SCPM_NO_AOT", "1")
-        .arg("install")
-        .assert()
-        .failure();
-    let err = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
-    assert!(
-        err.contains("expected protocol 2") && err.contains("resolver/stage"),
-        "expected restaging diagnostic for stale v1 helper: {err}"
-    );
-}
-
-#[test]
-fn leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
-    if stage().is_none() {
-        return;
-    }
-    let Ok(java) = scpm::worker::java() else {
-        skip("no JDK available");
-        return;
-    };
-    if java.major < scpm::aot::MIN_JAVA {
-        skip(&format!("JDK {} < {}", java.major, scpm::aot::MIN_JAVA));
-        return;
-    }
-
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, "  jdk: 25\n");
-    let cache = tempfile::tempdir().unwrap();
-    let aot_dir = tempfile::tempdir().unwrap();
-    let aot_files = |dir: &Path| -> Vec<PathBuf> {
-        fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|e| e == "aot"))
-            .collect()
-    };
-
-    // Run 1: trains resolver-<key>.aot cleanly with silent stderr/stdout.
-    let out = scpm(ws.path(), cache.path())
-        .env("SCPM_AOT_DIR", aot_dir.path())
-        .env_remove("SCPM_NO_AOT")
-        .args(["--json", "install"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    assert!(out.stderr.is_empty(), "unexpected stderr during AOT train: {}", String::from_utf8_lossy(&out.stderr));
-    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(doc["relocked"], serde_json::json!(["a@jvm", "b@jvm"]));
-
-    let files = aot_files(aot_dir.path());
-    assert_eq!(files.len(), 1, "expected one resolver .aot cache: {files:?}");
-    let aot_file = files[0].clone();
-    assert!(aot_file.file_name().unwrap().to_string_lossy().starts_with("resolver-"));
-    assert!(fs::metadata(&aot_file).unwrap().len() > 0);
-    let mtime1 = fs::metadata(&aot_file).unwrap().modified().unwrap();
-
-    // Run 2: reuses the existing .aot cache cleanly (same file, unchanged mtime).
-    let out = scpm(ws.path(), cache.path())
-        .env("SCPM_AOT_DIR", aot_dir.path())
-        .env_remove("SCPM_NO_AOT")
-        .args(["--json", "why", "org.fix:base"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    assert!(out.stderr.is_empty(), "unexpected stderr on warm AOT run: {}", String::from_utf8_lossy(&out.stderr));
-    let why: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(!why["paths"].as_array().unwrap().is_empty(), "{why:#}");
-    assert_eq!(fs::metadata(&aot_file).unwrap().modified().unwrap(), mtime1);
-
-    // Run 3: corrupt .aot cache triggers removal + clean fallback without AOT.
-    fs::write(&aot_file, b"corrupt-aot-cache").unwrap();
-    let out = scpm(ws.path(), cache.path())
-        .env("SCPM_AOT_DIR", aot_dir.path())
-        .env_remove("SCPM_NO_AOT")
-        .args(["--json", "why", "org.fix:base"])
-        .assert()
-        .success()
-        .get_output()
-        .clone();
-    assert!(
-        out.stderr.is_empty(),
-        "unexpected stderr on corrupt AOT fallback: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let why: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(!why["paths"].as_array().unwrap().is_empty(), "{why:#}");
-    assert!(!aot_file.exists(), "corrupt AOT cache should have been removed");
-}
-
-#[cfg(debug_assertions)]
-fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
-    use sha2::Digest;
-    sha2::Sha256::digest(bytes).to_vec()
 }
 
 fn walk(dir: &Path) -> Vec<PathBuf> {
@@ -793,9 +491,6 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
 /// are cached and S's JARs are absent.
 #[test]
 fn why_system_works_offline_without_cached_jars() {
-    if stage().is_none() {
-        return;
-    }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     workspace(ws.path(), &server, FOUR);
@@ -835,9 +530,6 @@ fn why_system_works_offline_without_cached_jars() {
 /// past `MAX_CHAINS` in both text and `--json`.
 #[test]
 fn why_shows_evictions_and_truncated_chains() {
-    if stage().is_none() {
-        return;
-    }
     let mut r = Repo::default();
     r.module("org.fix:base:0.1", &[], &[], &[])
         .module("org.fix:base:1.0", &[], &[], &[])
@@ -941,9 +633,6 @@ fn why_shows_evictions_and_truncated_chains() {
 /// `classifier: linux-x86_64` by hand emits a note naming the dependency and its built-in mapping.
 #[test]
 fn hand_declared_native_classifier_emits_note_on_relock() {
-    if stage().is_none() {
-        return;
-    }
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
     fs::write(
@@ -1009,9 +698,6 @@ fn groups_rename_error_and_also_serves_routing() {
         "rename error should name both new keys: {doc}"
     );
 
-    if stage().is_none() {
-        return;
-    }
     // 2. Confluent-style `alsoServes:` alongside `exclusiveGroups:` and unrestricted `public`.
     let mut pub_repo = Repo::default();
     pub_repo.module("org.fix:base:1.0", &[], &[], &[]).module("org.apache.kafka:kafka-clients:3.7.0", &[], &[], &[]);
@@ -1072,309 +758,220 @@ fn groups_rename_error_and_also_serves_routing() {
     assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "restore leaked org.fix: {vendor_reqs:?}");
 }
 
-/// Issue #61: `scpm mcp` starts its resolver sidecar lazily, reuses one PID across installs,
-/// recovers if the sidecar crashes, and stops it when stdin closes.
-#[cfg(debug_assertions)]
-#[test]
-fn mcp_reuses_persistent_resolver_sidecar_and_recovers_from_crash() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-    #[cfg(unix)]
-    use std::time::Duration;
-
-    if stage().is_none() {
-        return;
+fn resolution_keys(res: &scpm::install::Resolution) -> Vec<String> {
+    match res {
+        scpm::install::Resolution::Merged(list) => list.iter().map(|(a, _)| a.key.clone()).collect(),
+        scpm::install::Resolution::BySystem(m) => m.values().flatten().map(|a| a.key.clone()).collect(),
     }
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    let manifest = |dep: &str| {
-        format!(
-            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
-            server.url("/maven")
-        )
-    };
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let pid_log = ws.path().join("resolver-pids.log");
-    let config = ws.path().join(".user-config.yaml");
-    fs::write(&config, "").unwrap();
-
-    // Default idle timeout (10 minutes) so reuse/crash checks never race with idle expiry on slow CI.
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
-        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
-        .env("COURSIER_CACHE", cache.path())
-        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
-        .env("SCPM_TEST_SKIP_BOOT", "1")
-        .env("SCPM_CONFIG", &config)
-        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
-        .env_remove("SCPM_TEST_RESOLVER_IDLE_MS")
-        .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER_CLASSPATH")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    let mut send_and_recv = |msg: Value| -> Value {
-        writeln!(stdin, "{msg}").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
-
-    // Initialize MCP; sidecar must NOT be started eagerly (lazy start).
-    let init = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}
-    }));
-    assert!(init.get("result").is_some(), "{init}");
-    assert!(!pid_log.exists(), "sidecar must start lazily");
-
-    // 1st install starts the sidecar.
-    let r1 = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "install", "arguments": {}}
-    }));
-    assert_eq!(r1["result"]["isError"], false, "{r1}");
-
-    // Edit manifest and run 2nd install -> must reuse the SAME sidecar PID.
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
-    let r2 = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "install", "arguments": {}}
-    }));
-    assert_eq!(r2["result"]["isError"], false, "{r2}");
-
-    let events =
-        || -> Vec<String> { fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect() };
-    let ev_after_two = events();
-    let starts: Vec<&str> = ev_after_two.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-    let reuses: Vec<&str> = ev_after_two.iter().filter_map(|l| l.strip_prefix("reuse ")).collect();
-    assert_eq!(starts.len(), 1, "expected exactly 1 sidecar start across two installs: {ev_after_two:?}");
-    assert!(
-        !reuses.is_empty() && reuses.iter().all(|p| *p == starts[0]),
-        "expected reuse of {}: {ev_after_two:?}",
-        starts[0]
-    );
-    #[cfg(unix)]
-    let mut live_pid = starts[0].to_string();
-    #[cfg(not(unix))]
-    let live_pid = starts[0].to_string();
-
-    // Crash recovery: killing the sidecar externally causes the next install to restart it.
-    #[cfg(unix)]
-    {
-        let _ = StdCommand::new("kill").args(["-9", &live_pid]).status();
-        std::thread::sleep(Duration::from_millis(100));
-        fs::write(ws.path().join("scpm.yaml"), manifest("com.example:hello: '1.0'")).unwrap();
-        let r3 = send_and_recv(serde_json::json!({
-            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-            "params": {"name": "install", "arguments": {}}
-        }));
-        assert_eq!(r3["result"]["isError"], false, "expected crash recovery: {r3}");
-        let ev_after_crash = events();
-        let starts2: Vec<&str> = ev_after_crash.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-        assert_eq!(starts2.len(), 2, "expected restart after crash: {ev_after_crash:?}");
-        assert_ne!(starts2[1], live_pid, "restarted sidecar should have a new PID: {ev_after_crash:?}");
-        live_pid = starts2[1].to_string();
-    }
-
-    // Closing stdin stops the running sidecar cleanly before MCP exits.
-    drop(stdin);
-    let status = child.wait().unwrap();
-    assert!(status.success(), "mcp server exited with {status}");
-    let ev_final = events();
-    assert!(
-        ev_final.iter().any(|l| l == &format!("stop {live_pid}")),
-        "sidecar {live_pid} should be stopped on server exit: {ev_final:?}"
-    );
 }
 
-/// Issue #61: `scpm mcp`'s persistent resolver sidecar stops after the configured idle timeout
-/// and starts a fresh process on the next install.
-#[cfg(debug_assertions)]
+/// Ported from `ServiceSuite`: mapped native JARs answered with 403 are omitted without error,
+/// while 401 fails clearly.
 #[test]
-fn mcp_persistent_resolver_sidecar_stops_on_idle_timeout() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
+fn mapped_native_jar_403_omits_while_401_fails() {
+    use scpm::machine::Machine;
+    use scpm::natives::NativeSpec;
+    use scpm::repo::Repo as ScpmRepo;
+    use scpm::resolver::{ResolveRequest, Resolver};
+    use std::collections::BTreeMap;
 
-    if stage().is_none() {
-        return;
-    }
-    let server = fixture();
-    let ws = tempfile::tempdir().unwrap();
-    let manifest = |dep: &str| {
-        format!(
-            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
-            server.url("/maven")
-        )
-    };
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
-    let cache = tempfile::tempdir().unwrap();
-    let pid_log = ws.path().join("idle-pids.log");
-    let config = ws.path().join(".user-config.yaml");
-    fs::write(&config, "").unwrap();
+    let mut r = Repo::default();
+    r.module("org.fix:nat:1.0", &[], &[], &[]);
+    let files = r.files;
+    let code = std::sync::Arc::new(std::sync::atomic::AtomicU16::new(403));
+    let code_bg = code.clone();
+    let server = Server::start(move |req, _| {
+        if req.path.ends_with("-linux-x86_64.jar") {
+            let status = code_bg.load(std::sync::atomic::Ordering::SeqCst);
+            let headers =
+                if status == 401 { vec![("WWW-Authenticate".into(), "Basic realm=\"r\"".into())] } else { vec![] };
+            return crate::support::Reply::Status(status, headers);
+        }
+        match files.get(&req.path) {
+            Some(body) => crate::support::Reply::Ok(body.clone()),
+            None => crate::support::Reply::Status(404, vec![]),
+        }
+    });
 
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
-        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
-        .env("COURSIER_CACHE", cache.path())
-        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
-        .env("SCPM_TEST_SKIP_BOOT", "1")
-        .env("SCPM_CONFIG", &config)
-        .env("SCPM_TEST_RESOLVER_IDLE_MS", "500")
-        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
-        .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .env_remove("SCPM_RESOLVER_CLASSPATH")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-
-    let mut send_and_recv = |msg: Value| -> Value {
-        writeln!(stdin, "{msg}").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
+    let repos = [ScpmRepo { id: "local".into(), url: server.url("/maven"), ..ScpmRepo::central() }];
+    let machine = Machine::none();
+    let req = ResolveRequest {
+        dependencies: vec!["org.fix:nat:1.0".into()],
+        natives: vec![NativeSpec {
+            module: "org.fix:nat".into(),
+            versions: None,
+            natives: BTreeMap::from([("linux-x86_64".into(), "linux-x86_64".into())]),
+            written: false,
+        }],
+        ..Default::default()
     };
 
-    let r1 = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-        "params": {"name": "install", "arguments": {}}
-    }));
-    assert_eq!(r1["result"]["isError"], false, "{r1}");
+    // 403 on the mapped native classifier omits it cleanly.
+    let cache1 = tempfile::tempdir().unwrap();
+    let res =
+        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache1.path()).unwrap();
+    let arts = resolution_keys(&res.into_iter().next().unwrap().unwrap());
+    assert_eq!(arts, ["org.fix:nat:1.0"]);
 
-    let events =
-        || -> Vec<String> { fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect() };
-    let ev1 = events();
-    let pid1 = ev1.iter().filter_map(|l| l.strip_prefix("start ")).next().expect("sidecar start").to_string();
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !events().iter().any(|l| l == &format!("idle-stop {pid1}")) {
-        assert!(Instant::now() < deadline, "sidecar {pid1} did not stop on idle timeout: {:?}", events());
-        std::thread::sleep(Duration::from_millis(50));
-    }
-
-    // Install after idle stop starts a fresh sidecar (different PID).
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
-    let r2 = send_and_recv(serde_json::json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": {"name": "install", "arguments": {}}
-    }));
-    assert_eq!(r2["result"]["isError"], false, "{r2}");
-    let ev2 = events();
-    let starts: Vec<&str> = ev2.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-    assert_eq!(starts.len(), 2, "expected a new sidecar after idle stop: {ev2:?}");
-    assert_ne!(starts[0], starts[1], "expected a fresh PID after idle stop: {ev2:?}");
-    let pid2 = starts[1].to_string();
-
-    drop(stdin);
-    assert!(child.wait().unwrap().success());
-    let ev_final = events();
-    assert!(
-        ev_final.iter().any(|l| l == &format!("stop {pid2}") || l == &format!("idle-stop {pid2}")),
-        "sidecar {pid2} should be stopped on exit or idle: {ev_final:?}"
-    );
+    // 401 on the mapped native classifier fails the resolution.
+    code.store(401, std::sync::atomic::Ordering::SeqCst);
+    let cache2 = tempfile::tempdir().unwrap();
+    let res401 =
+        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache2.path()).unwrap();
+    let err = res401.into_iter().next().unwrap().unwrap_err();
+    assert!(err.contains("unauthorized") || err.contains("401"), "{err}");
 }
 
-/// Issue #61: `ResolverSlot` restarts the sidecar when a jar on its helper classpath changes.
-#[cfg(debug_assertions)]
+/// Ported from `ServiceSuite`: multiple `NativeSpec` rows for one module pick the first row whose
+/// version interval matches the resolved version.
 #[test]
-fn resolver_slot_restarts_when_helper_classpath_changes() {
-    let Some(stage_dir) = stage() else {
-        return;
+fn multiple_native_rows_pick_first_matching_interval() {
+    use scpm::machine::Machine;
+    use scpm::natives::NativeSpec;
+    use scpm::repo::Repo as ScpmRepo;
+    use scpm::resolver::{ResolveRequest, Resolver};
+    use std::collections::BTreeMap;
+
+    let mut r = Repo::default();
+    r.module("org.fix:nat:2.0", &[], &[], &["v1", "v2"]);
+    let server = Server::maven(r.files, None);
+    let repos = [ScpmRepo { id: "local".into(), url: server.url("/maven"), ..ScpmRepo::central() }];
+    let machine = Machine::none();
+    let req = ResolveRequest {
+        dependencies: vec!["org.fix:nat:2.0".into()],
+        natives: vec![
+            NativeSpec {
+                module: "org.fix:nat".into(),
+                versions: Some("[1.0,2.0)".into()),
+                natives: BTreeMap::from([("linux-x86_64".into(), "v1".into())]),
+                written: false,
+            },
+            NativeSpec {
+                module: "org.fix:nat".into(),
+                versions: Some("[2.0,)".into()),
+                natives: BTreeMap::from([("linux-x86_64".into(), "v2".into())]),
+                written: false,
+            },
+        ],
+        ..Default::default()
     };
-    let server = fixture();
     let cache = tempfile::tempdir().unwrap();
-    // Copy the staged classpath into a private temp directory so we can safely touch a jar's mtime.
-    let cp_dir = tempfile::tempdir().unwrap();
-    let cp_text = fs::read_to_string(stage_dir.join("classpath.txt")).unwrap();
-    let mut copied_jars = Vec::new();
-    for entry in cp_text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let src = stage_dir.join(entry);
-        let dst = cp_dir.path().join(src.file_name().unwrap());
-        fs::copy(&src, &dst).unwrap();
-        copied_jars.push(dst);
-    }
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let cp_env = copied_jars.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>().join(sep);
+    let res =
+        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache.path()).unwrap();
+    let arts = resolution_keys(&res.into_iter().next().unwrap().unwrap());
+    assert_eq!(arts, ["org.fix:nat:2.0", "org.fix:nat:2.0:v2"]);
+}
 
-    let ws = tempfile::tempdir().unwrap();
-    let manifest = |dep: &str| {
+/// Ported from `ServiceSuite`: `list_versions` returns empty on 404, fails on 401/403, re-fetches
+/// changed metadata with `refresh = true`, and routes `exclusiveGroups` both ways.
+#[test]
+fn list_versions_handles_404_401_403_refresh_and_group_routing() {
+    use scpm::machine::Machine;
+    use scpm::repo::Repo as ScpmRepo;
+    use scpm::resolver::Resolver;
+    use std::sync::{Arc, Mutex};
+
+    let meta_xml = |versions: &[&str]| -> Vec<u8> {
+        let vs: String = versions.iter().map(|v| format!("<version>{v}</version>")).collect();
         format!(
-            "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\n  jdk: 25\ndependencies:\n  {dep}\n",
-            server.url("/maven")
+            "<?xml version=\"1.0\"?><metadata><groupId>org.fix</groupId><artifactId>lib</artifactId><versioning><versions>{vs}</versions></versioning></metadata>"
         )
+        .into_bytes()
     };
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:base: '1.0'")).unwrap();
-    let pid_log = ws.path().join("cp-pids.log");
-    let config = ws.path().join(".user-config.yaml");
-    fs::write(&config, "").unwrap();
 
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
-    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin!("scpm"))
-        .args(["-C", ws.path().to_str().unwrap(), "mcp"])
-        .env("COURSIER_CACHE", cache.path())
-        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
-        .env("SCPM_NO_AOT", "1")
-        .env("SCPM_TEST_SKIP_BOOT", "1")
-        .env("SCPM_CONFIG", &config)
-        .env("SCPM_RESOLVER_CLASSPATH", &cp_env)
-        .env("SCPM_TEST_RESOLVER_PID_LOG", &pid_log)
-        .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
-    let mut call = |id: u64, msg: Value| -> Value {
-        let mut req = msg;
-        req["id"] = id.into();
-        writeln!(stdin, "{req}").unwrap();
-        stdin.flush().unwrap();
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        serde_json::from_str(&line).unwrap()
-    };
-    let r1 = call(
-        1,
-        serde_json::json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "install", "arguments": {}}}),
+    let body = Arc::new(Mutex::new(meta_xml(&["1.0.0"])));
+    let body_bg = body.clone();
+    let auth_status = Arc::new(std::sync::atomic::AtomicU16::new(200));
+    let auth_bg = auth_status.clone();
+    let main_server = Server::start(move |req, _| {
+        if req.path == "/maven/org/fix/lib/maven-metadata.xml" {
+            let st = auth_bg.load(std::sync::atomic::Ordering::SeqCst);
+            if st == 200 {
+                return crate::support::Reply::Ok(body_bg.lock().unwrap().clone());
+            }
+            return crate::support::Reply::Status(st, vec![]);
+        }
+        crate::support::Reply::Status(404, vec![])
+    });
+    let blocked_server = Server::start(|_, _| crate::support::Reply::Status(500, vec![]));
+
+    let repos = [
+        ScpmRepo {
+            id: "main".into(),
+            url: main_server.url("/maven"),
+            exclusive_groups: vec!["org.fix".into()],
+            ..ScpmRepo::central()
+        },
+        ScpmRepo {
+            id: "other".into(),
+            url: blocked_server.url("/maven"),
+            exclusive_groups: vec!["org.other".into()],
+            ..ScpmRepo::central()
+        },
+    ];
+    let machine = Machine::none();
+    let cache = tempfile::tempdir().unwrap();
+
+    // Missing module (404) -> Ok(empty), and `other` is never asked for `org.fix`.
+    assert!(Resolver::shared().list_versions(&machine, "org.fix:missing", &repos, cache.path()).unwrap().is_empty());
+    assert!(blocked_server.requests.lock().unwrap().is_empty());
+
+    // Refresh updates versions even immediately after reading.
+    assert_eq!(Resolver::shared().list_versions(&machine, "org.fix:lib", &repos, cache.path()).unwrap(), ["1.0.0"]);
+    *body.lock().unwrap() = meta_xml(&["1.0.0", "1.1.0"]);
+    assert_eq!(
+        Resolver::shared().list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true).unwrap(),
+        ["1.0.0", "1.1.0"]
     );
-    assert_eq!(r1["result"]["isError"], false, "{r1}");
 
-    // Touch the first jar's mtime (+5s) to simulate a rebuilt helper jar.
-    let first_jar = &copied_jars[0];
-    let bumped = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
-    fs::OpenOptions::new().write(true).open(first_jar).unwrap().set_modified(bumped).unwrap();
-
-    fs::write(ws.path().join("scpm.yaml"), manifest("org.fix:app: '1.0'")).unwrap();
-    let r2 = call(
-        2,
-        serde_json::json!({"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "install", "arguments": {}}}),
-    );
-    assert_eq!(r2["result"]["isError"], false, "{r2}");
-
-    drop(stdin);
-    assert!(child.wait().unwrap().success());
-    #[cfg(debug_assertions)]
-    {
-        let ev: Vec<String> = fs::read_to_string(&pid_log).unwrap_or_default().lines().map(String::from).collect();
-        let starts: Vec<&str> = ev.iter().filter_map(|l| l.strip_prefix("start ")).collect();
-        assert_eq!(starts.len(), 2, "changed helper classpath must restart sidecar: {ev:?}");
-        assert_ne!(starts[0], starts[1], "{ev:?}");
+    // 401 and 403 on metadata fail clearly.
+    for st in [401, 403] {
+        auth_status.store(st, std::sync::atomic::Ordering::SeqCst);
+        let err = Resolver::shared()
+            .list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("HTTP {st}")), "{st}: {err}");
     }
+}
+
+/// Ported from `ServiceSuite`: concurrent requests in one batch resolve identically to isolated calls.
+#[test]
+fn concurrent_requests_match_isolated_results() {
+    use scpm::machine::Machine;
+    use scpm::natives::NativeSpec;
+    use scpm::repo::Repo as ScpmRepo;
+    use scpm::resolver::{ResolveRequest, Resolver};
+    use std::collections::BTreeMap;
+
+    let server = fixture();
+    let repos = [ScpmRepo { id: "local".into(), url: server.url("/maven"), ..ScpmRepo::central() }];
+    let machine = Machine::none();
+    let nat_spec = NativeSpec {
+        module: "org.fix:nat".into(),
+        versions: None,
+        natives: BTreeMap::from([
+            ("linux-x86_64".into(), "linux-x86_64".into()),
+            ("macos-aarch64".into(), "osx-aarch_64".into()),
+        ]),
+        written: false,
+    };
+    let req_app =
+        ResolveRequest { dependencies: vec!["org.fix:app:1.0".into()], natives: vec![nat_spec], ..Default::default() };
+    let req_hello = ResolveRequest { dependencies: vec!["com.example:hello:1.0".into()], ..Default::default() };
+    let systems = vec!["linux-x86_64".into(), "macos-aarch64".into(), "windows-x86_64".into()];
+
+    let cache_batch = tempfile::tempdir().unwrap();
+    let batch = Resolver::shared()
+        .resolve(&machine, &[&req_app, &req_hello], &systems, "25", &repos, cache_batch.path())
+        .unwrap();
+
+    let cache_solo = tempfile::tempdir().unwrap();
+    let solo_app =
+        Resolver::shared().resolve(&machine, &[&req_app], &systems, "25", &repos, cache_solo.path()).unwrap();
+    let solo_hello =
+        Resolver::shared().resolve(&machine, &[&req_hello], &systems, "25", &repos, cache_solo.path()).unwrap();
+
+    assert_eq!(resolution_keys(batch[0].as_ref().unwrap()), resolution_keys(solo_app[0].as_ref().unwrap()));
+    assert_eq!(resolution_keys(batch[1].as_ref().unwrap()), resolution_keys(solo_hello[0].as_ref().unwrap()));
 }
