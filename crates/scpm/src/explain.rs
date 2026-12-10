@@ -6,7 +6,6 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::credentials::CoursierCredentials;
 use crate::foreign::{self, Locations};
 use crate::install::{self, InstallError};
 use crate::machine::{Machine, ProxySettings};
@@ -74,15 +73,12 @@ pub struct MirrorInfo {
 pub struct CredentialsInfo {
     /// `bearer` or `basic`.
     pub kind: &'static str,
-    /// `scpm-workspace.yaml`, `user config`, `COURSIER_CREDENTIALS` or `credentials.properties`.
+    /// `scpm-workspace.yaml` or `user config`.
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user: Option<SecretInfo>,
     /// The token or password.
     pub secret: SecretInfo,
-    /// Coursier entries scoped to a realm are sent only after a challenge naming it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub realm: Option<String>,
 }
 
 /// Where a value is read from. Only user names are ever shown.
@@ -115,18 +111,11 @@ pub struct IgnoredSetting {
 pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     let (repos, machine) = install::repositories(ws)?;
     let declared = repo::repositories(&ws.repositories())?;
-    let coursier_source = match std::env::var("COURSIER_CREDENTIALS") {
-        Ok(v) if !v.trim().is_empty() => "COURSIER_CREDENTIALS",
-        _ => "credentials.properties",
-    };
-    let coursier_creds = CoursierCredentials::load().restricted(&repo::insecure_credential_origins(&repos));
     let locations = Locations::from_env();
     let mut e = build(
         &repos,
         &declared,
         machine,
-        &coursier_creds,
-        coursier_source,
         foreign::applying(foreign::detect(&locations), &repos),
         &|var| std::env::var(var).ok(),
         locations.home.as_deref(),
@@ -147,13 +136,10 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     Ok(e)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build(
     repos: &[Repo],
     declared: &[Repo],
     machine: &Machine,
-    coursier_creds: &CoursierCredentials,
-    coursier_source: &str,
     ignored: Vec<(foreign::ForeignSetting, Vec<String>)>,
     env: &dyn Fn(&str) -> Option<String>,
     home: Option<&Path>,
@@ -170,15 +156,11 @@ fn build(
     let proxy = machine.proxy.as_ref();
     let describe = |c: &RepoCredentials, source: String| match c {
         RepoCredentials::Bearer { token } => {
-            CredentialsInfo { kind: "bearer", source, user: None, secret: secret(token, false), realm: None }
+            CredentialsInfo { kind: "bearer", source, user: None, secret: secret(token, false) }
         }
-        RepoCredentials::Basic { user, password } => CredentialsInfo {
-            kind: "basic",
-            source,
-            user: Some(secret(user, true)),
-            secret: secret(password, false),
-            realm: None,
-        },
+        RepoCredentials::Basic { user, password } => {
+            CredentialsInfo { kind: "basic", source, user: Some(secret(user, true)), secret: secret(password, false) }
+        }
     };
     // What both download paths send each repository: its origin's readable credentials.
     let repo::CredentialSources { sources, clashes } = repo::credential_sources(repos, env, &mut Vec::new());
@@ -192,18 +174,7 @@ fn build(
             let credentials = match (shared_from, &repo.credentials) {
                 (Some(from), _) => from.credentials.as_ref().map(|c| describe(c, format!("shared from {}", from.id))),
                 (None, Some(c)) => Some(describe(c, repo.credentials_from.describe().to_string())),
-                (None, None) => {
-                    let up_front = coursier_creds.find(repo.fetch_url());
-                    let found =
-                        up_front.or_else(|| coursier_creds.challenge_candidates(repo.fetch_url()).into_iter().next());
-                    found.map(|c| CredentialsInfo {
-                        kind: "basic",
-                        source: coursier_source.to_string(),
-                        user: Some(SecretInfo::Literal { value: Some(c.user.clone()) }),
-                        secret: SecretInfo::Literal { value: None },
-                        realm: if up_front.is_some() { None } else { c.realm.clone() },
-                    })
-                }
+                (None, None) => None,
             };
             if repo.mirror.is_some()
                 && declared.iter().any(|d| d.id == repo.id && d.credentials.is_some())
@@ -288,9 +259,7 @@ pub fn render(e: &Explanation) -> String {
                     }
                     (None, _) => describe_secret("bearer token", &c.secret),
                 };
-                let realm =
-                    c.realm.as_ref().map(|r| format!(", after a challenge for realm \"{r}\"")).unwrap_or_default();
-                let _ = writeln!(out, "{pad}credentials: {what}  ({}{realm})", c.source);
+                let _ = writeln!(out, "{pad}credentials: {what}  ({})", c.source);
             }
             None => {
                 let _ = writeln!(out, "{pad}credentials: none");
@@ -381,21 +350,14 @@ mod tests {
             Repo { id: "other".into(), url: "https://other.example/m/".into(), ..Default::default() },
         ];
         let repos = machine.apply(declared.clone());
-        let coursier_creds = CoursierCredentials::from_env_value("other.example carol:hunter2");
-        let e = build(
-            &repos,
-            &declared,
-            &machine,
-            &coursier_creds,
-            "credentials.properties",
-            Vec::new(),
-            &|_| None,
-            Some(dir.path()),
-        );
+        let locations =
+            Locations { coursier_credentials_inline: Some("other.example carol:hunter2".into()), ..Default::default() };
+        let ignored = foreign::applying(foreign::detect(&locations), &repos);
+        let e = build(&repos, &declared, &machine, ignored, &|_| None, Some(dir.path()));
         let text = render(&e);
         let json = serde_json::to_string(&e).unwrap();
         for shown in [&text, &json] {
-            assert!(!shown.contains("hunter2"), "{shown}");
+            assert!(!shown.contains("hunter2") && !shown.contains("carol"), "{shown}");
         }
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines[0], "central  https://repo1.maven.org/maven2/");
@@ -412,7 +374,11 @@ mod tests {
         assert_eq!(lines[3], "         proxy: none (nexus.example.com matches noProxy)");
         assert_eq!(lines[5], "         credentials: bearer token from env ACME_TOKEN (not set)  (scpm-workspace.yaml)");
         assert_eq!(lines[6], "         proxy: http://proxy.example.com:3128  (user config)");
-        assert_eq!(lines[8], "         credentials: user carol, password (literal)  (credentials.properties)");
+        assert_eq!(lines[8], "         credentials: none");
+        assert!(
+            text.contains("ignored  environment: COURSIER_CREDENTIALS for other.example (would apply to other)"),
+            "{text}"
+        );
         assert!(
             text.contains("noProxy entries not applied (address ranges, other wildcards, ports): 10.0.0.0/8"),
             "{text}"
@@ -449,11 +415,9 @@ mod tests {
                 ..Default::default()
             },
         ];
-        // A coursier entry for the host is not what either path sends there.
-        let coursier_creds = CoursierCredentials::from_env_value("acme.example carol:hunter2");
-        let explain = |env: &dyn Fn(&str) -> Option<String>| {
-            build(&repos, &repos, &Machine::none(), &coursier_creds, "credentials.properties", Vec::new(), env, None)
-        };
+        // Coursier credentials do not participate in credential resolution or sharing.
+        let explain =
+            |env: &dyn Fn(&str) -> Option<String>| build(&repos, &repos, &Machine::none(), Vec::new(), env, None);
         let e = explain(&|var| (var == "ACME").then(|| "t0k".to_string()));
         assert_eq!(e.repositories[0].credentials.as_ref().unwrap().source, "scpm-workspace.yaml");
         for r in &e.repositories[1..] {
@@ -463,7 +427,7 @@ mod tests {
         }
         // Nothing readable on the origin: nothing is shared.
         let e = explain(&|_| None);
-        assert_eq!(e.repositories[1].credentials.as_ref().unwrap().source, "credentials.properties");
+        assert!(e.repositories[1].credentials.is_none());
         assert!(e.repositories[1].notes.is_empty(), "{:?}", e.repositories[1].notes);
         assert_eq!(e.repositories[2].credentials.as_ref().unwrap().source, "scpm-workspace.yaml");
     }
@@ -489,16 +453,7 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let e = build(
-            &repos,
-            &repos,
-            &machine,
-            &CoursierCredentials::default(),
-            "credentials.properties",
-            Vec::new(),
-            &|var| Some(format!("secret-{var}")),
-            None,
-        );
+        let e = build(&repos, &repos, &machine, Vec::new(), &|var| Some(format!("secret-{var}")), None);
         assert_eq!(e.warnings.len(), 1, "{:?}", e.warnings);
         assert!(e.warnings[0].contains("`orgA`") && e.warnings[0].contains("`orgB`"), "{:?}", e.warnings);
         assert!(e.warnings[0].contains("share the origin https://maven.pkg.github.com"), "{:?}", e.warnings);

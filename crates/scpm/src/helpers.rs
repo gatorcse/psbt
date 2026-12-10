@@ -22,7 +22,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::credentials::CoursierCredentials;
 use crate::fetch::{self, FetchItem, FetchOptions, FetchReport};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
@@ -456,8 +455,7 @@ fn resolver_dep_fetch_items(
     repos: &[Repo],
     coursier_cache: &Path,
 ) -> Result<Vec<(usize, Vec<FetchItem>)>, HelperError> {
-    let creds = CoursierCredentials::load();
-    let access = crate::install::fetch::repo_access_map(repos, &creds, None);
+    let access = crate::install::fetch::repo_access_map(repos, None);
     let mut out = Vec::with_capacity(deps.len());
     for (idx, jar) in deps.iter().enumerate() {
         let path = crate::cache::maven_path(&jar.coord)

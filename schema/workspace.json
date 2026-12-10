@@ -649,7 +649,7 @@
           "minItems": 1
         },
         "credentials": {
-          "description": "Omit to use coursier's credentials (`COURSIER_CREDENTIALS`, `credentials.properties`).",
+          "description": "Omit for anonymous access, or configure machine-local credentials in the user config (`config.yaml`).",
           "anyOf": [
             {
               "$ref": "#/$defs/Credentials"

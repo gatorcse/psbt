@@ -1,12 +1,14 @@
 //! Machine settings that belong to other tools, which scpm ignores on purpose (design §5.9):
-//! Maven `settings.xml`, coursier's mirror files, the Scala CLI config, and coursier's own
-//! environment variables (by name only). The resolver sidecar is sealed off from them; this
-//! module only finds them, so `scpm config explain` and a one-line notice can say what would
-//! have applied. JVM proxy properties can't be detected and aren't looked for.
+//! Maven `settings.xml`, coursier's mirror and credential files (`credentials.properties`,
+//! `COURSIER_CREDENTIALS`), the Scala CLI config, and coursier's own environment variables
+//! (by name only). The resolver sidecar is sealed off from them; this module only finds them,
+//! so `scpm config explain` and a one-line notice can say what would have applied. JVM proxy
+//! properties can't be detected and aren't looked for.
 //!
 //! The parsing is deliberately shallow: enough to name the setting and the repositories it
-//! would have touched, never to apply it.
+//! would have touched, never to apply it (and never keeping passwords or usernames).
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -80,6 +82,10 @@ pub struct Locations {
     pub maven_settings: Vec<(String, PathBuf)>,
     /// Coursier mirror files, each with the variable that named it (if any).
     pub coursier_mirrors: Vec<(String, PathBuf)>,
+    /// Coursier credential files (`COURSIER_CREDENTIALS` path, or `<config dir>/credentials*.properties`).
+    pub coursier_credentials_files: Vec<(String, PathBuf)>,
+    /// Inline `COURSIER_CREDENTIALS` value (parsed for hosts only; never kept verbatim in output).
+    pub coursier_credentials_inline: Option<String>,
     pub scala_cli_config: Option<(String, PathBuf)>,
     /// Inherited `COURSIER_*` and `CS_*` variables with a value that the sealed sidecar doesn't
     /// get, other than those found as files above or read by scpm.
@@ -131,11 +137,12 @@ impl Locations {
                 }
             }
         }
+        let coursier_dir = config_dir();
         let mut coursier_mirrors = Vec::new();
         match var("COURSIER_MIRRORS") {
             Some(file) => coursier_mirrors.push(("COURSIER_MIRRORS".to_string(), file)),
             None => {
-                if let Some(dir) = crate::credentials::config_dir() {
+                if let Some(dir) = &coursier_dir {
                     coursier_mirrors.push((String::new(), dir.join("mirror.properties")));
                 }
             }
@@ -143,13 +150,39 @@ impl Locations {
         if let Some(file) = var("COURSIER_EXTRA_MIRRORS") {
             coursier_mirrors.push(("COURSIER_EXTRA_MIRRORS".to_string(), file));
         }
+        let mut coursier_credentials_files = Vec::new();
+        let mut coursier_credentials_inline = None;
+        match std::env::var("COURSIER_CREDENTIALS") {
+            Ok(val) if !val.trim().is_empty() => {
+                if let Some(path) = credentials_env_path(&val) {
+                    coursier_credentials_files.push(("COURSIER_CREDENTIALS".to_string(), path));
+                } else {
+                    coursier_credentials_inline = Some(val);
+                }
+            }
+            _ => {
+                if let Some(dir) = &coursier_dir {
+                    for file in default_credential_files(dir) {
+                        coursier_credentials_files.push((String::new(), file));
+                    }
+                }
+            }
+        }
         let scala_cli_config = match var("SCALA_CLI_CONFIG") {
             Some(file) => Some(("SCALA_CLI_CONFIG".to_string(), file)),
             None => scala_cli_default().map(|f| (String::new(), f)),
         };
         let set = std::env::vars_os().filter(|(_, v)| !v.is_empty()).map(|(name, _)| name);
         let coursier_env = ignored_coursier_env(set);
-        Locations { home, maven_settings, coursier_mirrors, scala_cli_config, coursier_env }
+        Locations {
+            home,
+            maven_settings,
+            coursier_mirrors,
+            coursier_credentials_files,
+            coursier_credentials_inline,
+            scala_cli_config,
+            coursier_env,
+        }
     }
 
     /// `path` for messages: `~/…` under the home directory, plus the variable that named it.
@@ -191,6 +224,19 @@ pub fn detect(locations: &Locations) -> Vec<ForeignSetting> {
         if let Ok(text) = std::fs::read_to_string(path) {
             found.extend(coursier_mirrors(&locations.display(var, path), &text));
         }
+    }
+    let mut seen_creds: Vec<PathBuf> = Vec::new();
+    for (var, path) in &locations.coursier_credentials_files {
+        if seen_creds.contains(path) {
+            continue;
+        }
+        seen_creds.push(path.clone());
+        if let Ok(text) = std::fs::read_to_string(path) {
+            found.extend(coursier_credentials_file(&locations.display(var, path), &text));
+        }
+    }
+    if let Some(inline) = &locations.coursier_credentials_inline {
+        found.extend(coursier_credentials_inline(inline));
     }
     if let Some((var, path)) = &locations.scala_cli_config
         && let Ok(text) = std::fs::read_to_string(path)
@@ -243,7 +289,7 @@ pub fn notice(applying: &[(ForeignSetting, Vec<String>)]) -> Option<String> {
         n => format!(" (and {n} more settings)"),
     };
     Some(format!(
-        "{}: {} is ignored for {}{more}; scpm takes credentials, mirrors and proxies only from its user config and the environment (see `scpm config explain`)",
+        "{}: {} is ignored for {}{more}; scpm takes credentials, mirrors and proxies only from its workspace config, user config, and standard proxy variables (see `scpm config explain`)",
         first.file,
         first.setting,
         ids.join(", ")
@@ -296,7 +342,7 @@ fn maven_settings(file: &str, text: &str) -> Vec<ForeignSetting> {
 
 /// Coursier mirror properties: `<name>.from` (comma-separated URLs) and `<name>.to`.
 fn coursier_mirrors(file: &str, text: &str) -> Vec<ForeignSetting> {
-    let props = crate::credentials::java_properties(text);
+    let props = java_properties(text);
     props
         .iter()
         .filter_map(|(key, from)| {
@@ -312,6 +358,227 @@ fn coursier_mirrors(file: &str, text: &str) -> Vec<ForeignSetting> {
             ))
         })
         .collect()
+}
+
+/// Coursier's config directory (`COURSIER_CONFIG_DIR`, else the platform default).
+fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("COURSIER_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = dirs::config_dir()?;
+    Some(if cfg!(target_os = "macos") {
+        base.join("Coursier")
+    } else if cfg!(windows) {
+        base.join("Coursier").join("config")
+    } else {
+        base.join("coursier")
+    })
+}
+
+fn default_credential_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files = vec![dir.join("credentials.properties")];
+    if let Ok(entries) = std::fs::read_dir(dir.join("credentials")) {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e == "properties"))
+            .collect();
+        extra.sort();
+        files.extend(extra);
+    }
+    files
+}
+
+fn credentials_env_path(value: &str) -> Option<PathBuf> {
+    let trimmed = value.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        Some(PathBuf::from(rest))
+    } else if let Some(rest) = trimmed.strip_prefix("file:") {
+        Some(PathBuf::from(rest))
+    } else if trimmed.starts_with('/') || Path::new(trimmed).is_absolute() {
+        Some(PathBuf::from(trimmed))
+    } else {
+        None
+    }
+}
+
+/// Coursier credentials properties: `<name>.host` (skipping `auto=false`; never keeping secrets).
+fn coursier_credentials_file(file: &str, text: &str) -> Vec<ForeignSetting> {
+    let props = java_properties(text);
+    props
+        .iter()
+        .filter_map(|(key, raw_host)| {
+            let name = key.strip_suffix(".host")?;
+            let raw_host = raw_host.trim();
+            if raw_host.is_empty()
+                || props.get(&format!("{name}.auto")).is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
+            {
+                return None;
+            }
+            let host = host_of(raw_host);
+            if host.is_empty() {
+                return None;
+            }
+            let shown = shown_origin_host(raw_host);
+            Some(ForeignSetting::new(file, format!("credentials \"{name}\" for {shown}"), Applies::Hosts(vec![host])))
+        })
+        .collect()
+}
+
+/// Inline `COURSIER_CREDENTIALS` (`host[(realm)] user:password`, one per line): extract hosts only.
+fn coursier_credentials_inline(value: &str) -> Vec<ForeignSetting> {
+    let mut hosts = Vec::new();
+    let mut shown = Vec::new();
+    for raw_line in value.lines() {
+        let line = raw_line.trim_start();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(host_end) = line.find(|c: char| c.is_whitespace() || c == '(') else {
+            continue;
+        };
+        let (raw_host, rest) = line.split_at(host_end);
+        let rest = match rest.strip_prefix('(') {
+            Some(r) => match r.split_once(')') {
+                Some((_, after)) => after,
+                None => continue,
+            },
+            None => rest,
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) || !rest.trim_start().contains(':') {
+            continue;
+        }
+        let display = shown_origin_host(raw_host);
+        if display == "(URL not shown)" || display == "(host not shown)" {
+            continue;
+        }
+        let host = host_of(raw_host);
+        if host.is_empty() {
+            continue;
+        }
+        if !hosts.iter().any(|h: &String| h.eq_ignore_ascii_case(&host)) {
+            hosts.push(host);
+        }
+        if !shown.contains(&display) {
+            shown.push(display);
+        }
+    }
+    if !hosts.is_empty() {
+        vec![ForeignSetting::new(
+            "environment",
+            format!("COURSIER_CREDENTIALS for {}", shown.join(", ")),
+            Applies::Hosts(hosts),
+        )]
+    } else if !value.trim().is_empty() {
+        vec![ForeignSetting::new("environment", "COURSIER_CREDENTIALS".to_string(), Applies::All)]
+    } else {
+        Vec::new()
+    }
+}
+
+fn shown_origin_host(raw: &str) -> String {
+    let raw = raw.trim();
+    if !raw.contains("://")
+        && !raw.starts_with('[')
+        && let Some((_, after)) = raw.split_once(':')
+        && (after.is_empty() || !after.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return "(host not shown)".to_string();
+    }
+    let shown = shown_origin(raw);
+    if shown.is_empty() { "(host not shown)".to_string() } else { shown }
+}
+
+/// A small `java.util.Properties` reader: `key=value`, `key: value` or `key value`, `#`/`!`
+/// comments, backslash line continuations and escapes.
+fn java_properties(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    let mut logical = String::new();
+    for raw in text.lines() {
+        let line = raw.trim_start();
+        if logical.is_empty() && (line.is_empty() || line.starts_with('#') || line.starts_with('!')) {
+            continue;
+        }
+        let trailing_backslashes = line.chars().rev().take_while(|c| *c == '\\').count();
+        if trailing_backslashes % 2 == 1 {
+            logical.push_str(&line[..line.len() - 1]);
+            continue;
+        }
+        logical.push_str(line);
+        let entry = std::mem::take(&mut logical);
+        let mut key = String::new();
+        let mut chars = entry.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    if let Some(n) = chars.next() {
+                        key.push(unescape_char(n, &mut chars));
+                    }
+                }
+                '=' | ':' => break,
+                c if c.is_whitespace() => {
+                    while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                        chars.next();
+                    }
+                    if chars.peek().is_some_and(|c| *c == '=' || *c == ':') {
+                        chars.next();
+                    }
+                    break;
+                }
+                c => key.push(c),
+            }
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut value = String::new();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(n) = chars.next() {
+                    value.push(unescape_char(n, &mut chars));
+                }
+            } else {
+                value.push(c);
+            }
+        }
+        out.insert(key, value);
+    }
+    out
+}
+
+type Chars<'a> = std::iter::Peekable<std::str::Chars<'a>>;
+
+fn unescape_char(c: char, rest: &mut Chars<'_>) -> char {
+    match c {
+        't' => '\t',
+        'n' => '\n',
+        'r' => '\r',
+        'f' => '\u{c}',
+        'u' => match utf16_unit(rest) {
+            // A supplementary character is written as two `\uXXXX` escapes (a surrogate pair).
+            Some(high @ 0xD800..=0xDBFF) => {
+                let mut ahead = rest.clone();
+                let low =
+                    if ahead.next() == Some('\\') && ahead.next() == Some('u') { utf16_unit(&mut ahead) } else { None };
+                match low {
+                    Some(low @ 0xDC00..=0xDFFF) => {
+                        *rest = ahead;
+                        char::decode_utf16([high, low]).next().and_then(Result::ok).unwrap_or('?')
+                    }
+                    _ => '?',
+                }
+            }
+            Some(unit) => char::from_u32(u32::from(unit)).unwrap_or('?'),
+            None => '?',
+        },
+        other => other,
+    }
+}
+
+/// Four hex digits of a `\u` escape.
+fn utf16_unit(rest: &mut Chars<'_>) -> Option<u16> {
+    let hex: String = (0..4).filter_map(|_| rest.next()).collect();
+    u16::from_str_radix(&hex, 16).ok()
 }
 
 /// The Scala CLI config's `repositories.credentials` and `repositories.mirrors`.
@@ -636,6 +903,8 @@ mod tests {
             home: Some(home.clone()),
             maven_settings: vec![(String::new(), home.join(".m2/settings.xml"))],
             coursier_mirrors: vec![("COURSIER_MIRRORS".into(), mirrors), (String::new(), home.join("missing"))],
+            coursier_credentials_files: Vec::new(),
+            coursier_credentials_inline: None,
             scala_cli_config: None,
             coursier_env: Vec::new(),
         };
@@ -654,5 +923,59 @@ mod tests {
         assert!(n.starts_with("~/.m2/settings.xml: mirror \"corp\" for * (https://n) is ignored for central, acme (and 1 more setting)"), "{n}");
         assert!(n.contains("scpm config explain"), "{n}");
         assert_eq!(notice(&[]), None);
+    }
+
+    #[test]
+    fn coursier_credentials_files_and_inline_are_detected_without_secrets() {
+        let props = "\
+            acme.host=https://acme.example:8443\n\
+            acme.username=alice\n\
+            acme.password=supersecret\n\
+            disabled.host=repo1.maven.org\n\
+            disabled.auto=false\n\
+            disabled.username=bob\n\
+            local.host=[::1]:8081\n\
+            local.username=dev\n\
+            local.password=localpass\n\
+            other.host=unused.example\n";
+        let found = coursier_credentials_file("~/credentials.properties", props);
+        assert_eq!(found.len(), 3);
+        assert_eq!(found[0].setting, "credentials \"acme\" for https://acme.example:8443");
+        assert_eq!(found[0].repositories(&repos()), ["acme"]);
+        assert_eq!(found[1].setting, "credentials \"local\" for [::1]:8081");
+        // host_of("http://localhost:8081/m/") is "localhost", while "[::1]" matches a v6 repo URL:
+        assert_eq!(found[1].repositories(&[repo("v6", "http://[::1]:8081/m/")]), ["v6"]);
+        assert_eq!(found[2].repositories(&repos()), Vec::<String>::new());
+        let debug = format!("{found:?}");
+        assert!(!debug.contains("supersecret") && !debug.contains("alice") && !debug.contains("localpass"));
+
+        let inline = coursier_credentials_inline(
+            "https://acme.example(Acme Realm) alice:inline-secret\nlocalhost bob:other-secret\n",
+        );
+        assert_eq!(inline.len(), 1);
+        assert_eq!(inline[0].file, "environment");
+        assert_eq!(inline[0].setting, "COURSIER_CREDENTIALS for https://acme.example, localhost");
+        assert_eq!(inline[0].repositories(&repos()), ["acme", "local"]);
+        assert!(!format!("{inline:?}").contains("inline-secret"));
+        assert!(!format!("{inline:?}").contains("other-secret"));
+        assert!(!format!("{inline:?}").contains("alice"));
+
+        let malformed = coursier_credentials_inline("alice:secret-no-host");
+        assert_eq!(malformed.len(), 1);
+        assert_eq!(malformed[0].setting, "COURSIER_CREDENTIALS");
+        assert_eq!(malformed[0].repositories(&repos()), ["central", "acme", "local"]);
+        assert!(!format!("{malformed:?}").contains("secret-no-host") && !format!("{malformed:?}").contains("alice"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let cred_file = dir.path().join("credentials.properties");
+        std::fs::write(&cred_file, props).unwrap();
+        let locations = Locations {
+            coursier_credentials_files: vec![("COURSIER_CREDENTIALS".into(), cred_file)],
+            coursier_credentials_inline: Some("acme.example alice:hidden".into()),
+            ..Default::default()
+        };
+        // Kept even when `ran_resolver = false` (restore-only runs can fail 401 too).
+        let detected = relevant(detect(&locations), false);
+        assert_eq!(applying(detected, &repos()[..2]).len(), 2);
     }
 }

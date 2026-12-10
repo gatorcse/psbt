@@ -1,17 +1,15 @@
 //! The Rust lock-restore fetcher against a local HTTP server (no network, no `cs`).
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use scpm::credentials::CoursierCredentials;
 use scpm::fetch::{FetchItem, FetchOptions, fetch_all, sha256_file};
 use scpm::install::fetch_items;
 use scpm::lockfile::{ArtifactLock, Classpath, ClasspathEntry, Lockfile};
 use scpm::repo::{Auth, Repo};
 
-use crate::support::{self, HELLO_JAR_PATH, Reply, Server, hello_repo_files};
+use crate::support::{HELLO_JAR_PATH, Reply, Server, hello_repo_files};
 
 const JAR: &[u8] = b"PK\x03\x04 not really a jar, but bytes with a known sha256";
 
@@ -30,7 +28,6 @@ fn item(url: String, dest: &Path, body: &[u8]) -> FetchItem {
         sha256: sha256(body),
         size: body.len() as u64,
         auth: Ok(None),
-        challenge: Vec::new(),
         verify_cached: false,
         cache_verdict: false,
         fallbacks: Vec::new(),
@@ -109,33 +106,6 @@ fn oversized_bodies_are_rejected_before_they_are_written() {
     assert!(err.contains("but the lock says"), "{err}");
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0, "no partial file is left behind");
-}
-
-#[test]
-fn realm_scoped_credentials_wait_for_a_matching_challenge() {
-    // The test server challenges with `Basic realm="test"`.
-    let server = Server::maven(hello_repo_files(JAR), Some(("alice", "s3cret")));
-    let repos = vec![Repo {
-        id: "local".into(),
-        url: server.url("/maven/"),
-        credentials: None,
-        allow_insecure_credentials: true,
-        ..Default::default()
-    }];
-    let cache = tempfile::tempdir().unwrap();
-
-    let other = CoursierCredentials::from_env_value(&format!("http://127.0.0.1:{}(other) alice:s3cret", server.port));
-    let items = fetch_items(&hello_lock(), &repos, &other, cache.path(), &mut Vec::new()).unwrap();
-    assert!(matches!(items[0].auth, Ok(None)), "realm-scoped credentials are not sent up front");
-    let err = fetch_all(items, FetchOptions::default()).unwrap_err().to_string();
-    assert!(err.contains("HTTP 401"), "{err}");
-    assert!(server.requests.lock().unwrap().iter().all(|r| r.authorization.is_none()), "wrong realm: never sent");
-
-    let creds = CoursierCredentials::from_env_value(&format!("http://127.0.0.1:{}(test) alice:s3cret", server.port));
-    let items = fetch_items(&hello_lock(), &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
-    // Not matched up front, so coursier's cache path has no `user@`.
-    assert!(!items[0].dest.to_string_lossy().contains("alice"));
-    assert_eq!(fetch_all(items, FetchOptions::default()).unwrap().downloaded, 1);
 }
 
 #[test]
@@ -253,86 +223,6 @@ fn hello_lock() -> Lockfile {
     lock
 }
 
-#[test]
-fn coursier_credentials_authenticate_and_name_the_cache_directory() {
-    let server = Server::maven(hello_repo_files(JAR), Some(("alice", "s3cret")));
-    let repos = vec![Repo {
-        id: "local".into(),
-        url: server.url("/maven/"),
-        credentials: None,
-        allow_insecure_credentials: true,
-        ..Default::default()
-    }];
-    let dir = tempfile::tempdir().unwrap();
-    let props = dir.path().join("credentials.properties");
-    fs::write(&props, "local.host=127.0.0.1\nlocal.username=alice\nlocal.password=s3cret\nlocal.https-only=false\n")
-        .unwrap();
-    let creds = CoursierCredentials::from_env_value(&format!("file:{}", props.display()));
-    let cache = tempfile::tempdir().unwrap();
-
-    // Without credentials the server refuses.
-    let anonymous =
-        fetch_items(&hello_lock(), &repos, &CoursierCredentials::default(), cache.path(), &mut Vec::new()).unwrap();
-    let err = fetch_all(anonymous, FetchOptions::default()).unwrap_err().to_string();
-    assert!(err.contains("HTTP 401") && err.contains("credentials"), "{err}");
-
-    let items = fetch_items(&hello_lock(), &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
-    assert!(matches!(&items[0].auth, Ok(Some(Auth::Basic { user, .. })) if user == "alice"));
-    // coursier's FileCache puts the user in the path: `http/alice@127.0.0.1:<port>/…`.
-    let expected = cache
-        .path()
-        .join(format!("http/alice%40127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", server.port));
-    assert_eq!(items[0].dest, expected);
-    let report = fetch_all(items, FetchOptions::default()).unwrap();
-    assert_eq!(report.downloaded, 1);
-    assert_eq!(fs::read(&expected).unwrap(), JAR);
-    let auth = server.requests.lock().unwrap().last().unwrap().authorization.clone();
-    assert_eq!(auth.as_deref(), Some(format!("Basic {}", support::base64(b"alice:s3cret")).as_str()));
-}
-
-#[test]
-fn coursier_credentials_need_the_repository_opt_in_over_http() {
-    let server = Server::maven(hello_repo_files(JAR), Some(("alice", "s3cret")));
-    let repo = |allow: bool| {
-        vec![Repo {
-            id: "local".into(),
-            url: server.url("/maven/"),
-            credentials: None,
-            allow_insecure_credentials: allow,
-            ..Default::default()
-        }]
-    };
-    let cache = tempfile::tempdir().unwrap();
-    // Both forms coursier would send over plain HTTP: `https-only=false`, and an `http://` host.
-    for creds in [
-        "x.host=127.0.0.1\nx.username=alice\nx.password=s3cret\nx.https-only=false\n".to_string(),
-        format!("x.host=http://127.0.0.1:{}\nx.username=alice\nx.password=s3cret\n", server.port),
-    ] {
-        let creds = CoursierCredentials { entries: scpm::credentials::parse_properties(&creds) };
-        let items = fetch_items(&hello_lock(), &repo(false), &creds, cache.path(), &mut Vec::new()).unwrap();
-        assert!(matches!(items[0].auth, Ok(None)) && items[0].challenge.is_empty(), "{creds:?}");
-        let items = fetch_items(&hello_lock(), &repo(true), &creds, cache.path(), &mut Vec::new()).unwrap();
-        assert!(matches!(&items[0].auth, Ok(Some(Auth::Basic { user, .. })) if user == "alice"), "{creds:?}");
-    }
-}
-
-#[test]
-fn https_only_coursier_credentials_are_not_sent_over_http() {
-    let creds = CoursierCredentials::from_env_value("127.0.0.1 alice:s3cret");
-    let repos = vec![Repo {
-        id: "local".into(),
-        url: "http://127.0.0.1:1/maven/".into(),
-        credentials: None,
-        allow_insecure_credentials: false,
-        ..Default::default()
-    }];
-    let cache = tempfile::tempdir().unwrap();
-    let items = fetch_items(&hello_lock(), &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
-    assert!(matches!(items[0].auth, Ok(None)));
-    let attempted: BTreeMap<_, _> = BTreeMap::from([("dest", items[0].dest.clone())]);
-    assert!(!attempted["dest"].to_string_lossy().contains("alice"));
-}
-
 #[cfg(unix)]
 struct RestoreMode(std::path::PathBuf, u32);
 
@@ -366,14 +256,13 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
         Repo { id: "local".into(), url: hint.url("/maven/"), ..Default::default() },
         Repo { id: "mirror".into(), url: fallback.url("/maven/"), ..Default::default() },
     ];
-    let creds = CoursierCredentials::default();
     let cache = tempfile::tempdir().unwrap();
     let lock = hello_lock();
     let fallback_jar =
         cache.path().join(format!("http/127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", fallback.port));
 
     // First restore misses on `local` (404) and downloads from `mirror` (fallback).
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH));
     let report = fetch_all(items, FetchOptions::default()).unwrap();
     assert_eq!((report.downloaded, report.present), (1, 0));
@@ -384,7 +273,7 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
     // Second restore must trust the cached verdict without opening/reading `fallback_jar`.
     #[cfg(unix)]
     let _guard = make_unreadable(&fallback_jar);
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].dest, fallback_jar);
     let report = fetch_all(items, FetchOptions::default()).unwrap();
     assert_eq!((report.downloaded, report.present), (0, 1));
@@ -404,7 +293,7 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
         .unwrap()
         .set_modified(mtime + Duration::from_secs(2))
         .unwrap();
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH), "corrupt fallback copy must not displace the hint");
     assert!(items[0].fallbacks[0].verify_cached);
     let report = fetch_all(items, FetchOptions::default()).unwrap();
@@ -414,7 +303,7 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
 
     // Changing size invalidates the verdict and repairs.
     fs::write(&fallback_jar, &JAR[..10]).unwrap();
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].url, hint.url(HELLO_JAR_PATH));
     let report = fetch_all(items, FetchOptions::default()).unwrap();
     assert_eq!((report.downloaded, report.present), (1, 0));
@@ -424,7 +313,7 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
     let stamp_time = fs::metadata(&fallback_jar).unwrap().modified().unwrap();
     fs::write(&fallback_jar, &corrupt).unwrap();
     fs::OpenOptions::new().write(true).open(&fallback_jar).unwrap().set_modified(stamp_time).unwrap();
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     let report = fetch_all(items, FetchOptions { verify: true, ..Default::default() }).unwrap();
     assert_eq!((report.verified, report.repaired, report.downloaded), (1, 1, 1));
     assert_eq!(fs::read(&fallback_jar).unwrap(), JAR);
@@ -432,7 +321,7 @@ fn fallback_download_caches_verdict_and_invalidates_on_change_or_verify() {
     // After `--verify` repair, the refreshed verdict works without re-reading the file.
     #[cfg(unix)]
     let _guard = make_unreadable(&fallback_jar);
-    let items = fetch_items(&lock, &repos, &creds, cache.path(), &mut Vec::new()).unwrap();
+    let items = fetch_items(&lock, &repos, cache.path(), &mut Vec::new()).unwrap();
     assert_eq!(items[0].dest, fallback_jar);
     let report = fetch_all(items, FetchOptions::default()).unwrap();
     assert_eq!((report.downloaded, report.present), (0, 1));
