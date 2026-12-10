@@ -1,0 +1,19 @@
+about.hbs
+  s_9f4dcab69ab477::t_ae0a4578295ec3 1-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "72c9727ee505ac57a3404031086cd9ce01dfeb26",
+  "prompts": {},
+  "sessions": {
+    "s_9f4dcab69ab477": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "be0da668-c253-4cb1-a3d2-f7a0efbe759f",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
