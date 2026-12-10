@@ -24,7 +24,6 @@ use sha2::{Digest, Sha256};
 
 use crate::cache;
 use crate::compile::{CompileError, Toolchain};
-use crate::credentials::CoursierCredentials;
 use crate::install::InstallError;
 use crate::lockfile::Lockfile;
 use crate::resolver::SourcesFetch;
@@ -274,17 +273,16 @@ pub struct SourcesOptions {
 const NO_SOURCES: &str = ".scpm/ide/no-sources";
 
 /// A fingerprint of where sources come from: each repository's id and URL, and the user it
-/// authenticates as (configured or from coursier's credentials), never a secret. A 404 seen
-/// with one set of repositories or credentials says nothing about another.
+/// authenticates as, never a secret. A 404 seen with one set of repositories or credentials
+/// says nothing about another.
 fn sources_fingerprint(ws: &Workspace) -> String {
-    let creds = CoursierCredentials::load();
     let mut text = String::new();
     // The repositories as fetched: mirrors and machine credentials applied (design §5.9).
     let repos = crate::install::repositories(ws).map(|(repos, _)| repos).unwrap_or_default();
     for repo in repos {
         let user = match repo.auth() {
             Ok(Some(auth)) => auth.user().to_string(),
-            Ok(None) => creds.find(&repo.url).map(|c| c.user.clone()).unwrap_or_default(),
+            Ok(None) => String::new(),
             Err(_) => "<unset>".to_string(),
         };
         text.push_str(&format!("{} {} {user}\n", repo.id, repo.fetch_url()));

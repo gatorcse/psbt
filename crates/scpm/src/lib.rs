@@ -14,7 +14,6 @@ pub mod config;
 pub mod console;
 pub mod convert;
 pub mod coord;
-pub mod credentials;
 pub mod daemon;
 pub mod deps;
 pub mod diag;

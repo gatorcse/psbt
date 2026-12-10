@@ -202,7 +202,7 @@ pub enum Repository {
 pub struct RepositoryDef {
     pub id: String,
     pub url: String,
-    /// Omit to use coursier's credentials (`COURSIER_CREDENTIALS`, `credentials.properties`).
+    /// Omit for anonymous access, or configure machine-local credentials in the user config (`config.yaml`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credentials: Option<Credentials>,
     /// Send credentials to this `http://` repository although plain HTTP exposes them on the

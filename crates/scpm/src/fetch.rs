@@ -35,10 +35,6 @@ pub struct FetchItem {
     /// Credentials for the URL's repository; an error (e.g. an unset environment variable) is
     /// only reported if the file actually has to be downloaded.
     pub auth: Result<Option<Auth>, String>,
-    /// Credentials sent only after an unauthenticated request is answered with a Basic
-    /// challenge, as coursier does: `(realm, auth)`, the first whose realm is unset or equal to
-    /// the challenge's wins.
-    pub challenge: Vec<(Option<String>, Auth)>,
     /// `dest` may hold a file cached under another identity: trust it only if its sha256
     /// matches the lock (or matches a persisted verdict when `cache_verdict` is true).
     pub verify_cached: bool,
@@ -618,77 +614,6 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
     value.trim().parse::<u64>().ok().map(Duration::from_secs)
 }
 
-/// The realms of every `WWW-Authenticate: Basic realm="…"` challenge, in order.
-fn basic_realms(resp: &reqwest::Response) -> Vec<String> {
-    resp.headers()
-        .get_all(reqwest::header::WWW_AUTHENTICATE)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(parse_basic_realms)
-        .collect()
-}
-
-/// The realms of the Basic challenges in a `WWW-Authenticate` value, which may list several
-/// challenges (`Bearer realm="api", Basic realm="packages"`, RFC 9110 §11.6.1).
-fn parse_basic_realms(header: &str) -> Vec<String> {
-    let token_end = |s: &str| s.find(|c: char| c == '=' || c == ',' || c.is_ascii_whitespace()).unwrap_or(s.len());
-    let mut realms = Vec::new();
-    let mut in_basic = false;
-    let mut rest = header;
-    loop {
-        rest = rest.trim_start_matches([' ', '\t', ',']);
-        if rest.is_empty() {
-            return realms;
-        }
-        let end = token_end(rest);
-        if end == 0 {
-            // A stray `=`.
-            rest = &rest[1..];
-            continue;
-        }
-        let token = &rest[..end];
-        let after = rest[end..].trim_start_matches([' ', '\t']);
-        let Some(value) = after.strip_prefix('=') else {
-            // A token not followed by `=` starts a challenge (a token68 like `abc==` is skipped
-            // as a parameter of the scheme before it).
-            in_basic = token.eq_ignore_ascii_case("basic");
-            rest = after;
-            continue;
-        };
-        let value = value.trim_start_matches([' ', '\t']);
-        let (parsed, tail) = match value.strip_prefix('"') {
-            Some(quoted) => {
-                // A quoted-string, with `\` escaping the next character.
-                let mut out = String::new();
-                let mut chars = quoted.char_indices();
-                let mut close = None;
-                while let Some((i, c)) = chars.next() {
-                    match c {
-                        '\\' => out.extend(chars.next().map(|(_, c)| c)),
-                        '"' => {
-                            close = Some(i);
-                            break;
-                        }
-                        c => out.push(c),
-                    }
-                }
-                let Some(close) = close else { return realms };
-                (out, &quoted[close + 1..])
-            }
-            None => {
-                let end = value.find(|c: char| c == ',' || c.is_ascii_whitespace()).unwrap_or(value.len());
-                (value[..end].to_string(), &value[end..])
-            }
-        };
-        if in_basic && token.eq_ignore_ascii_case("realm") {
-            realms.push(parsed);
-            // One realm per challenge.
-            in_basic = false;
-        }
-        rest = tail;
-    }
-}
-
 async fn download(
     client: &reqwest::Client,
     item: &FetchItem,
@@ -701,25 +626,13 @@ async fn download(
         host: host_of(&item.url),
         message: error_chain(&e),
     };
-    let send = |auth: Option<&Auth>| {
-        let mut req = client.get(&item.url);
-        match auth {
-            Some(Auth::Bearer(token)) => req = req.bearer_auth(token),
-            Some(Auth::Basic { user, password }) => req = req.basic_auth(user, Some(password)),
-            None => {}
-        }
-        req.send()
-    };
-    let mut resp = send(auth).await.map_err(transport)?;
-    // Like coursier, credentials scoped to a realm go out only once the server asks for them.
-    if resp.status().as_u16() == 401
-        && auth.is_none()
-        && let Some(challenge_auth) = basic_realms(&resp).iter().find_map(|realm| {
-            item.challenge.iter().find(|(r, _)| r.as_deref().is_none_or(|r| r == realm)).map(|(_, a)| a)
-        })
-    {
-        resp = send(Some(challenge_auth)).await.map_err(transport)?;
+    let mut req = client.get(&item.url);
+    match auth {
+        Some(Auth::Bearer(token)) => req = req.bearer_auth(token),
+        Some(Auth::Basic { user, password }) => req = req.basic_auth(user, Some(password)),
+        None => {}
     }
+    let resp = req.send().await.map_err(transport)?;
     let status = resp.status().as_u16();
     if status != 200 {
         let hint = match status {
@@ -1122,31 +1035,6 @@ mod tests {
         // B retries from the path and gets a lock on the file that is there now.
         let retried = acquire(&path, "k").unwrap();
         assert!(is_current(&retried, &path));
-    }
-
-    #[test]
-    fn basic_realms() {
-        let realm = |h: &str| parse_basic_realms(h).into_iter().next();
-        assert_eq!(realm("Basic realm=\"Sonatype Nexus\"").as_deref(), Some("Sonatype Nexus"));
-        assert_eq!(realm("BASIC charset=\"UTF-8\", realm=\"R\"").as_deref(), Some("R"));
-        assert_eq!(realm("Basic realm=\"R\", charset=\"UTF-8\"").as_deref(), Some("R"));
-        assert_eq!(realm("Basic realm=R").as_deref(), Some("R"));
-        assert_eq!(realm("Bearer realm=\"R\""), None);
-        assert_eq!(realm("Basic charset=\"UTF-8\""), None);
-        // Several challenges in one field; commas and escapes inside quoted values.
-        assert_eq!(realm("Bearer realm=\"api\", Basic realm=\"packages\"").as_deref(), Some("packages"));
-        assert_eq!(realm("Bearer error=\"a, Basic realm=x\", Basic realm=\"p\"").as_deref(), Some("p"));
-        assert_eq!(realm("Negotiate abc==, Basic realm = \"a \\\"b\\\"\"").as_deref(), Some("a \"b\""));
-        assert_eq!(realm("Basic, Bearer realm=\"R\""), None);
-        // Every Basic realm, in order, so the caller can pick one it has credentials for.
-        assert_eq!(
-            parse_basic_realms(
-                "Basic realm=\"legacy\", Bearer realm=\"x\", Basic realm=\"packages\", charset=\"UTF-8\""
-            ),
-            ["legacy", "packages"]
-        );
-        assert_eq!(parse_basic_realms("Basic realm=\"a\", realm=\"b\""), ["a"]);
-        assert_eq!(parse_basic_realms("Basic realm=\"a\", Basic realm=\"unterminated"), ["a"]);
     }
 
     #[test]

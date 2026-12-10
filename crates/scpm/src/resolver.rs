@@ -15,11 +15,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::cache::artifact_key;
-use crate::credentials::CoursierCredentials;
 use crate::fetch;
 use crate::helpers::{Helper, HelperError};
 use crate::machine::{Machine, ProxyServer};
-use crate::repo::{self, Auth, Repo};
+use crate::repo::{self, Repo};
 use crate::rpc::envelope::Empty;
 use crate::rpc::resolver as wire;
 use crate::worker::{Spawn, Worker, WorkerError};
@@ -1106,57 +1105,26 @@ impl Timeouts {
 /// The repositories as the sidecar takes them (design §5.2.1): every one in declared order,
 /// mirrors applied, `groups`, and credentials after scpm's policy, matched by origin as
 /// coursier and the fetcher do (two repositories on one origin with different credentials are
-/// refused). A bearer token goes as basic auth for the user `token`; an entry from coursier's
-/// own sources scoped to a realm keeps it.
+/// refused). A bearer token goes as basic auth for the user `token`.
 fn repository_params(repos: &[Repo]) -> Result<Vec<wire::RepoSpec>, ResolverError> {
-    repository_params_with(repos, &CoursierCredentials::load())
-}
-
-fn repository_params_with(repos: &[Repo], creds: &CoursierCredentials) -> Result<Vec<wire::RepoSpec>, ResolverError> {
     let shared = repo::shared_credentials(repos, &|var| std::env::var(var).ok(), &mut Vec::new())
         .map_err(|e| ResolverError::Setup(e.to_string()))?;
-    let coursier_creds = creds.restricted(&repo::insecure_credential_origins(repos));
     Ok(repos
         .iter()
         .zip(shared)
         .map(|(r, shared)| {
             let url = r.fetch_url();
-            let (auth, challenges) = match shared {
-                Some(a @ (Auth::Basic { .. } | Auth::Bearer(_))) => (
-                    Some(wire::AuthSpec {
-                        user: a.user().to_string(),
-                        password: a.password().to_string(),
-                        realm: None,
-                    }),
-                    Vec::new(),
-                ),
-                None => match coursier_creds.find(url) {
-                    Some(c) => (
-                        Some(wire::AuthSpec { user: c.user.clone(), password: c.password.clone(), realm: None }),
-                        Vec::new(),
-                    ),
-                    // Every realm-scoped entry: the challenge decides which one applies.
-                    None => (
-                        None,
-                        coursier_creds
-                            .challenge_candidates(url)
-                            .iter()
-                            .map(|c| wire::AuthSpec {
-                                user: c.user.clone(),
-                                password: c.password.clone(),
-                                realm: c.realm.clone(),
-                            })
-                            .collect(),
-                    ),
-                },
-            };
+            let auth = shared.map(|a| {
+                let (user, password) = (a.user().to_string(), a.password().to_string());
+                wire::AuthSpec { user, password, realm: None }
+            });
             wire::RepoSpec {
                 id: r.id.clone(),
                 url: url.to_string(),
                 exclusive_groups: (!r.exclusive_groups.is_empty()).then(|| r.exclusive_groups.clone()),
                 also_serves: (!r.also_serves.is_empty()).then(|| r.also_serves.clone()),
                 auth,
-                challenges,
+                challenges: Vec::new(),
             }
         })
         .collect())
@@ -1413,23 +1381,6 @@ mod tests {
             serde_json::json!([
                 {"module": "g:a", "version": "1", "transitive": true, "exclusions": ["x:y"], "classifier": "sources"},
                 {"module": "g:b", "version": "2", "transitive": false, "exclusions": [], "type": "aar"},
-            ])
-        );
-    }
-
-    /// Every realm-scoped coursier entry for a repository's origin is sent: which one applies is
-    /// decided by the realm a challenge names.
-    #[test]
-    fn every_realm_scoped_candidate_is_sent() {
-        let creds = CoursierCredentials::from_env_value("repo.example(R1) alice:pw1\nrepo.example(R2) bob:pw2\n");
-        let repos = vec![Repo { id: "r".into(), url: "https://repo.example/m/".into(), ..Default::default() }];
-        let params = repository_params_with(&repos, &creds).unwrap();
-        assert_eq!(params[0].auth, None);
-        assert_eq!(
-            serde_json::to_value(&params[0].challenges).unwrap(),
-            serde_json::json!([
-                {"user": "alice", "password": "pw1", "realm": "R1"},
-                {"user": "bob", "password": "pw2", "realm": "R2"},
             ])
         );
     }

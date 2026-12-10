@@ -91,11 +91,8 @@ impl<'a> Toolchain<'a> {
         // The same repositories, mirrors and credentials as the install that just ran (design
         // §5.9); its warnings were printed there, so they aren't repeated here.
         let (repos, _) = install::repositories(ws)?;
-        let creds = crate::credentials::CoursierCredentials::load();
-        let files = install::fetch_items(lock, &repos, &creds, cache, &mut Vec::new())?
-            .into_iter()
-            .map(|i| (i.key, i.dest))
-            .collect();
+        let files =
+            install::fetch_items(lock, &repos, cache, &mut Vec::new())?.into_iter().map(|i| (i.key, i.dest)).collect();
         Ok(Toolchain { ws, lock, files })
     }
 

@@ -58,12 +58,12 @@ See [User Config](/configuration/user-config) for the full schema (`credentials`
 For each repository download URL, `scpm` checks credentials in order:
 1. Workspace `credentials` (skipped if the repository is redirected through a user-config mirror—mirrors use credentials matching the mirror URL, never the upstream repo's workspace credentials)
 2. User config `credentials` (longest matching scheme + host + port + path prefix)
-3. Coursier credentials (`COURSIER_CREDENTIALS` or Coursier's `credentials.properties` / `credentials/*.properties`)
 
 ## Ignored foreign configs & `scpm config explain`
 
-To guarantee reproducible builds across developer machines and CI, `scpm` intentionally isolates resolution from external tool config files:
+To guarantee reproducible builds across developer machines and CI, `scpm` intentionally isolates resolution and restores from external tool config files:
 - `~/.m2/settings.xml` (`MAVEN_HOME`, `CS_MAVEN_HOME`)
+- Coursier credentials (`COURSIER_CREDENTIALS`, `credentials.properties`, `credentials/*.properties`)
 - Coursier `mirror.properties` (`COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`)
 - Scala CLI config / secrets (`SCALA_CLI_CONFIG`)
 - Unsealed `COURSIER_*` / `CS_*` environment variables

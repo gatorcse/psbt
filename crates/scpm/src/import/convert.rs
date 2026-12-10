@@ -248,7 +248,10 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
             warnings.push(ImportWarning {
                 scope: name.clone(),
                 message: "sbt `credentials` settings are not imported into YAML for security".into(),
-                help: Some("configure credentials in `~/.config/scpm/config.yaml` or `COURSIER_CREDENTIALS`".into()),
+                help: Some(
+                    "configure credentials in `~/.config/scpm/config.yaml` or via `env:VAR` in `scpm-workspace.yaml`"
+                        .into(),
+                ),
             });
         }
 

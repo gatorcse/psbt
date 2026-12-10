@@ -83,7 +83,7 @@ The shorthand string `'central'` expands to Maven Central (`https://repo1.maven.
 |---|---|---|---|
 | `allowInsecureCredentials` | boolean | — | Send credentials to this `http://` repository although plain HTTP exposes them on the network. Without it, credentials only ever go over HTTPS. They are then sent to exactly this URL's scheme, host and port. |
 | `alsoServes` | string[] | — | Non-exclusive group-id prefixes (`org.apache.kafka` covers `org.apache.kafka` and `org.apache.kafka.*`): adds this repository as a candidate for these groups in declared order without taking them away from other repositories (unless an `exclusiveGroups` rule claims them). Other groups are not requested from this repository unless matched by `exclusiveGroups`. |
-| `credentials` | string \| { user, password } | — | Omit to use coursier's credentials (`COURSIER_CREDENTIALS`, `credentials.properties`). |
+| `credentials` | string \| { user, password } | — | Omit for anonymous access, or configure machine-local credentials in the user config (`config.yaml`). |
 | `exclusiveGroups` | string[] | — | Exclusive group-id prefixes (`com.acme` covers `com.acme` and `com.acme.*`): covered groups come only from repositories listing the longest matching prefix, and this repository serves nothing else unless `alsoServes` lists it. Without `exclusiveGroups` or `alsoServes`, the repository serves every group no `exclusiveGroups` rule claims. |
 | `id` | string | required | — |
 | `url` | string | required | — |

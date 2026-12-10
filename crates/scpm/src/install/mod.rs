@@ -9,7 +9,6 @@ use std::time::Instant;
 use serde::Serialize;
 
 use crate::cache;
-use crate::credentials::CoursierCredentials;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::graph::Graph;
 use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock};
@@ -828,8 +827,7 @@ fn install_moving(
     let fetch = if matches!(opts.restore, RestoreSystems::None) {
         FetchReport::default()
     } else {
-        let items =
-            fetch_items_of(&lock, &keys, &repos, &CoursierCredentials::load(), &cache, opts.verify, &mut warnings)?;
+        let items = fetch_items_of(&lock, &keys, &repos, &cache, opts.verify, &mut warnings)?;
         net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
             .map_err(|f| with_notice(InstallError::Fetch(f), &repos, resolved_any))?
     };
@@ -1493,7 +1491,7 @@ mod tests {
         lock.artifacts.insert("com.acme:y:1".into(), entry("central"));
         lock.artifacts.insert("g:z:1".into(), entry("removed"));
         let dir = tempfile::tempdir().unwrap();
-        let items = fetch_items(&lock, &repos, &CoursierCredentials::default(), dir.path(), &mut Vec::new()).unwrap();
+        let items = fetch_items(&lock, &repos, dir.path(), &mut Vec::new()).unwrap();
         let urls = |key: &str| -> Vec<String> {
             let item = items.iter().find(|i| i.key == key).unwrap();
             std::iter::once(item).chain(&item.fallbacks).map(|i| i.url.clone()).collect()
@@ -1507,8 +1505,7 @@ mod tests {
         // A repository that is no longer configured is simply not asked.
         assert_eq!(urls("g:z:1"), ["https://central.example/m/g/z/1/z-1.jar", "https://other.example/m/g/z/1/z-1.jar"]);
         // Every repository restricted, none covering the group: an error.
-        let err =
-            fetch_items(&lock, &repos[2..], &CoursierCredentials::default(), dir.path(), &mut Vec::new()).unwrap_err();
+        let err = fetch_items(&lock, &repos[2..], dir.path(), &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("no repository serves group `g`"), "{err}");
     }
 
@@ -1529,11 +1526,8 @@ mod tests {
         );
         let other_copy = cache::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
         std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
-        let first_url = |lock: &Lockfile| {
-            fetch_items(lock, &repos, &CoursierCredentials::default(), cache.path(), &mut Vec::new()).unwrap()[0]
-                .url
-                .clone()
-        };
+        let first_url =
+            |lock: &Lockfile| fetch_items(lock, &repos, cache.path(), &mut Vec::new()).unwrap()[0].url.clone();
         // Same size, other bytes: not used; the hint stays first (and is what a download asks).
         std::fs::write(&other_copy, b"wrong").unwrap();
         assert_eq!(first_url(&lock), "https://central.example/g/x/1/x-1.jar");
@@ -1563,23 +1557,14 @@ mod tests {
         std::fs::write(&other_copy, b"right").unwrap();
 
         let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-        let creds = CoursierCredentials::default();
         let probe = |verify: bool| -> (net_fetch::FetchItem, usize) {
             let calls = Cell::new(0usize);
-            let items = fetch::fetch_items_with_hasher(
-                &lock,
-                &keys,
-                &repos,
-                &creds,
-                cache.path(),
-                verify,
-                &mut Vec::new(),
-                |p| {
+            let items =
+                fetch::fetch_items_with_hasher(&lock, &keys, &repos, cache.path(), verify, &mut Vec::new(), |p| {
                     calls.set(calls.get() + 1);
                     net_fetch::sha256_file(p)
-                },
-            )
-            .unwrap();
+                })
+                .unwrap();
             (items.into_iter().next().unwrap(), calls.get())
         };
 
@@ -1744,8 +1729,7 @@ mod tests {
             allow_insecure_credentials: false,
             ..Default::default()
         }];
-        let err =
-            fetch_items(&lock, &repos, &CoursierCredentials::default(), Path::new("/c"), &mut Vec::new()).unwrap_err();
+        let err = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("invalid artifact key"), "{err}");
     }
 
@@ -1809,8 +1793,7 @@ mod tests {
         record_artifacts(&mut lock, [&resolved], &repos).unwrap();
         assert_eq!(lock.artifacts["g:a:1"].repo, "own");
         lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        let items =
-            fetch_items(&lock, &repos, &CoursierCredentials::default(), Path::new("/c"), &mut Vec::new()).unwrap();
+        let items = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap();
         assert_eq!(items[0].url, "https://m/all/own/g/a/1/a-1.jar");
         assert_eq!(items[0].dest, Path::new("/c/https/m/all/own/g/a/1/a-1.jar"));
     }
@@ -1839,8 +1822,7 @@ mod tests {
         let mut lock = Lockfile::default();
         lock.artifacts.insert("g:a:1".into(), ArtifactLock { repo: "central".into(), sha256: "0".into(), size: 1 });
         lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        let items =
-            fetch_items(&lock, &repos, &CoursierCredentials::default(), Path::new("/c"), &mut Vec::new()).unwrap();
+        let items = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap();
         assert_eq!(items[0].auth, Ok(Some(Auth::Bearer("t0k".into()))));
         assert!(
             items[0].dest.starts_with("/c/https/token%40acme.example%3A443/remote/"),

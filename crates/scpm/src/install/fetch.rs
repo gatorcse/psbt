@@ -2,7 +2,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::cache;
-use crate::credentials::CoursierCredentials;
 use crate::fetch::{self, FetchItem};
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::repo::{self, Auth, Repo};
@@ -56,8 +55,6 @@ pub(super) fn repo_for_url<'a>(repos: &'a [Repo], url: &str) -> Option<&'a Repo>
 /// if something must be downloaded) and the `user@` segment coursier uses in cache paths.
 pub(crate) struct RepoAccess {
     auth: Result<Option<Auth>, String>,
-    /// Coursier credentials sent only after a Basic challenge (see [`FetchItem::challenge`]).
-    challenge: Vec<(Option<String>, Auth)>,
     cache_user: CacheUser,
 }
 
@@ -70,39 +67,26 @@ enum CacheUser {
 
 /// `shared` is what the resolver sends too ([`repo::shared_credentials`]): the repository's
 /// own credentials, or another repository's on its origin.
-pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>, creds: &CoursierCredentials) -> RepoAccess {
+pub(super) fn repo_access(repo: &Repo, shared: Option<Auth>) -> RepoAccess {
     if let Some(auth) = shared {
         let cache_user = CacheUser::Known(auth.user().to_string());
-        return RepoAccess { auth: Ok(Some(auth)), challenge: Vec::new(), cache_user };
+        return RepoAccess { auth: Ok(Some(auth)), cache_user };
     }
     if repo.credentials.is_some() {
         let cache_user = match repo.configured_user() {
             Some(user) => CacheUser::Known(user),
             None => CacheUser::Unknown,
         };
-        return RepoAccess { auth: repo.auth().map_err(|e| e.to_string()), challenge: Vec::new(), cache_user };
+        return RepoAccess { auth: repo.auth().map_err(|e| e.to_string()), cache_user };
     }
-    // No configured credentials: use coursier's own (design §5.7). Entries scoped to a realm
-    // only apply after a challenge, so they don't name the cache directory.
-    let basic =
-        |c: &crate::credentials::CoursierCredential| Auth::Basic { user: c.user.clone(), password: c.password.clone() };
-    let url = repo.fetch_url();
-    let challenge = creds.challenge_candidates(url).into_iter().map(|c| (c.realm.clone(), basic(c))).collect();
-    match creds.find(url) {
-        Some(c) => RepoAccess { auth: Ok(Some(basic(c))), challenge, cache_user: CacheUser::Known(c.user.clone()) },
-        None => RepoAccess { auth: Ok(None), challenge, cache_user: CacheUser::Anonymous },
-    }
+    RepoAccess { auth: Ok(None), cache_user: CacheUser::Anonymous }
 }
 
-/// Builds per-repository [`RepoAccess`] for `repos`, applying plain-HTTP credential restrictions
-/// and origin credential sharing.
+/// Builds per-repository [`RepoAccess`] for `repos`, applying origin credential sharing.
 pub(crate) fn repo_access_map<'a>(
     repos: &'a [Repo],
-    creds: &CoursierCredentials,
     warnings: Option<&mut Vec<String>>,
 ) -> HashMap<&'a str, RepoAccess> {
-    // Coursier's own credentials go over plain HTTP only to repositories that opt in.
-    let creds = creds.restricted(&repo::insecure_credential_origins(repos));
     // Origins with different credentials stop resolution; here each repository on such an origin
     // keeps its own, and every other origin still shares its credentials.
     let found = repo::credential_sources(repos, &|var| std::env::var(var).ok(), &mut Vec::new());
@@ -111,11 +95,7 @@ pub(crate) fn repo_access_map<'a>(
             warnings.push(format!("{}; restoring sends each repository there its own", clash.with_help_inline()));
         }
     }
-    repos
-        .iter()
-        .zip(found.sources)
-        .map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth), &creds)))
-        .collect()
+    repos.iter().zip(found.sources).map(|(r, s)| (r.id.as_str(), repo_access(r, s.map(|(_, auth)| auth)))).collect()
 }
 
 /// Builds deduplicated [`FetchItem`] sources for `maven_path` across `repos_in_order`.
@@ -159,7 +139,6 @@ pub(crate) fn repo_sources<'a>(
             sha256: sha256.to_string(),
             size,
             auth: access.auth.clone(),
-            challenge: access.challenge.clone(),
             verify_cached: item_verify_cached,
             cache_verdict,
             fallbacks: Vec::new(),
@@ -211,12 +190,11 @@ pub(crate) fn promote_cached_source(
 pub fn fetch_items(
     lock: &Lockfile,
     repos: &[Repo],
-    creds: &CoursierCredentials,
     cache: &Path,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
     let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-    fetch_items_of(lock, &keys, repos, creds, cache, false, warnings)
+    fetch_items_of(lock, &keys, repos, cache, false, warnings)
 }
 
 /// [`fetch_items`] for the artifacts `keys` names. When `verify` is true, cached fallback
@@ -225,12 +203,11 @@ pub(super) fn fetch_items_of(
     lock: &Lockfile,
     keys: &BTreeSet<String>,
     repos: &[Repo],
-    creds: &CoursierCredentials,
     cache: &Path,
     verify: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
-    fetch_items_with_hasher(lock, keys, repos, creds, cache, verify, warnings, fetch::sha256_file)
+    fetch_items_with_hasher(lock, keys, repos, cache, verify, warnings, fetch::sha256_file)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -238,13 +215,12 @@ pub(super) fn fetch_items_with_hasher(
     lock: &Lockfile,
     keys: &BTreeSet<String>,
     repos: &[Repo],
-    creds: &CoursierCredentials,
     cache: &Path,
     verify: bool,
     warnings: &mut Vec<String>,
     mut hash_file: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
-    let access = repo_access_map(repos, creds, Some(warnings));
+    let access = repo_access_map(repos, Some(warnings));
     let mut items = Vec::new();
     for key in keys.iter().map(String::as_str) {
         let art = lock.artifacts.get(key).ok_or_else(|| {
@@ -296,10 +272,7 @@ pub fn classpath_files(
     let cache = cache::cache_dir();
     let variant = lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
     let by_key: HashMap<String, FetchItem> =
-        fetch_items(lock, &repos, &CoursierCredentials::load(), &cache, &mut Vec::new())?
-            .into_iter()
-            .map(|i| (i.key.clone(), i))
-            .collect();
+        fetch_items(lock, &repos, &cache, &mut Vec::new())?.into_iter().map(|i| (i.key.clone(), i)).collect();
     Ok(kind
         .entries(variant)
         .into_iter()

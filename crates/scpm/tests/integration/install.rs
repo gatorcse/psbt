@@ -472,7 +472,7 @@ fn configured_credentials_work_for_resolve_and_restore() {
 }
 
 #[test]
-fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
+fn coursier_credentials_are_ignored_and_reported() {
     if !resolver_available() {
         return;
     }
@@ -481,35 +481,69 @@ fn coursier_credentials_are_used_for_repositories_without_configured_ones() {
     let props = ws.path().join("coursier-credentials.properties");
     fs::write(&props, "local.host=127.0.0.1\nlocal.username=alice\nlocal.password=s3cret\nlocal.https-only=false\n")
         .unwrap();
+    let config_dir = ws.path().join("coursier-config");
+    fs::create_dir_all(&config_dir).unwrap();
+    fs::copy(&props, config_dir.join("credentials.properties")).unwrap();
     let cache = tempfile::tempdir().unwrap();
-    // Without the repository's opt-in, not even the resolver gets them over plain HTTP.
-    java_workspace(
-        ws.path(),
-        &format!("repositories:\n  - {{id: local, url: '{}'}}\n", server.url("/maven")),
-        "dependencies:\n  com.example:hello: '1.0'\n",
-    );
-    let err = stderr_of(scpm_no_boot(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install"));
-    assert!(err.contains("401") || err.contains("nauthorized"), "{err}");
-    assert!(server.requests.lock().unwrap().iter().all(|r| r.authorization.is_none()));
-
     java_workspace(
         ws.path(),
         &format!("repositories:\n  - {{id: local, url: '{}', allowInsecureCredentials: true}}\n", server.url("/maven")),
         "dependencies:\n  com.example:hello: '1.0'\n",
     );
-    scpm_no_boot(ws.path(), cache.path()).env("COURSIER_CREDENTIALS", &props).arg("install").assert().success();
 
-    let empty = tempfile::tempdir().unwrap();
-    scpm_no_boot(ws.path(), empty.path())
+    // 1. COURSIER_CREDENTIALS pointing at a properties file is ignored and reported on 401.
+    let err = stderr_of(
+        scpm_no_boot(ws.path(), cache.path()).env("HOME", ws.path()).env("COURSIER_CREDENTIALS", &props).arg("install"),
+    );
+    assert!(err.contains("401") || err.contains("nauthorized"), "{err}");
+    assert!(
+        err.contains("note:") && err.contains("COURSIER_CREDENTIALS") && err.contains("scpm config explain"),
+        "{err}"
+    );
+    assert!(!err.contains("s3cret") && !err.contains("alice"), "secrets are never shown: {err}");
+    assert!(server.requests.lock().unwrap().iter().all(|r| r.authorization.is_none()));
+
+    let out = scpm_no_boot(ws.path(), cache.path())
+        .env("HOME", ws.path())
         .env("COURSIER_CREDENTIALS", &props)
-        .args(["install", "--frozen"])
+        .args(["--json", "config", "explain"])
         .assert()
         .success();
-    let jar = empty
-        .path()
-        .join(format!("http/alice%40127.0.0.1%3A{}/maven/com/example/hello/1.0/hello-1.0.jar", server.port));
-    assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
-    assert!(server.count(HELLO_JAR_PATH) >= 2);
+    let explained: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert!(explained["repositories"][0]["credentials"].is_null(), "{explained}");
+    let ignored = explained["ignored"].as_array().unwrap();
+    assert_eq!(ignored.len(), 1, "{explained}");
+    assert!(ignored[0]["file"].as_str().unwrap().contains("COURSIER_CREDENTIALS"), "{explained}");
+    assert_eq!(ignored[0]["setting"], "credentials \"local\" for 127.0.0.1");
+    assert_eq!(ignored[0]["repositories"], serde_json::json!(["local"]));
+
+    // 2. Inline COURSIER_CREDENTIALS is ignored and reported without exposing secrets.
+    let inline = format!("http://127.0.0.1:{} alice:s3cret", server.port);
+    let err = stderr_of(
+        scpm_no_boot(ws.path(), cache.path())
+            .env("HOME", ws.path())
+            .env("COURSIER_CREDENTIALS", &inline)
+            .arg("install"),
+    );
+    assert!(err.contains("401") || err.contains("nauthorized"), "{err}");
+    assert!(err.contains("COURSIER_CREDENTIALS") && err.contains("scpm config explain"), "{err}");
+    assert!(!err.contains("s3cret") && !err.contains("alice"), "{err}");
+    assert!(server.requests.lock().unwrap().iter().all(|r| r.authorization.is_none()));
+
+    // 3. <COURSIER_CONFIG_DIR>/credentials.properties is ignored and surfaced in `config explain`.
+    let out = scpm_no_boot(ws.path(), cache.path())
+        .env("HOME", ws.path())
+        .env("COURSIER_CONFIG_DIR", &config_dir)
+        .args(["config", "explain"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    assert!(text.contains("credentials: none"), "{text}");
+    assert!(
+        text.contains("credentials.properties: credentials \"local\" for 127.0.0.1 (would apply to local)"),
+        "{text}"
+    );
+    assert!(!text.contains("s3cret") && !text.contains("alice"), "{text}");
 }
 
 #[test]
