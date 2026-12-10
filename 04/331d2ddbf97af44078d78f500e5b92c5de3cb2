@@ -1,0 +1,50 @@
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 94-95
+crates/scpm/src/config.rs
+  h_1f1269b1d0739b 205
+crates/scpm/src/explain.rs
+  h_1f1269b1d0739b 76,159-162,177,262,353-356,360,377-381,418-420,430,456
+crates/scpm/src/fetch.rs
+  h_1f1269b1d0739b 629-633,635
+crates/scpm/src/foreign.rs
+  h_1f1269b1d0739b 2-6,9,11,85-88,140,145,153-170,177-185,228-240,292,345,363-583,906-907,927-980
+crates/scpm/src/helpers.rs
+  h_1f1269b1d0739b 458
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 276-277,285
+crates/scpm/src/import/convert.rs
+  h_1f1269b1d0739b 251-254
+crates/scpm/src/install/fetch.rs
+  h_1f1269b1d0739b 70,73,80,82,85,98,197,210,223,275
+crates/scpm/src/install/mod.rs
+  h_1f1269b1d0739b 830,1494,1508,1529-1530,1562-1563,1566-1567,1732,1796,1825
+crates/scpm/src/resolver.rs
+  h_1f1269b1d0739b 21,1108,1117-1120,1127
+crates/scpm/tests/integration/fetch.rs
+  h_1f1269b1d0739b 12,265,276,296,306,316,324
+crates/scpm/tests/integration/install.rs
+  h_1f1269b1d0739b 475,484-486,490,493-497,499-503,506-526,528-531,533-537,540-546
+docs/configuration/environment-variables.md
+  h_1f1269b1d0739b 33
+docs/configuration/workspace.md
+  h_1f1269b1d0739b 86
+docs/guide/repositories.md
+  h_1f1269b1d0739b 64,66
+internal-docs/design.md
+  h_1f1269b1d0739b 1110,1112,1204,1249-1250,1256,1258,1275
+schema/single-module.json
+  h_1f1269b1d0739b 824
+schema/workspace.json
+  h_1f1269b1d0739b 652
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "04331d2ddbf97af44078d78f500e5b92c5de3cb2",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
