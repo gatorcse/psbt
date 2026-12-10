@@ -52,7 +52,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 ## Roadmap & open gaps
 
 ### Initial Release (`v0.1.0`)
-- **First release & distribution**: Ship `v0.1.0` binaries (`#55`), publish helper JARs to Maven Central (`#60`), sign/notarize macOS binaries (`#59`), ship third-party license notices (`#58`), and validate `scpm ci` on a real 10–30 module OSS project (`#56`).
+- **First release & distribution**: Ship `v0.1.0` binaries (`#55`), sign/notarize macOS binaries (`#59`), ship third-party license notices (`#58`), and validate `scpm ci` on a real 10–30 module OSS project (`#56`).
 
 ### Toolchain & Platform Parity
 - **`mise` / Aqua registry packaging**: Publish `scpm` in the `mise` / Aqua registry once `v0.1.0` is released (`#42`, `#55`).

@@ -232,7 +232,7 @@ Notes:
 
 The worker and test runner are plain jars, not fat jars. Their third-party dependencies
 are listed as Maven coordinates in `worker/deps/<helper>.txt`, one per line. The CLI
-resolves those coordinates through coursier, pins them in the lockfile's `boot` section,
+resolves those coordinates in-process via `rustier`, pins them in the lockfile's `boot` section,
 and launches `java -cp <helper jar>:<deps> <main class>`. The helper jars themselves belong to
 the scpm binary: release builds embed `scpm`'s own 2 helper jars at build time
 (`SCPM_EMBED_HELPERS_DIR`) and materialize them atomically into
