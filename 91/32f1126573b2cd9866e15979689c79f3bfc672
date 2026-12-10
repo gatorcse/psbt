@@ -1,0 +1,24 @@
+AGENTS.md
+  h_1f1269b1d0739b 36,39
+docs/index.md
+  h_1f1269b1d0739b 35,75,80
+docs/status.md
+  h_1f1269b1d0739b 55
+internal-docs/design.md
+  h_1f1269b1d0739b 106,143,157,164,169,502-503,507,510,1045,1198,1742-1743
+internal-docs/roadmap.md
+  h_1f1269b1d0739b 17,20,38-39,41,72,77-78,80,94-95,130
+internal-docs/worker-protocol.md
+  h_1f1269b1d0739b 235
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9132f1126573b2cd9866e15979689c79f3bfc672",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
