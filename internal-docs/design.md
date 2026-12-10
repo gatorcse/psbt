@@ -103,7 +103,7 @@ flowchart TB
         direction TB
         front["Front-ends: CLI, MCP server, BSP"]
         core["Config + module graph<br/>Task scheduler<br/>Hashing and no-op detection"]
-        deps["Lockfile<br/>Locked-artifact fetcher"]
+        deps["Lockfile + in-process rustier resolver<br/>Locked-artifact fetcher"]
         out["Event log (NDJSON)<br/>Reporters<br/>Remote cache client"]
         front --> core
         core --> deps
@@ -112,7 +112,6 @@ flowchart TB
 
     subgraph jvm["Out-of-process helpers"]
         direction LR
-        resolver["Resolver<br/>Phase 1: cs CLI<br/>Phase 3: JVM sidecar on the coursier API<br/>Runs only when the lock is stale"]
         scpmd["scpmd: Scala on the worker JDK (25+)<br/>Zinc 2.1, scalafmt, scalafix, JS/Native linkers<br/>Shared daemon locally, foreground in CI"]
         testjvm["Forked test/run JVM<br/>project JDK, sbt test-interface"]
     end
@@ -125,12 +124,10 @@ flowchart TB
     end
 
     clients --> front
-    deps -- "spawn, JSON over stdio" --> resolver
     core -- "JSON lines: stdio (Phase 1), unix socket (daemon)" --> scpmd
     core -- "spawn" --> testjvm
     scpmd -- "events stream back" --> out
     testjvm -- "events stream back" --> out
-    resolver --> cscache
     deps --> cscache
     scpmd --> outdir
     out <--> taskcache
@@ -143,6 +140,7 @@ Only the Rust box runs on every command. Everything in "Out-of-process helpers" 
 **Rust CLI (`scpm`) does everything that does not need a JVM:**
 
 - parse and validate config, expand presets and catalogs, build the module graph
+- resolve Maven/Scala dependencies in-process via `rustier` (when the lockfile is missing or stale) and query dependency graphs/versions (`why`, `outdated`, `update`, sources)
 - read the lockfile; fetch locked artifacts directly (HTTP + sha256) into the coursier cache layout
 - fingerprint inputs (git blob OIDs where possible, as bleep and Metals v2 do) and decide no-ops
 - schedule tasks; restore and push the remote cache; run shell tasks
@@ -156,19 +154,19 @@ Only the Rust box runs on every command. Everything in "Out-of-process helpers" 
 
 This is the Pants/Bazel shape: a native orchestrator with persistent JVM workers, which is proven at scale.
 
-**Resolver.** Coursier, out of process (see [§5](#5-dependencies-and-coursier)). It is only needed when the lockfile is stale, so in CI with `--frozen` it is never invoked.
+**Resolver.** In-process pure-Rust [`rustier`](https://github.com/gatorcse/rustier) with Coursier-compatible semantics (see [§5](#5-dependencies-and-coursier)). It is only invoked when the lockfile is missing or stale (or for `why`/`outdated`/on-demand source lookups), so in CI with `--frozen` it is never invoked.
 
 ### 3.2 Hot paths, and which ones touch the JVM
 
 | Command | JVM? | Notes |
 |---|---|---|
 | `scpm install` / `scpm ci` with up-to-date lock | No | Rust fetches missing jars by URL + sha256. No POMs, no resolution rounds (§5.2). The JDK is the one found on the machine (`SCPM_JAVA`, `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`); no `cs java-home`. |
-| `scpm install` with stale lock | `cs` (native); the resolver sidecar from Phase 3 | Coursier resolves and downloads. 40–130 ms warm *measured* with `cs` (cats-effect+circe → spark-sql); the sidecar's cold and warm costs are in §5.2.1. |
+| `scpm install` with stale lock | No | In-process pure-Rust resolution via `rustier` (no JVM required). |
 | `scpm compile` no-op | No | Fingerprint check in Rust; bleep's ctime-manifest trick (5 s → 5 ms per project). |
 | `scpm pipeline` all cache hits | No | Restore outputs + replay logs/annotations from the remote cache. |
 | `scpm compile` with changes | Yes | Daemon locally; foreground worker in CI. |
 | `scpm test` | Yes | Forked JVM per test run (needed for isolation anyway). |
-| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` | No / `cs` (the sidecar from Phase 3) | |
+| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` | No | Pure Rust (in-process `rustier` graph/version queries for `why` and `outdated`). |
 
 ---
 
@@ -501,13 +499,15 @@ Unknown keys are **errors** with did-you-mean suggestions, matching pnpm 12's `E
 
 ### 5.2 Using coursier from Rust
 
+> Historical decision table below: `scpm` initially shipped Phase 1 using `cs` and then the JVM `worker/resolver` sidecar (§5.2.1), before superseding both with in-process pure-Rust [`rustier`](https://github.com/gatorcse/rustier) resolution (PR #127).
+
 | Option | Verdict |
 |---|---|
 | Spawn native `cs` and parse `fetch -j` JSON | **Phase 1.** Zero build cost. `cs fetch` gives the graph as JSON; `cs resolve` is text only; versions come via `cs complete-dep org:name:` (text). There are hidden but real flags: `--bom`, `-V`, `--intransitive`, `--reconciliation`, `--strict`, `--rule`, `--checksum`, `-m offline`. The limitation is that errors are only stderr text. |
-| Own resolver sidecar: a small Scala 3 app on the coursier API (`worker/resolver`), JSON lines over stdio | **Phase 3, as a JVM jar** (its jars from GitHub Releases for now, through a list built into scpm); GraalVM native-image is a later swap behind the same protocol. Structured errors, the repository and file of every artifact, `groups` enforced inside resolution, the whole resolution context (OS, arch, JDK) for every system of a universal lock, version listing and the dependency graph; it can stay alive for a session. Design and measurements: §5.2.1. |
+| Own resolver sidecar: a small Scala 3 app on the coursier API (`worker/resolver`), JSON lines over stdio | **Interim (retired in PR #127).** Structured errors, the repository and file of every artifact, `groups` enforced inside resolution, the whole resolution context (OS, arch, JDK) for every system of a universal lock, version listing and the dependency graph. Design and measurements: §5.2.1. |
 | Host the resolver inside `scpmd` | A fine alternative once the daemon exists; but resolution should not *require* a warm JVM in CI, so keep the sidecar. |
 | JNI or GraalVM `--shared` C library | Possible but adds little over a sidecar process. Skip. |
-| Reimplement in Rust | **No.** The long tail costs months: profiles, BOM import cycles, relocations, Gradle variant matching, coursier's deliberate latest-wins semantics. The result would also diverge from sbt/Mill/scala-cli on the same inputs. Existing Rust crates (`jbuild`, `deps-maven`, `mvn`) are immature. |
+| Reimplement in Rust | **Initially rejected, later realized via [`rustier`](https://github.com/gatorcse/rustier).** Originally skipped because reimplementing profiles, BOM import cycles, relocations, Gradle variant matching, and coursier's latest-wins semantics inside `scpm` risked divergence and months of work; `gatorcse/rustier` later filled this gap as a standalone Coursier-compatible Rust crate, replacing `worker/resolver` in PR #127. |
 
 The **one thing Rust does natively is restoring from the lockfile**, which is not resolution: it is "download these N files and verify sha256" into the coursier cache layout. It ships in **Phase 1**, behind a compatibility test suite that runs `cs` and the Rust fetcher concurrently on one cache.
 
@@ -1042,7 +1042,7 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - `scpm ci` — `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), on a foreground worker; from Phase 3, `scpm install --frozen` then `scpm pipeline`.
 - `scpm update [selector]` — update exact versions in manifests/catalogs (defaulting to binary-compatible bumps per `versionScheme`) and re-lock.
 - `scpm outdated` — list newer versions.
-- `scpm why <coord>` — explain why a coordinate is on the classpath. It asks coursier: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and asks the resolver sidecar for its `graph` on the system explained (§5.2.1; `cs resolve --what-depends-on org:name` under `SCPM_RESOLVER=cs`), printing each chain from a direct dependency (and which variant declared it). If the artifact is on the classpath but coursier reports no chain, it says so.
+- `scpm why <coord>` — explain why a coordinate is on the classpath. It queries `rustier` in-process: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and computes the dependency graph on the system explained, printing each chain from a direct dependency (and which variant declared it), plus any evictions. If the artifact is on the classpath but no chain is found, it says so.
 - `scpm dedupe` — collapse duplicate versions.
 
 ### 5.5 Exact versions only (no manifest semver ranges)
@@ -1195,7 +1195,7 @@ A machine setting therefore decides whether a download *succeeds*, not *what* a 
 | `COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`, `mirror.properties` in coursier's config directory (`COURSIER_CONFIG_DIR`) | mirrors | ignored: `cs` gets a `COURSIER_MIRRORS` naming no file (which also disables `mirror.properties`), and no `COURSIER_EXTRA_MIRRORS` (read even then) |
 | Maven `settings.xml` (`~/.m2`, `$CS_MAVEN_HOME/settings.xml`, `$MAVEN_HOME/settings.xml`, `COURSIER_MAVEN_SETTINGS`) | mirrors, `<server>` credentials for mirrors, proxies | ignored: `cs` gets `COURSIER_MAVEN_SETTINGS=false`, which stops mirrors and servers but not proxies (coursier's proxy setup reads `settings.xml` on its own, from `$CS_MAVEN_HOME`, else `$MAVEN_HOME` or `~/.m2`), so `cs` also gets a `CS_MAVEN_HOME` naming an empty directory |
 | Scala CLI config (`SCALA_CLI_CONFIG`) | credentials, mirrors, default repositories | ignored since M2: `cs` gets a `SCALA_CLI_CONFIG` that names no file |
-| `COURSIER_CREDENTIALS`, `credentials.properties` in coursier's config directory (`COURSIER_CONFIG_DIR`) | credentials | ignored: not loaded by scpm or the sealed sidecar; detected as a foreign setting by `foreign` / `scpm config explain` |
+| `COURSIER_CREDENTIALS`, `credentials.properties` in coursier's config directory (`COURSIER_CONFIG_DIR`) | credentials | ignored: not loaded by scpm or `rustier`; detected as a foreign setting by `foreign` / `scpm config explain` |
 | JVM properties (`https.proxyHost`, …) | proxies | replaced: `cs` ignores `HTTPS_PROXY`, so scpm passes its resolved proxy as JVM properties (below), and the Rust fetcher gets the same proxy explicitly with reqwest's environment lookup off |
 | `COURSIER_CACHE_SERVER` (with `_USER`, `_PASSWORD`) | a server every download goes through, with its own mirrors, credentials and proxy | ignored: removed from `cs`'s environment |
 | `COURSIER_TTL`, `COURSIER_MODE`, `COURSIER_CHECKSUMS` | cache policy | ignored: removed from `cs`'s environment |
@@ -1739,9 +1739,8 @@ Rust.
 - The decisive argument is not the 1 ms vs 10–70 ms startup. It is that a Rust CLI can own *all* the non-compile work without a JVM.
 
 **Can we call coursier from Rust?**
-- Not directly: there is no C ABI.
-- Spawn the native `cs` (~40–130 ms per warm resolve), then move to a resolver sidecar on the coursier API: a JVM jar first, native-image later (§5.2.1).
-- Skipping coursier means reimplementing Maven resolution: months of edge cases, with results that diverge from the rest of the ecosystem. Don't.
+- Initially: not directly (no C ABI), so `scpm` started by spawning `cs` (~40–130 ms per warm resolve) and then moved to a JVM resolver sidecar on the coursier API (§5.2.1) rather than reimplementing Maven resolution from scratch inside `scpm`.
+- **Current (PR #127):** `scpm` now uses [`rustier`](https://github.com/gatorcse/rustier), a standalone Coursier-compatible Maven resolver in pure Rust, in-process—eliminating the JVM dependency for resolution while preserving Coursier semantics.
 
 **Rust CLI with a Scala daemon?**
 Yes. That's the recommended architecture, with the daemon kept deliberately narrow.
