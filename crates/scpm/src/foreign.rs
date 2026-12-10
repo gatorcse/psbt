@@ -1,7 +1,7 @@
 //! Machine settings that belong to other tools, which scpm ignores on purpose (design §5.9):
 //! Maven `settings.xml`, coursier's mirror and credential files (`credentials.properties`,
 //! `COURSIER_CREDENTIALS`), the Scala CLI config, and coursier's own environment variables
-//! (by name only). The resolver sidecar is sealed off from them; this module only finds them,
+//! (by name only). The `rustier` resolver is isolated from them; this module only finds them,
 //! so `scpm config explain` and a one-line notice can say what would have applied. JVM proxy
 //! properties can't be detected and aren't looked for.
 //!
@@ -87,7 +87,7 @@ pub struct Locations {
     /// Inline `COURSIER_CREDENTIALS` value (parsed for hosts only; never kept verbatim in output).
     pub coursier_credentials_inline: Option<String>,
     pub scala_cli_config: Option<(String, PathBuf)>,
-    /// Inherited `COURSIER_*` and `CS_*` variables with a value that the sealed sidecar doesn't
+    /// Inherited `COURSIER_*` and `CS_*` variables with a value that the isolated resolver doesn't
     /// get, other than those found as files above or read by scpm.
     /// Names only: values may be passwords (`COURSIER_CACHE_SERVER_PASSWORD`).
     pub coursier_env: Vec<String>,
@@ -264,7 +264,7 @@ pub fn applying(found: Vec<ForeignSetting>, repos: &[Repo]) -> Vec<(ForeignSetti
 }
 
 /// The one-line notice for foreign settings touching `repos`, at most once per process.
-/// `ran_resolver`: whether the command ran the resolver sidecar; settings only the resolver
+/// `ran_resolver`: whether the command ran dependency resolution; settings only the resolver
 /// reads count only then.
 pub fn take_notice(repos: &[Repo], ran_resolver: bool) -> Option<String> {
     static SHOWN: AtomicBool = AtomicBool::new(false);

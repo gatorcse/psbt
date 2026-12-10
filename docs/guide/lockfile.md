@@ -6,8 +6,8 @@
 
 `scpm` separates **locking** from **restoring**:
 
-1. **Locking** runs only when `scpm-lock.yaml` is missing or stale (for example after changing dependencies, Scala version, catalogs, BOMs, repositories, or `lock.*` settings). It invokes the JVM **resolver sidecar** (Coursier `2.1.27`), writes `scpm-lock.yaml`, and tracks each variant's `inputsHash`.
-2. **Restoring** runs in **pure Rust** over HTTP/2 directly into the shared Coursier cache, checking every downloaded JAR against the lockfile's `sha256` and byte `size`. When the lock is current, **no JVM or `cs` binary is needed to restore dependencies**.
+1. **Locking** runs only when `scpm-lock.yaml` is missing or stale (for example after changing dependencies, Scala version, catalogs, BOMs, repositories, or `lock.*` settings). It invokes the built-in pure-Rust **`rustier`** resolver (Coursier-compatible resolution), writes `scpm-lock.yaml`, and tracks each variant's `inputsHash`.
+2. **Restoring** runs in **pure Rust** over HTTP/2 directly into the shared Coursier cache, checking every downloaded JAR against the lockfile's `sha256` and byte `size`. Neither locking nor restoring needs a JVM or `cs` binary.
 
 ::: tip Local vs. CI Behavior
 - Locally, `scpm compile`, `scpm test`, and `scpm run` automatically run a non-frozen install if the lock is stale, printing what changed.
@@ -16,7 +16,7 @@
 
 ## Universal multi-system locking
 
-By default, the resolver sidecar locks every variant across **five standard systems** in one pass:
+By default, the resolver locks every variant across **five standard systems** in one pass:
 
 - `linux-aarch64`
 - `linux-x86_64`
@@ -43,7 +43,7 @@ If an older lockfile recorded an earlier default system set and `lock.systems` i
 
 ## Native classifier mappings
 
-Libraries such as Netty and LWJGL publish platform-specific native JARs via Maven classifiers. The resolver sidecar applies a built-in native mapping table automatically for:
+Libraries such as Netty and LWJGL publish platform-specific native JARs via Maven classifiers. The resolver applies a built-in native mapping table automatically for:
 
 - `io.netty:netty-transport-native-epoll` (`>= 4.1.0.Final`)
 - `io.netty:netty-transport-native-kqueue` (`>= 4.1.11.Final`)

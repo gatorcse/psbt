@@ -1,6 +1,5 @@
-# Builds a release from a `v*` tag: scpm's own 3 JVM helper jars (embedded into the binaries at
-# build time via SCPM_EMBED_HELPERS_DIR), verification that worker/helpers.txt matches the
-# resolver's third-party Maven dependencies, the scpm binary for each supported system, SHA256SUMS,
+# Builds a release from a `v*` tag: scpm's own 2 JVM helper jars (embedded into the binaries at
+# build time via SCPM_EMBED_HELPERS_DIR), the scpm binary for each supported system, SHA256SUMS,
 # and build provenance attestations, all attached to a DRAFT GitHub release. Publishing the draft
 # is a person's decision, made on GitHub. internal-docs/releasing.md has the steps.
 #
@@ -14,7 +13,6 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/prepare-release.sh
-      - scripts/helper-list.sh
   workflow_dispatch:
 
 permissions:
@@ -52,24 +50,14 @@ jobs:
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: java sbt
-      - name: Build embeddable helper jars and verify resolver dependency pins
+      - name: Build embeddable helper jars
         working-directory: worker
-        run: |
-          sbt --server -batch "helperList; embedHelpers"
-          if ! git diff --exit-code helpers.txt; then
-            echo "::error file=worker/helpers.txt::worker/helpers.txt does not match worker/build.sbt / worker/deps/resolver.txt: run scripts/helper-list.sh (or apply the diff above) and commit the result"
-            exit 1
-          fi
+        run: sbt --server -batch embedHelpers
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: embed-helpers
           path: worker/target/embed-helpers/
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: mismatched-helper-deps
-          path: worker/helpers.txt
 
   build:
     needs: helpers
@@ -130,11 +118,11 @@ jobs:
           fi
           mkdir -p dist
           tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md LICENSE-MIT LICENSE-APACHE
-      # A new project, locked by the resolver sidecar (the default), then built, tested and run by the binary
-      # as installed (outside the checkout, so it can't find the checkout's own jars). The 3 own
-      # helper jars must be extracted from the embedded bytes (zero network), and the resolver's
-      # third-party Maven dependencies must be fetched via a local Maven-layout mirror (`mirrors:`
-      # in config.yaml) and reused from the Coursier cache.
+      # A new project, locked by the built-in rustier resolver (the default), then built, tested
+      # and run by the binary as installed (outside the checkout, so it can't find the checkout's
+      # own jars). The 2 own helper jars must be extracted from the embedded bytes (zero network),
+      # and project/boot Maven requests must go through a local mirror (`mirrors:` in config.yaml)
+      # and be reused from the Coursier cache on a subsequent lock.
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         if: matrix.smoke
         with:
@@ -145,64 +133,30 @@ jobs:
         run: |
           set -x
           tmp="$RUNNER_TEMP/smoke"
-          mkdir -p "$tmp/bin" "$tmp/mirror" "$tmp/home/.cache" "$tmp/coursier-cache"
+          mkdir -p "$tmp/bin" "$tmp/home/.cache" "$tmp/coursier-cache"
           tar -xzf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "$tmp/bin"
-          # Pre-populate a local Maven-layout mirror with the 19 pinned third-party resolver JARs
-          # from worker/helpers.txt; forward any other project/boot Maven requests to Central.
-          python3 - "$GITHUB_WORKSPACE/worker/helpers.txt" "$tmp/mirror" << 'PY'
-          import hashlib, pathlib, sys, urllib.request
-
-          helpers_file = pathlib.Path(sys.argv[1])
-          mirror_dir = pathlib.Path(sys.argv[2])
-          for raw in helpers_file.read_text().splitlines():
-              line = raw.strip()
-              if not line or line.startswith("#"):
-                  continue
-              sha, size_s, coord = line.split()
-              coords, _, ext = coord.partition("@")
-              ext = ext or "jar"
-              parts = coords.split(":")
-              group, artifact, version = parts[0], parts[1], parts[2]
-              cls = f"-{parts[3]}" if len(parts) > 3 else ""
-              rel = f"{group.replace('.', '/')}/{artifact}/{version}/{artifact}-{version}{cls}.{ext}"
-              dest = mirror_dir / rel
-              dest.parent.mkdir(parents=True, exist_ok=True)
-              data = urllib.request.urlopen(f"https://repo1.maven.org/maven2/{rel}").read()
-              assert len(data) == int(size_s), (coord, len(data), size_s)
-              assert hashlib.sha256(data).hexdigest() == sha, coord
-              dest.write_bytes(data)
-          PY
-          python3 - "$tmp/mirror" "$tmp/mirror.log" "$tmp/reject-resolver" << 'PY' &
+          python3 - "$tmp/mirror.log" "$tmp/reject-mirror" << 'PY' &
           import http.server, pathlib, sys
 
-          mirror_dir = pathlib.Path(sys.argv[1]).resolve()
-          log_file = open(sys.argv[2], "w", buffering=1)
-          reject_flag = pathlib.Path(sys.argv[3])
+          log_file = open(sys.argv[1], "w", buffering=1)
+          reject_flag = pathlib.Path(sys.argv[2])
 
-          class Handler(http.server.SimpleHTTPRequestHandler):
-              def __init__(self, *args, **kwargs):
-                  super().__init__(*args, directory=str(mirror_dir), **kwargs)
+          class Handler(http.server.BaseHTTPRequestHandler):
               def do_GET(self):
                   rel = self.path.lstrip("/")
-                  target = (mirror_dir / rel).resolve()
-                  if rel and target.is_file() and mirror_dir in target.parents:
-                      log_file.write(f"LOCAL_HIT {rel}\n")
-                      if reject_flag.exists():
-                          self.send_error(500, f"unexpected resolver GET during cache reuse: {rel}")
-                          return
-                      return super().do_GET()
+                  log_file.write(f"GET {rel}\n")
+                  if reject_flag.exists():
+                      self.send_error(500, f"unexpected GET during cache reuse: {rel}")
+                      return
                   self.send_response(302)
                   self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
                   self.end_headers()
               def do_HEAD(self):
                   rel = self.path.lstrip("/")
-                  target = (mirror_dir / rel).resolve()
-                  if rel and target.is_file() and mirror_dir in target.parents:
-                      log_file.write(f"LOCAL_HIT {rel}\n")
-                      if reject_flag.exists():
-                          self.send_error(500, f"unexpected resolver HEAD during cache reuse: {rel}")
-                          return
-                      return super().do_HEAD()
+                  log_file.write(f"HEAD {rel}\n")
+                  if reject_flag.exists():
+                      self.send_error(500, f"unexpected HEAD during cache reuse: {rel}")
+                      return
                   self.send_response(302)
                   self.send_header("Location", f"https://repo1.maven.org/maven2/{rel}")
                   self.end_headers()
@@ -236,26 +190,19 @@ jobs:
           "$scpm" run | tee run.out
           grep -q 'Hello' run.out
 
-          # Verify all 3 own helper JARs were materialized locally and all 19 resolver deps
-          # were served by the local Maven-layout mirror into COURSIER_CACHE.
+          # Verify both own helper JARs were materialized locally and project/boot Maven requests
+          # went through the local mirror into the cache.
           helpers_cache="$XDG_CACHE_HOME/scpm/helpers"
           if [ "$(uname -s)" = Darwin ]; then
             helpers_cache="$HOME/Library/Caches/scpm/helpers"
           fi
-          [ "$(find "$helpers_cache" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')" -eq 3 ]
-          cat "$tmp/mirror.log"
-          expected=$(cd "$tmp/mirror" && find . -type f -name '*.jar' | sed 's|^\./||' | sort)
-          fetched=$(grep '^LOCAL_HIT ' "$tmp/mirror.log" | sed 's/^LOCAL_HIT //' | sort -u)
-          if [ "$expected" != "$fetched" ]; then
-            echo "::error::the local Maven mirror served a different set of resolver deps than worker/helpers.txt"
-            diff <(echo "$expected") <(echo "$fetched")
-            exit 1
-          fi
+          [ "$(find "$helpers_cache" -maxdepth 1 -name '*.jar' | wc -l | tr -d ' ')" -eq 2 ]
+          [ -s "$tmp/mirror.log" ]
 
-          # Verify pre-warmed Coursier cache reuse: keep the local mirror configured (rejecting any
-          # resolver JAR request) and re-lock without re-downloading the 19 resolver deps.
+          # Verify pre-warmed cache reuse: keep the local mirror configured (rejecting any request)
+          # and re-lock using already-cached metadata and artifacts.
           : > "$tmp/mirror.log"
-          touch "$tmp/reject-resolver"
+          touch "$tmp/reject-mirror"
           rm -f scpm-lock.yaml
           CI=false "$scpm" install
           [ ! -s "$tmp/mirror.log" ]

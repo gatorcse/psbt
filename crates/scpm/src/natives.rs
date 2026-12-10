@@ -1,5 +1,5 @@
 //! Native mappings (design §5.4, "Native mappings"): which classifier jar each system gets for a
-//! module that publishes its natives as classifiers. Only the resolver sidecar applies them.
+//! module that publishes its natives as classifiers. Only the resolver applies them.
 
 use std::collections::BTreeMap;
 
@@ -22,7 +22,7 @@ impl Range {
         self.from.is_none_or(|f| v >= MavenVersion::parse(f)) && self.to.is_none_or(|t| v < MavenVersion::parse(t))
     }
 
-    /// As a Maven interval, for the sidecar: `[4.1.0,)`.
+    /// As a Maven interval, for the resolver: `[4.1.0,)`.
     pub fn interval(&self) -> Option<String> {
         (*self != Range::ALL).then(|| format!("[{},{})", self.from.unwrap_or(""), self.to.unwrap_or("")))
     }
@@ -115,7 +115,7 @@ pub const BUILT_IN: Table = Table {
     ],
 };
 
-/// A mapping as the sidecar receives it (`natives` in a `resolve` request).
+/// A mapping passed to the resolver (`natives` in a resolve request).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct NativeSpec {
     pub module: String,
@@ -153,7 +153,7 @@ pub fn specs(table: &Table, overrides: &[(String, BTreeMap<String, String>)]) ->
 }
 
 /// The classifier of `module`'s native jar for `system` at `version`, if a row maps one. The
-/// sidecar applies the same rule to the specs it gets (the first row that maps the system).
+/// resolver applies the same rule to the specs it gets (the first row that maps the system).
 pub fn classifier<'t>(table: &'t Table, module: &str, version: &str, system: &str) -> Option<&'t str> {
     table
         .mappings

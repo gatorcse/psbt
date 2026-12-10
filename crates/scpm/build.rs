@@ -5,11 +5,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-const HELPERS: [(&str, &str); 3] = [
-    ("COMPILE_WORKER", "scpm-compile-worker.jar"),
-    ("TEST_RUNNER", "scpm-test-runner.jar"),
-    ("RESOLVER", "scpm-resolver.jar"),
-];
+const HELPERS: [(&str, &str); 2] =
+    [("COMPILE_WORKER", "scpm-compile-worker.jar"), ("TEST_RUNNER", "scpm-test-runner.jar")];
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);

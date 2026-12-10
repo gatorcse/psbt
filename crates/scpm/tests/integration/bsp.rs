@@ -1,6 +1,6 @@
 //! `scpm bsp` end to end: a client speaking real `Content-Length`-framed JSON-RPC over the
 //! server's stdio, against copies of the fixtures. Tests that resolve or compile need a
-//! JDK, the worker jars (`sbt package` in worker/), and the staged resolver (`sbt resolver/stage`),
+//! JDK and the worker jars (`sbt package` in worker/),
 //! and are skipped with a message otherwise.
 
 use std::fs;
@@ -27,11 +27,8 @@ fn prerequisites() -> bool {
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
         && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
     let has_java = scpm::worker::java().is_ok();
-    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
-    if !(has_worker && has_java && has_resolver) {
-        support::skip(
-            "needs a JDK, the worker jars and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
-        );
+    if !(has_worker && has_java) {
+        support::skip("needs a JDK and the worker jars (run `sbt package` in worker/)");
         return false;
     }
     true

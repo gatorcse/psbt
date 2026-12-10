@@ -1,5 +1,5 @@
 //! Project Leyden AOT caching (`-XX:AOTCacheOutput=` / `-XX:AOTMode=on -XX:AOTCache=`) for
-//! `scpm`'s long-startup JVM helpers (`resolver` and `compile-worker`) on JDK 25+.
+//! `scpm`'s long-startup JVM helper (`compile-worker`) on JDK 25+.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -31,7 +31,7 @@ const KEY_LEN: usize = 16;
 const TRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default upper bound on total size of `.aot` archives retained in the AOT cache directory (256 MiB).
 const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
-/// Default upper bound on `.aot` archives retained per helper (`resolver`, `compile-worker`).
+/// Default upper bound on `.aot` archives retained per helper (`compile-worker`).
 const DEFAULT_MAX_PER_HELPER: usize = 8;
 /// Grace age before abandoned `.aot.tmp-*` files and orphan `.lock` files are cleaned up.
 const STALE_LEFTOVER_AGE: Duration = Duration::from_secs(60);
@@ -83,7 +83,7 @@ fn enabled_from(no_aot: Option<&OsStr>) -> bool {
 
 /// Only long-startup scpm-owned helpers use AOT; `test-runner` loads arbitrary per-project classes.
 pub fn eligible_helper(helper: Helper) -> bool {
-    matches!(helper, Helper::Resolver | Helper::CompileWorker)
+    matches!(helper, Helper::CompileWorker)
 }
 
 /// `<SCPM_AOT_DIR>` if non-empty, else `<cache>/scpm/aot`.
@@ -635,10 +635,7 @@ fn train_cache(
     let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().ok()?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let protocol_version = match helper {
-            Helper::Resolver => crate::resolver::PROTOCOL_VERSION,
-            _ => 1,
-        };
+        let protocol_version = 1;
         let probe = format!(
             "{{\"id\":1,\"method\":\"initialize\",\"params\":{{\"protocolVersion\":{protocol_version}}}}}\n\
              {{\"id\":2,\"method\":\"shutdown\",\"params\":{{}}}}\n"
@@ -704,15 +701,14 @@ mod tests {
         let j21 = fake_java(tmp.path(), 21, "21.0.5");
         let j25 = fake_java(tmp.path(), 25, "25.0.5.1");
 
-        assert!(is_eligible_with(true, Helper::Resolver, &j25, &[], std::slice::from_ref(&jar), &[]));
         assert!(is_eligible_with(true, Helper::CompileWorker, &j25, &[], std::slice::from_ref(&jar), &[]));
         assert!(!is_eligible_with(true, Helper::TestRunner, &j25, &[], std::slice::from_ref(&jar), &[]));
-        assert!(!is_eligible_with(true, Helper::Resolver, &j21, &[], std::slice::from_ref(&jar), &[]));
-        assert!(!is_eligible_with(false, Helper::Resolver, &j25, &[], std::slice::from_ref(&jar), &[]));
+        assert!(!is_eligible_with(true, Helper::CompileWorker, &j21, &[], std::slice::from_ref(&jar), &[]));
+        assert!(!is_eligible_with(false, Helper::CompileWorker, &j25, &[], std::slice::from_ref(&jar), &[]));
 
         // Missing files and directories (e.g., fake test class dirs) are skipped cleanly.
-        assert!(!is_eligible_with(true, Helper::Resolver, &j25, &[], &[tmp.path().join("missing.jar")], &[]));
-        assert!(!is_eligible_with(true, Helper::Resolver, &j25, &[], &[tmp.path().to_path_buf()], &[]));
+        assert!(!is_eligible_with(true, Helper::CompileWorker, &j25, &[], &[tmp.path().join("missing.jar")], &[]));
+        assert!(!is_eligible_with(true, Helper::CompileWorker, &j25, &[], &[tmp.path().to_path_buf()], &[]));
 
         // Helper flags used in production are allowed; conflicting AOT/agent/module flags disable AOT.
         let prod_opts = vec![
@@ -721,7 +717,7 @@ mod tests {
             "-XX:-UsePerfData".into(),
             "-XX:+DisableAttachMechanism".into(),
         ];
-        assert!(is_eligible_with(true, Helper::Resolver, &j25, &prod_opts, std::slice::from_ref(&jar), &[]));
+        assert!(is_eligible_with(true, Helper::CompileWorker, &j25, &prod_opts, std::slice::from_ref(&jar), &[]));
         for bad in [
             vec!["-javaagent:/tmp/a.jar".into()],
             vec!["--patch-module=java.base=/tmp/patch".into()],
@@ -799,12 +795,12 @@ mod tests {
         let opts = vec!["-Xmx512m".into(), "-Duser.home=/tmp/u1".into()];
 
         let base = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &flags,
             jvm_options: &opts,
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_eq!(base.len(), KEY_LEN);
@@ -812,48 +808,48 @@ mod tests {
         // Changing -Duser.home=... keeps the same key.
         let opts_other_home = vec!["-Xmx512m".into(), "-Duser.home=/tmp/u2".into()];
         let same = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &flags,
             jvm_options: &opts_other_home,
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_eq!(base, same);
 
         // Reordering classpath changes the key.
         let reordered = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &flags,
             jvm_options: &opts,
             classpath: &[jar2.clone(), jar1.clone()],
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_ne!(base, reordered);
 
         // Changing JDK version/home changes the key.
         let other_jdk = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25_other,
             java_flags: &flags,
             jvm_options: &opts,
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_ne!(base, other_jdk);
 
         // Changing JVM options (heap/GC) changes the key.
         let other_heap = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &flags,
             jvm_options: &["-Xmx4g".into(), "-XX:+UseZGC".into()],
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_ne!(base, other_heap);
@@ -861,12 +857,12 @@ mod tests {
         // Changing jar size/contents changes the key.
         fs::write(&jar1, b"aaa-updated").unwrap();
         let updated_jar = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &flags,
             jvm_options: &opts,
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             ambient_java_opts: &[],
         });
         assert_ne!(base, updated_jar);
@@ -986,9 +982,9 @@ mod tests {
         let cp = vec![jar];
         let jvm_opts: Vec<String> = Vec::new();
         let spec = Spawn {
-            name: "resolver",
+            name: "compile-worker",
             classpath: &cp,
-            main: "scpm.resolver.Main",
+            main: "scpm.worker.Main",
             jvm_options: &jvm_opts,
             env: Vec::new(),
             cwd: None,
@@ -997,11 +993,11 @@ mod tests {
             own_process_group: false,
             clear_env: true,
             java: Some(j25.clone()),
-            aot: Some(Helper::Resolver),
+            aot: Some(Helper::CompileWorker),
             cancel: None,
         };
         let key = cache_key(&CacheKeyInput {
-            helper: Helper::Resolver,
+            helper: Helper::CompileWorker,
             java: &j25,
             java_flags: &[],
             jvm_options: &jvm_opts,
@@ -1009,8 +1005,8 @@ mod tests {
             main: spec.main,
             ambient_java_opts: &[],
         });
-        let aot_path = cache_path(&aot_dir, Helper::Resolver, &key);
-        let lock_path = aot_dir.join(format!("resolver-{key}.lock"));
+        let aot_path = cache_path(&aot_dir, Helper::CompileWorker, &key);
+        let lock_path = aot_dir.join(format!("compile-worker-{key}.lock"));
         let past = SystemTime::now() - Duration::from_secs(120);
         fs::write(&aot_path, b"pre-trained-aot-archive").unwrap();
         fs::write(&lock_path, b"").unwrap();

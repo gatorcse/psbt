@@ -16,7 +16,7 @@ What this writes:
 
 ### Sources JARs & Importer
 
-Sources JARs are never stored in `scpm-lock.yaml`. Running `scpm ide metals-v2` fetches missing `-sources.jar` files on demand through the resolver sidecar, caching modules that publish no sources in `.scpm/ide/no-sources`.
+Sources JARs are never stored in `scpm-lock.yaml`. Running `scpm ide metals-v2` fetches missing `-sources.jar` files on demand via `rustier`, caching modules that publish no sources in `.scpm/ide/no-sources`.
 
 - `--no-sources`: use only sources JARs already in your Coursier cache
 - `--refresh-sources`: re-check modules previously recorded as publishing no sources

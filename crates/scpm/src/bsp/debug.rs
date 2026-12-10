@@ -498,11 +498,8 @@ impl Server {
         let req = ResolveRequest { dependencies: deps.to_vec(), ..Default::default() };
         let host = crate::system::host().system.clone();
         let cache_dir = crate::cache::cache_dir();
-        let results = self
-            .resolver
-            .run(machine, &repos, |s| {
-                s.resolve(&[&req], std::slice::from_ref(&host), &model.lock.jdk, &repos, &cache_dir)
-            })
+        let results = crate::resolver::Resolver::shared()
+            .resolve(machine, &[&req], std::slice::from_ref(&host), &model.lock.jdk, &repos, &cache_dir)
             .map_err(|e| e.to_string())?;
         let resolution = results.into_iter().next().ok_or("resolver returned no result")??;
         let mut paths = Vec::new();

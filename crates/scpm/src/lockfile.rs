@@ -19,7 +19,7 @@ pub struct Lockfile {
     /// The version of scpm's default set the header came from; absent when `lock.systems` set it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_systems: Option<u32>,
-    /// The built-in native mapping table this lock was written with (only the sidecar writes it).
+    /// The built-in native mapping table this lock was written with (updated on re-lock).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_mappings: Option<u32>,
     /// The JDK major version profiles are activated for (`lock.jdk`).

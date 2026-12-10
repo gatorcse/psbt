@@ -864,7 +864,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let mut summary = install::install(
                 &ws,
                 &graph,
-                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true, resolver: None },
+                InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
             )?;
             summary.warnings.splice(0..0, ws.warnings.iter().cloned());
             if let Some(warning) = toolchain_jdk_warning {
@@ -1442,7 +1442,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::add(&start, &opts, None)?;
+            let report = crate::deps::add(&start, &opts)?;
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1461,7 +1461,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::remove(&start, &opts, None)?;
+            let report = crate::deps::remove(&start, &opts)?;
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1480,7 +1480,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::update(&start, &opts, None)?;
+            let report = crate::deps::update(&start, &opts)?;
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1496,7 +1496,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 scheme: scheme.map(Into::into),
                 cancel: None,
             };
-            let report = crate::deps::outdated(&start, &opts, None)?;
+            let report = crate::deps::outdated(&start, &opts)?;
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1514,7 +1514,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 no_install,
                 dry_run,
             };
-            let report = crate::deps::dedupe(&start, &opts, None)?;
+            let report = crate::deps::dedupe(&start, &opts)?;
             if cli.json {
                 print_json(&report)?;
             } else {

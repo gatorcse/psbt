@@ -13,13 +13,10 @@ use crate::{fixture_lock, shared_daemon, support, test_cache};
 fn prerequisites() -> bool {
     use scpm::helpers::Helper;
     let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
-    let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
     let has_java = scpm::worker::java().is_ok();
     let has_git = StdCommand::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
-    if !(has_worker && has_resolver && has_java && has_git) {
-        support::skip(
-            "needs git, a JDK, the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
-        );
+    if !(has_worker && has_java && has_git) {
+        support::skip("needs git, a JDK and the worker jar (run `sbt package` in worker/)");
         return false;
     }
     true

@@ -1,8 +1,6 @@
 //! `scpm ide metals-v2` (`.metals/mbt.json`), `scpm ide idea` (IntelliJ project files),
 //! `scpm ide bsp` (`.bsp/scpm.json`), and `--print-command` on `scpm run` / `scpm test` on the
-//! fixture workspaces. They resolve with the resolver sidecar and fetch sources jars through it,
-//! so they need the staged resolver and network access, and are skipped with a message without
-//! the resolver.
+//! fixture workspaces.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -13,12 +11,10 @@ use serde_json::Value;
 
 use crate::{fixture_lock, shared_daemon, support, test_cache};
 
-/// The resolver sidecar and a JDK, which lock the fixtures and fetch sources jars.
-fn resolver_available() -> bool {
-    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
-    let has_java = scpm::worker::java().is_ok();
-    if !(has_resolver && has_java) {
-        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
+/// A JDK for running compile/test/run fixture checks.
+fn java_available() -> bool {
+    if scpm::worker::java().is_err() {
+        support::skip("needs a JDK");
         return false;
     }
     true
@@ -188,7 +184,7 @@ fn check_mbt_shape(m: &Value) {
 
 #[test]
 fn mbt_json_for_the_app_fixture() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = copy_fixture("app");
@@ -248,7 +244,7 @@ fn mbt_json_for_the_app_fixture() {
 
 #[test]
 fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let basic = locked_copy_fixture("basic");
@@ -290,7 +286,7 @@ fn mbt_json_options_and_classpaths_for_basic_deps_and_java_deps() {
 
 #[test]
 fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -337,7 +333,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
 
 #[test]
 fn compile_refreshes_ide_files_without_fetching_sources() {
-    if cfg!(windows) || !resolver_available() {
+    if cfg!(windows) || !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -348,10 +344,8 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     // scalacOptions don't re-lock anything, but they reach the IDE files through `compile`.
     let util = dir.join("modules/util/scpm.yaml");
     fs::write(&util, format!("{}scalacOptions: [-deprecation]\n", read(dir, "modules/util/scpm.yaml"))).unwrap();
-    // Nothing is re-locked and the refresh uses only cached sources jars, so the resolver
-    // sidecar never starts: an unusable sidecar classpath would show if it did.
+    // Nothing is re-locked and the refresh uses only cached sources jars, so no fetch is attempted.
     let out = scpm(dir)
-        .env("SCPM_RESOLVER_CLASSPATH", "/nonexistent/resolver.jar")
         .envs(shared_daemon::env())
         .args(["compile", "javalib"])
         .assert()
@@ -363,14 +357,13 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
     assert!(err.contains("updated"), "{err}");
     assert_eq!(strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
     assert!(read(dir, ".idea/scala_compiler.xml").contains("<parameter value=\"-deprecation\" />"));
-    assert!(!err.contains("resolver") && !err.contains("SCPM_RESOLVER_CLASSPATH"), "no sidecar: {err}");
     assert!(!dir.join(".scpm/ide/no-sources").exists(), "no sources fetch was attempted");
     assert_eq!(read(dir, "scpm-lock.yaml"), lock);
 }
 
 #[test]
 fn install_leaves_an_mbt_json_it_did_not_write_alone() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -402,7 +395,7 @@ fn install_leaves_an_mbt_json_it_did_not_write_alone() {
 
 #[test]
 fn idea_leaves_intellij_files_it_did_not_write_alone() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -445,7 +438,7 @@ fn idea_leaves_intellij_files_it_did_not_write_alone() {
 
 #[test]
 fn ide_metals_setting_generates_on_install() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = copy_fixture("deps");
@@ -461,7 +454,7 @@ fn ide_metals_setting_generates_on_install() {
 
 #[test]
 fn metals_output_flag_writes_elsewhere() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("java-deps");
@@ -473,7 +466,7 @@ fn metals_output_flag_writes_elsewhere() {
 
 #[test]
 fn idea_project_files_for_the_app_fixture() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -560,7 +553,7 @@ fn idea_project_files_for_the_app_fixture() {
 
 #[test]
 fn idea_primary_variant_and_scopes() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -605,7 +598,7 @@ fn idea_primary_variant_and_scopes() {
 
 #[test]
 fn idea_writes_updates_and_removes_compiler_xml_for_javac_options() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");
@@ -644,7 +637,7 @@ fn idea_writes_updates_and_removes_compiler_xml_for_javac_options() {
 
 #[test]
 fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
@@ -847,7 +840,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
 
 #[test]
 fn multi_variant_test_debug_streams_jdwp_port_and_honors_explicit_timeout() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
@@ -881,7 +874,7 @@ fn multi_variant_test_debug_streams_jdwp_port_and_honors_explicit_timeout() {
 
 #[test]
 fn print_command_skips_ide_refresh_handles_multi_variant_and_json_errors() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
@@ -956,7 +949,7 @@ fn print_command_skips_ide_refresh_handles_multi_variant_and_json_errors() {
 
 #[test]
 fn dropped_cli_aliases_are_rejected_and_ide_bsp_warns_about_idea() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let ws = locked_copy_fixture("app");

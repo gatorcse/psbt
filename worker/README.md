@@ -7,25 +7,15 @@ The JVM processes the Rust CLI drives over the [worker protocol](../internal-doc
 | `scpmd`, the compile worker | `scpm.worker.Main` | Scala 3.9 | [`deps/compile-worker.txt`](deps/compile-worker.txt): Zinc 2.1.0, jsoniter-scala-core, scala3-library |
 | test runner | `scpm.testrunner.Main` | Java 17 | [`deps/test-runner.txt`](deps/test-runner.txt): `org.scala-sbt:test-interface:1.0` |
 
-The resolver sidecar (`resolver/`, design §5.2.1) is the third helper.
-
-Each ships as a plain jar. Release binaries embed the three helpers' own jars
-(`scpm-compile-worker.jar`, `scpm-test-runner.jar`, `scpm-resolver.jar`, staged by
-`sbt embedHelpers` into `target/embed-helpers/` and passed via `SCPM_EMBED_HELPERS_DIR`) and
-materialize them into `<cache>/scpm/helpers/<sha256>.jar` with zero network. The resolver
-sidecar's third-party Maven dependencies are pinned by sha256, size, and coordinate in
-[`helpers.txt`](helpers.txt), written by `sbt helperList` (`scripts/helper-list.sh`); `scpm`
-fetches missing resolver dependencies into the shared Coursier cache through configured Maven
-repositories and mirrors. After changing resolver dependencies in `deps/resolver.txt` or
-`build.sbt`, run `scripts/helper-list.sh` and commit the updated [`helpers.txt`](helpers.txt);
-CI runs `sbt helperList` and fails on any mismatch. See [internal-docs/releasing.md](../internal-docs/releasing.md).
-The `deps/*.txt` files list each helper's third-party dependencies as `org:name:version`, one
-per line, with full artifact names (`zinc_3`, not `zinc` with `::`), and `build.sbt` reads the
-same files so the sbt build and the CLI cannot drift apart. For `compile-worker` and
-`test-runner`, the CLI resolves their `deps/*.txt` entries at runtime via the Coursier resolver
-sidecar. For `resolver`, `build.sbt` resolves `deps/resolver.txt` at build time and
-`sbt helperList` pins the resulting closure in [`helpers.txt`](helpers.txt), which `scpm`'s Rust
-fetcher restores directly into the Coursier cache without running Coursier.
+Each ships as a plain jar. Release binaries embed the two helpers' own jars
+(`scpm-compile-worker.jar` and `scpm-test-runner.jar`, staged by `sbt embedHelpers` into
+`target/embed-helpers/` and passed via `SCPM_EMBED_HELPERS_DIR`) and materialize them into
+`<cache>/scpm/helpers/<sha256>.jar` with zero network. See
+[internal-docs/releasing.md](../internal-docs/releasing.md). The `deps/*.txt` files list each
+helper's third-party dependencies as `org:name:version`, one per line, with full artifact names
+(`zinc_3`, not `zinc` with `::`), and `build.sbt` reads the same files so the sbt build and the
+CLI cannot drift apart. For `compile-worker` and `test-runner`, the CLI resolves their `deps/*.txt`
+entries at runtime with its in-process `rustier` resolver.
 
 ## Build
 

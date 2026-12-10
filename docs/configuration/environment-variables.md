@@ -15,7 +15,6 @@
 | `SCPM_AOT_DIR` | Override directory for Project Leyden `.aot` cache files (default `<cache>/scpm/aot`) |
 | `SCPM_WORKER_JAR` | Development override for the `compile-worker` JAR (skips SHA-256 pin check; prints a notice) |
 | `SCPM_TEST_RUNNER_JAR` | Development override for the `test-runner` JAR (skips SHA-256 pin check; prints a notice) |
-| `SCPM_RESOLVER_CLASSPATH` | Development override for the resolver sidecar classpath (skips SHA-256 pin check; prints a notice) |
 
 ## Standard & third-party variables
 
@@ -26,8 +25,8 @@
 | `JAVA_HOME`, `PATH` | Fallback JDK discovery (minimum JDK 17) |
 | `COURSIER_CACHE` | Override location of the shared Coursier artifact cache |
 | `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` | HTTP proxy settings when user-config `proxy:` is unset |
-| `SSL_CERT_FILE` | Custom CA PEM bundle passed to the sealed resolver sidecar on Linux |
-| `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS` | Inspected to skip Leyden AOT if conflicting flags are set; stripped from shared daemon and sealed sidecar |
+| `SSL_CERT_FILE` | Custom CA PEM bundle for HTTPS downloads and dependency resolution |
+| `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS` | Inspected to skip Leyden AOT if conflicting flags are set; stripped from the shared compile daemon |
 
 ::: info Ignored Foreign Variables
 Other `COURSIER_*` / `CS_*` variables (including `COURSIER_CREDENTIALS`, `COURSIER_CONFIG_DIR`, `COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`, `COURSIER_MAVEN_SETTINGS`, `CS_MAVEN_HOME`, `MAVEN_HOME`, and `SCALA_CLI_CONFIG`) are intentionally **ignored** during resolution and restore so builds stay reproducible. `scpm config explain` lists any that are detected.

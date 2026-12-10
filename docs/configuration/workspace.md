@@ -71,7 +71,7 @@ Setting `toolchain.jdk` (e.g. `temurin:25`) sets the default JDK major version u
 |---|---|---|---|
 | `jdk` | string \| integer | — | The JDK major version POM profiles are activated for when locking. Default: the project JDK's major version (`toolchain.jdk`), else 25. |
 | `nativeClassifiers` | NativeClassifiers[] | — | Native mappings for modules that arrive only transitively: each replaces scpm's built-in mapping for its module (`natives: {}` turns it off). Direct dependencies use `natives:`. |
-| `systems` | string[] | — | The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every classpath is locked for; each machine uses its own. Unset: scpm's default set, which the lock's header then records. More than one system needs the resolver sidecar. |
+| `systems` | string[] | — | The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every classpath is locked for; each machine uses its own. Unset: scpm's default set, which the lock's header then records. |
 <!-- END:SCHEMA:workspace-lock -->
 
 ## `repositories[]` object form

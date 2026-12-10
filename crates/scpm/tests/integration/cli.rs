@@ -10,11 +10,10 @@ use serde_json::Value;
 
 use crate::{support, test_cache};
 
-fn resolver_available() -> bool {
-    let has_resolver = scpm::helpers::jars(scpm::helpers::Helper::Resolver, None).is_ok();
+fn java_available() -> bool {
     let has_java = scpm::worker::java().is_ok();
-    if !(has_resolver && has_java) {
-        support::skip("needs a JDK and the resolver (run `sbt resolver/stage` in worker/)");
+    if !has_java {
+        support::skip("needs a JDK");
         return false;
     }
     true
@@ -246,7 +245,7 @@ fn classpath_targets_respect_the_global_filter() {
 
 #[test]
 fn ci_fails_on_a_stale_lock_and_names_the_variant() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let dir = workspace(&[
@@ -256,25 +255,22 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     ]);
     let bin = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let ci_scpm = |frozen_no_resolver: bool| {
+    let ci_scpm = || {
         let mut cmd = scpm(dir.path());
         cmd.env("SCPM_TEST_SKIP_BOOT", "1")
             .env("COURSIER_CACHE", cache.path())
             .env_remove("CI")
             .env_remove("GITHUB_ACTIONS");
-        if frozen_no_resolver {
-            cmd.env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"));
-        }
         cmd
     };
     // No lock at all: every variant is out of date, and `ci` never re-locks.
-    ci_scpm(true).arg("ci").assert().code(1).stderr(
+    ci_scpm().arg("ci").assert().code(1).stderr(
         predicate::str::contains("scpm-lock.yaml is out of date for: a@jvm, b@jvm")
             .and(predicate::str::contains("ci: FAILED")),
     );
     assert!(!dir.path().join("scpm-lock.yaml").exists());
 
-    ci_scpm(false).arg("install").assert().success();
+    ci_scpm().arg("install").assert().success();
     fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.slf4j:slf4j-api: 2.0.17\n")
         .unwrap();
     let lock = fs::read_to_string(dir.path().join("scpm-lock.yaml")).unwrap();
@@ -283,14 +279,14 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     fs::create_dir_all(old_report.parent().unwrap()).unwrap();
     fs::write(&old_report, "<testsuites/>").unwrap();
     // Text: the error names only the stale variant, then the one summary line.
-    ci_scpm(true).arg("ci").assert().code(1).stderr(
+    ci_scpm().arg("ci").assert().code(1).stderr(
         predicate::str::contains("scpm-lock.yaml is out of date for: b@jvm\n")
             .and(predicate::str::contains("help: run `scpm install` and commit the result"))
             .and(predicate::str::contains("ci: FAILED")),
     );
     assert!(!old_report.exists(), "the last run's report is gone");
     // JSON: one summary document, with the error in it.
-    let out = ci_scpm(true).args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
+    let out = ci_scpm().args(["--json", "ci"]).assert().code(1).get_output().stdout.clone();
     let doc: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(doc["command"], "ci");
     assert_eq!(doc["ok"], false);
@@ -310,7 +306,7 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     fs::create_dir_all(old_report.parent().unwrap()).unwrap();
     fs::write(&old_report, "<testsuites/>").unwrap();
     let missing = bin.path().join("no-such-java");
-    ci_scpm(true)
+    ci_scpm()
         .arg("ci")
         .env("SCPM_JAVA", &missing)
         .assert()
@@ -322,7 +318,7 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
 #[cfg(unix)]
 #[test]
 fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let dir = workspace(&[
@@ -330,12 +326,10 @@ fn ci_github_actions_emits_error_annotations_for_stale_and_missing_lock() {
         ("modules/a/scpm.yaml", "scala: none\n"),
         ("modules/b/scpm.yaml", "scala: none\n"),
     ]);
-    let bin = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let ci_scpm = |summary: &Path| {
         let mut cmd = scpm(dir.path());
-        cmd.env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
-            .env("SCPM_TEST_SKIP_BOOT", "1")
+        cmd.env("SCPM_TEST_SKIP_BOOT", "1")
             .env("COURSIER_CACHE", cache.path())
             .env("GITHUB_ACTIONS", "true")
             .env("GITHUB_STEP_SUMMARY", summary)
@@ -438,7 +432,7 @@ fn ci_github_actions_emits_error_annotations_for_config_diagnostics() {
 #[cfg(unix)]
 #[test]
 fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\n")]);
@@ -458,7 +452,6 @@ fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
     let missing = bin.path().join("no-such-java");
     let out = scpm(dir.path())
         .arg("ci")
-        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env("SCPM_JAVA", &missing)
@@ -480,7 +473,6 @@ fn ci_github_actions_emits_error_annotations_for_missing_jdk() {
     let path_summary = dir.path().join("path-summary.md");
     let out = scpm(dir.path())
         .arg("ci")
-        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
         .env("SCPM_TEST_SKIP_BOOT", "1")
         .env("COURSIER_CACHE", cache.path())
         .env("PATH", "")
@@ -1897,7 +1889,7 @@ fn invalid_toolchain_jdk_is_a_config_error() {
 #[cfg(unix)]
 #[test]
 fn toolchain_jdk_enforcement_errors_in_ci_and_frozen_install() {
-    if !resolver_available() {
+    if !java_available() {
         return;
     }
     let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\ntoolchain:\n  jdk: '99'\nlock:\n  jdk: '25'\n")]);

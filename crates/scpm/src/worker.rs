@@ -52,11 +52,10 @@ pub fn helper_jar(helper: crate::helpers::Helper) -> Result<PathBuf, WorkerError
         .ok_or_else(|| WorkerError::Setup(format!("no jar for the {}", helper.name())))
 }
 
-/// [`crate::helpers::jars`] with the user's machine settings; its notice, if any, is printed
-/// once per process.
+/// [`crate::helpers::jars`]; its notice, if any, is printed once per process.
 pub fn helper_jars(helper: crate::helpers::Helper) -> Result<crate::helpers::Jars, WorkerError> {
     static SAID: Mutex<Vec<crate::helpers::Helper>> = Mutex::new(Vec::new());
-    let jars = crate::helpers::jars(helper, None).map_err(|e| WorkerError::Setup(e.to_string()))?;
+    let jars = crate::helpers::jars(helper).map_err(|e| WorkerError::Setup(e.to_string()))?;
     if let Some(n) = &jars.notice {
         let mut said = crate::lock(&SAID);
         if !said.contains(&helper) {
@@ -469,12 +468,11 @@ pub struct Spawn<'a> {
     pub initialize: bool,
     /// Start in a new process group so `kill` also stops processes the JVM started.
     pub own_process_group: bool,
-    /// Start from an empty environment: the child gets only `env` (the resolver sidecar is
-    /// sealed this way, design §5.2.1).
+    /// Start from an empty environment: the child gets only `env`.
     pub clear_env: bool,
     /// The JDK to run instead of the one [`java`] detects (see [`java_in_home`]).
     pub java: Option<Java>,
-    /// Helper kind eligible for Project Leyden AOT caching (`Resolver` / `CompileWorker`), or `None`.
+    /// Helper kind eligible for Project Leyden AOT caching (`CompileWorker`), or `None`.
     pub aot: Option<crate::helpers::Helper>,
     /// Optional cancellation flag observed while preparing an AOT cache.
     pub cancel: Option<&'a AtomicBool>,

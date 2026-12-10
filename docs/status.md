@@ -17,15 +17,15 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - JSON Schema generation via `scpm schema <workspace|module|single-module|user-config>`
 
 ### Dependency Locking & Restore
-- Default JVM resolver sidecar wrapping Coursier `2.1.27`
+- Pure-Rust dependency resolution (`rustier`, Coursier-compatible semantics) with no JVM needed to resolve or restore dependencies
 - Universal `scpm-lock.yaml` (`lockfileVersion: 1`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
 - Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) with hints when hand-declared classifiers are covered, plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
 - Exclusive repository `exclusiveGroups:` and non-exclusive `alsoServes:` routing
-- Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs` when the lock is current
+- Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs`
 - Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
 - `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
 - Dependency maintenance (`scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`) with comment-preserving, rollback-safe YAML edits, POM `info.versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
-- Persistent lazy resolver sidecar per `scpm bsp` / `scpm mcp` server with 10-minute idle shutdown and automatic restart on crash or classpath change
+- In-process `rustier` resolver shared across `scpm bsp` and `scpm mcp` sessions with shared HTTP host throttling
 
 ### Compilation, Testing & Runtime
 - JVM builds for **Scala 3**, **Scala 2.13**, **Scala 2.12** (in workspace configs), and **Java-only** (`scala: none`)
@@ -40,7 +40,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 ### Performance, Reporting & Tooling
 - Shared Unix compile daemon (`scpm daemon ls|top|stop|logs`) with 1-hour idle shutdown and ZGC heap cap
 - Worktrees (`scpm worktree add|prune`): Copy-on-write seeding of `.scpm/out/` and portable Zinc analysis (`#45`)
-- JDK 25+ Project Leyden AOT caching for `compile-worker` and `resolver`
+- JDK 25+ Project Leyden AOT caching for `compile-worker`
 - Persisted `(path, size, mtime)` SHA-256 verdict caching for pinned helper JARs (`--verify` and metadata mismatches still re-hash in full)
 - `scpm doctor` read-only environment & workspace health diagnostics (`--json` supported)
 - Structured `.scpm/runs/*.ndjson` run logs, `--json` output mode, and automatic GitHub Actions annotations + step summaries

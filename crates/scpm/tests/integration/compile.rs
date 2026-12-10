@@ -16,16 +16,13 @@ fn daemon_prerequisites() -> bool {
     scpm::daemon::SUPPORTED && prerequisites()
 }
 
-/// The compile worker, the resolver sidecar that locks the fixtures, and a JDK (no `cs` needed).
+/// The compile worker and a JDK (no `cs` needed).
 fn prerequisites() -> bool {
     use scpm::helpers::Helper;
     let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
-    let has_resolver = scpm::helpers::jars(Helper::Resolver, None).is_ok();
     let has_java = scpm::worker::java().is_ok();
-    if !(has_worker && has_resolver && has_java) {
-        support::skip(
-            "needs a JDK, the worker jar and the resolver (run `sbt \"package; resolver/stage\"` in worker/)",
-        );
+    if !(has_worker && has_java) {
+        support::skip("needs a JDK and the worker jar (run `sbt package` in worker/)");
         return false;
     }
     true
@@ -357,21 +354,14 @@ fn task_names(doc: &Value) -> Vec<String> {
 }
 
 /// CI needs only a JDK: with an up-to-date lock, `scpm ci` restores from the lock and never
-/// starts the resolver sidecar. The coursier cache here is the tests' shared, warm one,
-/// so the restore downloads little or nothing; `fetch::fetch_all` is Rust only (tests/integration/fetch.rs).
 #[test]
-fn ci_needs_no_resolver_with_an_up_to_date_lock() {
+fn ci_works_with_an_up_to_date_lock() {
     if !prerequisites() {
         return;
     }
     let ws = locked_workspace();
-    let bin = tempfile::tempdir().unwrap();
 
-    let out = scpm(ws.path())
-        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
-        .args(["--json", "ci"])
-        .output()
-        .unwrap();
+    let out = scpm(ws.path()).args(["--json", "ci"]).output().unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|_| panic!("stderr: {}", String::from_utf8_lossy(&out.stderr)));
     assert!(out.status.success(), "{doc:#}\n{}", String::from_utf8_lossy(&out.stderr));
@@ -397,13 +387,8 @@ fn ci_needs_no_resolver_with_an_up_to_date_lock() {
     assert!(starts[0].contains(r#""command":"ci""#), "{log}");
     assert_eq!(log.lines().filter(|l| l.contains(r#""t":"run.end""#)).count(), 1, "{log}");
 
-    // Plain output too, still with no resolver.
-    scpm(ws.path())
-        .args(["ci"])
-        .env("SCPM_RESOLVER_CLASSPATH", bin.path().join("no-such-resolver.jar"))
-        .assert()
-        .success()
-        .stderr(predicates::str::contains("ci: ok"));
+    // Plain output too, still with up-to-date lock.
+    scpm(ws.path()).args(["ci"]).assert().success().stderr(predicates::str::contains("ci: ok"));
 }
 
 #[test]
