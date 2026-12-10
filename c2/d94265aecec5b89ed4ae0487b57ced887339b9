@@ -1,0 +1,140 @@
+.agents/skills/scpm-dev-loop/SKILL.md
+  h_1f1269b1d0739b 34-36,39,44,69
+.agents/skills/scpm-helper-jars/SKILL.md
+  h_1f1269b1d0739b 4-6,9,11,13
+.github/workflows/ci.yml
+  h_1f1269b1d0739b 84,102,108
+.github/workflows/release.yml
+  h_1f1269b1d0739b 1-2,53,55,121-125,136,138,141-142,144,147-150,156-159,193-194,199-200,202-203,205
+AGENTS.md
+  h_1f1269b1d0739b 3,20,35-36
+Cargo.lock
+  h_1f1269b1d0739b 5-10,306-314,444-454,616-627,667-672,1014-1023,1030-1039,1156-1164,1390-1441,1601,1721-1731,1749-1754,2408-2413
+README.md
+  h_1f1269b1d0739b 6,27,29-30,33-35,40-43,70,94-98,102-103,108,126-127
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 23
+crates/scpm/build.rs
+  h_1f1269b1d0739b 8-9
+crates/scpm/src/aot.rs
+  h_1f1269b1d0739b 2,34,86,638,706-707,710-711,720,798,803,811,816,823,828,835,840,847,852,860,865,985,987,996,1000,1008-1009
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 501-502
+crates/scpm/src/bsp/mod.rs
+  h_1f1269b1d0739b 835
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 301,502-521,523
+crates/scpm/src/bsp/targets.rs
+  h_1f1269b1d0739b 174-175
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 867,1445,1464,1483,1499,1517
+crates/scpm/src/config.rs
+  h_1f1269b1d0739b 159,521
+crates/scpm/src/deps.rs
+  h_1f1269b1d0739b 25,177-186,189,302,369,466-473,484-491,549,565,570,590-593,656,728,1072-1078,1085,1122-1126,1139,1162-1163,1172-1175,1252,1321-1322,1330-1333,1363,1617,1638-1639,1723
+crates/scpm/src/foreign.rs
+  h_1f1269b1d0739b 4,90,267
+crates/scpm/src/helpers.rs
+  h_1f1269b1d0739b 1,3-5,7,9,11,13,19,48,58,76,102-103,108,114,117,123-125,128-129,156,257-259,261,264
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 7,294,308-310
+crates/scpm/src/install/lock.rs
+  h_1f1269b1d0739b 14-18,21,30,129,131-132,139,146-153,166,169
+crates/scpm/src/install/mod.rs
+  h_1f1269b1d0739b 32,120,122,306,342,592-593,595,658,832
+crates/scpm/src/lockfile.rs
+  h_1f1269b1d0739b 22
+crates/scpm/src/machine.rs
+  h_1f1269b1d0739b 4
+crates/scpm/src/mcp.rs
+  h_1f1269b1d0739b 403,416,563,565,583,602,617,633,646
+crates/scpm/src/natives.rs
+  h_1f1269b1d0739b 2,25,118,156
+crates/scpm/src/resolver/engine.rs
+  h_1f1269b1d0739b 1-557,559-897,899-1299
+crates/scpm/src/resolver/merge.rs
+  h_1f1269b1d0739b 1-191
+crates/scpm/src/resolver/mod.rs
+  h_1f1269b1d0739b 1,3-8,12-13,15,18-19,21,24,63-65,88,91-105,108-109,112,189-191,249-253,256-269,271,273-290,292-293,296-308,310-319,321-333,335-353,356-375,381-384,429,458,463,476
+crates/scpm/src/resolver/routing.rs
+  h_1f1269b1d0739b 1-111
+crates/scpm/src/why.rs
+  h_1f1269b1d0739b 5-6,178,198-201,255
+crates/scpm/src/worker.rs
+  h_1f1269b1d0739b 55,58,471,475
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 3,30-31
+crates/scpm/tests/integration/cli.rs
+  h_1f1269b1d0739b 13,15-16,248,258,267,273,282,289,309,321,332,435,1892
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 19,24-25,358,364,390-391
+crates/scpm/tests/integration/deps.rs
+  h_1f1269b1d0739b 7,14,31,505
+crates/scpm/tests/integration/fixture_lock.rs
+  h_1f1269b1d0739b 7-8,139,148-151
+crates/scpm/tests/integration/ide.rs
+  h_1f1269b1d0739b 3,14-17,187,247,289,336,347,366,398,441,457,469,556,601,640,843,877,952
+crates/scpm/tests/integration/install.rs
+  h_1f1269b1d0739b 1-2,171,392,518,576,671,727,752,773,808,860,880-882,891,895,901,1244,1351
+crates/scpm/tests/integration/resolver.rs
+  h_1f1269b1d0739b 1,10,12-13,27,256-257,265-269,326,329,355-356,358,388-390,438-439,441,448-453,455-459,463-467,469-470,761-764,766,768-776,778-806,809-823,825-833,835-862,865-866,868-875,877,879,882-913,915-917,919-925,927-934,938,940-945,947-957,959-966,969-973,975-976
+crates/scpm/tests/integration/worktree.rs
+  h_1f1269b1d0739b 18-19
+docs/cli/ci.md
+  h_1f1269b1d0739b 15
+docs/cli/install.md
+  h_1f1269b1d0739b 3
+docs/cli/why.md
+  h_1f1269b1d0739b 3
+docs/configuration/environment-variables.md
+  h_1f1269b1d0739b 28-29
+docs/configuration/module.md
+  h_1f1269b1d0739b 67
+docs/configuration/workspace.md
+  h_1f1269b1d0739b 74
+docs/guide/daemon.md
+  h_1f1269b1d0739b 36
+docs/guide/dependencies.md
+  h_1f1269b1d0739b 3
+docs/guide/java.md
+  h_1f1269b1d0739b 3,52
+docs/guide/lockfile.md
+  h_1f1269b1d0739b 9-10,19,46
+docs/ide/metals.md
+  h_1f1269b1d0739b 19
+docs/status.md
+  h_1f1269b1d0739b 20,24,28,43
+docs/what-is-scpm.md
+  h_1f1269b1d0739b 3,13,22
+internal-docs/design.md
+  h_1f1269b1d0739b 24,558,579-581,583
+internal-docs/releasing.md
+  h_1f1269b1d0739b 7,20,31,33,48
+internal-docs/worker-protocol.md
+  h_1f1269b1d0739b 237
+schema/module.json
+  h_1f1269b1d0739b 247
+schema/single-module.json
+  h_1f1269b1d0739b 362,430
+schema/workspace.json
+  h_1f1269b1d0739b 190,258
+scripts/ensure-helpers.sh
+  h_1f1269b1d0739b 2,4,21-22,74,150,152
+scripts/prepare-release.sh
+  h_1f1269b1d0739b 3-4
+worker/README.md
+  h_1f1269b1d0739b 10-18
+worker/build.sbt
+  h_1f1269b1d0739b 21,24,32,40
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c2d94265aecec5b89ed4ae0487b57ced887339b9",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
