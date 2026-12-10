@@ -45,6 +45,14 @@ jobs:
           # release.yml parses the Rust version from mise.toml with sed.
           m = re.search(r'^rust = \{ version = "([^"]+)"', mise_text, re.MULTILINE)
           assert m and m.group(1) == mise_ver, "mise.toml: keep `rust = { version = \"...\"` first on the line for release.yml"
+
+          ca_mise = mise.get("tools", {}).get("github:EmbarkStudios/cargo-about")
+          ca_ci = re.search(r"tool:\s*cargo-about@([^\s#]+)", pathlib.Path(".github/workflows/ci.yml").read_text())
+          ca_rel = re.search(r"tool:\s*cargo-about@([^\s#]+)", pathlib.Path(".github/workflows/release.yml").read_text())
+          assert ca_mise and ca_ci and ca_rel and ca_mise == ca_ci.group(1) == ca_rel.group(1), (
+              f"cargo-about version mismatch: mise.toml={ca_mise!r}, "
+              f"ci.yml={ca_ci and ca_ci.group(1)!r}, release.yml={ca_rel and ca_rel.group(1)!r}"
+          )
           PY
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
@@ -54,6 +62,14 @@ jobs:
           cache-key-suffix: lint
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-about@0.9.3
+      - name: Check third-party license notices
+        run: |
+          cargo fetch --locked
+          cargo about generate --locked --fail -o "$RUNNER_TEMP/THIRD-PARTY-LICENSES" about.hbs
+          test -s "$RUNNER_TEMP/THIRD-PARTY-LICENSES"
 
   # The integration tests are dominated by JVM start-up, Scala compiles and downloads, on a
   # standard runner, so they are spread over parallel shards (nextest's `count:` partitioning

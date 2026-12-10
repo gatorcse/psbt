@@ -4,7 +4,7 @@ A release is a `v*` tag on main plus a GitHub release with these assets:
 
 | Asset | What it is |
 | --- | --- |
-| `scpm-vX.Y.Z-<target>.tar.gz` | the `scpm` binary (with the README and both licence files) for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. The Linux binaries are static. Each binary embeds `scpm`'s own 2 JVM helper JARs (`compile-worker`, `test-runner`). |
+| `scpm-vX.Y.Z-<target>.tar.gz` | the `scpm` binary (with `README.md`, `LICENSE-MIT`, `LICENSE-APACHE`, and `THIRD-PARTY-LICENSES`) for `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin` and `x86_64-apple-darwin`. The Linux binaries are static. Each binary embeds `scpm`'s own 2 JVM helper JARs (`compile-worker`, `test-runner`). |
 | `SHA256SUMS` | the sha256 of every tarball asset |
 
 Every asset also has a [build provenance attestation](https://docs.github.com/en/actions/security-for-github-actions/using-artifact-attestations) tying it to the workflow run and commit that built it.
@@ -29,8 +29,8 @@ Every asset also has a [build provenance attestation](https://docs.github.com/en
 3. **The `release` workflow** (`.github/workflows/release.yml`) runs on the tag. It:
    - checks that the tag matches `Cargo.toml`'s version and that the tagged commit is on main;
    - builds `scpm`'s own 2 helper JARs (`sbt embedHelpers`), and uploads ONLY those 2 JARs as an internal workflow artifact (`embed-helpers`);
-   - builds the binary for each target with `SCPM_EMBED_HELPERS_DIR` set and the Rust version `mise.toml` pins (`cargo build --release --locked`);
-   - smoke-tests the binaries for Linux x86_64, Linux arm64 and macOS arm64 (the Intel macOS binary is built on an arm64 runner and isn't run). Each binary, unpacked outside the checkout, extracts its 2 embedded helper JARs into `<cache>/scpm/helpers/` with zero network, fetches project/boot Maven requests through a local mirror (`mirrors:` in `config.yaml`) into `COURSIER_CACHE`, reuses cached entries on a subsequent install, and runs `init`, `install`, `ci`, `why`, and `run` with only a JDK installed (no coursier CLI);
+   - builds the binary for each target with `SCPM_EMBED_HELPERS_DIR` set and the Rust version `mise.toml` pins (`cargo build --release --locked`), and generates `THIRD-PARTY-LICENSES` for that target via `cargo-about` (`about.toml` / `about.hbs`);
+   - smoke-tests the binaries for Linux x86_64, Linux arm64 and macOS arm64 (the Intel macOS binary is built on an arm64 runner and isn't run). Each binary, unpacked outside the checkout alongside `THIRD-PARTY-LICENSES`, extracts its 2 embedded helper JARs into `<cache>/scpm/helpers/` with zero network, fetches project/boot Maven requests through a local mirror (`mirrors:` in `config.yaml`) into `COURSIER_CACHE`, reuses cached entries on a subsequent install, and runs `init`, `install`, `ci`, `why`, and `run` with only a JDK installed (no coursier CLI);
    - writes `SHA256SUMS`, attests every asset, and attaches the platform tarballs and `SHA256SUMS` to a **draft** release with generated notes.
 
    The workflow never publishes. If the draft already exists (a rerun), it replaces that draft's assets. After uploading it checks that the draft holds exactly the assets this run built; don't publish a draft whose run failed or is still going. If the release is already published, the run fails, so release a new version instead.
