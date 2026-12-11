@@ -1,0 +1,20 @@
+crates/scpm/src/mcp/mod.rs
+  h_1f1269b1d0739b 1-251
+crates/scpm/src/mcp/protocol.rs
+  h_1f1269b1d0739b 1-8,10-28,29-260
+crates/scpm/src/mcp/schema.rs
+  h_1f1269b1d0739b 1-121
+crates/scpm/src/mcp/tools.rs
+  h_1f1269b1d0739b 2,8,16-17,20,55,60,183-185,187-188,364-366,368-369,381-382,390,424-425
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a14a431e3b628ca73bb43467ab5972008e303bbc",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
