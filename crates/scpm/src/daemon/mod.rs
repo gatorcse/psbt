@@ -57,6 +57,7 @@ pub(super) const STOP_WAIT: Duration = Duration::from_secs(30);
 pub(super) const MAX_WORKSPACES: usize = 50;
 pub(super) const NAME: &str = "the scpm daemon";
 
+/// Process-wide override set by `--no-daemon` and `scpm ci` (each CLI process runs one command).
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Turns the daemon off for this process (`--no-daemon`).
