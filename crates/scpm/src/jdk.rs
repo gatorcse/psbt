@@ -105,11 +105,6 @@ impl ReleaseFile {
     }
 }
 
-/// Looks up `key` in a JDK `release` file's text.
-pub fn release_value(text: &str, key: &str) -> Option<String> {
-    ReleaseFile::parse(text).get(key).map(str::to_string)
-}
-
 /// Non-empty `JAVA_VERSION` from `<home>/release`.
 pub fn java_version_of_home(home: &Path) -> Option<String> {
     ReleaseFile::read(home)?.java_version().map(str::to_string)
@@ -387,7 +382,7 @@ fn release_identity(home: &Path) -> Option<String> {
 
 #[cfg(test)]
 mod version_tests {
-    use super::{CLASSPATH_SEP, ReleaseFile, java_version_of_home, join_classpath, parse_java_version, release_value};
+    use super::{CLASSPATH_SEP, ReleaseFile, java_version_of_home, join_classpath, parse_java_version};
     use std::path::Path;
 
     #[test]
@@ -459,7 +454,6 @@ mod version_tests {
         assert_eq!(rf.get("OS_NAME"), Some("Linux"));
         assert_eq!(rf.get("EMPTY"), Some(""));
         assert_eq!(rf.get("MODULES"), Some("a=b"));
-        assert_eq!(release_value(text, "JAVA_VERSION").as_deref(), Some("21.0.4"));
 
         let home = tempfile::tempdir().unwrap();
         assert_eq!(java_version_of_home(home.path()), None);
