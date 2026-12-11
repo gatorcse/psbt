@@ -92,16 +92,7 @@ impl Diagnostic {
     }
 }
 
-/// A path for output: `/`-separated on every OS. Only the platform's separator is converted;
-/// a backslash is an ordinary file name character on Unix.
-pub fn slash_path(path: &Path) -> String {
-    path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
-}
-
-/// Relative path for output: strips `root` if present and formats with `/`-separators on every OS.
-pub fn rel_slash_path(root: &Path, path: &Path) -> String {
-    slash_path(path.strip_prefix(root).unwrap_or(path))
-}
+pub(crate) use crate::fs_util::{rel_slash_path, slash_path};
 
 pub fn ser_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&slash_path(path))
@@ -268,14 +259,5 @@ mod tests {
         let d = parse_err("platforms: [jmv]\n");
         assert_eq!(d.message, "unknown value `jmv`");
         assert_eq!(d.help.as_deref(), Some("did you mean `jvm`?"));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn backslashes_are_file_name_characters_on_unix() {
-        assert_eq!(slash_path(Path::new("modules/a\\b")), "modules/a\\b");
-        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b/scpm.yaml")), "modules/a\\b/scpm.yaml");
-        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b")), "modules/a\\b");
-        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/other/a\\b")), "/other/a\\b");
     }
 }

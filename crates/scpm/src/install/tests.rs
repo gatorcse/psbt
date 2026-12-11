@@ -356,13 +356,6 @@ fn semanticdb_versions_are_published_ones() {
 }
 
 #[test]
-fn jdk_majors() {
-    assert_eq!(jdk_major("temurin:25.0.1").as_deref(), Some("25"));
-    assert_eq!(jdk_major("21").as_deref(), Some("21"));
-    assert_eq!(jdk_major("zulu:").as_deref(), None);
-}
-
-#[test]
 fn boot_roots_per_scala_version() {
     let s3 = boot_roots("3.9.0");
     assert_eq!(s3.len(), 3);

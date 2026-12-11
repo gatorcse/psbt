@@ -119,7 +119,7 @@ pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<Compi
         scalac.push(format!("-Xplugin:{}", jar.display()));
     }
     let mut javac = v.javac_options.clone();
-    let release = v.release.clone().or_else(|| ws.config.toolchain.jdk.as_deref().and_then(install::jdk_major));
+    let release = v.release.clone().or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major));
     if let Some(release) = &release {
         javac.extend(["--release".to_string(), release.clone()]);
         if let Some(s) = &v.scala {

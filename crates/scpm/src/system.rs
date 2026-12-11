@@ -220,7 +220,7 @@ pub(crate) fn check_toolchain_jdk_with(
     let Some(spec) = configured else {
         return ToolchainJdkCheck::Ok;
     };
-    let Some(expected_major) = crate::install::jdk_major(spec).and_then(|m| m.parse::<u32>().ok()).filter(|&m| m > 0)
+    let Some(expected_major) = crate::version::jdk_major(spec).and_then(|m| m.parse::<u32>().ok()).filter(|&m| m > 0)
     else {
         return ToolchainJdkCheck::Ok;
     };

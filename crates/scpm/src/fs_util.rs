@@ -1,5 +1,5 @@
 //! Filesystem and path helpers shared across crates/modules: Windows verbatim-prefix
-//! stripping and atomic temporary-file writes.
+//! stripping, `/`-separated path formatting, and atomic temporary-file writes.
 
 use std::fs;
 use std::io::{self, Write};
@@ -22,6 +22,17 @@ pub(crate) fn strip_verbatim_drive(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(r"\\?\")?;
     let b = rest.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+}
+
+/// A path for output: `/`-separated on every OS. Only the platform's separator is converted;
+/// a backslash is an ordinary file name character on Unix.
+pub(crate) fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+/// Relative path for output: strips `root` if present and formats with `/`-separators on every OS.
+pub(crate) fn rel_slash_path(root: &Path, path: &Path) -> String {
+    slash_path(path.strip_prefix(root).unwrap_or(path))
 }
 
 /// Permission policy for files written via [`atomic_write_with`].
@@ -139,5 +150,14 @@ mod tests {
             assert!(atomic_write_if_changed(&path, b"v3", opts).unwrap());
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o664);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backslashes_are_file_name_characters_on_unix() {
+        assert_eq!(slash_path(Path::new("modules/a\\b")), "modules/a\\b");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b/scpm.yaml")), "modules/a\\b/scpm.yaml");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b")), "modules/a\\b");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/other/a\\b")), "/other/a\\b");
     }
 }

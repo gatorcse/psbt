@@ -6,10 +6,9 @@ use std::path::Path;
 use indexmap::IndexMap;
 
 use crate::config::{DepSpec, ModuleFile, OneOrMany};
-use crate::deps::DepScope;
 use crate::platform::Platform;
-use crate::version::{Ver, VersionSpec};
-use crate::workspace::ScalaVersion;
+use crate::version::{ScalaVersion, Ver, VersionSpec};
+use crate::workspace::DepScope;
 
 use super::super::ImportWarning;
 use super::super::sbt_export::{SbtProjectExport, SbtVariantSnapshot};

@@ -24,7 +24,7 @@ mod plan;
 pub use fetch::{classpath_files, fetch_items};
 pub(crate) use plan::classpath_request;
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, jdk_major, repl_boot, scala3_uses_repl_artifact,
+    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, repl_boot, scala3_uses_repl_artifact,
     semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot, worker_boot,
 };
 
@@ -306,7 +306,7 @@ pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, ma
         .jdk
         .as_ref()
         .map(|v| v.0.clone())
-        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(jdk_major))
+        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
         .unwrap_or_else(|| "25".to_string());
     let current_set = || crate::system::normalized(DEFAULT_SYSTEMS.iter().copied());
     let mut note = None;

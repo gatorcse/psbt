@@ -1,4 +1,4 @@
-//! Version specifications as written in manifests and catalogs.
+//! Version specifications, JDK major parsing, and Scala version parsing.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -144,6 +144,57 @@ impl fmt::Display for VersionSpec {
     }
 }
 
+/// `temurin:25.0.1` → `25`, `21` → `21`.
+pub fn jdk_major(id: &str) -> Option<String> {
+    let version = id.rsplit(':').next()?;
+    let major: String = version.chars().take_while(char::is_ascii_digit).collect();
+    (!major.is_empty()).then_some(major)
+}
+
+/// Splits a full version `major.minor.patch[-qualifier]` into its numeric parts and qualifier.
+pub fn full_version_parts(s: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+    let (numbers, qualifier) = match s.split_once('-') {
+        Some((n, q)) => (n, Some(q)),
+        None => (s, None),
+    };
+    let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
+    let mut it = numbers.split('.');
+    let (major, minor, patch) = (it.next()?, it.next()?, it.next()?);
+    if it.next().is_some() || ![major, minor, patch].into_iter().all(numeric) {
+        return None;
+    }
+    if let Some(q) = qualifier
+        && (q.is_empty() || !q.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
+    {
+        return None;
+    }
+    Some((major, minor, patch, qualifier))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScalaVersion {
+    pub full: String,
+    pub binary: String,
+}
+
+impl ScalaVersion {
+    /// Parses a full Scala version, `major.minor.patch[-qualifier]`, for Scala 2.12, 2.13 or 3.
+    pub fn parse(full: &str) -> Result<ScalaVersion, String> {
+        let Some((major, minor, _, _)) = full_version_parts(full) else {
+            return Err(format!(
+                "`{full}` is not a full Scala version; expected `major.minor.patch[-qualifier]`, e.g. `3.9.0`"
+            ));
+        };
+        let binary = match (major, minor) {
+            ("3", _) => "3".to_string(),
+            ("2", "12" | "13") => format!("2.{minor}"),
+            _ => return Err(format!("Scala {major}.{minor} is not supported; use Scala 2.12, 2.13 or 3")),
+        };
+        Ok(ScalaVersion { full: full.to_string(), binary })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +253,31 @@ mod tests {
     fn integers_are_versions() {
         assert_eq!(serde_yaml_ng::from_str::<Ver>("17").unwrap(), Ver("17".into()));
         assert_eq!(serde_yaml_ng::from_str::<Ver>("'17'").unwrap(), Ver("17".into()));
+    }
+
+    #[test]
+    fn jdk_majors() {
+        assert_eq!(jdk_major("temurin:25.0.1").as_deref(), Some("25"));
+        assert_eq!(jdk_major("21").as_deref(), Some("21"));
+        assert_eq!(jdk_major("zulu:").as_deref(), None);
+    }
+
+    #[test]
+    fn splits_full_versions() {
+        assert_eq!(full_version_parts("3.8.0-RC1"), Some(("3", "8", "0", Some("RC1"))));
+        assert_eq!(full_version_parts("2.13.18"), Some(("2", "13", "18", None)));
+        assert_eq!(full_version_parts("3.9"), None);
+        assert_eq!(full_version_parts("3.9.0.1"), None);
+    }
+
+    #[test]
+    fn scala_versions() {
+        assert_eq!(ScalaVersion::parse("3.9.0").unwrap().binary, "3");
+        assert_eq!(ScalaVersion::parse("3.8.0-RC1").unwrap().binary, "3");
+        assert_eq!(ScalaVersion::parse("2.13.18").unwrap().binary, "2.13");
+        assert_eq!(ScalaVersion::parse("2.12.20").unwrap().binary, "2.12");
+        for bad in ["3", "3.9", "2.11.12", "4.0.0", "3.9.0-", "banana"] {
+            assert!(ScalaVersion::parse(bad).is_err(), "{bad}");
+        }
     }
 }

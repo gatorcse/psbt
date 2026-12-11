@@ -328,8 +328,8 @@ fn project_jdk(tc: &Toolchain) -> Option<String> {
     let from_release = crate::jdk::java_home()
         .as_deref()
         .and_then(crate::jdk::java_version_of_home)
-        .and_then(|v| crate::install::jdk_major(&v));
-    from_release.or_else(|| tc.ws.config.toolchain.jdk.as_deref().and_then(crate::install::jdk_major))
+        .and_then(|v| crate::version::jdk_major(&v));
+    from_release.or_else(|| tc.ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
 }
 
 /// The project SDK name for `misc.xml`. scpm names the SDK by the JDK's major version (`21`),

@@ -6,7 +6,8 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::diag::slash_path;
 use crate::platform::Platform;
-use crate::workspace::{ScalaVersion, source_suffixes};
+use crate::version::ScalaVersion;
+use crate::workspace::source_suffixes;
 
 use super::super::ImportWarning;
 use super::super::sbt_export::SbtProjectExport;

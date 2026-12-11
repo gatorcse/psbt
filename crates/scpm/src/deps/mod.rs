@@ -13,13 +13,13 @@ pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated};
 pub use remove::{RemoveChange, RemoveOptions, RemoveReport, remove};
 pub use update::{UpdateChange, UpdateOptions, UpdateReport, update};
 
+pub use crate::workspace::DepScope;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde::Serialize;
 use serde_yaml_ng::Value;
 
 use crate::config::{MODULE_FILE, ModuleFile, VersionScheme};
@@ -36,7 +36,7 @@ use crate::repo::Repo;
 use crate::resolver::Resolver;
 use crate::version::VersionSpec;
 use crate::version_scheme;
-use crate::workspace::{self, Module, Scope, Variant, VersionSource, Workspace};
+use crate::workspace::{self, Module, Variant, VersionSource, Workspace};
 use crate::yaml_edit;
 
 #[derive(Debug, thiserror::Error)]
@@ -66,56 +66,6 @@ impl From<yaml_edit::EditError> for DepsError {
 impl From<crate::journal::WriteError> for DepsError {
     fn from(e: crate::journal::WriteError) -> Self {
         DepsError::Command(e.0)
-    }
-}
-
-/// Which manifest key a dependency belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum DepScope {
-    Compile,
-    Provided,
-    Runtime,
-    Test,
-    Plugin,
-}
-
-impl DepScope {
-    pub const ALL: [DepScope; 5] =
-        [DepScope::Compile, DepScope::Provided, DepScope::Runtime, DepScope::Test, DepScope::Plugin];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            DepScope::Compile => "dependencies",
-            DepScope::Provided => "providedDependencies",
-            DepScope::Runtime => "runtimeDependencies",
-            DepScope::Test => "testDependencies",
-            DepScope::Plugin => "compilerPlugins",
-        }
-    }
-
-    pub fn from_scope(s: Scope) -> Self {
-        match s {
-            Scope::Compile => DepScope::Compile,
-            Scope::Provided => DepScope::Provided,
-            Scope::Runtime => DepScope::Runtime,
-            Scope::Test => DepScope::Test,
-        }
-    }
-}
-
-impl FromStr for DepScope {
-    type Err = DepsError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "compile" => Ok(DepScope::Compile),
-            "provided" => Ok(DepScope::Provided),
-            "runtime" => Ok(DepScope::Runtime),
-            "test" => Ok(DepScope::Test),
-            "plugin" => Ok(DepScope::Plugin),
-            other => Err(DepsError::Usage(format!("unknown scope `{other}`"))),
-        }
     }
 }
 
@@ -527,7 +477,7 @@ pub(super) fn collect_variant_metadata(
         .jdk
         .as_ref()
         .map(|v| v.0.clone())
-        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(install::jdk_major))
+        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
         .unwrap_or_else(|| "25".to_string());
     let mut ingest = |dg: crate::resolver::DependencyGraph| {
         for node in dg.nodes {
@@ -695,16 +645,5 @@ mod tests {
         );
         assert!(parse_dep_arg("org.typelevel::cats-core:^2.13.0", true).is_err());
         assert!(parse_dep_arg("org.typelevel::cats-core@^2.13.0", true).is_err());
-    }
-
-    #[test]
-    fn parses_dep_scope_from_str() {
-        assert_eq!("compile".parse::<DepScope>().unwrap(), DepScope::Compile);
-        assert_eq!("provided".parse::<DepScope>().unwrap(), DepScope::Provided);
-        assert_eq!("runtime".parse::<DepScope>().unwrap(), DepScope::Runtime);
-        assert_eq!("test".parse::<DepScope>().unwrap(), DepScope::Test);
-        assert_eq!("plugin".parse::<DepScope>().unwrap(), DepScope::Plugin);
-        let err = "bogus".parse::<DepScope>().unwrap_err();
-        assert_eq!(err.to_string(), "unknown scope `bogus`");
     }
 }

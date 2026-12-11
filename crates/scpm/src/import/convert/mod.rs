@@ -7,8 +7,8 @@ use indexmap::IndexMap;
 
 use crate::config::{ModuleFile, Repository, VersionScheme};
 use crate::diag::rel_slash_path;
-use crate::version::Ver;
-use crate::workspace::{ScalaVersion, valid_module_name};
+use crate::version::{ScalaVersion, Ver};
+use crate::workspace::valid_module_name;
 
 use super::plugins::{
     PluginMappingReport, analyze_plugins, collect_custom_setting_warnings, is_publish_plugin, is_scala_js_plugin,

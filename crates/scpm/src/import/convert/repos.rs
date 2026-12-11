@@ -4,8 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use indexmap::IndexMap;
 
-use crate::config::{Repository, RepositoryDef};
-use crate::repo::CENTRAL_URL;
+use crate::config::{CENTRAL_URL, Repository, RepositoryDef};
 use crate::version::{Ver, VersionSpec};
 
 use super::super::ImportWarning;

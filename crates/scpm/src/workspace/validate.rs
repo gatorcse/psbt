@@ -125,7 +125,7 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         diags.push(ctx.in_ws(d.at_key("toolchain.scala")));
     }
     if let Some(jdk) = &config.toolchain.jdk
-        && crate::install::jdk_major(jdk).and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m == 0)
+        && crate::version::jdk_major(jdk).and_then(|m| m.parse::<u32>().ok()).is_none_or(|m| m == 0)
     {
         diags.push(
             ctx.in_ws(
@@ -164,7 +164,7 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         }
     }
     if let Some(jdk) = &config.lock.jdk
-        && crate::install::jdk_major(&jdk.0).is_none_or(|m| m != jdk.0)
+        && crate::version::jdk_major(&jdk.0).is_none_or(|m| m != jdk.0)
     {
         diags.push(
             ctx.in_ws(
