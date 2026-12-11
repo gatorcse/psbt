@@ -538,6 +538,7 @@ fn live_sbt_e2e_import() {
         root.join("build.sbt"),
         r#"ThisBuild / organization := "com.example"
 ThisBuild / scalaVersion := "3.9.0"
+ThisBuild / crossScalaVersions := Seq("2.13.18", "3.9.0")
 
 val customCheck = taskKey[Unit]("Custom sbt check task")
 
@@ -546,9 +547,9 @@ lazy val root = (project in file("."))
 
 lazy val core = (project in file("core"))
   .settings(
-    crossScalaVersions := Seq("2.13.18", "3.9.0"),
     scalacOptions ++= Seq("-encoding", "UTF-8", "-deprecation"),
     scalacOptions ++= (if (scalaBinaryVersion.value == "2.13") Seq("-Xsource:3") else Seq("-Wunused:all")),
+    scalacOptions ++= (if (crossScalaVersions.value.forall(_.startsWith("3."))) Seq("-Wconf:any:e") else Seq("-language:implicitConversions")),
     Test / scalacOptions ++= {
       val _ = (Test / fullClasspath).value
       Seq("-nowarn")
@@ -569,6 +570,7 @@ lazy val javaUtil = (project in file("java-util"))
 lazy val app = (project in file("app"))
   .dependsOn(core, javaUtil)
   .settings(
+    crossScalaVersions := Seq("3.9.0"),
     Compile / mainClass := Some("com.example.Main"),
     libraryDependencies += "org.typelevel" %% "cats-core" % "2.13.0"
   )
@@ -618,6 +620,20 @@ lazy val app = (project in file("app"))
     assert!(ids.contains(&"core@jvm-3"), "ids={ids:?}");
     assert!(ids.contains(&"java-util@jvm"), "ids={ids:?}");
     assert!(ids.contains(&"app@jvm-3"), "ids={ids:?}");
+
+    let core_213 = variants.iter().find(|v| v["id"] == "core@jvm-2.13").unwrap();
+    let core_213_opts: Vec<&str> =
+        core_213["scalacOptions"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert!(core_213_opts.contains(&"-Xsource:3"), "core@jvm-2.13 scalacOptions={core_213_opts:?}");
+    assert!(!core_213_opts.contains(&"-Wunused:all"), "core@jvm-2.13 scalacOptions={core_213_opts:?}");
+
+    let core_3 = variants.iter().find(|v| v["id"] == "core@jvm-3").unwrap();
+    let core_3_opts: Vec<&str> =
+        core_3["scalacOptions"].as_array().unwrap().iter().map(|s| s.as_str().unwrap()).collect();
+    assert!(core_3_opts.contains(&"-Wunused:all"), "core@jvm-3 scalacOptions={core_3_opts:?}");
+    assert!(core_3_opts.contains(&"-language:implicitConversions"), "core@jvm-3 scalacOptions={core_3_opts:?}");
+    assert!(!core_3_opts.contains(&"-Wconf:any:e"), "core@jvm-3 scalacOptions={core_3_opts:?}");
+    assert!(!core_3_opts.contains(&"-Xsource:3"), "core@jvm-3 scalacOptions={core_3_opts:?}");
 
     let jutil = variants.iter().find(|v| v["id"] == "java-util@jvm").unwrap();
     assert_eq!(jutil["release"], "17");
