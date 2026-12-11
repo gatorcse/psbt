@@ -1,0 +1,35 @@
+crates/scpm/src/import/convert/snapshots.rs
+  h_1f1269b1d0739b 1-51,62-301,306,308-553
+  s_90c4f8626bcbd6::t_7b1d55a6ee1c8f 52-61
+crates/scpm/src/import/convert/mod.rs
+  h_1f1269b1d0739b 4,8-10,16,19-32,64-96,100-147,149-176,179-188,194-198,210,283,298-305,308,310,327,330-331,333-339,341-342,346-350,367-369,391,431-432,434-440,443-464,469-471,473-500,502,506-517,519-520,522,540,544,547-550,565-566,572-573,575-588,590,596,600,602,608,630,648,669-676,678-684,686,689-698,701-706,708-709,712-713,716-717,720,737-738,740
+crates/scpm/src/import/convert/deps.rs
+  h_1f1269b1d0739b 1-2,5-26,49-58,60-61,63,69,70-73,75,99,104-117,119-124,130-131,133-283
+crates/scpm/src/import/convert/repos.rs
+  h_1f1269b1d0739b 1-2,4-12,14-96,102-104,108-113,117-144
+crates/scpm/src/import/convert/sources.rs
+  h_1f1269b1d0739b 1-2,4-11,13,24-28,34-253
+crates/scpm/src/import/convert/options.rs
+  h_1f1269b1d0739b 1-214
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "94a47304087f06246b9075c56eb72eff78d2c0fc",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  },
+  "sessions": {
+    "s_90c4f8626bcbd6": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "99eade70-6d31-4484-83ec-65c908cdc158",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
