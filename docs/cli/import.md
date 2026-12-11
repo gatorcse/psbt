@@ -29,9 +29,9 @@ scpm import sbt --from-export sbt-export.json --dry-run
 - **Project layouts:** Single-module sbt builds become a single root `scpm.yaml`; multi-module builds become `scpm-workspace.yaml` plus per-module `scpm.yaml` files (skipping empty root aggregate projects).
 - **Cross-Scala builds:** Evaluates each entry in `crossScalaVersions` (`2.12`, `2.13`, `3`), factors common dependencies/options into the module base, and places version-specific entries into quoted `variants:` overlays (`'2.13'`, `'3'`, `'2.12'`).
 - **Java-only modules:** Modules with `crossPaths := false` and `autoScalaLibrary := false` map to `scala: none`.
-- **Dependencies & scopes:** Maps `Compile`, `Provided` / `compile-internal`, `Runtime`, `Test` / `test-internal`, `compilerPlugin` (`plugin`), `workspace:*` inter-module `.dependsOn(...)`, `exclusions`, `classifier`, artifact `type`, `intransitive()`, `CrossVersion` (`java` / `binary` / `full` / `For3Use2_13` / `For2_13Use3`), `dependencyOverrides`, and custom `MavenRepository` resolvers.
+- **Dependencies & scopes:** Maps `Compile`, `Provided` / `compile-internal`, `Runtime`, `Test` / `test-internal`, `compilerPlugin` (`plugin`), `workspace:*` inter-module `.dependsOn(...)` (and `test->test` to `workspace:test` in `testDependencies`), `exclusions`, `classifier`, artifact `type`, `intransitive()`, `CrossVersion` (`java` / `binary` / `full` / `For3Use2_13` / `For2_13Use3`), `dependencyOverrides`, and custom `MavenRepository` resolvers.
 - **Options & IDE settings:** Lifts `--release` / `-release` / `-java-output-version` to `release:`, strips machine-local `-Xplugin:` paths, maps `SemanticdbPlugin` (`semanticdbEnabled := true`) to `ide.semanticdb: true`, and hoists shared dependency versions across 2+ modules into `catalog:`.
-- **Diagnostics:** Emits clear warnings for unsupported custom sbt settings/tasks (with file and line number), non-Maven resolvers, version ranges, `sourceGenerators`, unmanaged JARs, `test->test` dependencies, and non-JVM platforms.
+- **Diagnostics:** Emits clear warnings for unsupported custom sbt settings/tasks (with file and line number), non-Maven resolvers, version ranges, `sourceGenerators`, unmanaged JARs, `test->test` dependencies (recommending `scpm convert testkit <module>`), and non-JVM platforms.
 
 ## Common sbt Plugin Mappings
 

@@ -11,4 +11,5 @@ mod resolver;
 mod shared_daemon;
 mod support;
 mod test_cache;
+mod test_deps;
 mod worktree;

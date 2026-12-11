@@ -196,12 +196,59 @@ pub struct Dependency {
     pub natives: Option<std::collections::BTreeMap<String, String>>,
 }
 
-/// A dependency on another module in the workspace (`util: workspace:*`).
+/// A dependency on another module in the workspace (`util: workspace:*` or `util: workspace:test`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceDependency {
     pub scope: Scope,
     pub module: String,
+    /// When `true` (`workspace:test` in `testDependencies`), also depends on the target module's
+    /// test outputs (`test-classes`, `testResources`) and test/provided dependencies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
+}
+
+/// Unique `(from_module, to_module)` pairs for every `workspace:test` (`test->test`) dependency.
+pub fn test_to_test_edges(ws: &Workspace) -> Vec<(String, String)> {
+    let mut edges = std::collections::BTreeSet::new();
+    for m in &ws.modules {
+        for v in &m.variants {
+            for dep in &v.workspace_dependencies {
+                if dep.test {
+                    edges.insert((m.name.clone(), dep.module.clone()));
+                }
+            }
+        }
+    }
+    edges.into_iter().collect()
+}
+
+/// Concise recommendation notice when any module uses `workspace:test`, or `None` when unused
+/// or silenced via `SCPM_NO_TESTKIT_NOTICE`.
+pub fn test_dep_notice(ws: &Workspace) -> Option<String> {
+    if std::env::var_os("SCPM_NO_TESTKIT_NOTICE").is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    let edges = test_to_test_edges(ws);
+    if edges.is_empty() {
+        return None;
+    }
+    let mut by_target: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    for (from, to) in edges {
+        by_target.entry(to).or_default().push(from);
+    }
+    let targets: Vec<String> =
+        by_target.iter().map(|(to, froms)| format!("{to} (from {})", froms.join(", "))).collect();
+    let cmd = if by_target.len() == 1 {
+        let only = by_target.keys().next().expect("non-empty");
+        format!("`scpm convert testkit {only}`")
+    } else {
+        "`scpm convert testkit <module>`".to_string()
+    };
+    Some(format!(
+        "workspace uses test-to-test dependencies (`workspace:test`) on: {}. Extracting shared test helpers into a regular module improves incremental caching and IDE support; run {cmd} to migrate.",
+        targets.join("; ")
+    ))
 }
 
 impl Workspace {
@@ -990,5 +1037,31 @@ mod tests {
         let ws2 = load(root2).unwrap();
         assert_eq!(ws2.modules.iter().map(|m| m.dir.as_str()).collect::<Vec<_>>(), ["modules/a/sub"]);
         assert!(ws2.warnings.is_empty(), "{:?}", ws2.warnings);
+    }
+
+    #[test]
+    fn workspace_test_dep_allowed_in_test_scope_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/*']\n").unwrap();
+        fs::create_dir_all(root.join("modules/core")).unwrap();
+        fs::write(root.join("modules/core/scpm.yaml"), "").unwrap();
+        fs::create_dir_all(root.join("modules/app")).unwrap();
+        fs::write(
+            root.join("modules/app/scpm.yaml"),
+            "dependencies:\n  core: workspace:*\ntestDependencies:\n  core: workspace:test\n",
+        )
+        .unwrap();
+
+        let ws = load(root).unwrap();
+        assert_eq!(test_to_test_edges(&ws), vec![("app".into(), "core".into())]);
+        let notice = test_dep_notice(&ws).unwrap();
+        assert!(notice.contains("scpm convert testkit core"), "{notice}");
+
+        for scope_key in ["dependencies", "providedDependencies", "runtimeDependencies"] {
+            fs::write(root.join("modules/app/scpm.yaml"), format!("{scope_key}:\n  core: workspace:test\n")).unwrap();
+            let err = load(root).unwrap_err().to_string();
+            assert!(err.contains("`workspace:test` is only allowed in `testDependencies`"), "{scope_key}: {err}");
+        }
     }
 }

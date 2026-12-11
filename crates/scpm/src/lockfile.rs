@@ -77,7 +77,11 @@ impl VariantLock {
 #[serde(untagged)]
 pub enum ClasspathEntry {
     Artifact(String),
-    Module { module: String },
+    Module {
+        module: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        test: bool,
+    },
 }
 
 /// A classpath entry and, when it isn't on every system of the lock, the systems it is on.
@@ -206,6 +210,8 @@ enum EntryRepr {
 #[serde(deny_unknown_fields)]
 struct ModuleRepr {
     module: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    test: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -222,7 +228,9 @@ impl From<ClasspathRepr> for Classpath {
                 l.into_iter()
                     .map(|e| match e {
                         EntryRepr::Artifact(k) => LockEntry::plain(ClasspathEntry::Artifact(k)),
-                        EntryRepr::Module(m) => LockEntry::plain(ClasspathEntry::Module { module: m.module }),
+                        EntryRepr::Module(m) => {
+                            LockEntry::plain(ClasspathEntry::Module { module: m.module, test: m.test })
+                        }
                         EntryRepr::Scoped(s) => LockEntry::new(ClasspathEntry::Artifact(s.artifact), Some(s.systems)),
                     })
                     .collect(),
@@ -243,9 +251,9 @@ impl From<Classpath> for ClasspathRepr {
                             EntryRepr::Scoped(ScopedRepr { artifact: k, systems })
                         }
                         // Workspace modules are on every system (`LockEntry::new` checks).
-                        (ClasspathEntry::Module { module }, systems) => {
+                        (ClasspathEntry::Module { module, test }, systems) => {
                             debug_assert!(systems.is_none(), "module {module} with systems");
-                            EntryRepr::Module(ModuleRepr { module })
+                            EntryRepr::Module(ModuleRepr { module, test })
                         }
                     })
                     .collect(),
@@ -413,8 +421,12 @@ mod tests {
             VariantLock {
                 inputs_hash: "sha256:abc".into(),
                 compile_classpath: Classpath::plain([
-                    ClasspathEntry::Module { module: "util@jvm-3".into() },
+                    ClasspathEntry::Module { module: "util@jvm-3".into(), test: false },
                     ClasspathEntry::Artifact("org.typelevel:cats-core_3:2.13.0".into()),
+                ]),
+                test_compile_classpath: Classpath::plain([
+                    ClasspathEntry::Module { module: "util@jvm-3".into(), test: true },
+                    ClasspathEntry::Module { module: "util@jvm-3".into(), test: false },
                 ]),
                 ..Default::default()
             },
@@ -424,7 +436,8 @@ mod tests {
             ArtifactLock { repo: "central".into(), sha256: "00".into(), size: 1 },
         );
         let yaml = lock.to_yaml();
-        assert!(yaml.contains("- module: util@jvm-3"), "{yaml}");
+        assert!(yaml.contains("- module: util@jvm-3\n"), "{yaml}");
+        assert!(yaml.contains("test: true"), "{yaml}");
         assert!(!yaml.contains("compilerPlugins"), "{yaml}");
         let back = Lockfile::parse(&yaml).unwrap();
         assert_eq!(back, lock);
@@ -467,7 +480,8 @@ variants:
             l.into_iter()
                 .map(|e| match e {
                     ClasspathEntry::Artifact(k) => k,
-                    ClasspathEntry::Module { module } => format!("module:{module}"),
+                    ClasspathEntry::Module { module, test: true } => format!("module:{module}:test"),
+                    ClasspathEntry::Module { module, test: false } => format!("module:{module}"),
                 })
                 .collect()
         };
@@ -505,7 +519,10 @@ variants:
     #[should_panic(expected = "a workspace module is on every system")]
     #[cfg(debug_assertions)]
     fn modules_carry_no_systems() {
-        LockEntry::new(ClasspathEntry::Module { module: "a@jvm".into() }, Some(vec!["linux-x86_64".into()]));
+        LockEntry::new(
+            ClasspathEntry::Module { module: "a@jvm".into(), test: false },
+            Some(vec!["linux-x86_64".into()]),
+        );
     }
 
     #[test]

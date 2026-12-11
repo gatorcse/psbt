@@ -397,6 +397,7 @@ pub struct ModuleFile {
     /// Defaults to `toolchain.scala`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scala: Option<OneOrMany<Ver>>,
+    /// Main dependencies (`org::name: <version>` or `<module>: workspace:*`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub dependencies: IndexMap<String, DepSpec>,
     /// Compile-only (Maven `provided`).
@@ -404,6 +405,9 @@ pub struct ModuleFile {
     pub provided_dependencies: IndexMap<String, DepSpec>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub runtime_dependencies: IndexMap<String, DepSpec>,
+    /// Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`
+    /// to depend on another module's `test` sources and dependencies; extracting shared helpers
+    /// with `scpm convert testkit` is recommended).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub test_dependencies: IndexMap<String, DepSpec>,
     /// Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`.

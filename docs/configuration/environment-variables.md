@@ -5,6 +5,7 @@
 | Variable | Description |
 |---|---|
 | `SCPM_CONFIG` | Override path to the machine-local user config YAML file |
+| `SCPM_CACHE_DIR` | Override root directory for scpm's own caches (`helpers/`, `aot/`, `daemons/`; default `<cache>/scpm`). Overridden per subdirectory by `SCPM_AOT_DIR` and `SCPM_DAEMON_DIR` |
 | `SCPM_JAVA` | Explicit `java` executable path (highest priority; overrides `SCPM_JAVA_HOME`, `JAVA_HOME`, `PATH`) |
 | `SCPM_JAVA_HOME` | Explicit JDK home directory (checked before `JAVA_HOME` and `PATH`) |
 | `SCPM_NO_DAEMON` | Set to any non-empty value other than `"0"` to disable the shared compile daemon |
@@ -15,6 +16,7 @@
 | `SCPM_AOT_DIR` | Override directory for Project Leyden `.aot` cache files (default `<cache>/scpm/aot`) |
 | `SCPM_WORKER_JAR` | Development override for the `compile-worker` JAR (skips SHA-256 pin check; prints a notice) |
 | `SCPM_TEST_RUNNER_JAR` | Development override for the `test-runner` JAR (skips SHA-256 pin check; prints a notice) |
+| `SCPM_NO_TESTKIT_NOTICE` | Set to any non-empty value other than `"0"` to silence the `workspace:test` migration notice during installs and builds |
 
 ## Standard & third-party variables
 

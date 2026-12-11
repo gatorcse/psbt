@@ -198,45 +198,87 @@ impl ClasspathKind {
     }
 }
 
+/// An upstream workspace variant classpath entry: main outputs (`test: false`) or test outputs
+/// (`test: true`, reached via `workspace:test`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UpstreamTarget {
+    pub variant: String,
+    pub test: bool,
+}
+
+/// Expands one node's outgoing workspace edges for `kind`: `as_test == true` follows
+/// `own_scopes()` and enters upstream test outputs on `target_test == true` edges;
+/// `as_test == false` follows `upstream_scopes()` into main outputs only.
+fn expand_upstream_edges<'a>(
+    graph: &'a Graph,
+    id: &'a str,
+    kind: ClasspathKind,
+    as_test: bool,
+) -> impl Iterator<Item = (String, bool)> + 'a {
+    let scopes = if as_test { kind.own_scopes() } else { kind.upstream_scopes() };
+    graph.dependencies_of(id).filter(|e| scopes.contains(&e.scope)).flat_map(move |e| {
+        let test_entry = (as_test && e.target_test).then(|| (e.to.clone(), true));
+        test_entry.into_iter().chain(std::iter::once((e.to.clone(), false)))
+    })
+}
+
 /// Upstream workspace variants on a classpath by dependency distance from `id` (direct ones
 /// first), ties broken by id.
 pub(super) fn upstream_by_distance(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<String> {
     let mut dist: BTreeMap<String, usize> = BTreeMap::new();
-    let mut queue: std::collections::VecDeque<(String, usize)> =
-        graph.dependencies_of(id).filter(|e| kind.own_scopes().contains(&e.scope)).map(|e| (e.to.clone(), 1)).collect();
-    while let Some((next, d)) = queue.pop_front() {
-        if dist.contains_key(&next) {
+    let mut visited: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(String, bool, usize)> =
+        expand_upstream_edges(graph, id, kind, true).map(|(to, t)| (to, t, 1)).collect();
+    while let Some((next, as_test, d)) = queue.pop_front() {
+        if !visited.insert((next.clone(), as_test)) {
             continue;
         }
-        dist.insert(next.clone(), d);
-        queue.extend(
-            graph
-                .dependencies_of(&next)
-                .filter(|e| kind.upstream_scopes().contains(&e.scope))
-                .map(|e| (e.to.clone(), d + 1)),
-        );
+        dist.entry(next.clone()).or_insert(d);
+        queue.extend(expand_upstream_edges(graph, &next, kind, as_test).map(|(to, t)| (to, t, d + 1)));
     }
     let mut ids: Vec<(usize, String)> = dist.into_iter().map(|(id, d)| (d, id)).collect();
     ids.sort();
     ids.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Upstream workspace variants on a classpath, in dependency order.
-pub fn upstream_variants(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<String> {
+/// Upstream workspace targets (main and/or test outputs) on a classpath, in dependency order.
+pub fn upstream_targets(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<UpstreamTarget> {
     let mut found = BTreeSet::new();
-    let mut frontier: Vec<String> =
-        graph.dependencies_of(id).filter(|e| kind.own_scopes().contains(&e.scope)).map(|e| e.to.clone()).collect();
-    while let Some(next) = frontier.pop() {
-        if found.insert(next.clone()) {
-            frontier.extend(
-                graph
-                    .dependencies_of(&next)
-                    .filter(|e| kind.upstream_scopes().contains(&e.scope))
-                    .map(|e| e.to.clone()),
-            );
+    let mut frontier: Vec<(String, bool)> = expand_upstream_edges(graph, id, kind, true).collect();
+    while let Some((next, as_test)) = frontier.pop() {
+        if found.insert((next.clone(), as_test)) {
+            frontier.extend(expand_upstream_edges(graph, &next, kind, as_test));
         }
     }
-    graph.order.iter().filter(|v| found.contains(*v)).cloned().collect()
+    let mut out: Vec<UpstreamTarget> = graph
+        .test_order
+        .iter()
+        .filter(|v| found.contains(&((*v).clone(), true)))
+        .map(|v| UpstreamTarget { variant: v.clone(), test: true })
+        .collect();
+    out.extend(
+        graph
+            .order
+            .iter()
+            .filter(|v| found.contains(&((*v).clone(), false)))
+            .map(|v| UpstreamTarget { variant: v.clone(), test: false }),
+    );
+    out
+}
+
+/// Upstream workspace variants collapsed to one entry `(variant, include_test)` per variant in
+/// `graph.order`.
+pub(crate) fn collapsed_upstream_variants(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<(String, bool)> {
+    let mut by_variant: BTreeMap<String, bool> = BTreeMap::new();
+    for u in upstream_targets(graph, id, kind) {
+        by_variant.entry(u.variant).and_modify(|prev| *prev |= u.test).or_insert(u.test);
+    }
+    graph.order.iter().filter_map(|vid| by_variant.get(vid).map(|&test| (vid.clone(), test))).collect()
+}
+
+/// Upstream workspace variants on a classpath, in dependency order.
+pub fn upstream_variants(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<String> {
+    collapsed_upstream_variants(graph, id, kind).into_iter().map(|(v, _)| v).collect()
 }
 
 /// What a lock is resolved for: its system set and JDK (design §5.4, "Systems").
@@ -736,7 +778,7 @@ fn install_moving(
     for v in ws.variants() {
         let entry = if stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
-                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_variants(graph, &v.id, kind))
+                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_targets(graph, &v.id, kind))
             };
             VariantLock {
                 inputs_hash: hashes[&v.id].clone(),
@@ -860,8 +902,9 @@ impl Resolution {
     }
 
     /// The locked classpath: `modules` (upstream workspace variants, on every system) first.
-    fn classpath(&self, modules: Vec<String>) -> Classpath {
-        let module_entries = || modules.iter().map(|m| ClasspathEntry::Module { module: m.clone() });
+    fn classpath(&self, modules: Vec<UpstreamTarget>) -> Classpath {
+        let module_entries =
+            || modules.iter().map(|m| ClasspathEntry::Module { module: m.variant.clone(), test: m.test });
         match self {
             Resolution::Merged(list) => {
                 Classpath::List(
@@ -902,10 +945,12 @@ mod tests {
     fn upstreams_by_distance_not_global_order() {
         use crate::graph::{Edge, Graph};
         use crate::workspace::Scope;
-        let e = |from: &str, to: &str| Edge { from: from.into(), to: to.into(), scope: Scope::Compile };
+        let e =
+            |from: &str, to: &str| Edge { from: from.into(), to: to.into(), scope: Scope::Compile, target_test: false };
         // R depends on A and B; B depends on C. A is nearer than C whatever the global order.
         let graph = Graph {
             order: vec!["A".into(), "C".into(), "B".into(), "R".into()],
+            test_order: vec!["A".into(), "B".into(), "C".into(), "R".into()],
             edges: vec![e("R", "A"), e("R", "B"), e("B", "C")],
         };
         assert_eq!(upstream_by_distance(&graph, "R", ClasspathKind::Compile), vec!["A", "B", "C"]);
@@ -1238,15 +1283,16 @@ mod tests {
             (art("g:a:1"), None),
             (art("g:n:1:linux-x86_64"), Some(vec!["linux-x86_64".into()])),
         ]);
-        let cp = merged.classpath(vec!["util@jvm-3".into()]);
+        let u = |id: &str| UpstreamTarget { variant: id.into(), test: false };
+        let cp = merged.classpath(vec![u("util@jvm-3")]);
         assert_eq!(cp.project("linux-x86_64").len(), 3);
         assert_eq!(cp.project("linux-aarch64").len(), 2);
         assert_eq!(cp.common().len(), 2, "the module and g:a:1");
         let by = Resolution::BySystem(
             [("linux-x86_64".to_string(), vec![art("g:a:1")]), ("macos-aarch64".to_string(), vec![])].into(),
         );
-        let cp = by.classpath(vec!["util@jvm-3".into()]);
-        assert_eq!(cp.project("macos-aarch64"), [ClasspathEntry::Module { module: "util@jvm-3".into() }]);
+        let cp = by.classpath(vec![u("util@jvm-3")]);
+        assert_eq!(cp.project("macos-aarch64"), [ClasspathEntry::Module { module: "util@jvm-3".into(), test: false }]);
         assert_eq!(by.artifacts().len(), 1);
     }
 
@@ -1973,10 +2019,16 @@ mod tests {
             "b@jvm".into(),
             VariantLock {
                 inputs_hash: new_hash.clone(),
-                compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
-                runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
-                test_compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
-                test_runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }]),
+                compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }]),
+                runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }]),
+                test_compile_classpath: Classpath::plain([ClasspathEntry::Module {
+                    module: "a@jvm".into(),
+                    test: false,
+                }]),
+                test_runtime_classpath: Classpath::plain([ClasspathEntry::Module {
+                    module: "a@jvm".into(),
+                    test: false,
+                }]),
                 ..Default::default()
             },
         );
@@ -2003,7 +2055,7 @@ mod tests {
         assert_eq!(final_lock.variants["b@jvm"].inputs_hash, new_hash);
         assert_eq!(
             final_lock.variants["b@jvm"].compile_classpath,
-            Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into() }])
+            Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }])
         );
     }
 
@@ -2028,5 +2080,51 @@ mod tests {
         std::fs::write(&lock_path, ours).unwrap();
         rollback_lockfile(dir.path(), None, Some(ours));
         assert!(!lock_path.exists());
+    }
+
+    #[test]
+    fn upstream_targets_and_inputs_hash_follow_workspace_test_transitively() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("scpm-workspace.yaml"), "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\n")
+            .unwrap();
+        for (m, body) in [
+            ("a", "testDependencies:\n  org.scalameta::munit: 1.2.1\n"),
+            ("b", "testDependencies:\n  a: workspace:test\n"),
+            ("c", "testDependencies:\n  b: workspace:test\n"),
+            ("d", "dependencies:\n  a: workspace:*\n"),
+        ] {
+            let p = root.join("modules").join(m);
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("scpm.yaml"), body).unwrap();
+        }
+        let ws = crate::workspace::load(root).unwrap();
+        let graph = Graph::build(&ws).unwrap();
+
+        let ups_c = upstream_targets(&graph, "c@jvm-3", ClasspathKind::TestCompile);
+        assert_eq!(
+            ups_c,
+            vec![
+                UpstreamTarget { variant: "a@jvm-3".into(), test: true },
+                UpstreamTarget { variant: "b@jvm-3".into(), test: true },
+                UpstreamTarget { variant: "a@jvm-3".into(), test: false },
+                UpstreamTarget { variant: "b@jvm-3".into(), test: false },
+            ]
+        );
+        // Main classpaths remain unaffected by `workspace:test`.
+        assert!(upstream_targets(&graph, "c@jvm-3", ClasspathKind::Compile).is_empty());
+
+        let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "25".into() };
+        let c_before = inputs_hash(&ws, &graph, ws.variant("c@jvm-3").unwrap(), &[], &ctx);
+        let d_before = inputs_hash(&ws, &graph, ws.variant("d@jvm-3").unwrap(), &[], &ctx);
+
+        // Changing `a`'s testDependencies must invalidate `c` (via `workspace:test`), NOT `d` (`workspace:*`).
+        std::fs::write(root.join("modules/a/scpm.yaml"), "testDependencies:\n  org.scalameta::munit: 1.2.2\n").unwrap();
+        let ws2 = crate::workspace::load(root).unwrap();
+        let graph2 = Graph::build(&ws2).unwrap();
+        let c_after = inputs_hash(&ws2, &graph2, ws2.variant("c@jvm-3").unwrap(), &[], &ctx);
+        let d_after = inputs_hash(&ws2, &graph2, ws2.variant("d@jvm-3").unwrap(), &[], &ctx);
+        assert_ne!(c_before, c_after, "c should re-lock when upstream a testDependencies changes");
+        assert_eq!(d_before, d_after, "d uses workspace:* so its inputsHash must not change");
     }
 }

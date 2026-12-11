@@ -13,7 +13,9 @@ use crate::resolver::ResolveRequest;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
 
 use super::lock::interval_contains;
-use super::{ClasspathKind, InstallError, LockContext, ZINC_VERSION, upstream_by_distance, upstream_variants};
+use super::{
+    ClasspathKind, InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance,
+};
 
 pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
     serde_json::json!({ "systems": ctx.systems, "jdk": ctx.jdk })
@@ -72,10 +74,13 @@ struct VariantInputs<'a> {
     compiler_plugins: Vec<DependencyInput<'a>>,
     boms: Vec<DependencyInput<'a>>,
     workspace_dependencies: Vec<(&'a Scope, &'a str)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    test_workspace_dependencies: Vec<&'a str>,
 }
 
 /// What a downstream variant's joint resolution consumes from an upstream variant: its compile
-/// and runtime dependencies, BOMs and Scala version (never test/provided deps or plugins).
+/// and runtime dependencies, BOMs and Scala version (plus test/provided deps when `test` is true
+/// via `workspace:test`).
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UpstreamInputs<'a> {
@@ -84,6 +89,8 @@ struct UpstreamInputs<'a> {
     scala: Option<&'a str>,
     dependencies: Vec<DependencyInput<'a>>,
     boms: Vec<DependencyInput<'a>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    test: bool,
 }
 
 #[derive(Serialize)]
@@ -122,10 +129,16 @@ fn variant_inputs(v: &Variant) -> VariantInputs<'_> {
         compiler_plugins: v.compiler_plugins.iter().map(DependencyInput::from).collect(),
         boms: v.boms.iter().map(DependencyInput::from).collect(),
         workspace_dependencies: v.workspace_dependencies.iter().map(|d| (&d.scope, d.module.as_str())).collect(),
+        test_workspace_dependencies: v
+            .workspace_dependencies
+            .iter()
+            .filter(|d| d.test)
+            .map(|d| d.module.as_str())
+            .collect(),
     }
 }
 
-fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
+fn upstream_inputs(v: &Variant, kind: ClasspathKind, include_test: bool) -> UpstreamInputs<'_> {
     UpstreamInputs {
         id: &v.id,
         platform: v.platform,
@@ -133,10 +146,17 @@ fn upstream_inputs(v: &Variant) -> UpstreamInputs<'_> {
         dependencies: v
             .dependencies
             .iter()
-            .filter(|d| matches!(d.scope, Scope::Compile | Scope::Runtime))
+            .filter(|d| {
+                if include_test {
+                    kind.own_scopes().contains(&d.scope)
+                } else {
+                    matches!(d.scope, Scope::Compile | Scope::Runtime)
+                }
+            })
             .map(DependencyInput::from)
             .collect(),
         boms: v.boms.iter().map(DependencyInput::from).collect(),
+        test: include_test,
     }
 }
 
@@ -156,8 +176,11 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
     let upstream: BTreeMap<&str, Vec<UpstreamInputs<'_>>> = ClasspathKind::ALL
         .iter()
         .map(|k| {
-            let closure = upstream_variants(graph, &v.id, *k);
-            (k.name(), closure.iter().filter_map(|id| ws.variant(id)).map(upstream_inputs).collect())
+            let closure = collapsed_upstream_variants(graph, &v.id, *k);
+            (
+                k.name(),
+                closure.iter().filter_map(|(id, test)| ws.variant(id).map(|u| upstream_inputs(u, *k, *test))).collect(),
+            )
         })
         .collect();
     let overrides: Vec<String> = ws.config.overrides.iter().map(|(k, v)| format!("{k}:{v}")).collect();
@@ -269,7 +292,7 @@ pub(crate) fn classpath_request(
     for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
         add_dependency(&mut req, v, dep);
     }
-    let upstreams = upstream_variants(graph, &v.id, kind);
+    let upstreams = collapsed_upstream_variants(graph, &v.id, kind);
     // One version per BOM coordinate (coursier applies the first `--bom` it is given): the
     // variant's own BOM wins, then upstreams by dependency distance (nearest first).
     let mut boms: Vec<String> = Vec::new();
@@ -282,9 +305,10 @@ pub(crate) fn classpath_request(
             }
         }
     }
-    for up_id in upstreams {
+    for (up_id, include_test) in upstreams {
         let up = ws.variant(&up_id).expect("graph ids are variants");
-        for dep in up.dependencies.iter().filter(|d| kind.upstream_scopes().contains(&d.scope)) {
+        let scopes = if include_test { kind.own_scopes() } else { kind.upstream_scopes() };
+        for dep in up.dependencies.iter().filter(|d| scopes.contains(&d.scope)) {
             add_dependency(&mut req, up, dep);
         }
     }
@@ -415,8 +439,10 @@ fn native_specs(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind)
     for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
         add(v, dep);
     }
-    for up in upstream_variants(graph, &v.id, kind).iter().filter_map(|id| ws.variant(id)) {
-        for dep in up.dependencies.iter().filter(|d| kind.upstream_scopes().contains(&d.scope)) {
+    for (up_id, include_test) in collapsed_upstream_variants(graph, &v.id, kind) {
+        let Some(up) = ws.variant(&up_id) else { continue };
+        let scopes = if include_test { kind.own_scopes() } else { kind.upstream_scopes() };
+        for dep in up.dependencies.iter().filter(|d| scopes.contains(&d.scope)) {
             add(up, dep);
         }
     }

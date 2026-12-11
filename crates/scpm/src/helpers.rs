@@ -2,13 +2,13 @@
 //!
 //! Release builds embed scpm's 2 helper JARs (`scpm-compile-worker.jar`, `scpm-test-runner.jar`)
 //! directly into the binary via `build.rs` (`SCPM_EMBED_HELPERS_DIR`) and materialize them
-//! atomically into `<cache>/scpm/helpers/<sha256>.jar` on demand (zero network).
+//! atomically into `<scpm-cache>/helpers/<sha256>.jar` on demand (zero network).
 //!
 //! Where a helper's jar comes from, in order:
 //! 1. its environment variable ([`Helper::env_var`]), for development;
 //! 2. a source checkout's own build above the running binary, when no helpers were embedded
 //!    (development builds);
-//! 3. embedded JARs materialized into `<cache>/scpm/helpers/<sha256>.jar`.
+//! 3. embedded JARs materialized into `<scpm-cache>/helpers/<sha256>.jar`.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -92,11 +92,11 @@ pub struct Jars {
     pub pinned: Option<Vec<String>>,
 }
 
-/// `<cache>/scpm/helpers`: the materialized embedded jars, named by their sha256.
+/// `<scpm-cache>/helpers`: the materialized embedded jars, named by their sha256.
 pub fn cache_dir() -> Result<PathBuf, HelperError> {
-    dirs::cache_dir()
-        .map(|c| c.join("scpm/helpers"))
-        .ok_or_else(|| HelperError::Setup("cannot find the user cache directory".into()))
+    crate::cache::scpm_cache_dir()
+        .map(|c| c.join("helpers"))
+        .ok_or_else(|| HelperError::Setup("cannot find the user cache directory; set SCPM_CACHE_DIR".into()))
 }
 
 /// `helper`'s jar (see the module docs for where it comes from).

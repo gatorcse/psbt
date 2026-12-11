@@ -43,6 +43,7 @@ pub mod selector;
 pub mod semver;
 pub mod system;
 pub mod testing;
+pub mod testkit;
 pub mod version;
 pub mod version_scheme;
 pub mod why;

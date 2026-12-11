@@ -113,7 +113,13 @@ pub(crate) fn push_classpath_entry(
 ) {
     required.push(cp.len());
     match entry {
-        ClasspathEntry::Module { module } => {
+        ClasspathEntry::Module { module, test: true } => {
+            cp.push(test_classes_dir(&tc.ws.root, module));
+            if let Some(up) = tc.ws.variant(module) {
+                cp.extend(existing_resource_dirs(&tc.ws.root, &up.test_resources));
+            }
+        }
+        ClasspathEntry::Module { module, test: false } => {
             cp.push(classes_dir(&tc.ws.root, module));
             if let Some(up) = tc.ws.variant(module) {
                 cp.extend(existing_resource_dirs(&tc.ws.root, &up.resources));
@@ -642,7 +648,14 @@ fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant)
     if let Some(vlock) = lock.variants.get(&v.id) {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
             match entry {
-                ClasspathEntry::Module { module } => {
+                ClasspathEntry::Module { module, test: true } => {
+                    h.update(format!("MT:{module}\n").as_bytes());
+                    match fs::read_to_string(root.join(".scpm/out").join(module).join("test-fingerprint")) {
+                        Ok(fp) => h.update(format!("MTF:{fp}\n").as_bytes()),
+                        Err(_) => h.update(b"MTF:missing\n"),
+                    }
+                }
+                ClasspathEntry::Module { module, test: false } => {
                     h.update(format!("M:{module}\n").as_bytes());
                     match fs::read_to_string(root.join(".scpm/out").join(module).join("fingerprint")) {
                         Ok(fp) => h.update(format!("MF:{fp}\n").as_bytes()),
@@ -793,6 +806,7 @@ mod tests {
             crate::lockfile::VariantLock {
                 test_runtime_classpath: crate::lockfile::Classpath::plain([ClasspathEntry::Module {
                     module: "rtlib@jvm".into(),
+                    test: false,
                 }]),
                 ..Default::default()
             },

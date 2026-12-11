@@ -1,6 +1,6 @@
 //! Pure conversion from `SbtBuildExport` into an `ImportPlan` (`scpm-workspace.yaml` + `scpm.yaml`s).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
@@ -60,6 +60,12 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
     let export_root = if export.root_base.is_empty() { root.to_path_buf() } else { PathBuf::from(&export.root_base) };
 
     // 1. Classify and filter projects.
+    let mut depended_on_ids: HashSet<&str> = HashSet::new();
+    for p in &export.projects {
+        for d in &p.dependencies {
+            depended_on_ids.insert(d.project.as_str());
+        }
+    }
     let mut candidates: Vec<(&SbtProjectExport, String)> = Vec::new();
     let mut seen_bases: HashMap<String, String> = HashMap::new();
 
@@ -97,7 +103,7 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
             continue;
         }
 
-        if is_empty_aggregate(root, &rel_dir, proj) {
+        if is_empty_aggregate(root, &rel_dir, proj, &depended_on_ids) {
             skipped_aggregates.push(proj.id.clone());
             skipped_projects.insert(proj.id.clone(), "empty aggregate project".to_string());
             continue;
@@ -321,7 +327,7 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
     };
 
     let repositories = collect_repositories(export, &mut warnings);
-    let overrides = collect_overrides(export, &mut warnings);
+    let overrides = collect_overrides(export, &skipped_projects, &mut warnings);
     let ide_semanticdb = raw_modules.iter().any(|m| m.semanticdb).then_some(true);
 
     let mut catalog: IndexMap<String, Ver> = IndexMap::new();
@@ -476,7 +482,14 @@ pub fn plan_import(root: &Path, export: &SbtBuildExport, opts: &ImportOptions) -
         })
     };
 
+    dedup_warnings(&mut warnings);
+
     Ok(ImportPlan { single_module, workspace, modules, skipped_aggregates, plugin_mappings, warnings })
+}
+
+fn dedup_warnings(warnings: &mut Vec<ImportWarning>) {
+    let mut seen = BTreeSet::new();
+    warnings.retain(|w| seen.insert((w.scope.clone(), w.message.clone(), w.help.clone())));
 }
 
 fn set_dep_version(spec: &mut DepSpec, v: Ver) {
@@ -526,17 +539,21 @@ fn has_any_supported_scala(proj: &SbtProjectExport) -> bool {
     declared.iter().any(|v| ScalaVersion::parse(v).is_ok())
 }
 
-fn is_empty_aggregate(root: &Path, rel_dir: &str, proj: &SbtProjectExport) -> bool {
-    if proj.aggregate.is_empty() || proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty()) {
+fn is_empty_aggregate(root: &Path, rel_dir: &str, proj: &SbtProjectExport, depended_on_ids: &HashSet<&str>) -> bool {
+    if proj.aggregate.is_empty()
+        || proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty())
+        || depended_on_ids.contains(proj.id.as_str())
+    {
         return false;
     }
     if !proj.dependencies.is_empty() {
         return false;
     }
-    let has_explicit_deps = proj
-        .snapshots
-        .iter()
-        .any(|s| s.library_dependencies.iter().any(|d| !is_auto_scala_dep(d) && !is_internal_sbt_config(d)));
+    let has_explicit_deps = proj.snapshots.iter().any(|s| {
+        s.library_dependencies
+            .iter()
+            .any(|d| !is_auto_scala_dep(d) && !is_internal_sbt_config(d) && !is_aggregate_injected_config(d))
+    });
     if has_explicit_deps {
         return false;
     }
@@ -585,6 +602,28 @@ fn is_internal_sbt_config(d: &SbtModuleDep) -> bool {
         d.configurations.as_deref().map(str::trim),
         Some("scala-tool" | "scala-doc-tool" | "zinc-tool" | "scalafix" | "scalafmt" | "scala-tool->default(compile)")
     )
+}
+
+fn is_aggregate_injected_config(d: &SbtModuleDep) -> bool {
+    let Some(cfg) = d.configurations.as_deref().map(str::trim) else {
+        return false;
+    };
+    cfg.eq_ignore_ascii_case("provided") || cfg.eq_ignore_ascii_case("plugin") || cfg.starts_with("plugin->")
+}
+
+fn is_managed_scala_artifact(d: &SbtModuleDep) -> bool {
+    d.organization == "org.scala-lang"
+        && matches!(
+            d.name.as_str(),
+            "scala-library"
+                | "scala-compiler"
+                | "scala-reflect"
+                | "scala3-library"
+                | "scala3-compiler"
+                | "tasty-core"
+                | "scala3-interfaces"
+                | "scala3-tasty-inspector"
+        )
 }
 
 fn choose_module_name(proj: &SbtProjectExport, rel_dir: &str, root: &Path) -> String {
@@ -762,8 +801,9 @@ fn convert_one_snapshot(
     // Workspace project dependencies:
     for dep in &proj.dependencies {
         if let Some(target_mod) = sbt_to_module.get(&dep.project) {
-            let scopes = parse_project_dep_scopes(&proj.id, &dep.project, dep.configuration.as_deref(), warnings);
-            for sc in scopes {
+            let scopes =
+                parse_project_dep_scopes(&proj.id, &dep.project, target_mod, dep.configuration.as_deref(), warnings);
+            for (sc, target_test) in scopes {
                 let target_map = match sc {
                     DepScope::Compile => &mut dependencies,
                     DepScope::Provided => &mut provided_dependencies,
@@ -771,7 +811,8 @@ fn convert_one_snapshot(
                     DepScope::Test => &mut test_dependencies,
                     DepScope::Plugin => continue,
                 };
-                target_map.insert(target_mod.clone(), DepSpec::Version(Ver("workspace:*".into())));
+                let spec = if target_test { "workspace:test" } else { "workspace:*" };
+                target_map.insert(target_mod.clone(), DepSpec::Version(Ver(spec.into())));
             }
         } else if let Some(reason) = skipped_projects.get(&dep.project) {
             warnings.push(ImportWarning {
@@ -949,27 +990,70 @@ fn convert_one_snapshot(
 fn parse_project_dep_scopes(
     from_id: &str,
     to_id: &str,
+    to_mod: &str,
     config: Option<&str>,
     warnings: &mut Vec<ImportWarning>,
-) -> Vec<DepScope> {
+) -> Vec<(DepScope, bool)> {
     let Some(raw) = config.map(str::trim).filter(|s| !s.is_empty()) else {
-        return vec![DepScope::Compile];
+        return vec![(DepScope::Compile, false)];
     };
-    let mut scopes = Vec::new();
+    let mut by_scope: BTreeMap<DepScope, bool> = BTreeMap::new();
+    let mut record = |sc: DepScope, test_target: bool| {
+        by_scope.entry(sc).and_modify(|prev| *prev |= test_target).or_insert(test_target);
+    };
     let mut has_test_to_test = false;
     for part in raw.split(';') {
         let p = part.trim().to_ascii_lowercase();
         let (lhs, rhs) = p.split_once("->").unwrap_or((&p, "compile"));
-        if rhs.contains("test") {
-            has_test_to_test = true;
-        }
+        let rhs_is_test = rhs.contains("test");
         match lhs.trim() {
-            "compile" | "" => scopes.push(DepScope::Compile),
-            "provided" => scopes.push(DepScope::Provided),
-            "runtime" => scopes.push(DepScope::Runtime),
-            "test" => scopes.push(DepScope::Test),
+            "compile" | "" => {
+                if rhs_is_test {
+                    warnings.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!(
+                            "`{from_id}` depends on `{to_id}` with `{p}`; scpm allows `workspace:test` only in `testDependencies`"
+                        ),
+                        help: None,
+                    });
+                }
+                record(DepScope::Compile, false);
+            }
+            "provided" => {
+                if rhs_is_test {
+                    warnings.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!(
+                            "`{from_id}` depends on `{to_id}` with `{p}`; scpm allows `workspace:test` only in `testDependencies`"
+                        ),
+                        help: None,
+                    });
+                }
+                record(DepScope::Provided, false);
+            }
+            "runtime" => {
+                if rhs_is_test {
+                    warnings.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!(
+                            "`{from_id}` depends on `{to_id}` with `{p}`; scpm allows `workspace:test` only in `testDependencies`"
+                        ),
+                        help: None,
+                    });
+                }
+                record(DepScope::Runtime, false);
+            }
+            "test" => {
+                if rhs_is_test {
+                    has_test_to_test = true;
+                }
+                record(DepScope::Test, rhs_is_test);
+            }
             "it" | "integrationtest" => {
-                scopes.push(DepScope::Test);
+                if rhs_is_test {
+                    has_test_to_test = true;
+                }
+                record(DepScope::Test, rhs_is_test);
                 warnings.push(ImportWarning {
                     scope: from_id.to_string(),
                     message: format!("mapped `IntegrationTest` project dependency on `{to_id}` to `testDependencies`"),
@@ -984,22 +1068,21 @@ fn parse_project_dep_scopes(
                     ),
                     help: None,
                 });
-                scopes.push(DepScope::Compile);
+                record(DepScope::Compile, false);
             }
         }
     }
     if has_test_to_test {
         warnings.push(ImportWarning {
             scope: from_id.to_string(),
-            message: format!(
-                "`{from_id}` depends on `{to_id}` with `test->test`; scpm `workspace:*` dependencies expose main outputs only"
-            ),
-            help: Some("extract shared test helpers into a regular module and depend on it in `testDependencies`".to_string()),
+            message: format!("`{from_id}` depends on `{to_id}` with `test->test` (imported as `workspace:test`)"),
+            help: Some(format!(
+                "`workspace:test` couples test compilation across modules; run `scpm convert testkit {to_mod}` to \
+                 extract shared test helpers into a dedicated testkit module"
+            )),
         });
     }
-    scopes.sort();
-    scopes.dedup();
-    scopes
+    by_scope.into_iter().collect()
 }
 
 fn parse_external_dep_scopes(
@@ -1798,16 +1881,26 @@ fn sanitize_repo_id(name: &str) -> String {
     if s.is_empty() { "repo".into() } else { s }
 }
 
-fn collect_overrides(export: &SbtBuildExport, warnings: &mut Vec<ImportWarning>) -> IndexMap<String, Ver> {
+fn collect_overrides(
+    export: &SbtBuildExport,
+    skipped_projects: &HashMap<String, String>,
+    warnings: &mut Vec<ImportWarning>,
+) -> IndexMap<String, Ver> {
     let mut all: Vec<(&str, &SbtModuleDep)> =
         export.build_dependency_overrides.iter().map(|d| ("workspace", d)).collect();
     for p in &export.projects {
+        if skipped_projects.contains_key(&p.id) {
+            continue;
+        }
         for d in &p.dependency_overrides {
             all.push((p.id.as_str(), d));
         }
     }
     let mut out: IndexMap<String, Ver> = IndexMap::new();
     for (scope, dep) in all {
+        if is_auto_scala_dep(dep) || is_managed_scala_artifact(dep) {
+            continue;
+        }
         let Some(coord) = format_coord(scope, dep, None, true, warnings) else { continue };
         let rev = dep.revision.trim();
         if !matches!(VersionSpec::parse(rev), Ok(VersionSpec::Exact { .. })) {
@@ -1876,5 +1969,111 @@ mod tests {
             vec!["modules/*"]
         );
         assert_eq!(compute_modules_patterns(tmp.path(), &["core".into(), "app".into()]), vec!["app", "core"]);
+    }
+
+    #[test]
+    fn skips_empty_aggregate_with_provided_and_plugin_deps_and_filters_scala_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("core/src/main/scala")).unwrap();
+        fs::write(root.join("core/src/main/scala/Core.scala"), "object Core\n").unwrap();
+
+        let export = SbtBuildExport {
+            sbt_version: "1.13.2".into(),
+            root_base: root.display().to_string(),
+            root_project_id: "root".into(),
+            projects: vec![
+                SbtProjectExport {
+                    id: "root".into(),
+                    name: "root".into(),
+                    base: root.display().to_string(),
+                    is_root: true,
+                    aggregate: vec!["core".into()],
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot {
+                        scala_version: Some("2.13.18".into()),
+                        library_dependencies: vec![
+                            SbtModuleDep {
+                                organization: "org.typelevel".into(),
+                                name: "scalac-compat-annotation".into(),
+                                revision: "0.1.4".into(),
+                                cross_version: "binary".into(),
+                                configurations: Some("provided".into()),
+                                ..Default::default()
+                            },
+                            SbtModuleDep {
+                                organization: "org.typelevel".into(),
+                                name: "kind-projector".into(),
+                                revision: "0.13.4".into(),
+                                cross_version: "full".into(),
+                                configurations: Some("plugin->default(compile)".into()),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "core".into(),
+                    name: "core".into(),
+                    base: root.join("core").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    dependency_overrides: vec![
+                        SbtModuleDep {
+                            organization: "org.scala-lang".into(),
+                            name: "scala3-compiler".into(),
+                            revision: "2.13.18".into(),
+                            cross_version: "binary".into(),
+                            ..Default::default()
+                        },
+                        SbtModuleDep {
+                            organization: "org.scala-lang.modules".into(),
+                            name: "scala-xml".into(),
+                            revision: "2.4.0".into(),
+                            cross_version: "binary".into(),
+                            ..Default::default()
+                        },
+                    ],
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let plan = plan_import(root, &export, &ImportOptions::default()).unwrap();
+        assert_eq!(plan.skipped_aggregates, vec!["root"]);
+        assert_eq!(plan.modules.len(), 1);
+        assert_eq!(plan.modules[0].name, "core");
+        let ws = plan.workspace.unwrap();
+        assert!(!ws.overrides.contains_key("org.scala-lang::scala3-compiler"));
+        assert_eq!(ws.overrides.get("org.scala-lang.modules::scala-xml").map(|v| v.as_str()), Some("2.4.0"));
+    }
+
+    #[test]
+    fn maps_test_to_test_and_emits_testkit_recommendation() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            parse_project_dep_scopes("app", "coreProj", "core", Some("compile->compile;test->test"), &mut warnings),
+            vec![(DepScope::Compile, false), (DepScope::Test, true)]
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("workspace:test"), "{warnings:?}");
+        assert!(warnings[0].help.as_deref().unwrap_or("").contains("scpm convert testkit core"), "{warnings:?}");
+
+        let mut warnings2 = Vec::new();
+        assert_eq!(
+            parse_project_dep_scopes("app", "coreProj", "core", Some("test->test"), &mut warnings2),
+            vec![(DepScope::Test, true)]
+        );
+        assert_eq!(
+            parse_project_dep_scopes("app", "coreProj", "core", Some("test->compile"), &mut Vec::new()),
+            vec![(DepScope::Test, false)]
+        );
     }
 }

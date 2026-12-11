@@ -62,7 +62,12 @@ pub fn render_workspace_yaml(ws: &WorkspacePlan) -> String {
 
 /// Renders a module `scpm.yaml` in a multi-module workspace.
 pub fn render_module_yaml(m: &ModuleFile) -> String {
-    let mut out = String::from(HEADER);
+    render_module_yaml_with_header(m, Some(HEADER))
+}
+
+/// Renders a module `scpm.yaml` with an optional comment header line.
+pub(crate) fn render_module_yaml_with_header(m: &ModuleFile, header: Option<&str>) -> String {
+    let mut out = header.map(str::to_string).unwrap_or_default();
     let sections = render_module_sections(m, None);
     out.push_str(&sections.join("\n"));
     out
@@ -89,6 +94,21 @@ fn render_module_sections(m: &ModuleFile, single_ws: Option<&WorkspacePlan>) -> 
     }
     if let Some(ver) = &m.version {
         let _ = writeln!(header_lines, "version: {}", yaml_ver(ver));
+    }
+    if !m.extends.is_empty() {
+        header_lines.push_str(&render_string_list("extends", &m.extends, 0));
+    }
+    if !m.platforms.is_empty() {
+        let plats: Vec<String> = m
+            .platforms
+            .iter()
+            .map(|p| match p {
+                crate::platform::Platform::Jvm => "jvm".to_string(),
+                crate::platform::Platform::Js => "js".to_string(),
+                crate::platform::Platform::Native => "native".to_string(),
+            })
+            .collect();
+        header_lines.push_str(&render_string_list("platforms", &plats, 0));
     }
     if let Some(scala) = &m.scala {
         match scala {
@@ -147,6 +167,14 @@ fn render_module_sections(m: &ModuleFile, single_ws: Option<&WorkspacePlan>) -> 
         }
     }
 
+    if !m.boms.is_empty() {
+        let mut s = String::from("boms:\n");
+        for (k, v) in &m.boms {
+            let _ = writeln!(s, "  {}: {}", yaml_key(k), yaml_ver(v));
+        }
+        sections.push(s);
+    }
+
     for (key, list) in
         [("scalacOptions", &m.scalac_options), ("javacOptions", &m.javac_options), ("jvmOptions", &m.jvm_options)]
     {
@@ -202,6 +230,12 @@ fn render_variant_overlay(m: &ModuleFile, indent: usize) -> String {
     ] {
         if !map.is_empty() {
             s.push_str(&render_dep_map(key, map, indent));
+        }
+    }
+    if !m.boms.is_empty() {
+        let _ = writeln!(s, "{pad}boms:");
+        for (k, v) in &m.boms {
+            let _ = writeln!(s, "{pad}  {}: {}", yaml_key(k), yaml_ver(v));
         }
     }
     for (key, list) in [("scalacOptions", &m.scalac_options), ("javacOptions", &m.javac_options)] {

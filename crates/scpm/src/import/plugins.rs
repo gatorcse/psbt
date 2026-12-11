@@ -29,13 +29,18 @@ pub struct PluginMappingReport {
     pub help: Option<String>,
 }
 
-/// Whether `fqcn` is an internal/built-in sbt plugin (`sbt.plugins.*` or `sbt.*Plugin`).
+/// Whether `fqcn` is an internal/built-in sbt plugin (`sbt.plugins.*`, `sbt.*Plugin`,
+/// or `scpm`'s own temporary export plugin).
 pub fn is_builtin_sbt_plugin(fqcn: &str) -> bool {
     let norm = fqcn.trim_end_matches('$');
     norm.starts_with("sbt.plugins.")
         || matches!(
             norm,
-            "sbt.ScriptedPlugin" | "sbt.nio.FileStamper" | "sbt.JUnitXmlReportPlugin" | "sbt.DependencyTreePlugin"
+            "sbt.ScriptedPlugin"
+                | "sbt.nio.FileStamper"
+                | "sbt.JUnitXmlReportPlugin"
+                | "sbt.DependencyTreePlugin"
+                | "dev.scpm.sbtimport.ScpmImportExportPlugin"
         )
 }
 
@@ -505,6 +510,7 @@ mod tests {
             id: "core".into(),
             auto_plugins: vec![
                 "sbt.plugins.JvmPlugin$".into(),
+                "dev.scpm.sbtimport.ScpmImportExportPlugin$".into(),
                 "org.scalafmt.sbt.ScalafmtPlugin$".into(),
                 "sbtbuildinfo.BuildInfoPlugin$".into(),
                 "com.example.CustomCompanyPlugin$".into(),

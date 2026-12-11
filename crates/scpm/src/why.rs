@@ -12,7 +12,7 @@ use serde::Serialize;
 
 use crate::cache;
 use crate::graph::Graph;
-use crate::install::{ClasspathKind, InstallError, classpath_request, upstream_variants};
+use crate::install::{ClasspathKind, InstallError, classpath_request, collapsed_upstream_variants};
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::workspace::{Dependency, Variant, Workspace};
 
@@ -192,8 +192,8 @@ pub fn why(
         let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, &lock.jdk);
         let modules: BTreeSet<String> =
             found.iter().map(|k| k.split(':').take(2).collect::<Vec<_>>().join(":")).collect();
-        let mut owners = vec![id.clone()];
-        owners.extend(upstream_variants(graph, id, ClasspathKind::TestRuntime));
+        let mut owners: Vec<(String, bool)> = vec![(id.clone(), true)];
+        owners.extend(collapsed_upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
         ran_resolver = true;
         let dependency_graph = crate::resolver::Resolver::shared()
@@ -209,8 +209,8 @@ pub fn why(
                 let declared_by = declared_by(ws, id, &owners, &root_mod);
                 let mut evictions: Vec<Eviction> = Vec::new();
                 if let Some(resolved) = version_of(&chain[0]) {
-                    for owner in &owners {
-                        if let Some(requested) = root_requested_version(ws, id, owner, &root_mod)
+                    for (owner, include_test) in &owners {
+                        if let Some(requested) = root_requested_version(ws, id, owner, *include_test, &root_mod)
                             && !requested.is_empty()
                             && requested != resolved
                         {
@@ -260,12 +260,12 @@ pub fn why(
 
 /// The first of `owners` (the variant `id`, then its upstream variants) whose declaration of
 /// `root` (`org:name`) is part of `id`'s test runtime request: the variant's own in every scope,
-/// an upstream variant's only in the scopes it passes downstream (never provided or test).
-fn declared_by(ws: &Workspace, id: &str, owners: &[String], root: &str) -> String {
+/// an upstream variant's in `own_scopes` if reached via `workspace:test`, else in `upstream_scopes`.
+fn declared_by(ws: &Workspace, id: &str, owners: &[(String, bool)], root: &str) -> String {
     owners
         .iter()
-        .find(|o| {
-            let scopes = if o.as_str() == id {
+        .find(|(o, include_test)| {
+            let scopes = if o.as_str() == id || *include_test {
                 ClasspathKind::TestRuntime.own_scopes()
             } else {
                 ClasspathKind::TestRuntime.upstream_scopes()
@@ -276,14 +276,14 @@ fn declared_by(ws: &Workspace, id: &str, owners: &[String], root: &str) -> Strin
                     .any(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)
             })
         })
-        .map_or(id, String::as_str)
+        .map_or(id, |(o, _)| o.as_str())
         .to_string()
 }
 
 /// The requested version of a direct dependency `root` (`org:name`) declared by `owner` on `id`'s
 /// test runtime classpath.
-fn root_requested_version(ws: &Workspace, id: &str, owner: &str, root: &str) -> Option<String> {
-    let scopes = if owner == id {
+fn root_requested_version(ws: &Workspace, id: &str, owner: &str, include_test: bool, root: &str) -> Option<String> {
+    let scopes = if owner == id || include_test {
         ClasspathKind::TestRuntime.own_scopes()
     } else {
         ClasspathKind::TestRuntime.upstream_scopes()
@@ -324,12 +324,16 @@ mod tests {
             std::fs::write(dir.path().join("modules").join(name).join("scpm.yaml"), manifest).unwrap();
         }
         let ws = crate::workspace::load(dir.path()).unwrap();
-        let owners = ["c@jvm-3".to_string(), "a@jvm-3".into(), "b@jvm-3".into()];
-        // a's provided and test dependencies never reach c's classpath; b's do.
+        let owners = [("c@jvm-3".to_string(), true), ("a@jvm-3".into(), false), ("b@jvm-3".into(), false)];
+        // a's provided and test dependencies never reach c's classpath with `workspace:*`; b's do.
         assert_eq!(declared_by(&ws, "c@jvm-3", &owners, "g:x"), "b@jvm-3");
         assert_eq!(declared_by(&ws, "c@jvm-3", &owners, "g:y"), "b@jvm-3");
+        // With `workspace:test`, a's provided and test dependencies reach c's test classpath.
+        let test_owners = [("c@jvm-3".to_string(), true), ("a@jvm-3".into(), true)];
+        assert_eq!(declared_by(&ws, "c@jvm-3", &test_owners, "g:x"), "a@jvm-3");
+        assert_eq!(declared_by(&ws, "c@jvm-3", &test_owners, "g:y"), "a@jvm-3");
         // A variant's own provided and test dependencies are on its own test classpath.
-        assert_eq!(declared_by(&ws, "a@jvm-3", &["a@jvm-3".to_string()], "g:y"), "a@jvm-3");
+        assert_eq!(declared_by(&ws, "a@jvm-3", &[("a@jvm-3".to_string(), true)], "g:y"), "a@jvm-3");
     }
 
     #[test]

@@ -215,8 +215,81 @@ object ScpmImportExportPlugin extends AutoPlugin {
       } else Nil
     }.sortBy { case (uri, p) => (if (uri == structure.root && p.id == rootUnit.root) 0 else 1, p.base.getPath, p.id) }
 
+    val isNonJvmByRef: Map[ProjectRef, Boolean] = localProjects.map { case (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      val nonJvm = proj.autoPlugins.exists { ap =>
+        val n = ap.getClass.getName.stripSuffix("$")
+        n == "org.scalajs.sbtplugin.ScalaJSPlugin" || n == "scala.scalanative.sbtplugin.ScalaNativePlugin"
+      }
+      ref -> nonJvm
+    }.toMap
+
+    val jvmProjects = localProjects.filterNot { case (unitUri, proj) =>
+      isNonJvmByRef(ProjectRef(unitUri, proj.id))
+    }
+
+    val scalaSnapshotsByProj: Map[ProjectRef, Seq[Option[String]]] = jvmProjects.map { case (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      val crossPaths = extracted.getOpt(ref / Keys.crossPaths).getOrElse(true)
+      val autoScalaLib = extracted.getOpt(ref / Keys.autoScalaLibrary).getOrElse(true)
+      val curScala = extracted.getOpt(ref / Keys.scalaVersion).filter(_.nonEmpty)
+      val crossScalas = extracted.getOpt(ref / Keys.crossScalaVersions).getOrElse(Nil).filter(_.nonEmpty)
+      val snaps: Seq[Option[String]] =
+        if (!crossPaths && !autoScalaLib) Seq(None)
+        else {
+          val raw = if (crossScalas.nonEmpty) crossScalas else curScala.toSeq
+          if (raw.nonEmpty) raw.distinct.map(Some(_)) else Seq(curScala)
+        }
+      ref -> snaps
+    }.toMap
+
+    val noPluginSettings: Seq[Setting[_]] = localProjects.flatMap { case (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      Seq(
+        ref / Keys.autoCompilerPlugins := false,
+        ref / Keys.semanticdbEnabled := false,
+        ref / Keys.libraryDependencies ~= { deps =>
+          deps.filterNot { m =>
+            m.configurations.exists { c =>
+              val t = c.trim
+              t == "plugin" || t.startsWith("plugin->")
+            }
+          }
+        }
+      )
+    }
+    val hasJavaOnlySnap: Boolean = scalaSnapshotsByProj.values.exists(_.contains(None))
+    lazy val noPluginBaseState: State = extracted.appendWithoutSession(noPluginSettings, state)
+
+    val uniqueScalaVersions: Seq[String] =
+      jvmProjects.flatMap { case (unitUri, proj) =>
+        scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).flatten
+      }.distinct
+
+    val stateForScala: Map[String, (State, State)] = uniqueScalaVersions.map { sv =>
+      val binSv = CrossVersion.binaryScalaVersion(sv)
+      val matchingRefs = jvmProjects.collect {
+        case (unitUri, proj) if scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).contains(Some(sv)) =>
+          ProjectRef(unitUri, proj.id)
+      }
+      val scalaSettings: Seq[Setting[_]] =
+        Seq(
+          ThisBuild / Keys.scalaVersion := sv,
+          ThisBuild / Keys.scalaBinaryVersion := binSv
+        ) ++ matchingRefs.flatMap { ref =>
+          Seq(
+            ref / Keys.scalaVersion := sv,
+            ref / Keys.scalaBinaryVersion := binSv
+          )
+        }
+      val snapState = extracted.appendWithoutSession(scalaSettings, state)
+      val noPluginState = Project.extract(snapState).appendWithoutSession(noPluginSettings, snapState)
+      sv -> (snapState, noPluginState)
+    }.toMap
+
     val projectJsons = localProjects.map { case (unitUri, proj) =>
       val ref = ProjectRef(unitUri, proj.id)
+      val isNonJvm = isNonJvmByRef(ref)
       val warnings = scala.collection.mutable.ListBuffer.empty[String]
       val base = canonicalPath(proj.base)
       val name = extracted.getOpt(ref / Keys.name).getOrElse(proj.id)
@@ -240,7 +313,9 @@ object ScpmImportExportPlugin extends AutoPlugin {
         case s: String => Some(s)
         case _ => None
       }
-      val pubSkip = safeRunTask(state, ref / Keys.publish / Keys.skip, warnings, s"${proj.id} / publish / skip").getOrElse(false)
+      val pubSkip =
+        if (isNonJvm) false
+        else safeRunTask(state, ref / Keys.publish / Keys.skip, warnings, s"${proj.id} / publish / skip").getOrElse(false)
       val pubArtifact = extracted.getOpt(ref / Keys.publishArtifact).getOrElse(true)
       val hasPubTo = hasUserSetting(ref, "publishTo")
       val hasCreds = hasUserSetting(ref, "credentials")
@@ -253,14 +328,22 @@ object ScpmImportExportPlugin extends AutoPlugin {
       val cFork = extracted.getOpt(ref / Compile / Keys.fork).getOrElse(false)
       val tFork = extracted.getOpt(ref / Test / Keys.fork).getOrElse(false)
 
-      val mainCls = if (hasUserSetting(ref, "mainClass")) {
+      val mainCls = if (!isNonJvm && hasUserSetting(ref, "mainClass")) {
         guardedRunTask(state, ref, "Compile", "mainClass", ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
       } else None
 
-      val compileJavaOpts = guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
-      val testJavaOpts = guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
-      val compileEnv = guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
-      val testEnv = guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
+      val compileJavaOpts =
+        if (isNonJvm) Nil
+        else guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
+      val testJavaOpts =
+        if (isNonJvm) Nil
+        else guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
+      val compileEnv =
+        if (isNonJvm) Map.empty[String, String]
+        else guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
+      val testEnv =
+        if (isNonJvm) Map.empty[String, String]
+        else guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
       val projResolvers = extracted.getOpt(ref / Keys.resolvers).getOrElse(Nil).map(encodeResolver)
       val projOverrides = extracted.getOpt(ref / Keys.dependencyOverrides).getOrElse(Nil).map(encodeDep)
 
@@ -281,18 +364,10 @@ object ScpmImportExportPlugin extends AutoPlugin {
 
       val customSettings = collectCustomSettings(structure.settings, Some(ref), isUserFile, formatScope)
 
-      val scalaSnapshots: Seq[Option[String]] =
-        if (!crossPaths && !autoScalaLib) Seq(None)
-        else {
-          val raw = if (crossScalas.nonEmpty) crossScalas else curScala.toSeq
-          if (raw.nonEmpty) raw.distinct.map(Some(_)) else Seq(curScala)
-        }
-
-      val snapshotJsons = scalaSnapshots.map { svOpt =>
-        val snapState = svOpt match {
-          case Some(sv) if !curScala.contains(sv) =>
-            extracted.appendWithoutSession(Seq(ref / Keys.scalaVersion := sv), state)
-          case _ => state
+      val snapshotJsons = if (isNonJvm) Nil else scalaSnapshotsByProj(ref).map { svOpt =>
+        val (snapState, noPluginState) = svOpt match {
+          case Some(sv) => stateForScala(sv)
+          case None => (state, if (hasJavaOnlySnap) noPluginBaseState else state)
         }
         val snapExt = Project.extract(snapState)
         val deps = snapExt.getOpt(ref / Keys.libraryDependencies).getOrElse(Nil).map(encodeDep)
@@ -301,7 +376,6 @@ object ScpmImportExportPlugin extends AutoPlugin {
         val tSrcs = snapExt.getOpt(ref / Test / Keys.unmanagedSourceDirectories).getOrElse(Nil).map(canonicalPath)
         val tRes = snapExt.getOpt(ref / Test / Keys.unmanagedResourceDirectories).getOrElse(Nil).map(canonicalPath)
 
-        val noPluginState = snapExt.appendWithoutSession(Seq(ref / Keys.autoCompilerPlugins := false), snapState)
         val cScalac = guardedRunTask(noPluginState, ref, "Compile", "scalacOptions", ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
         val tScalac = guardedRunTask(noPluginState, ref, "Test", "scalacOptions", ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
         val cJavac = guardedRunTask(snapState, ref, "Compile", "javacOptions", ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)
@@ -702,8 +776,80 @@ object ScpmImportExportPlugin extends AutoPlugin:
       else Nil
     }.sortBy { (uri, p) => (if uri == structure.root && p.id == rootUnit.root then 0 else 1, p.base.getPath, p.id) }
 
+    val isNonJvmByRef: Map[ProjectRef, Boolean] = localProjects.map { (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      val nonJvm = proj.autoPlugins.exists { ap =>
+        val n = ap.getClass.getName.stripSuffix("$")
+        n == "org.scalajs.sbtplugin.ScalaJSPlugin" || n == "scala.scalanative.sbtplugin.ScalaNativePlugin"
+      }
+      ref -> nonJvm
+    }.toMap
+
+    val jvmProjects = localProjects.filterNot { (unitUri, proj) =>
+      isNonJvmByRef(ProjectRef(unitUri, proj.id))
+    }
+
+    val scalaSnapshotsByProj: Map[ProjectRef, Seq[Option[String]]] = jvmProjects.map { (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      val crossPaths = extracted.getOpt(ref / Keys.crossPaths).getOrElse(true)
+      val autoScalaLib = extracted.getOpt(ref / Keys.autoScalaLibrary).getOrElse(true)
+      val curScala = extracted.getOpt(ref / Keys.scalaVersion).filter(_.nonEmpty)
+      val crossScalas = extracted.getOpt(ref / Keys.crossScalaVersions).getOrElse(Nil).filter(_.nonEmpty)
+      val snaps: Seq[Option[String]] =
+        if !crossPaths && !autoScalaLib then Seq(None)
+        else
+          val raw = if crossScalas.nonEmpty then crossScalas else curScala.toSeq
+          if raw.nonEmpty then raw.distinct.map(Some(_)) else Seq(curScala)
+      ref -> snaps
+    }.toMap
+
+    val noPluginSettings: Seq[Setting[?]] = localProjects.flatMap { (unitUri, proj) =>
+      val ref = ProjectRef(unitUri, proj.id)
+      Seq(
+        ref / Keys.autoCompilerPlugins := false,
+        ref / Keys.semanticdbEnabled := false,
+        ref / Keys.libraryDependencies ~= { deps =>
+          deps.filterNot { m =>
+            m.configurations.exists { c =>
+              val t = c.trim
+              t == "plugin" || t.startsWith("plugin->")
+            }
+          }
+        }
+      )
+    }
+    val hasJavaOnlySnap: Boolean = scalaSnapshotsByProj.values.exists(_.contains(None))
+    lazy val noPluginBaseState: State = extracted.appendWithoutSession(noPluginSettings, state)
+
+    val uniqueScalaVersions: Seq[String] =
+      jvmProjects.flatMap { (unitUri, proj) =>
+        scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).flatten
+      }.distinct
+
+    val stateForScala: Map[String, (State, State)] = uniqueScalaVersions.map { sv =>
+      val binSv = CrossVersion.binaryScalaVersion(sv)
+      val matchingRefs = jvmProjects.collect {
+        case (unitUri, proj) if scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).contains(Some(sv)) =>
+          ProjectRef(unitUri, proj.id)
+      }
+      val scalaSettings: Seq[Setting[?]] =
+        Seq(
+          ThisBuild / Keys.scalaVersion := sv,
+          ThisBuild / Keys.scalaBinaryVersion := binSv
+        ) ++ matchingRefs.flatMap { ref =>
+          Seq(
+            ref / Keys.scalaVersion := sv,
+            ref / Keys.scalaBinaryVersion := binSv
+          )
+        }
+      val snapState = extracted.appendWithoutSession(scalaSettings, state)
+      val noPluginState = Project.extract(snapState).appendWithoutSession(noPluginSettings, snapState)
+      sv -> (snapState, noPluginState)
+    }.toMap
+
     val projectJsons = localProjects.map { (unitUri, proj) =>
       val ref = ProjectRef(unitUri, proj.id)
+      val isNonJvm = isNonJvmByRef(ref)
       val warnings = scala.collection.mutable.ListBuffer.empty[String]
       val base = canonicalPath(proj.base)
       val name = extracted.getOpt(ref / Keys.name).getOrElse(proj.id)
@@ -727,7 +873,9 @@ object ScpmImportExportPlugin extends AutoPlugin:
         case s: String => Some(s)
         case _ => None
       }
-      val pubSkip = safeRunTask(state, ref / Keys.publish / Keys.skip, warnings, s"${proj.id} / publish / skip").getOrElse(false)
+      val pubSkip =
+        if isNonJvm then false
+        else safeRunTask(state, ref / Keys.publish / Keys.skip, warnings, s"${proj.id} / publish / skip").getOrElse(false)
       val pubArtifact = extracted.getOpt(ref / Keys.publishArtifact).getOrElse(true)
       val hasPubTo = hasUserSetting(ref, "publishTo")
       val hasCreds = hasUserSetting(ref, "credentials")
@@ -741,14 +889,22 @@ object ScpmImportExportPlugin extends AutoPlugin:
       val tFork = extracted.getOpt(ref / Test / Keys.fork).getOrElse(false)
 
       val mainCls =
-        if hasUserSetting(ref, "mainClass") then
+        if !isNonJvm && hasUserSetting(ref, "mainClass") then
           guardedRunTask(state, ref, "Compile", "mainClass", ref / Compile / Keys.mainClass, warnings, s"${proj.id} / Compile / mainClass").flatten
         else None
 
-      val compileJavaOpts = guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
-      val testJavaOpts = guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
-      val compileEnv = guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
-      val testEnv = guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
+      val compileJavaOpts =
+        if isNonJvm then Nil
+        else guardedRunTask(state, ref, "Compile", "javaOptions", ref / Compile / Keys.javaOptions, warnings, s"${proj.id} / Compile / javaOptions").getOrElse(Nil)
+      val testJavaOpts =
+        if isNonJvm then Nil
+        else guardedRunTask(state, ref, "Test", "javaOptions", ref / Test / Keys.javaOptions, warnings, s"${proj.id} / Test / javaOptions").getOrElse(Nil)
+      val compileEnv =
+        if isNonJvm then Map.empty[String, String]
+        else guardedRunTask(state, ref, "Compile", "envVars", ref / Compile / Keys.envVars, warnings, s"${proj.id} / Compile / envVars").getOrElse(Map.empty)
+      val testEnv =
+        if isNonJvm then Map.empty[String, String]
+        else guardedRunTask(state, ref, "Test", "envVars", ref / Test / Keys.envVars, warnings, s"${proj.id} / Test / envVars").getOrElse(Map.empty)
       val projResolvers = extracted.getOpt(ref / Keys.resolvers).getOrElse(Nil).map(encodeResolver)
       val projOverrides = extracted.getOpt(ref / Keys.dependencyOverrides).getOrElse(Nil).map(encodeDep)
 
@@ -766,17 +922,10 @@ object ScpmImportExportPlugin extends AutoPlugin:
 
       val customSettings = collectCustomSettings(structure.settings, Some(ref), isUserFile, formatScope)
 
-      val scalaSnapshots: Seq[Option[String]] =
-        if !crossPaths && !autoScalaLib then Seq(None)
-        else
-          val raw = if crossScalas.nonEmpty then crossScalas else curScala.toSeq
-          if raw.nonEmpty then raw.distinct.map(Some(_)) else Seq(curScala)
-
-      val snapshotJsons = scalaSnapshots.map { svOpt =>
-        val snapState = svOpt match
-          case Some(sv) if !curScala.contains(sv) =>
-            extracted.appendWithoutSession(Seq(ref / Keys.scalaVersion := sv), state)
-          case _ => state
+      val snapshotJsons = if isNonJvm then Nil else scalaSnapshotsByProj(ref).map { svOpt =>
+        val (snapState, noPluginState) = svOpt match
+          case Some(sv) => stateForScala(sv)
+          case None => (state, if hasJavaOnlySnap then noPluginBaseState else state)
         val snapExt = Project.extract(snapState)
         val deps = snapExt.getOpt(ref / Keys.libraryDependencies).getOrElse(Nil).map(encodeDep)
         val cSrcs = snapExt.getOpt(ref / Compile / Keys.unmanagedSourceDirectories).getOrElse(Nil).map(canonicalPath)
@@ -784,7 +933,6 @@ object ScpmImportExportPlugin extends AutoPlugin:
         val tSrcs = snapExt.getOpt(ref / Test / Keys.unmanagedSourceDirectories).getOrElse(Nil).map(canonicalPath)
         val tRes = snapExt.getOpt(ref / Test / Keys.unmanagedResourceDirectories).getOrElse(Nil).map(canonicalPath)
 
-        val noPluginState = snapExt.appendWithoutSession(Seq(ref / Keys.autoCompilerPlugins := false), snapState)
         val cScalac = guardedRunTask(noPluginState, ref, "Compile", "scalacOptions", ref / Compile / Keys.scalacOptions, warnings, s"${proj.id} / Compile / scalacOptions").getOrElse(Nil)
         val tScalac = guardedRunTask(noPluginState, ref, "Test", "scalacOptions", ref / Test / Keys.scalacOptions, warnings, s"${proj.id} / Test / scalacOptions").getOrElse(Nil)
         val cJavac = guardedRunTask(snapState, ref, "Compile", "javacOptions", ref / Compile / Keys.javacOptions, warnings, s"${proj.id} / Compile / javacOptions").getOrElse(Nil)

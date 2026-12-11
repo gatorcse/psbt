@@ -75,7 +75,7 @@ For version- and platform-specific directories, `scpm` checks `scala-<major>`, `
 
 Custom relative paths may point anywhere **inside** the workspace root (including shared directories such as `../shared/src`), but may not escape the workspace root or be absolute paths.
 
-## Inter-module dependencies (`workspace:*`)
+## Inter-module dependencies (`workspace:*` and `workspace:test`)
 
 Modules depend on sibling modules in the same workspace using the `workspace:*` protocol:
 
@@ -85,6 +85,23 @@ dependencies:
   core: workspace:*
 ```
 
+By default, `workspace:*` exposes only the target module's main classes, resources, and `compile`/`runtime` dependencies—even when declared under `testDependencies`.
+
+If you need another module's `test` classes, `testResources`, and `testDependencies`/`providedDependencies` (sbt's `test->test`), you can opt in explicitly inside `testDependencies`:
+
+```yaml
+# modules/app/scpm.yaml
+dependencies:
+  core: workspace:*
+
+testDependencies:
+  core: workspace:test
+```
+
+::: tip Prefer Dedicated Testkit Modules
+`workspace:test` couples test compilation and test dependencies across modules (`scpm doctor` and builds will remind you when it is active). For better incremental caching and cleaner IDE support, extract shared test helpers into a regular `*-testkit` module and depend on it with `workspace:*`—or let `scpm convert testkit <module>` migrate it automatically.
+:::
+
 ::: info Protocol Scope
-Only `workspace:*` is supported right now (`workspace:^` and `workspace:~` are rejected). When two modules share a compatible variant (matching platform and Scala binary compatibility), `scpm` links them directly in the build graph.
+Only `workspace:*` (and `workspace:test` in `testDependencies`) are supported (`workspace:^` and `workspace:~` are rejected). Unlike plain `workspace:*` test edges, `workspace:test` edges cannot form cycles.
 :::

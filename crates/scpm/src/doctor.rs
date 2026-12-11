@@ -560,6 +560,31 @@ fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
             format!("all {scala3_count} Scala 3 variant(s) meet the Metals v2 floor (3.3.8+ LTS / 3.8.4+)"),
         ));
     }
+
+    let test_edges = workspace::test_to_test_edges(&ws);
+    if !test_edges.is_empty() {
+        let mut targets: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let detail: Vec<String> = test_edges
+            .iter()
+            .map(|(from, to)| {
+                targets.insert(to.as_str());
+                format!("{from} -> {to}")
+            })
+            .collect();
+        let first_target = targets.iter().next().copied().unwrap_or("<module>");
+        checks.push(
+            Check::warn(
+                "workspace.test-to-test",
+                "workspace",
+                format!("{} module dependency edge(s) use `workspace:test` (test->test)", test_edges.len()),
+            )
+            .with_detail(detail.join(", "))
+            .with_help(format!(
+                "extract shared test helpers into a regular module (e.g. `scpm convert testkit {first_target}`) \
+                 for better incremental caching and IDE support"
+            )),
+        );
+    }
 }
 
 /// Metals v2's sourcepath-based fast navigation requires Scala 3.3.8+ (LTS) or 3.8.4+.

@@ -25,6 +25,7 @@
       }
     },
     "dependencies": {
+      "description": "Main dependencies (`org::name: <version>` or `<module>: workspace:*`).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
@@ -174,6 +175,7 @@
       }
     },
     "testDependencies": {
+      "description": "Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
       "type": "object",
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"

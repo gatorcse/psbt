@@ -121,6 +121,108 @@ pub fn remove_entry(text: &str, path: &[&str], key: &str) -> Result<Option<Strin
     Ok(Some(out))
 }
 
+/// Appends `item` (formatted via [`yaml_scalar`]) to a top-level YAML sequence at `key`,
+/// preserving comments and existing formatting. Creates `key:` if absent.
+pub fn append_sequence_item(text: &str, key: &str, item: &str) -> Result<String, EditError> {
+    let raw = parse_root_mapping(text)?;
+    let eol = detect_eol(text);
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
+    let len = lines.len();
+    let entries = scan_entries(&lines, 0, len)?;
+    let scalar = yaml_scalar(item);
+    if let Some(entry) = entries.iter().find(|e| e.key == key) {
+        let trimmed = entry.rest.trim();
+        if trimmed.starts_with('[') {
+            append_in_flow_seq(&mut lines[entry.start], entry.val_col, &scalar, eol)?;
+        } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+            return Err(EditError(format!("`{key}` is a scalar (`{trimmed}`), expected a sequence")));
+        } else {
+            let item_indent = lines[entry.start + 1..entry.end]
+                .iter()
+                .filter_map(|l| {
+                    let body = body_of(l);
+                    let ind = indent_of(body);
+                    let rest = &body[ind..];
+                    (rest == "-" || rest.starts_with("- ") || rest.starts_with("-\t")).then_some(ind)
+                })
+                .next()
+                .unwrap_or(entry.indent + 2);
+            ensure_eol_before_insert(&mut lines, entry.end, eol);
+            lines.insert(entry.end, format!("{}- {scalar}{eol}", " ".repeat(item_indent)));
+        }
+    } else {
+        let insert_at = entries.last().map_or(len, |e| e.end);
+        ensure_eol_before_insert(&mut lines, insert_at, eol);
+        if !entries.is_empty() && insert_at > 0 && !lines[insert_at - 1].trim().is_empty() {
+            lines.insert(insert_at, eol.to_string());
+            lines.insert(insert_at + 1, format!("{}:{eol}", yaml_key(key)));
+            lines.insert(insert_at + 2, format!("  - {scalar}{eol}"));
+        } else {
+            lines.insert(insert_at, format!("{}:{eol}", yaml_key(key)));
+            lines.insert(insert_at + 1, format!("  - {scalar}{eol}"));
+        }
+    }
+    let out = lines.concat();
+    verify_edit(text, &raw, &out, Some(key))?;
+    Ok(out)
+}
+
+fn append_in_flow_seq(line: &mut String, val_col: usize, scalar: &str, eol: &str) -> Result<(), EditError> {
+    let line_eol = if line.ends_with("\r\n") {
+        "\r\n"
+    } else if line.ends_with('\n') {
+        "\n"
+    } else {
+        eol
+    };
+    let body = line.trim_end_matches(['\n', '\r']);
+    let rest = &body[val_col..];
+    let mut quote: Option<char> = None;
+    let mut escape = false;
+    let mut skip_next = false;
+    let mut depth = 0usize;
+    let mut close_rel = None;
+    for (i, ch) in rest.char_indices() {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && escape {
+                escape = false;
+            } else if q == '"' && ch == '\\' {
+                escape = true;
+            } else if q == '\'' && ch == '\'' && rest[i + 1..].starts_with('\'') {
+                skip_next = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = Some(ch),
+            '[' => depth += 1,
+            ']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    close_rel = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close = close_rel.ok_or_else(|| EditError("cannot edit multiline or unclosed flow sequence".into()))?;
+    let inside = rest[1..close].trim();
+    let comment_tail = &rest[close + 1..];
+    let lead_sp = if rest[1..close].starts_with(' ') { " " } else { "" };
+    let trail_sp = if rest[1..close].ends_with(' ') && !inside.is_empty() { " " } else { "" };
+    let new_seq =
+        if inside.is_empty() { format!("[{scalar}]") } else { format!("[{lead_sp}{inside}, {scalar}{trail_sp}]") };
+    *line = format!("{}{new_seq}{comment_tail}{line_eol}", &body[..val_col]);
+    Ok(())
+}
+
 fn detect_eol(text: &str) -> &'static str {
     if text.contains("\r\n") { "\r\n" } else { "\n" }
 }
@@ -795,5 +897,21 @@ variants:
         let escaped = "dependencies:\n  g:a: 'a''b' # keep comment\n";
         let updated = set_entry(escaped, &["dependencies"], "g:a", "2.0.0").unwrap();
         assert_eq!(updated, "dependencies:\n  g:a: 2.0.0 # keep comment\n");
+    }
+
+    #[test]
+    fn appends_sequence_items_in_block_and_flow_layouts() {
+        let block = "# header comment\nmodules:\n  - core # keep\n  - app\n";
+        let added = append_sequence_item(block, "modules", "core-testkit").unwrap();
+        assert!(added.contains("# header comment"), "{added}");
+        assert!(added.contains("- core # keep"), "{added}");
+        let parsed: Value = serde_yaml_ng::from_str(&added).unwrap();
+        assert_eq!(parsed["modules"], serde_yaml_ng::from_str::<Value>("[core, app, core-testkit]").unwrap());
+
+        let flow = "modules: ['core', 'app'] # comment\n";
+        let added_flow = append_sequence_item(flow, "modules", "core-testkit").unwrap();
+        assert!(added_flow.contains("# comment"), "{added_flow}");
+        let parsed_flow: Value = serde_yaml_ng::from_str(&added_flow).unwrap();
+        assert_eq!(parsed_flow["modules"], serde_yaml_ng::from_str::<Value>("[core, app, core-testkit]").unwrap());
     }
 }
