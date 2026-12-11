@@ -1,11 +1,10 @@
 use std::io::{self, BufRead};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::ide::file_uri;
 use crate::lock;
 use crate::report::{Diagnostic, Severity};
 
@@ -13,54 +12,6 @@ use super::{INTERNAL_ERROR, Server};
 
 pub(super) fn internal(e: impl std::fmt::Display) -> (i64, String) {
     (INTERNAL_ERROR, e.to_string())
-}
-
-pub(super) fn dir_uri(path: &Path) -> String {
-    let mut uri = file_uri(path);
-    if !uri.ends_with('/') {
-        uri.push('/');
-    }
-    uri
-}
-
-/// A classpath entry: jars as files, anything else (classes directories) as a directory.
-pub(super) fn classpath_uri(path: &Path) -> String {
-    if path.extension().is_some_and(|e| e == "jar") { file_uri(path) } else { dir_uri(path) }
-}
-
-/// The path of a `file:` URI (`file:///a%20b`, `file:/a`); `None` for other schemes.
-pub(super) fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://").or_else(|| uri.strip_prefix("file:"))?;
-    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(b) =
-                bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())
-        {
-            out.push(b);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let text = String::from_utf8_lossy(&out).into_owned();
-    Some(PathBuf::from(if cfg!(windows) { strip_drive_slash(&text) } else { &text }))
-}
-
-/// `/C:/x` → `C:/x`: on Windows, `file:///C:/x` names a drive path (on Unix `/C:/x` is a
-/// path of its own).
-pub(super) fn strip_drive_slash(path: &str) -> &str {
-    let b = path.as_bytes();
-    if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' { &path[1..] } else { path }
-}
-
-/// A path given as a `file:` URI or as a plain path.
-pub(super) fn uri_or_path(s: &str) -> PathBuf {
-    uri_to_path(s).unwrap_or_else(|| PathBuf::from(s))
 }
 
 /// Percent-encodes a target id for a URI query (`core@jvm-3:test` stays readable).
@@ -128,10 +79,6 @@ pub(super) fn bsp_diagnostic(d: &Diagnostic) -> Value {
         out["data"] = json!({"actions": actions});
     }
     out
-}
-
-pub(super) fn error_reply(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 /// Reads one `Content-Length`-framed message; `None` at the end of input.

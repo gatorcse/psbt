@@ -531,8 +531,8 @@ pub struct SourcesArgs {
 }
 
 impl SourcesArgs {
-    fn options(self) -> ide::SourcesOptions {
-        ide::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
+    fn options(self) -> crate::sources::SourcesOptions {
+        crate::sources::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
     }
 }
 

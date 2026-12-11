@@ -23,6 +23,7 @@ use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::report::{Event, Mode, Reporter, TaskStatus};
+use crate::rpc::error_reply;
 use crate::testing::{self, CancelToken};
 use crate::workspace::{self, Workspace};
 
@@ -806,10 +807,6 @@ fn compact(mut doc: Value, max: usize) -> Value {
         }
     }
     doc
-}
-
-fn error_reply(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 fn tools() -> Value {

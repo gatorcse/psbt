@@ -695,6 +695,35 @@ pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Lowercase hex sha256 of `bytes`.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex(&Sha256::digest(bytes))
+}
+
+/// Writes `content` to `path` (creating parent directories) unless the file already has exactly
+/// that content. The write is atomic: a temporary file in the same directory renamed into place.
+/// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
+/// `0600`). Returns whether the file was written.
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
+    use std::io::Write;
+    if fs::read(path).is_ok_and(|old| old == content.as_bytes()) {
+        return Ok(false);
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(dir)?;
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut tmp = tempfile::Builder::new().prefix(&format!(".{name}.")).suffix(".tmp").tempfile_in(dir)?;
+    tmp.write_all(content.as_bytes())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::metadata(path).map(|m| m.permissions()).unwrap_or_else(|_| fs::Permissions::from_mode(0o644));
+        tmp.as_file().set_permissions(perms)?;
+    }
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(true)
+}
+
 /// sha256 of a file on disk, as lowercase hex.
 pub fn sha256_file(path: &Path) -> io::Result<String> {
     use std::io::Read;

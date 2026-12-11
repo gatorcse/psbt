@@ -32,11 +32,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::{IdeError, SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module, write_if_changed};
+use super::{IdeError, write_if_changed};
 use crate::compile::{Toolchain, classes_dir, compiler_options};
 use crate::diag::slash_path;
 use crate::install::{ClasspathKind, InstallError};
 use crate::lockfile::ClasspathEntry;
+use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
 use crate::workspace::Variant;
 
 const MARKER: &str =

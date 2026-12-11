@@ -4,6 +4,11 @@
 //! `test-runner`) so wire field names, optionality, and tagged event enums are checked at compile
 //! time and exercised by golden JSON round-trip contract tests.
 
+/// Builds a JSON-RPC 2.0 error reply (`{"jsonrpc": "2.0", "id": ..., "error": ...}`).
+pub fn error_reply(id: serde_json::Value, code: i64, message: &str) -> serde_json::Value {
+    serde_json::json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
 pub mod envelope {
     use serde::{Deserialize, Serialize};
     use serde_json::Value;

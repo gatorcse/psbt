@@ -5,16 +5,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
+use crate::classfile::scan_main_classes;
 use crate::compile::{self, Toolchain, classes_dir};
-use crate::ide::{self, file_uri, scan_main_classes};
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::ClasspathEntry;
 use crate::report::{Diagnostic, Severity};
+use crate::sources::{self, SourcesOptions};
 use crate::testing::{self, DiscoveryOutcome, test_classes_dir};
+use crate::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
 
 use super::model::{Model, TargetRef};
-use super::protocol::{bsp_diagnostic, classpath_uri, dir_uri, internal, uri_to_path};
+use super::protocol::{bsp_diagnostic, internal};
 use super::{INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
 
 fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String> {
@@ -154,7 +156,7 @@ impl Server {
         for kind in kinds {
             for e in kind.entries(vlock) {
                 if let ClasspathEntry::Artifact(k) = e
-                    && ide::is_jar(k)
+                    && sources::is_jar(k)
                     && !keys.contains(k)
                 {
                     keys.push(k.clone());
@@ -172,14 +174,14 @@ impl Server {
         // Cached sources jars, plus one resolver call for missing ones (as `scpm ide …`).
         let mut warnings = Vec::new();
         let (sources, _) =
-            ide::sources_jars(&tc, &all, ide::SourcesOptions { fetch: true, refresh: false }, &mut warnings);
+            sources::sources_jars(&tc, &all, SourcesOptions { fetch: true, refresh: false }, &mut warnings);
         warnings.into_iter().for_each(|w| self.log_message(MSG_WARNING, w, None));
         let items: Vec<Value> = refs
             .iter()
             .map(|r| {
                 let mut jars: Vec<String> = Vec::new();
                 for key in Self::artifact_keys(&model, r) {
-                    if let Some(jar) = ide::sources_module(&key).and_then(|m| sources.get(&m)) {
+                    if let Some(jar) = sources::sources_module(&key).and_then(|m| sources.get(&m)) {
                         let uri = file_uri(jar);
                         if !jars.contains(&uri) {
                             jars.push(uri);
@@ -197,7 +199,7 @@ impl Server {
         let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
         let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
-        let (sources, _) = ide::sources_jars(&tc, &all, ide::SourcesOptions::default(), &mut Vec::new());
+        let (sources, _) = sources::sources_jars(&tc, &all, SourcesOptions::default(), &mut Vec::new());
         let items: Vec<Value> = refs
             .iter()
             .map(|r| {
@@ -211,7 +213,7 @@ impl Server {
                             _ => return None,
                         };
                         let mut artifacts = vec![json!({"uri": file_uri(&tc.file(key)), "classifier": classifier})];
-                        if let Some(src) = ide::sources_module(key).and_then(|m| sources.get(&m)) {
+                        if let Some(src) = sources::sources_module(key).and_then(|m| sources.get(&m)) {
                             artifacts.push(json!({"uri": file_uri(src), "classifier": "sources"}));
                         }
                         Some(json!({

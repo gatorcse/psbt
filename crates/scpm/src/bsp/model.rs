@@ -7,14 +7,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::{Value, json};
 
 use crate::compile::{self, Toolchain};
+use crate::fetch::sha256_hex;
 use crate::graph::Graph;
-use crate::ide::{self, file_uri};
+use crate::ide;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::{LOCK_FILE, Lockfile};
+use crate::uri::{dir_uri, file_uri};
 use crate::workspace::{self, Variant, Workspace};
 
-use super::protocol::{dir_uri, internal, java_version, query_escape};
+use super::protocol::{internal, java_version, query_escape};
 use super::{MSG_ERROR, MSG_INFO, MSG_WARNING, Rpc, Server, Stamp};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -390,7 +392,7 @@ fn load_model(
             .unwrap_or_default();
         signatures.insert(
             uri.clone(),
-            ide::sha256_hex(
+            sha256_hex(
                 format!("{target}\n{}\n{vlock:?}\n{options}", serde_json::to_string(v).unwrap_or_default()).as_bytes(),
             ),
         );
