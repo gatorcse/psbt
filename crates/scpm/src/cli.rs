@@ -1494,7 +1494,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::add(&start, &opts)?;
+            let mut report = crate::deps::add(&start, &opts)?;
+            ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1513,7 +1514,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::remove(&start, &opts)?;
+            let mut report = crate::deps::remove(&start, &opts)?;
+            ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1532,7 +1534,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 dry_run,
                 cancel: None,
             };
-            let report = crate::deps::update(&start, &opts)?;
+            let mut report = crate::deps::update(&start, &opts)?;
+            ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
             if cli.json {
                 print_json(&report)?;
             } else {
@@ -1566,7 +1569,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
                 no_install,
                 dry_run,
             };
-            let report = crate::deps::dedupe(&start, &opts)?;
+            let mut report = crate::deps::dedupe(&start, &opts)?;
+            ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
             if cli.json {
                 print_json(&report)?;
             } else {

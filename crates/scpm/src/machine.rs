@@ -361,6 +361,16 @@ impl Machine {
             repo::opt_in_help(repo)
         ))
     }
+
+    /// Checks that every repository in `repos` can be routed under the machine's proxy config.
+    pub fn check_proxies(&self, repos: &[Repo]) -> Result<(), repo::RepoError> {
+        if let Some(p) = &self.proxy {
+            for r in repos {
+                p.route(r.fetch_url()).map_err(repo::RepoError::Config)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 /// The resolved proxy, if any. Problems with a proxy from the environment are kept per scheme in

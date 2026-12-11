@@ -592,14 +592,15 @@ impl Server {
         let opts = crate::deps::AddOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
-            scope: parse_mcp_scope(args["scope"].as_str())?,
+            scope: args["scope"].as_str().map(str::parse).transpose()?,
             catalog: args["catalog"].as_str().map(str::to_string),
             variant: args["variant"].as_str().map(str::to_string),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::add(&self.start, &opts)?;
+        let mut report = crate::deps::add(&self.start, &opts)?;
+        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
@@ -607,14 +608,15 @@ impl Server {
         let opts = crate::deps::RemoveOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
-            scope: parse_mcp_scope(args["scope"].as_str())?,
+            scope: args["scope"].as_str().map(str::parse).transpose()?,
             variant: args["variant"].as_str().map(str::to_string),
             prune_catalog: args["pruneCatalog"].as_bool().unwrap_or(false),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::remove(&self.start, &opts)?;
+        let mut report = crate::deps::remove(&self.start, &opts)?;
+        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
@@ -630,7 +632,8 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::update(&self.start, &opts)?;
+        let mut report = crate::deps::update(&self.start, &opts)?;
+        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
@@ -669,19 +672,6 @@ fn is_tool_call(msg: &Value) -> bool {
 
 fn string_array(args: &Value, key: &str) -> Vec<String> {
     args[key].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(str::to_string)).collect()
-}
-
-fn parse_mcp_scope(s: Option<&str>) -> Result<Option<crate::deps::DepScope>, ToolError> {
-    use crate::deps::DepScope;
-    match s {
-        None => Ok(None),
-        Some("compile") => Ok(Some(DepScope::Compile)),
-        Some("provided") => Ok(Some(DepScope::Provided)),
-        Some("runtime") => Ok(Some(DepScope::Runtime)),
-        Some("test") => Ok(Some(DepScope::Test)),
-        Some("plugin") => Ok(Some(DepScope::Plugin)),
-        Some(other) => Err(tool_error(format!("unknown scope `{other}`"))),
-    }
 }
 
 fn max_items(args: &Value) -> usize {

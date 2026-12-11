@@ -410,6 +410,23 @@ pub fn refresh(ws: &Workspace, lock: &Lockfile) -> Refreshed {
     refresh_with(ws, lock, RefreshOptions { idea: true })
 }
 
+/// Refreshes IDE files after a dependency command and appends any warnings to `install` and
+/// `warnings`.
+pub(crate) fn refresh_for_report(
+    target: Option<(Workspace, Lockfile)>,
+    install: Option<&mut crate::install::InstallSummary>,
+    warnings: &mut Vec<String>,
+) {
+    let Some((ws, lock)) = target else { return };
+    let refreshed = refresh(&ws, &lock);
+    if !refreshed.warnings.is_empty() {
+        if let Some(summary) = install {
+            summary.warnings.extend(refreshed.warnings.iter().cloned());
+        }
+        warnings.extend(refreshed.warnings);
+    }
+}
+
 /// Which IDE files [`refresh_with`] may touch.
 #[derive(Debug, Clone, Copy)]
 pub struct RefreshOptions {

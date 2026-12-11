@@ -11,16 +11,6 @@ use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
 use super::fetch::repos_for_url;
 use super::{InstallError, LockContext, Resolution};
 
-/// Checks that every repository in `repos` can be routed under the machine's proxy config.
-pub(super) fn check_proxies(machine: &Machine, repos: &[Repo]) -> Result<(), InstallError> {
-    if let Some(p) = &machine.proxy {
-        for r in repos {
-            p.route(r.fetch_url()).map_err(|e| InstallError::Repo(repo::RepoError::Config(e)))?;
-        }
-    }
-    Ok(())
-}
-
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NativeFindings {
     /// No mapping row covers a system at the resolved version (a library that doesn't support
@@ -136,7 +126,7 @@ pub(super) fn resolve_requests<'a>(
     repos: &[Repo],
     cache: &Path,
 ) -> Result<HashMap<&'a ResolveRequest, (Resolution, Vec<EvictionInfo>)>, InstallError> {
-    check_proxies(machine, repos)?;
+    machine.check_proxies(repos)?;
     let mut distinct: Vec<&ResolveRequest> = Vec::new();
     for r in requests {
         if !distinct.contains(r) {

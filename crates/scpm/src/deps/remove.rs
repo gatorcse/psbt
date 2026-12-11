@@ -1,0 +1,287 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde::Serialize;
+
+use crate::config::ModuleFile;
+use crate::coord::Coord;
+use crate::diag::rel_slash_path;
+use crate::graph::Graph;
+use crate::install::InstallSummary;
+use crate::lockfile::Lockfile;
+use crate::version::VersionSpec;
+use crate::workspace::{self, Workspace};
+use crate::yaml_edit;
+
+use super::{
+    DepScope, DepsError, commit_edits, module_edit_path, parse_module_file, read_or_cached, select_target_modules,
+    settings_manifest_path,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct RemoveOptions {
+    pub dependencies: Vec<String>,
+    pub filter: Vec<String>,
+    pub scope: Option<DepScope>,
+    pub variant: Option<String>,
+    pub prune_catalog: bool,
+    pub no_install: bool,
+    pub dry_run: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveChange {
+    pub file: String,
+    pub module: Option<String>,
+    pub scope: String,
+    pub coord: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoveReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub changes: Vec<RemoveChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+}
+
+pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsError> {
+    if opts.dependencies.is_empty() {
+        return Err(DepsError::Usage("specify at least one dependency to remove".into()));
+    }
+    let ws = workspace::load(start)?;
+    let graph = Graph::build(&ws)?;
+    let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
+    let scopes: Vec<DepScope> = match opts.scope {
+        Some(s) => vec![s],
+        None => DepScope::ALL.to_vec(),
+    };
+
+    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut changes = Vec::new();
+
+    for dep_name in &opts.dependencies {
+        let mut removed_any = false;
+        for m in &targets {
+            let path = ws.root.join(workspace::module_file(m));
+            let mut text = read_or_cached(&file_bufs, &path)?;
+            let parsed_mod = parse_module_file(&ws, &text);
+            let mut removed_here = false;
+            for &sc in &scopes {
+                let yaml_path = module_edit_path(opts.variant.as_deref(), sc.key());
+                let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
+                // Check exact match or fallback `org:name` matching `org::name`.
+                let matched_keys = matching_dep_keys(&parsed_mod, opts.variant.as_deref(), sc, dep_name)?;
+                for key in matched_keys {
+                    if let Some(next) = yaml_edit::remove_entry(&text, &refs, &key)? {
+                        text = next;
+                        removed_here = true;
+                        removed_any = true;
+                        changes.push(RemoveChange {
+                            file: rel_slash_path(&ws.root, &path),
+                            module: Some(m.name.clone()),
+                            scope: sc.key().to_string(),
+                            coord: key,
+                        });
+                    }
+                }
+            }
+            if removed_here {
+                file_bufs.insert(path, text);
+            }
+        }
+        if !removed_any {
+            let inherited_from_preset = targets.iter().any(|m| {
+                m.variants.iter().any(|v| {
+                    v.dependencies.iter().any(|d| d.coord.to_string() == *dep_name)
+                        || v.compiler_plugins.iter().any(|d| d.coord.to_string() == *dep_name)
+                })
+            });
+            let hint = if inherited_from_preset {
+                " (it is inherited from a preset in the workspace config; remove it from `presets:` directly)"
+            } else {
+                ""
+            };
+            return Err(DepsError::Usage(format!("`{dep_name}` is not declared in the selected module(s){hint}")));
+        }
+    }
+
+    if opts.prune_catalog {
+        prune_unused_catalog_entries(&ws, &mut file_bufs, &mut changes)?;
+    }
+
+    if opts.dry_run {
+        return Ok(RemoveReport {
+            ok: true,
+            dry_run: true,
+            changes,
+            install: None,
+            warnings: ws.warnings,
+            refresh: None,
+        });
+    }
+    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
+    Ok(RemoveReport {
+        ok: true,
+        dry_run: false,
+        changes,
+        install: committed.install,
+        warnings: committed.warnings,
+        refresh: committed.refresh,
+    })
+}
+
+fn matching_dep_keys(
+    m: &ModuleFile,
+    variant: Option<&str>,
+    scope: DepScope,
+    query: &str,
+) -> Result<Vec<String>, DepsError> {
+    let target = match variant {
+        Some(sel) => m.variants.get(sel),
+        None => Some(m),
+    };
+    let Some(target) = target else { return Ok(Vec::new()) };
+    let keys: Vec<&String> = match scope {
+        DepScope::Compile => target.dependencies.keys().collect(),
+        DepScope::Provided => target.provided_dependencies.keys().collect(),
+        DepScope::Runtime => target.runtime_dependencies.keys().collect(),
+        DepScope::Test => target.test_dependencies.keys().collect(),
+        DepScope::Plugin => target.compiler_plugins.keys().collect(),
+    };
+    let exact: Vec<String> = keys.iter().filter(|k| ***k == query).map(|k| (*k).clone()).collect();
+    if !exact.is_empty() {
+        return Ok(exact);
+    }
+    // Convenience: allow `org:name` to match `org::name` or `org:::name` only when unambiguous.
+    if !query.contains("::") && query.contains(':') {
+        let matches: Vec<String> = keys
+            .iter()
+            .filter(|k| Coord::parse(k).is_ok_and(|c| format!("{}:{}", c.org, c.name) == query))
+            .map(|k| (*k).clone())
+            .collect();
+        if matches.len() > 1 {
+            return Err(DepsError::Usage(format!(
+                "`{query}` matches multiple declarations ({}); specify the full coordinate",
+                matches.join(", ")
+            )));
+        }
+        return Ok(matches);
+    }
+    Ok(Vec::new())
+}
+
+fn prune_unused_catalog_entries(
+    ws: &Workspace,
+    file_bufs: &mut BTreeMap<PathBuf, String>,
+    changes: &mut Vec<RemoveChange>,
+) -> Result<(), DepsError> {
+    // Check referenced catalog entries after removing from manifests.
+    let mut used_default = BTreeSet::new();
+    let mut used_named: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let collect_from_module =
+        |mf: &ModuleFile, used_default: &mut BTreeSet<String>, used_named: &mut BTreeMap<String, BTreeSet<String>>| {
+            for (coord, ver_str) in mf
+                .dependencies
+                .iter()
+                .chain(&mf.provided_dependencies)
+                .chain(&mf.runtime_dependencies)
+                .chain(&mf.test_dependencies)
+                .chain(&mf.compiler_plugins)
+                .map(|(k, v)| (k, v.version()))
+                .chain(mf.boms.iter())
+            {
+                if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str.as_str()) {
+                    match catalog {
+                        None => {
+                            used_default.insert(coord.clone());
+                        }
+                        Some(name) => {
+                            used_named.entry(name).or_default().insert(coord.clone());
+                        }
+                    }
+                }
+            }
+        };
+    for m in &ws.modules {
+        let p = ws.root.join(workspace::module_file(m));
+        let text = match file_bufs.get(&p) {
+            Some(t) => t.clone(),
+            None => fs::read_to_string(&p).unwrap_or_default(),
+        };
+        let mf = parse_module_file(ws, &text);
+        collect_from_module(&mf, &mut used_default, &mut used_named);
+        for v in mf.variants.values() {
+            collect_from_module(v, &mut used_default, &mut used_named);
+        }
+    }
+    for preset in ws.config.presets.values() {
+        collect_from_module(preset, &mut used_default, &mut used_named);
+        for v in preset.variants.values() {
+            collect_from_module(v, &mut used_default, &mut used_named);
+        }
+    }
+    for (coord, ver_str) in &ws.config.boms {
+        if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str.as_str()) {
+            match catalog {
+                None => {
+                    used_default.insert(coord.clone());
+                }
+                Some(name) => {
+                    used_named.entry(name).or_default().insert(coord.clone());
+                }
+            }
+        }
+    }
+    let settings_path = settings_manifest_path(ws);
+    let mut text = read_or_cached(file_bufs, &settings_path)?;
+    let mut changed = false;
+    for key in ws.config.catalog.keys() {
+        if key != "scala"
+            && !used_default.contains(key)
+            && let Some(next) = yaml_edit::remove_entry(&text, &["catalog"], key)?
+        {
+            text = next;
+            changed = true;
+            changes.push(RemoveChange {
+                file: rel_slash_path(&ws.root, &settings_path),
+                module: None,
+                scope: "catalog".into(),
+                coord: key.clone(),
+            });
+        }
+    }
+    for (cat_name, entries) in &ws.config.catalogs {
+        let used = used_named.get(cat_name);
+        for key in entries.keys() {
+            if key != "scala"
+                && !used.is_some_and(|u| u.contains(key))
+                && let Some(next) = yaml_edit::remove_entry(&text, &["catalogs", cat_name], key)?
+            {
+                text = next;
+                changed = true;
+                changes.push(RemoveChange {
+                    file: rel_slash_path(&ws.root, &settings_path),
+                    module: None,
+                    scope: format!("catalogs.{cat_name}"),
+                    coord: key.clone(),
+                });
+            }
+        }
+    }
+    if changed {
+        file_bufs.insert(settings_path, text);
+    }
+    Ok(())
+}
