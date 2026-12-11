@@ -6,9 +6,66 @@ mr-boxington = "2.0.0"
 java = "25"
 coursier = "2.1.27"
 sbt = "2.0.11"
-shellcheck = "latest"
-jactionlint = "latest"
+shellcheck = "0.11.0"
+jactionlint = "2.7.1"
 "aqua:nextest-rs/nextest/cargo-nextest" = "latest"
 node = "26"
 aube = "latest"
 "github:EmbarkStudios/cargo-about" = "0.9.3"
+
+[tasks.fmt-check]
+description = "Check Rust formatting"
+run = "cargo fmt --check"
+
+[tasks.clippy]
+description = "Run clippy with warnings denied"
+run = "cargo clippy --all-targets -- -D warnings"
+
+[tasks.test]
+description = "Run full nextest suite"
+run = "cargo nextest run --no-fail-fast --status-level pass"
+
+[tasks.test-fast]
+description = "Run fast local nextest profile"
+run = "cargo nextest run -P fast --no-fail-fast --status-level pass"
+
+[tasks.docs-check]
+description = "Check generated docs against schemas and CLI --help"
+run = [
+  "cargo build -p scpm",
+  "node docs/scripts/sync-reference.mjs --check",
+]
+
+[tasks.check]
+description = "Run formatting, clippy, full tests, and docs check"
+run = [
+  { task = "fmt-check" },
+  { task = "clippy" },
+  { task = "test" },
+  { task = "docs-check" },
+]
+
+[tasks.check-fast]
+description = "Run formatting, clippy, and fast test profile"
+run = [
+  { task = "fmt-check" },
+  { task = "clippy" },
+  { task = "test-fast" },
+]
+
+[tasks.worker]
+description = "Build JVM helper JARs in worker/"
+dir = "worker"
+run = "sbt --server -batch package"
+
+[tasks.schemas]
+description = "Regenerate JSON schemas in schema/"
+run = """
+for k in workspace module single-module user-config; do
+  cargo run -q -p scpm -- schema "$k" >| "schema/$k.json"
+done
+"""
+
+[tasks.lint-ci]
+description = "Lint GitHub workflows and shell scripts"
+run = "jactionlint && shellcheck scripts/*.sh"
