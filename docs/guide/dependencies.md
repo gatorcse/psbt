@@ -11,7 +11,8 @@ Dependency keys follow Coursier / Mill conventions:
 | `org:name` | Java / uncross-built artifact | `com.google.guava:guava` |
 | `org::name` | Scala binary-versioned (`_3`, `_2.13`, `_2.12`) | `org.typelevel::cats-core` |
 | `org:::name` | Full Scala-versioned (`_3.9.0`, `_2.13.18`) | `org.scalameta:::semanticdb-scalac` |
-| `<module>` with `workspace:*` | Sibling workspace module | `core: workspace:*` |
+| `<module>` with `workspace:*` | Sibling workspace module (main outputs) | `core: workspace:*` |
+| `<module>` with `workspace:test` | Sibling module test outputs (`testDependencies` only) | `core: workspace:test` |
 
 A dependency value is either a version specifier string or a detailed object:
 
@@ -52,7 +53,7 @@ Declaring the same dependency coordinate in two scopes (for example `dependencie
 
 - **Exact**: `'3.9.0'`, `'1.2.1'`, `'4.1.115.Final'`
 - **Catalog references**: `catalog`, `'catalog:'`, `catalog:<name>`
-- **Workspace links**: `workspace:*`
+- **Workspace links**: `workspace:*` (or `workspace:test` inside `testDependencies` to expose upstream test classes and dependencies; prefer `scpm convert testkit`)
 
 ::: tip Quote Dot-Separated Versions in YAML
 YAML parsers read unquoted `2.10` as the floating-point number `2.1`. Always quote versions like `'2.10'` or `'2.10.0'`—`scpm` rejects unquoted YAML floats with a helpful error rather than silently corrupting them.

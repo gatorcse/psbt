@@ -121,7 +121,10 @@ impl<'a> Toolchain<'a> {
             .entries(vlock)
             .into_iter()
             .map(|e| match e {
-                ClasspathEntry::Module { module } => (None, classes_dir(&self.ws.root, module)),
+                ClasspathEntry::Module { module, test: true } => {
+                    (None, crate::testing::test_classes_dir(&self.ws.root, module))
+                }
+                ClasspathEntry::Module { module, test: false } => (None, classes_dir(&self.ws.root, module)),
                 ClasspathEntry::Artifact(key) => (Some(key.clone()), self.file(key)),
             })
             .collect())
@@ -370,7 +373,12 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         .filter(|(key, _)| key.is_none())
         .filter_map(|(_, dir)| {
             let out = dir.parent()?;
-            Some(UpstreamAnalysis { classes_dir: dir.clone(), analysis_file: out.join("analysis.zip") })
+            let analysis = if dir.file_name() == Some(std::ffi::OsStr::new("test-classes")) {
+                "test-analysis.zip"
+            } else {
+                "analysis.zip"
+            };
+            Some(UpstreamAnalysis { classes_dir: dir.clone(), analysis_file: out.join(analysis) })
         })
         .collect();
     let params = CompileParams {
@@ -1103,19 +1111,22 @@ pub fn compile(
 ) -> Result<bool, CompileError> {
     let with_tests = scope.tests;
     // Main nodes depend on their compile-scope upstream; test nodes depend on their own main
-    // node and on the main nodes of their test-compile upstream. Test-scope workspace edges
-    // only ever point from a test node to main nodes, so this graph has no cycles even when
-    // the module graph has test-scope cycles.
+    // node, on main nodes of their test-compile upstream, and (when `workspace:test` is used) on
+    // test nodes of those upstream modules. Plain `workspace:*` test edges only point from test to
+    // main, while `workspace:test` edges are acyclically ordered in `graph.test_order`.
     let deps_of = |node: &Node| -> Vec<Node> {
-        let main_nodes = |kind| -> Vec<Node> {
-            install::upstream_variants(graph, &node.variant, kind).iter().map(|u| Node::main(u)).collect()
+        let upstream_nodes = |kind| -> Vec<Node> {
+            install::upstream_targets(graph, &node.variant, kind)
+                .into_iter()
+                .map(|u| Node { variant: u.variant, test: u.test })
+                .collect()
         };
         if node.test {
             let mut d = vec![Node::main(&node.variant)];
-            d.extend(main_nodes(ClasspathKind::TestCompile));
+            d.extend(upstream_nodes(ClasspathKind::TestCompile));
             d
         } else {
-            main_nodes(ClasspathKind::Compile)
+            upstream_nodes(ClasspathKind::Compile)
         }
     };
     let mut deps: BTreeMap<Node, Vec<Node>> = BTreeMap::new();
@@ -1125,7 +1136,11 @@ pub fn compile(
         // nothing compiles against them.
         let kind = if with_tests { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
         for t in targets {
-            frontier.extend(install::upstream_variants(graph, t, kind).iter().map(|u| Node::main(u)));
+            frontier.extend(
+                install::upstream_targets(graph, t, kind)
+                    .into_iter()
+                    .map(|u| Node { variant: u.variant, test: u.test }),
+            );
         }
     }
     if with_tests {
@@ -1153,10 +1168,14 @@ pub fn compile(
         frontier.extend(d.iter().cloned());
         deps.insert(node, d);
     }
-    // Queue in dependency order: main nodes by the graph's order, then test nodes.
-    let position: HashMap<&str, usize> = graph.order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    // Queue in dependency order: main nodes by `graph.order`, then test nodes by `graph.test_order`.
+    let main_pos: HashMap<&str, usize> = graph.order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let test_pos: HashMap<&str, usize> = graph.test_order.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
     let mut order: Vec<Node> = deps.keys().cloned().collect();
-    order.sort_by_key(|n| (n.test, position.get(n.variant.as_str()).copied().unwrap_or(usize::MAX)));
+    order.sort_by_key(|n| {
+        let pos = if n.test { &test_pos } else { &main_pos };
+        (n.test, pos.get(n.variant.as_str()).copied().unwrap_or(usize::MAX))
+    });
     let tools = tool_identity()?;
 
     // Scheduler state: finished fingerprints (None = failed or skipped).

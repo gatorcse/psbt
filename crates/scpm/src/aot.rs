@@ -86,17 +86,17 @@ pub fn eligible_helper(helper: Helper) -> bool {
     matches!(helper, Helper::CompileWorker)
 }
 
-/// `<SCPM_AOT_DIR>` if non-empty, else `<cache>/scpm/aot`.
+/// `<SCPM_AOT_DIR>` if non-empty, else `<scpm-cache>/aot`.
 pub fn cache_dir() -> Option<PathBuf> {
-    cache_dir_from(std::env::var_os(AOT_DIR_ENV).as_deref(), dirs::cache_dir())
+    cache_dir_from(std::env::var_os(AOT_DIR_ENV).as_deref(), crate::cache::scpm_cache_dir())
 }
 
-fn cache_dir_from(override_dir: Option<&OsStr>, platform_cache: Option<PathBuf>) -> Option<PathBuf> {
+fn cache_dir_from(override_dir: Option<&OsStr>, scpm_cache: Option<PathBuf>) -> Option<PathBuf> {
     if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
         let p = PathBuf::from(dir);
         return Some(std::path::absolute(&p).unwrap_or(p));
     }
-    platform_cache.map(|c| c.join("scpm/aot"))
+    scpm_cache.map(|c| c.join("aot"))
 }
 
 /// Summary of whether Project Leyden AOT caching can be used for `java`.
@@ -758,9 +758,9 @@ mod tests {
 
         let tmp = tempfile::tempdir().unwrap();
         let custom = tmp.path().join("custom-aot");
-        let fallback = tmp.path().join("platform-cache");
-        assert_eq!(cache_dir_from(Some(custom.as_os_str()), Some(fallback.clone())), Some(custom));
-        assert_eq!(cache_dir_from(Some(OsStr::new("")), Some(fallback.clone())), Some(fallback.join("scpm/aot")));
+        let scpm_cache = tmp.path().join("scpm-cache");
+        assert_eq!(cache_dir_from(Some(custom.as_os_str()), Some(scpm_cache.clone())), Some(custom));
+        assert_eq!(cache_dir_from(Some(OsStr::new("")), Some(scpm_cache.clone())), Some(scpm_cache.join("aot")));
         assert_eq!(cache_dir_from(None, None), None);
     }
 

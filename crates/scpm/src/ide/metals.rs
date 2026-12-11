@@ -183,7 +183,9 @@ fn classpath(entries: &[Vec<&ClasspathEntry>]) -> (Vec<String>, Vec<String>) {
         for e in list {
             match e {
                 ClasspathEntry::Artifact(k) if seen_a.insert(k.clone()) => artifacts.push(k.clone()),
-                ClasspathEntry::Module { module } if seen_m.insert(module.clone()) => modules.push(module.clone()),
+                ClasspathEntry::Module { module, test } if seen_m.insert((module.clone(), *test)) => {
+                    modules.push(if *test { format!("{module}:test") } else { module.clone() });
+                }
                 _ => {}
             }
         }
@@ -390,7 +392,7 @@ mod tests {
     #[test]
     fn classpaths_merge_in_order() {
         let a = |k: &str| ClasspathEntry::Artifact(k.into());
-        let m = |k: &str| ClasspathEntry::Module { module: k.into() };
+        let m = |k: &str| ClasspathEntry::Module { module: k.into(), test: false };
         let first = [m("u@jvm-3"), a("x"), a("y")];
         let second = [m("u@jvm-3"), m("w@jvm-3"), a("y"), a("z")];
         let (artifacts, modules) = classpath(&[first.iter().collect(), second.iter().collect()]);

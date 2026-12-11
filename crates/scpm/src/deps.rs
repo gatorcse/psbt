@@ -97,7 +97,7 @@ impl DepScope {
 /// A parsed dependency specification from CLI / MCP arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedDepArg {
-    Workspace(String),
+    Workspace { module: String, test: bool },
     External { coord: Coord, spec: Option<VersionSpec> },
 }
 
@@ -115,7 +115,7 @@ fn parse_dep_arg(raw: &str, allow_bare: bool) -> Result<ParsedDepArg, DepsError>
         return Ok(ParsedDepArg::External { coord, spec: Some(spec) });
     }
     if !raw.contains(':') {
-        return Ok(ParsedDepArg::Workspace(raw.to_string()));
+        return Ok(ParsedDepArg::Workspace { module: raw.to_string(), test: false });
     }
     if let Some((coord_part, rest)) = raw.rsplit_once(":workspace:") {
         return parse_workspace_arg(coord_part, &format!("workspace:{rest}"));
@@ -149,12 +149,14 @@ fn parse_dep_arg(raw: &str, allow_bare: bool) -> Result<ParsedDepArg, DepsError>
 fn parse_workspace_arg(module: &str, ver: &str) -> Result<ParsedDepArg, DepsError> {
     let spec = VersionSpec::parse(ver).map_err(|e| DepsError::Usage(format!("{e}\n  help: {}", e.help())))?;
     match spec {
-        VersionSpec::Workspace { range } if range == "*" => Ok(ParsedDepArg::Workspace(module.to_string())),
-        VersionSpec::Workspace { range } => {
-            Err(DepsError::Usage(format!("`workspace:{range}` is not supported; use `workspace:*`")))
+        VersionSpec::Workspace { range } if range == "*" || range == "test" => {
+            Ok(ParsedDepArg::Workspace { module: module.to_string(), test: range == "test" })
         }
+        VersionSpec::Workspace { range } => Err(DepsError::Usage(format!(
+            "`workspace:{range}` is not supported; use `workspace:*` (or `workspace:test` with `--test`)"
+        ))),
         _ => Err(DepsError::Usage(format!(
-            "`{module}` has no `:` separator; workspace modules require `workspace:*` and external coordinates use `org:name` or `org::name`"
+            "`{module}` has no `:` separator; workspace modules require `workspace:*` (or `workspace:test` with `--test`) and external coordinates use `org:name` or `org::name`"
         ))),
     }
 }
@@ -404,7 +406,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let res: Result<(), DepsError> = (|| {
         for arg in parsed_args {
             match arg {
-                ParsedDepArg::Workspace(dep_mod) => {
+                ParsedDepArg::Workspace { module: dep_mod, test: target_test } => {
                     if opts.catalog.is_some() {
                         return Err(DepsError::Usage(format!(
                             "workspace module `{dep_mod}` cannot be added to a catalog"
@@ -415,9 +417,15 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                             "workspace module `{dep_mod}` cannot be added as a compiler plugin"
                         )));
                     }
+                    if target_test && scope != DepScope::Test {
+                        return Err(DepsError::Usage(
+                            "`workspace:test` is only allowed in `testDependencies` (pass `--test`)".into(),
+                        ));
+                    }
                     if ws.module(&dep_mod).is_none() {
                         return Err(DepsError::Usage(format!("unknown workspace module `{dep_mod}`")));
                     }
+                    let ver_spec = if target_test { "workspace:test" } else { "workspace:*" };
                     for m in &targets {
                         if m.name == dep_mod {
                             return Err(DepsError::Usage(format!("module `{}` cannot depend on itself", m.name)));
@@ -426,14 +434,14 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                         let text = read_buf(&mut file_bufs, &path)?;
                         let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
                         let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
-                        let updated = yaml_edit::set_entry(&text, &refs, &dep_mod, "workspace:*")?;
+                        let updated = yaml_edit::set_entry(&text, &refs, &dep_mod, ver_spec)?;
                         file_bufs.insert(path.clone(), updated);
                         changes.push(AddChange {
                             file: rel_path(&ws.root, &path),
                             module: Some(m.name.clone()),
                             scope: scope.key().to_string(),
                             coord: dep_mod.clone(),
-                            spec: "workspace:*".into(),
+                            spec: ver_spec.into(),
                             resolved_version: None,
                         });
                     }
@@ -1272,7 +1280,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
             ParsedDepArg::External { coord, spec: None } => {
                 name_filters.push(coord.to_string());
             }
-            ParsedDepArg::Workspace(m) => {
+            ParsedDepArg::Workspace { module: m, .. } => {
                 return Err(DepsError::Usage(format!(
                     "`{m}` is a workspace module; `scpm update` applies to external dependencies"
                 )));
@@ -1770,8 +1778,18 @@ mod tests {
             parse_dep_arg("org.typelevel::cats-core", true).unwrap(),
             ParsedDepArg::External { coord: Coord::parse("org.typelevel::cats-core").unwrap(), spec: None }
         );
-        assert_eq!(parse_dep_arg("util", true).unwrap(), ParsedDepArg::Workspace("util".into()));
-        assert_eq!(parse_dep_arg("util:workspace:*", true).unwrap(), ParsedDepArg::Workspace("util".into()));
+        assert_eq!(
+            parse_dep_arg("util", true).unwrap(),
+            ParsedDepArg::Workspace { module: "util".into(), test: false }
+        );
+        assert_eq!(
+            parse_dep_arg("util:workspace:*", true).unwrap(),
+            ParsedDepArg::Workspace { module: "util".into(), test: false }
+        );
+        assert_eq!(
+            parse_dep_arg("util:workspace:test", true).unwrap(),
+            ParsedDepArg::Workspace { module: "util".into(), test: true }
+        );
         assert!(parse_dep_arg("org.typelevel::cats-core:^2.13.0", true).is_err());
         assert!(parse_dep_arg("org.typelevel::cats-core@^2.13.0", true).is_err());
     }

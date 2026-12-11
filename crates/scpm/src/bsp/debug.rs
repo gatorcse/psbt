@@ -338,39 +338,32 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         }
     };
 
-    if is_test {
-        let test_opts = compile::compiler_options(tc, v, true).map_err(internal)?;
-        push_resources(&v.test_resources, &mut unmanaged_entries);
+    let mut push_module = |m: &crate::workspace::Variant, test: bool| -> Rpc<()> {
+        let opts = compile::compiler_options(tc, m, test).map_err(internal)?;
+        let (res, out_dir, src_dirs, name) = if test {
+            (&m.test_resources, test_classes_dir(&model.ws.root, &m.id), &m.test_sources, format!("{}:test", m.id))
+        } else {
+            (&m.resources, classes_dir(&model.ws.root, &m.id), &m.sources, m.id.clone())
+        };
+        push_resources(res, &mut unmanaged_entries);
         modules.push(ModuleSpec {
-            name: format!("{}:test", v.id),
-            scala_version: v.scala.as_ref().map(|s| s.full.clone()),
-            scalac_options: test_opts.scalac,
-            classes_dir: java_path(&model.display_path(&test_classes_dir(&model.ws.root, &v.id))),
-            source_dirs: v.test_sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
+            name,
+            scala_version: m.scala.as_ref().map(|s| s.full.clone()),
+            scalac_options: opts.scalac,
+            classes_dir: java_path(&model.display_path(&out_dir)),
+            source_dirs: src_dirs.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
         });
+        Ok(())
+    };
+
+    if is_test {
+        push_module(v, true)?;
     }
+    push_module(v, false)?;
 
-    let main_opts = compile::compiler_options(tc, v, false).map_err(internal)?;
-    push_resources(&v.resources, &mut unmanaged_entries);
-    modules.push(ModuleSpec {
-        name: v.id.clone(),
-        scala_version: v.scala.as_ref().map(|s| s.full.clone()),
-        scalac_options: main_opts.scalac,
-        classes_dir: java_path(&model.display_path(&classes_dir(&model.ws.root, &v.id))),
-        source_dirs: v.sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
-    });
-
-    for up_id in install::upstream_variants(&model.graph, &v.id, kind) {
-        if let Some(up) = model.ws.variant(&up_id) {
-            let up_opts = compile::compiler_options(tc, up, false).map_err(internal)?;
-            push_resources(&up.resources, &mut unmanaged_entries);
-            modules.push(ModuleSpec {
-                name: up.id.clone(),
-                scala_version: up.scala.as_ref().map(|s| s.full.clone()),
-                scalac_options: up_opts.scalac,
-                classes_dir: java_path(&model.display_path(&classes_dir(&model.ws.root, &up.id))),
-                source_dirs: up.sources.iter().map(|d| java_path(&model.display_root.join(d))).collect(),
-            });
+    for up_target in install::upstream_targets(&model.graph, &v.id, kind) {
+        if let Some(up) = model.ws.variant(&up_target.variant) {
+            push_module(up, up_target.test)?;
         }
     }
 

@@ -76,6 +76,8 @@ pub enum ConvertError {
     Project(Diagnostics),
     #[error("the converted workspace does not load, so the project was restored")]
     Invalid(Diagnostics),
+    #[error(transparent)]
+    Install(#[from] crate::install::InstallError),
 }
 
 impl From<WriteError> for ConvertError {

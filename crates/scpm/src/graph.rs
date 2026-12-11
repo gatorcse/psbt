@@ -15,6 +15,10 @@ pub struct Edge {
     pub from: String,
     pub to: String,
     pub scope: Scope,
+    /// When `true` (`workspace:test` in `testDependencies`), this edge targets upstream test
+    /// outputs (`test-classes`, `testResources`) and test dependencies.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub target_test: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -23,6 +27,10 @@ pub struct Graph {
     /// Variant ids in dependency order: every variant appears after the variants it depends
     /// on (ignoring test-scope edges, which may point "backwards").
     pub order: Vec<String>,
+    /// Variant ids in test-to-test dependency order: every variant appears after any variant
+    /// it depends on via `workspace:test` (`target_test == true`).
+    #[serde(skip)]
+    pub test_order: Vec<String>,
     pub edges: Vec<Edge>,
 }
 
@@ -36,7 +44,12 @@ impl Graph {
                     let Some(target) = ws.module(&dep.module) else { continue };
                     match match_variant(variant, &target.variants) {
                         Some(to) => {
-                            edges.insert(Edge { from: variant.id.clone(), to: to.id.clone(), scope: dep.scope });
+                            edges.insert(Edge {
+                                from: variant.id.clone(),
+                                to: to.id.clone(),
+                                scope: dep.scope,
+                                target_test: dep.test,
+                            });
                         }
                         None => {
                             let available: Vec<_> = target.variants.iter().map(|v| v.id.as_str()).collect();
@@ -56,21 +69,38 @@ impl Graph {
         }
         let edges: Vec<Edge> = edges.into_iter().collect();
         let ids: Vec<String> = ws.variants().map(|v| v.id.clone()).collect();
+        let mut push_cycle_diag = |msg: String, help: &str, start_id: &str| {
+            let mut d = Diagnostic::new(msg).with_help(help);
+            if let Some(module) = ws.modules.iter().find(|m| m.variants.iter().any(|v| v.id == start_id)) {
+                d = d.in_file(module_file(module));
+            }
+            diags.push(d);
+        };
         let order = match topo_order(&ids, &edges) {
             Ok(order) => order,
             Err(cycle) => {
-                let mut d = Diagnostic::new(format!("dependency cycle: {}", cycle.join(" → ")))
-                    .with_help("test-scope dependencies may form cycles; compile and runtime ones may not");
-                // Point at the file of the first module in the cycle.
-                if let Some(module) = ws.modules.iter().find(|m| m.variants.iter().any(|v| v.id == cycle[0])) {
-                    d = d.in_file(module_file(module));
-                }
-                diags.push(d);
+                push_cycle_diag(
+                    format!("dependency cycle: {}", cycle.join(" → ")),
+                    "test-scope dependencies may form cycles; compile and runtime ones may not",
+                    &cycle[0],
+                );
+                Vec::new()
+            }
+        };
+        let test_order = match topo_order_test(&ids, &edges) {
+            Ok(order) => order,
+            Err(cycle) => {
+                push_cycle_diag(
+                    format!("test-to-test dependency cycle: {}", cycle.join(" → ")),
+                    "plain `workspace:*` test dependencies may cycle with main dependencies, but `workspace:test` \
+                     dependencies may not; extract shared test helpers with `scpm convert testkit`",
+                    &cycle[0],
+                );
                 Vec::new()
             }
         };
         diags.dedup();
-        diags.into_result(Graph { order, edges })
+        diags.into_result(Graph { order, test_order, edges })
     }
 
     /// Direct dependencies of `id` (all scopes).
@@ -110,8 +140,18 @@ fn match_variant<'a>(from: &Variant, candidates: &'a [Variant]) -> Option<&'a Va
 /// Kahn's algorithm over non-test edges, ties broken by id for stable output.
 fn topo_order(ids: &[String], edges: &[Edge]) -> Result<Vec<String>, Vec<String>> {
     let structural: Vec<&Edge> = edges.iter().filter(|e| e.scope != Scope::Test).collect();
+    kahn_topo_order(ids, &structural)
+}
+
+/// Kahn's algorithm over `test->test` edges (`target_test == true`), ties broken by id.
+fn topo_order_test(ids: &[String], edges: &[Edge]) -> Result<Vec<String>, Vec<String>> {
+    let structural: Vec<&Edge> = edges.iter().filter(|e| e.target_test).collect();
+    kahn_topo_order(ids, &structural)
+}
+
+fn kahn_topo_order(ids: &[String], structural: &[&Edge]) -> Result<Vec<String>, Vec<String>> {
     let mut indegree: BTreeMap<&str, usize> = ids.iter().map(|id| (id.as_str(), 0)).collect();
-    for e in &structural {
+    for e in structural {
         *indegree.get_mut(e.from.as_str()).expect("edge source is a variant") += 1;
     }
     let mut ready: BTreeSet<&str> = indegree.iter().filter(|(_, d)| **d == 0).map(|(id, _)| *id).collect();
@@ -155,7 +195,11 @@ mod tests {
     use super::*;
 
     fn edge(from: &str, to: &str, scope: Scope) -> Edge {
-        Edge { from: from.into(), to: to.into(), scope }
+        Edge { from: from.into(), to: to.into(), scope, target_test: false }
+    }
+
+    fn test_edge(from: &str, to: &str) -> Edge {
+        Edge { from: from.into(), to: to.into(), scope: Scope::Test, target_test: true }
     }
 
     #[test]
@@ -170,6 +214,22 @@ mod tests {
         let ids = vec!["a".to_string(), "b".to_string()];
         let edges = vec![edge("a", "b", Scope::Compile), edge("b", "a", Scope::Test)];
         assert_eq!(topo_order(&ids, &edges).unwrap(), vec!["b", "a"]);
+        assert_eq!(topo_order_test(&ids, &edges).unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn main_compile_and_reverse_test_to_test_is_acyclic() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let edges = vec![edge("a", "b", Scope::Compile), test_edge("b", "a")];
+        assert_eq!(topo_order(&ids, &edges).unwrap(), vec!["b", "a"]);
+        assert_eq!(topo_order_test(&ids, &edges).unwrap(), vec!["a", "b"]);
+    }
+
+    #[test]
+    fn test_to_test_cycle_is_rejected() {
+        let ids = vec!["a".to_string(), "b".to_string()];
+        let edges = vec![test_edge("a", "b"), test_edge("b", "a")];
+        assert_eq!(topo_order_test(&ids, &edges).unwrap_err(), vec!["a", "b", "a"]);
     }
 
     #[test]

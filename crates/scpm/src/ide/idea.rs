@@ -561,8 +561,9 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
             ClasspathKind::ALL.iter().map(|k| k.entries(vlock).into_iter().collect()).collect();
         let entry_scope = |e: &ClasspathEntry| scope(lists[0].contains(e), lists[1].contains(e));
         let mut libraries = Vec::new();
-        let mut modules = Vec::new();
+        let mut primary_modules: indexmap::IndexMap<String, (bool, bool)> = indexmap::IndexMap::new();
         let mut module_libraries = Vec::new();
+        let mut warned_non_primary = HashSet::new();
         let mut seen = HashSet::new();
         for kind in ClasspathKind::ALL {
             for e in kind.entries(vlock) {
@@ -572,27 +573,45 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
                 match e {
                     ClasspathEntry::Artifact(k) if is_jar(k) => libraries.push((library_name(k), entry_scope(e))),
                     ClasspathEntry::Artifact(_) => {}
-                    ClasspathEntry::Module { module } => {
+                    ClasspathEntry::Module { module, test } => {
                         let Some(up) = ws.variant(module) else { continue };
                         if is_primary(module) {
-                            modules.push((up.module.clone(), entry_scope(e)));
+                            let in_compile = lists[0].contains(e);
+                            let in_runtime = lists[1].contains(e);
+                            primary_modules
+                                .entry(up.module.clone())
+                                .and_modify(|(c, r)| {
+                                    *c |= in_compile;
+                                    *r |= in_runtime;
+                                })
+                                .or_insert((in_compile, in_runtime));
                         } else {
-                            summary.warnings.push(format!(
-                                "{}: {} is not the IntelliJ module of `{}` (that is {}), so IntelliJ uses scpm's compiled output for it; run `scpm compile` first, or set `ide.primary` in {}",
-                                m.name,
-                                module,
-                                up.module,
-                                primaries[up.module.as_str()].id,
-                                slash_path(&Path::new(&ws.module(&up.module).map(|u| u.dir.clone()).unwrap_or_default()).join("scpm.yaml"))
-                            ));
-                            let mut roots = vec![classes_dir(root, module)];
-                            roots.extend(up.resources.iter().map(|r| root.join(r)));
-                            module_libraries.push((module.clone(), roots, entry_scope(e)));
+                            if warned_non_primary.insert(module.clone()) {
+                                summary.warnings.push(format!(
+                                    "{}: {} is not the IntelliJ module of `{}` (that is {}), so IntelliJ uses scpm's compiled output for it; run `scpm compile` first, or set `ide.primary` in {}",
+                                    m.name,
+                                    module,
+                                    up.module,
+                                    primaries[up.module.as_str()].id,
+                                    slash_path(&Path::new(&ws.module(&up.module).map(|u| u.dir.clone()).unwrap_or_default()).join("scpm.yaml"))
+                                ));
+                            }
+                            if *test {
+                                let mut roots = vec![crate::testing::test_classes_dir(root, module)];
+                                roots.extend(up.test_resources.iter().map(|r| root.join(r)));
+                                module_libraries.push((format!("{module}:test"), roots, entry_scope(e)));
+                            } else {
+                                let mut roots = vec![classes_dir(root, module)];
+                                roots.extend(up.resources.iter().map(|r| root.join(r)));
+                                module_libraries.push((module.clone(), roots, entry_scope(e)));
+                            }
                         }
                     }
                 }
             }
         }
+        let modules: Vec<(String, Option<&'static str>)> =
+            primary_modules.into_iter().map(|(name, (c, r))| (name, scope(c, r))).collect();
         let opts = compiler_options(tc, v, false)?;
         if v.scala.is_some() {
             let params = profile_params(&opts);

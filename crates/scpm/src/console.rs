@@ -105,8 +105,8 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
         let mut seen_artifacts = BTreeSet::new();
         for entry in ClasspathKind::Runtime.entries(vlock) {
             match entry {
-                ClasspathEntry::Module { module } => {
-                    seen_modules.insert(module.clone());
+                ClasspathEntry::Module { module, test } => {
+                    seen_modules.insert((module.clone(), *test));
                 }
                 ClasspathEntry::Artifact(key) => {
                     seen_artifacts.insert(artifact_identity(key));
@@ -116,7 +116,7 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
         }
         for entry in ClasspathKind::Compile.entries(vlock) {
             let fresh = match entry {
-                ClasspathEntry::Module { module } => seen_modules.insert(module.clone()),
+                ClasspathEntry::Module { module, test } => seen_modules.insert((module.clone(), *test)),
                 ClasspathEntry::Artifact(key) => seen_artifacts.insert(artifact_identity(key)),
             };
             if fresh {
@@ -288,22 +288,22 @@ mod tests {
             "app@jvm-3".into(),
             VariantLock {
                 compile_classpath: Classpath::plain([
-                    ClasspathEntry::Module { module: "lib@jvm-3".into() },
-                    ClasspathEntry::Module { module: "prov@jvm-3".into() },
+                    ClasspathEntry::Module { module: "lib@jvm-3".into(), test: false },
+                    ClasspathEntry::Module { module: "prov@jvm-3".into(), test: false },
                     ClasspathEntry::Artifact("org.scala-lang:scala3-library_3:3.9.0".into()),
                     ClasspathEntry::Artifact("com.example:shared_3:1.0.0".into()),
                     ClasspathEntry::Artifact("com.example:prov-only_3:1.0.0".into()),
                 ]),
                 runtime_classpath: Classpath::plain([
-                    ClasspathEntry::Module { module: "lib@jvm-3".into() },
-                    ClasspathEntry::Module { module: "rt@jvm-3".into() },
+                    ClasspathEntry::Module { module: "lib@jvm-3".into(), test: false },
+                    ClasspathEntry::Module { module: "rt@jvm-3".into(), test: false },
                     ClasspathEntry::Artifact("org.scala-lang:scala3-library_3:3.9.0".into()),
                     ClasspathEntry::Artifact("com.example:shared_3:2.0.0".into()),
                 ]),
                 test_runtime_classpath: Classpath::plain([
-                    ClasspathEntry::Module { module: "lib@jvm-3".into() },
-                    ClasspathEntry::Module { module: "rt@jvm-3".into() },
-                    ClasspathEntry::Module { module: "prov@jvm-3".into() },
+                    ClasspathEntry::Module { module: "lib@jvm-3".into(), test: false },
+                    ClasspathEntry::Module { module: "rt@jvm-3".into(), test: false },
+                    ClasspathEntry::Module { module: "prov@jvm-3".into(), test: false },
                     ClasspathEntry::Artifact("org.scala-lang:scala3-library_3:3.9.0".into()),
                     ClasspathEntry::Artifact("com.example:shared_3:2.0.0".into()),
                     ClasspathEntry::Artifact("com.example:prov-only_3:1.0.0".into()),

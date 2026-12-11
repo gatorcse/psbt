@@ -27,7 +27,7 @@ variants:
 | `$schema` | string | — | — |
 | `boms` | map&lt;string, string \| integer&gt; | — | BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`). |
 | `compilerPlugins` | map&lt;string, Ver \| DepDetails&gt; | — | Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`. |
-| `dependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
+| `dependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Main dependencies (`org::name: <version>` or `<module>: workspace:*`). |
 | `env` | map&lt;string, string&gt; | — | Environment variables for forked `run` and `test` JVMs. |
 | `extends` | string[] | — | Presets to merge in, in order. |
 | `generatedSources` | string[] | — | <Badge type="danger" text="Superseded (#51)" /> Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled with the main sources. |
@@ -47,7 +47,7 @@ variants:
 | `scalacOptions` | string[] | — | — |
 | `sources` | string[] | — | Source directories relative to the module. Default `src/main/scala`, `src/main/java` plus version- and platform-specific `src/main/scala-<x>` directories that exist. |
 | `tasks` | map&lt;string, TaskDef&gt; | — | <Badge type="danger" text="Superseded (#51)" /> — |
-| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
+| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
 | `variants` | map&lt;string, #&gt; | — | Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`. |

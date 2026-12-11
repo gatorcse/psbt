@@ -1,7 +1,25 @@
-//! Coursier v1 cache directory layout and Maven artifact key/path math (design §5.2, §5.3).
+//! Coursier v1 cache directory layout, Maven artifact key/path math (design §5.2, §5.3),
+//! and `scpm`'s own cache root (`SCPM_CACHE_DIR`).
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+
+/// Overrides the root directory for `scpm`'s own caches (`helpers/`, `aot/`, `daemons/`).
+pub const SCPM_CACHE_DIR_ENV: &str = "SCPM_CACHE_DIR";
+
+/// `scpm`'s own cache root: `SCPM_CACHE_DIR` if non-empty (made absolute), else `<cache>/scpm`.
+pub fn scpm_cache_dir() -> Option<PathBuf> {
+    scpm_cache_dir_from(env::var_os(SCPM_CACHE_DIR_ENV).as_deref(), dirs::cache_dir())
+}
+
+pub(crate) fn scpm_cache_dir_from(override_dir: Option<&OsStr>, platform_cache: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(dir) = override_dir.filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(dir);
+        return Some(std::path::absolute(&p).unwrap_or(p));
+    }
+    platform_cache.map(|c| c.join("scpm"))
+}
 
 /// The coursier cache directory: `COURSIER_CACHE`, the legacy `~/.coursier/cache/v1` if it
 /// exists, then the platform default.
@@ -192,5 +210,19 @@ mod tests {
             let path = cache_path(cache, url, None).unwrap();
             assert_eq!(path, Path::new("/c/https/h.example/%\\0/a-1.jar"));
         }
+    }
+
+    #[test]
+    fn scpm_cache_dir_override_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("custom-scpm-cache");
+        let fallback = tmp.path().join("platform-cache");
+
+        assert_eq!(scpm_cache_dir_from(Some(custom.as_os_str()), Some(fallback.clone())), Some(custom));
+        let expected_rel = std::path::absolute(Path::new("rel-scpm-cache")).unwrap();
+        assert_eq!(scpm_cache_dir_from(Some(OsStr::new("rel-scpm-cache")), Some(fallback.clone())), Some(expected_rel));
+        assert_eq!(scpm_cache_dir_from(Some(OsStr::new("")), Some(fallback.clone())), Some(fallback.join("scpm")));
+        assert_eq!(scpm_cache_dir_from(None, Some(fallback.clone())), Some(fallback.join("scpm")));
+        assert_eq!(scpm_cache_dir_from(None, None), None);
     }
 }

@@ -341,7 +341,9 @@ fn load_model(
             deps.extend(target_id(&v.id, false));
         }
         let kind = if *test { ClasspathKind::TestCompile } else { ClasspathKind::Compile };
-        deps.extend(install::upstream_variants(&graph, &v.id, kind).iter().filter_map(|u| target_id(u, false)));
+        deps.extend(
+            install::upstream_targets(&graph, &v.id, kind).iter().filter_map(|u| target_id(&u.variant, u.test)),
+        );
         let mut tags = vec![if *test {
             "test"
         } else if v.main_class.is_some() {

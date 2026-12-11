@@ -1,6 +1,6 @@
 # `scpm convert`
 
-Convert a single-module project into a multi-module workspace without invalidating `scpm-lock.yaml`.
+Convert a project or module layout without losing configuration or comments.
 
 ## Examples
 
@@ -10,13 +10,16 @@ scpm convert workspace
 
 # Choose a custom module directory
 scpm convert workspace --module-dir libs/core
+
+# Extract shared test helpers from `core` (used via `workspace:test`) into `core-testkit`
+scpm convert testkit core --dry-run
+scpm convert testkit core
 ```
 
 ## Notes
 
-- Workspace-level keys (such as `catalog`, `repositories`, `toolchain`, `lock`, `presets`, `ide`) are split into `scpm-workspace.yaml`, preserving comments where possible.
-- Module name and variant IDs stay unchanged so existing locks and build outputs remain valid.
-- Rolls back cleanly on any error.
+- **`scpm convert workspace`**: Splits workspace-level keys (`catalog`, `repositories`, `toolchain`, `lock`, `presets`, `ide`) into `scpm-workspace.yaml`, keeping module name, variant IDs, and locks valid.
+- **`scpm convert testkit`**: Creates a `<module>-testkit` module, moves shared test helpers/abstract suites to its `src/main/`, keeps concrete test suites in `<module>/src/test/`, and rewrites downstream `workspace:test` entries to `workspace:*`. Rolls back cleanly on any validation or install error.
 
 ## Reference
 
@@ -30,6 +33,7 @@ Usage: scpm convert [OPTIONS] <COMMAND>
 
 Commands:
   workspace  Turn a single-module project into a workspace: the module moves to `modules/<name>` (its scpm.yaml and source directories) and the workspace settings move into a new scpm-workspace.yaml, comments included. The lock stays valid
+  testkit    Extract shared test helpers from a module into a dedicated `<module>-testkit` module, replacing `workspace:test` dependencies with standard `workspace:*` dependencies
   help       Print this message or the help of the given subcommand(s)
 
 Options:

@@ -438,6 +438,30 @@ pub enum ConvertTarget {
         #[arg(long, value_name = "DIR")]
         module_dir: Option<String>,
     },
+    /// Extract shared test helpers from a module into a dedicated `<module>-testkit` module,
+    /// replacing `workspace:test` dependencies with standard `workspace:*` dependencies.
+    Testkit {
+        /// Module to extract shared test helpers from.
+        module: String,
+        /// Name for the new testkit module (default: `<module>-testkit`).
+        #[arg(long, value_name = "NAME")]
+        name: Option<String>,
+        /// Directory for the new module, relative to the workspace root (default: sibling `<name>`).
+        #[arg(long, value_name = "DIR")]
+        module_dir: Option<String>,
+        /// Specific test source/resource files or directories to move (repeatable).
+        #[arg(long = "file", alias = "files", value_name = "PATH", conflicts_with = "all")]
+        files: Vec<String>,
+        /// Move every test source and test resource file into the new testkit module.
+        #[arg(long)]
+        all: bool,
+        /// Show planned changes without creating, moving, or rewriting any files.
+        #[arg(long)]
+        dry_run: bool,
+        /// Edit manifests and move files without running `scpm install`.
+        #[arg(long)]
+        no_install: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -750,21 +774,32 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Convert { to: ConvertTarget::Workspace { module_dir } } => {
             let opts = crate::convert::ConvertOptions { module_dir };
-            let report = crate::convert::to_workspace(&start, &opts).map_err(|e| {
-                let message = e.to_string();
-                match e {
-                    crate::convert::ConvertError::Project(d) | crate::convert::ConvertError::Invalid(d) => {
-                        eprintln!("error: {message}");
-                        Failure::Config(d)
-                    }
-                    crate::convert::ConvertError::Io(_) => Failure::Command(message),
-                    crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
-                }
-            })?;
+            let report = crate::convert::to_workspace(&start, &opts).map_err(Failure::from)?;
             if cli.json {
                 print_json(&report)?;
             } else {
                 print_convert(&report)?;
+            }
+            Ok(())
+        }
+        Command::Convert {
+            to: ConvertTarget::Testkit { module, name, module_dir, files, all, dry_run, no_install },
+        } => {
+            reject_filter(&cli.filter, "convert testkit")?;
+            let opts = crate::testkit::ExtractTestkitOptions {
+                module,
+                name,
+                dir: module_dir,
+                files,
+                all,
+                dry_run,
+                no_install,
+            };
+            let report = crate::testkit::extract_testkit(&start, &opts).map_err(Failure::from)?;
+            if cli.json {
+                print_json(&report)?;
+            } else {
+                print_extract_testkit(&report)?;
             }
             Ok(())
         }
@@ -870,6 +905,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if let Some(warning) = toolchain_jdk_warning {
                 summary.warnings.push(warning);
             }
+            if let Some(notice) = workspace::test_dep_notice(&ws) {
+                summary.notes.push(notice);
+            }
             if cli.json {
                 print_json(&summary)?;
             } else {
@@ -969,6 +1007,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
                 eprintln!("warning: {warning}");
             }
+            if tests {
+                maybe_print_test_dep_notice(&ws, cli.json);
+            }
             let mut selectors = cli.filter.clone();
             selectors.extend(targets);
             let selected = filter::select(&ws, &graph, &selectors, &invocation_dir(&start)?)?;
@@ -1002,6 +1043,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let (ws, graph) = load(&start)?;
             if let Some(warning) = check_toolchain_jdk(&ws, frozen || in_ci())? {
                 eprintln!("warning: {warning}");
+            }
+            if !print_command {
+                maybe_print_test_dep_notice(&ws, cli.json);
             }
             let mut selectors = cli.filter.clone();
             selectors.extend(targets);
@@ -1037,6 +1081,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             // idle on after the build.
             crate::daemon::disable();
             let (ws, graph) = load(&start)?;
+            maybe_print_test_dep_notice(&ws, cli.json);
             let selected = filter::select(&ws, &graph, &cli.filter, &invocation_dir(&start)?)?;
             let started = std::time::Instant::now();
             // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock
@@ -1361,6 +1406,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
                             .filter(|e| selected.contains(&e.to))
                             .map(|e| match e.scope {
                                 workspace::Scope::Compile => e.to.clone(),
+                                workspace::Scope::Test if e.target_test => format!("{} (test->test)", e.to),
                                 scope => format!(
                                     "{} ({})",
                                     e.to,
@@ -1381,7 +1427,13 @@ fn run(cli: Cli) -> Result<(), Failure> {
                         writeln!(out, "  \"{id}\";")?;
                     }
                     for e in edges {
-                        let style = if e.scope == workspace::Scope::Test { " [style=dashed]" } else { "" };
+                        let style = if e.target_test {
+                            " [style=dashed, label=\"test->test\"]"
+                        } else if e.scope == workspace::Scope::Test {
+                            " [style=dashed]"
+                        } else {
+                            ""
+                        };
                         writeln!(out, "  \"{}\" -> \"{}\"{style};", e.from, e.to)?;
                     }
                     writeln!(out, "}}")?;
@@ -1847,6 +1899,27 @@ fn invocation_dir(start: &std::path::Path) -> Result<PathBuf, Failure> {
     start.canonicalize().map_err(|e| Failure::Usage(format!("cannot access {}: {e}", start.display())))
 }
 
+impl From<crate::convert::ConvertError> for Failure {
+    fn from(e: crate::convert::ConvertError) -> Self {
+        let message = e.to_string();
+        match e {
+            crate::convert::ConvertError::Project(d) | crate::convert::ConvertError::Invalid(d) => {
+                eprintln!("error: {message}");
+                Failure::Config(d)
+            }
+            crate::convert::ConvertError::Io(_) => Failure::Command(message),
+            crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
+            crate::convert::ConvertError::Install(ie) => Failure::from(ie),
+        }
+    }
+}
+
+fn maybe_print_test_dep_notice(ws: &Workspace, json: bool) {
+    if !json && let Some(notice) = workspace::test_dep_notice(ws) {
+        eprintln!("note: {notice}");
+    }
+}
+
 fn load(start: &std::path::Path) -> Result<(Workspace, Graph), Failure> {
     let (ws, graph) = load_quiet(start)?;
     for w in &ws.warnings {
@@ -2074,6 +2147,36 @@ fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
         )?,
     }
     Ok(())
+}
+
+fn print_extract_testkit(report: &crate::testkit::ExtractTestkitReport) -> io::Result<()> {
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    let verb = if report.dry_run { "Dry run: would extract" } else { "Extracted" };
+    writeln!(
+        out,
+        "{verb} testkit `{}` in {} from `{}`",
+        report.testkit_module, report.testkit_dir, report.source_module
+    )?;
+    for f in &report.created {
+        writeln!(out, "  + {f}")?;
+    }
+    for f in &report.updated {
+        writeln!(out, "  ~ {f}")?;
+    }
+    for m in &report.files_moved {
+        writeln!(out, "  > {} -> {}", m.from, m.to)?;
+    }
+    if !report.rewritten_dependents.is_empty() {
+        writeln!(out, "Rewrote testDependencies in: {}", report.rewritten_dependents.join(", "))?;
+    }
+    if !report.dry_run {
+        let c = dir_flag(&report.root);
+        writeln!(out, "\nNext:\n  scpm {c}test")?;
+    }
+    out.flush()
 }
 
 fn reject_filter(filter: &[String], command: &str) -> Result<(), Failure> {

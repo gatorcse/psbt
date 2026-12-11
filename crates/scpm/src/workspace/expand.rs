@@ -386,28 +386,49 @@ fn build_variant(
                     _ if key == name => diags.push(
                         Diagnostic::new(format!("module `{name}` cannot depend on itself")).in_file(file).at_key(at),
                     ),
-                    Ok(VersionSpec::Workspace { range }) if range == "*" => match spec {
-                        DepSpec::Detailed(d)
-                            if !d.exclude.is_empty()
-                                || d.classifier.is_some()
-                                || d.kind.is_some()
-                                || d.transitive.is_some() =>
-                        {
+                    Ok(VersionSpec::Workspace { range }) if range == "*" || range == "test" => {
+                        let target_test = range == "test";
+                        if target_test && scope != Scope::Test {
                             diags.push(
-                                Diagnostic::new(
-                                    "`exclude`, `classifier`, `type` and `transitive` apply only to external \
-                                     dependencies",
-                                )
-                                .in_file(file)
-                                .at_key(at),
-                            )
+                                Diagnostic::new("`workspace:test` is only allowed in `testDependencies`")
+                                    .in_file(file)
+                                    .at_key(at)
+                                    .with_help(
+                                        "use `workspace:*` for main outputs, or move the dependency to \
+                                         `testDependencies`",
+                                    ),
+                            );
+                        } else {
+                            match spec {
+                                DepSpec::Detailed(d)
+                                    if !d.exclude.is_empty()
+                                        || d.classifier.is_some()
+                                        || d.kind.is_some()
+                                        || d.transitive.is_some() =>
+                                {
+                                    diags.push(
+                                        Diagnostic::new(
+                                            "`exclude`, `classifier`, `type` and `transitive` apply only to external \
+                                             dependencies",
+                                        )
+                                        .in_file(file)
+                                        .at_key(at),
+                                    )
+                                }
+                                _ => workspace_dependencies.push(WorkspaceDependency {
+                                    scope,
+                                    module: key.clone(),
+                                    test: target_test,
+                                }),
+                            }
                         }
-                        _ => workspace_dependencies.push(WorkspaceDependency { scope, module: key.clone() }),
-                    },
+                    }
                     Ok(VersionSpec::Workspace { range }) => diags.push(
-                        Diagnostic::new(format!("`workspace:{range}` is not supported; use `workspace:*`"))
-                            .in_file(file)
-                            .at_key(at),
+                        Diagnostic::new(format!(
+                            "`workspace:{range}` is not supported; use `workspace:*` (or `workspace:test` in `testDependencies`)"
+                        ))
+                        .in_file(file)
+                        .at_key(at),
                     ),
                     _ => diags.push(
                         Diagnostic::new(format!(

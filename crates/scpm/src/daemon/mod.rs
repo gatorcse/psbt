@@ -83,19 +83,19 @@ pub(super) fn setup(path: &Path, e: impl std::fmt::Display) -> WorkerError {
     WorkerError::Setup(format!("{}: {e}", path.display()))
 }
 
-/// `SCPM_DAEMON_DIR`, or `<cache>/scpm/daemons`.
+/// `SCPM_DAEMON_DIR`, or `<scpm-cache>/daemons`.
 fn configured_dir() -> Result<PathBuf, WorkerError> {
     if let Some(d) = std::env::var_os("SCPM_DAEMON_DIR").filter(|d| !d.is_empty()) {
         // Absolute: the daemon runs in this directory and resolves it again.
         return std::path::absolute(&d).map_err(|e| setup(Path::new(&d), e));
     }
-    dirs::cache_dir()
-        .map(|c| c.join("scpm/daemons"))
-        .ok_or_else(|| WorkerError::Setup("cannot find the user cache directory; set SCPM_DAEMON_DIR".into()))
+    crate::cache::scpm_cache_dir().map(|c| c.join("daemons")).ok_or_else(|| {
+        WorkerError::Setup("cannot find the user cache directory; set SCPM_DAEMON_DIR or SCPM_CACHE_DIR".into())
+    })
 }
 
 /// The daemon directory (created private to this user): `SCPM_DAEMON_DIR` or
-/// `<cache>/scpm/daemons`, or `/tmp/scpm-<uid>` when socket paths there would be too long
+/// `<scpm-cache>/daemons`, or `/tmp/scpm-<uid>` when socket paths there would be too long
 /// (`SCPM_DAEMON_FALLBACK_DIR` overrides that, for tests).
 pub fn dir() -> Result<PathBuf, WorkerError> {
     let configured = configured_dir()?;
