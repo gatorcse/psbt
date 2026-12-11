@@ -1,0 +1,98 @@
+crates/scpm/src/aot.rs
+  h_1f1269b1d0739b 89,91,94,99,761-763
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 341-348,350-354,356-357,359-362,364-366
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 344-346
+crates/scpm/src/cache.rs
+  h_1f1269b1d0739b 1-2,5,8-23,214-227
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 441-464,777,785-805,908-910,1010-1012,1047-1049,1084,1409,1430-1436,1902-1922,2152-2181
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 124-127,376-381,1114-1116,1118-1122,1126,1129,1139-1143,1171-1173,1175-1178
+crates/scpm/src/config.rs
+  h_1f1269b1d0739b 400,408-410
+crates/scpm/src/console.rs
+  h_1f1269b1d0739b 108-109,119,291-292,298-299,304-306
+crates/scpm/src/convert.rs
+  h_1f1269b1d0739b 79-80
+crates/scpm/src/daemon/mod.rs
+  h_1f1269b1d0739b 86,92-94,98
+crates/scpm/src/deps.rs
+  h_1f1269b1d0739b 100,118,152-153,155-157,159,409,420-424,428,437,444,1283,1781-1792
+crates/scpm/src/doctor.rs
+  h_1f1269b1d0739b 563-587
+crates/scpm/src/graph.rs
+  h_1f1269b1d0739b 18-21,30-33,47-52,72-78,82-98,103,143-152,154,198-202,217-232
+crates/scpm/src/helpers.rs
+  h_1f1269b1d0739b 5,11,95,97-99
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 564,566,576,579-587,589-607,613-614
+crates/scpm/src/ide/metals.rs
+  h_1f1269b1d0739b 186-188,395
+crates/scpm/src/import/convert.rs
+  h_1f1269b1d0739b 3,63-68,106,330,485-486,490-494,542-546,552-556,607-628,804-806,814-815,993,996,998-1002,1008,1010-1051,1053-1056,1071,1078-1082,1085,1884-1888,1892-1894,1901-1903,1973-2078
+crates/scpm/src/import/plugins.rs
+  h_1f1269b1d0739b 32-33,39-43,513
+crates/scpm/src/import/render.rs
+  h_1f1269b1d0739b 65-70,98-112,170-177,235-240
+crates/scpm/src/import/sbt_plugin.rs
+  h_1f1269b1d0739b 218-289,292,316-318,331,335-346,367-370,779-849,852,876-878,892,896-907,925-928
+crates/scpm/src/install/fetch.rs
+  h_1f1269b1d0739b 280-281
+crates/scpm/src/install/mod.rs
+  h_1f1269b1d0739b 201-224,229-233,236-237,244-245,247-250,253-281,781,905-907,948-949,953,1286-1287,1294-1295,2022-2031,2058,2084-2129
+crates/scpm/src/install/plan.rs
+  h_1f1269b1d0739b 16-18,77-78,82-83,92-93,132-137,141,149-155,159,179-183,295,308,310-311,442-445
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 46
+crates/scpm/src/lockfile.rs
+  h_1f1269b1d0739b 80-84,213-214,231-233,254,256,424,427-430,439-440,483-484,522-525
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 116-122,651-658,809
+crates/scpm/src/testkit.rs
+  h_1f1269b1d0739b 1-1163
+crates/scpm/src/why.rs
+  h_1f1269b1d0739b 15,195-196,212-213,263-264,267-268,279,285-286,327-328,331-334,336
+crates/scpm/src/workspace/expand.rs
+  h_1f1269b1d0739b 389-391,393-423,425,427-431
+crates/scpm/src/workspace/mod.rs
+  h_1f1269b1d0739b 199,205-251,1041-1066
+crates/scpm/src/yaml_edit.rs
+  h_1f1269b1d0739b 124-225,901-916
+crates/scpm/tests/integration/main.rs
+  h_1f1269b1d0739b 14
+crates/scpm/tests/integration/test_deps.rs
+  h_1f1269b1d0739b 1-250
+docs/cli/convert.md
+  h_1f1269b1d0739b 3,13-16,21-22,36
+docs/cli/import.md
+  h_1f1269b1d0739b 32,34
+docs/configuration/environment-variables.md
+  h_1f1269b1d0739b 8,19
+docs/configuration/module.md
+  h_1f1269b1d0739b 30,50
+docs/guide/dependencies.md
+  h_1f1269b1d0739b 14-15,56
+docs/guide/workspaces.md
+  h_1f1269b1d0739b 78,88-104,106
+internal-docs/design.md
+  h_1f1269b1d0739b 868
+schema/module.json
+  h_1f1269b1d0739b 28,178
+schema/single-module.json
+  h_1f1269b1d0739b 47,256,471,621
+schema/workspace.json
+  h_1f1269b1d0739b 297,447
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a8c48b9daca32945d38756534d4a6847d34ab0d8",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
