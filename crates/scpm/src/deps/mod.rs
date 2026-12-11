@@ -470,7 +470,7 @@ pub(super) fn collect_variant_metadata(
 ) -> Result<VariantMetadata, DepsError> {
     let mut resolved_versions: HashMap<String, Vec<String>> = HashMap::new();
     let mut pom_schemes: HashMap<String, VersionScheme> = HashMap::new();
-    let host = crate::system::host().system.clone();
+    let host = crate::jdk::host().system.clone();
     let jdk = ws
         .config
         .lock

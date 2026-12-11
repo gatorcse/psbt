@@ -348,7 +348,7 @@ pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, 
     let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::Host, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let (lock, _) = projection(&lock, &crate::system::host().system)?;
+    let (lock, _) = projection(&lock, &crate::jdk::host().system)?;
     Ok((lock, summary))
 }
 
@@ -367,7 +367,7 @@ pub fn ensure_for(
     let opts = InstallOptions { frozen: frozen || in_ci(), restore, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let system = system.unwrap_or(&crate::system::host().system);
+    let system = system.unwrap_or(&crate::jdk::host().system);
     let (lock, _) = projection(&lock, system)?;
     Ok((lock, summary))
 }
@@ -384,14 +384,14 @@ pub fn ensure_without_restore(
     let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::None, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let system = system.unwrap_or(&crate::system::host().system);
+    let system = system.unwrap_or(&crate::jdk::host().system);
     let (lock, note) = projection(&lock, system)?;
     Ok((lock, summary, note))
 }
 
 /// The host system's view of a lock ([`projection`]).
 pub fn host_projection(lock: &Lockfile) -> Result<(Lockfile, Option<String>), InstallError> {
-    projection(lock, &crate::system::host().system)
+    projection(lock, &crate::jdk::host().system)
 }
 
 /// `system`'s view of a lock (design §5.4, "Using it"): its projection. A system outside the
@@ -402,7 +402,7 @@ pub fn projection(lock: &Lockfile, system: &str) -> Result<(Lockfile, Option<Str
         return Ok((lock.project(system), None));
     }
     let set = lock.systems.join(", ");
-    let host = if system == crate::system::host().system { "the host system " } else { "" };
+    let host = if system == crate::jdk::host().system { "the host system " } else { "" };
     if lock.has_system_specific_entries() {
         return Err(InstallError::Systems(format!(
             "{host}{system} is not one of the lock's systems ({set}), and the lock has entries that differ by system, \
@@ -881,8 +881,8 @@ fn write_and_restore(
     // Restores download only the host system's files (and those of systems asked for), and
     // only once the compile worker's JDK is known to be for the host system (design §5.4).
     // Checked before the lock is written, so a refused command leaves the lock as it was.
-    crate::system::check_worker().map_err(InstallError::Systems)?;
-    let host = crate::system::host();
+    crate::jdk::check_worker().map_err(InstallError::Systems)?;
+    let host = crate::jdk::host();
     msgs.notes.extend(host.note.clone());
     let keys = restore_keys(&lock, &host.system, &env.opts.restore, &mut msgs.notes)?;
     let table = &crate::natives::BUILT_IN;

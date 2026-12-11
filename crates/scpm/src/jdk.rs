@@ -37,18 +37,7 @@ impl ReleaseFile {
     /// Parses a JDK `release` file's contents.
     pub fn parse(text: &str) -> Self {
         let mut entries = BTreeMap::new();
-        for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            let Some((key, val)) = line.split_once('=') else { continue };
-            let key = key.trim();
-            if key.is_empty() {
-                continue;
-            }
-            let val = val.trim();
-            let val = val.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(val).trim();
+        for (key, val) in crate::system::release_entries(text) {
             entries.entry(key.to_string()).or_insert_with(|| val.to_string());
         }
         Self { entries }
@@ -380,6 +369,112 @@ fn release_identity(home: &Path) -> Option<String> {
     Some(format!("{} JAVA_VERSION=\"{v}\"", home.display()))
 }
 
+/// The project JDK: the JDK that runs `run` and `test`. Until scpm provisions `toolchain.jdk`
+/// itself (design §6.3), that is the JDK `detect_java` finds, so this is its home. When
+/// `SCPM_JAVA` names a `java` with no JDK home around it, there is none (never another JDK's).
+pub fn project_jdk() -> Option<PathBuf> {
+    detected_java_home()
+}
+
+/// The JDK the compile worker runs on: the one `detect_java` finds.
+pub fn worker_jdk() -> Option<PathBuf> {
+    detected_java_home()
+}
+
+/// The host system: the project JDK's, read from its `release` file, else (with a note) the OS
+/// and architecture scpm runs on. Computed once per process.
+pub fn host() -> &'static crate::system::Host {
+    static HOST: OnceLock<crate::system::Host> = OnceLock::new();
+    let scpm_java = env::var_os("SCPM_JAVA").filter(|j| !j.is_empty()).map(PathBuf::from);
+    HOST.get_or_init(|| crate::system::host_from(project_jdk(), crate::system::own(), scpm_java))
+}
+
+/// The compile worker's JDK must be the host system's: macros and compiler plugins run inside
+/// it and load natives from the compile classpath, which is the host's projection (design §5.4).
+pub fn check_worker() -> Result<(), String> {
+    let host = host();
+    let (Some(project), Some(worker)) = (&host.jdk, worker_jdk()) else { return Ok(()) };
+    crate::system::check_worker_system(project, &host.system, &worker, crate::system::of_jdk(&worker).as_deref())
+}
+
+/// Result of comparing the detected JDK against `toolchain.jdk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolchainJdkCheck {
+    Ok,
+    Mismatch {
+        configured: String,
+        expected_major: u32,
+        detected_major: u32,
+        detected_version: String,
+        detected_path: PathBuf,
+        detected_source: String,
+    },
+    Missing {
+        configured: String,
+        expected_major: u32,
+        detail: String,
+    },
+}
+
+impl ToolchainJdkCheck {
+    /// Formats a user-facing diagnostic message when the detected JDK does not satisfy
+    /// `toolchain.jdk`, naming `settings_file` (`scpm.yaml` or `scpm-workspace.yaml`).
+    pub fn message(&self, settings_file: &str) -> Option<String> {
+        match self {
+            ToolchainJdkCheck::Ok => None,
+            ToolchainJdkCheck::Mismatch {
+                configured,
+                expected_major,
+                detected_version,
+                detected_path,
+                detected_source,
+                ..
+            } => Some(format!(
+                "toolchain.jdk in {settings_file} requires JDK {expected_major} (`{configured}`), but {} (from \
+                 {detected_source}) is Java {detected_version}\n  help: activate JDK {expected_major} via `mise` or \
+                 set `SCPM_JAVA_HOME` / `SCPM_JAVA`",
+                detected_path.display()
+            )),
+            ToolchainJdkCheck::Missing { configured, expected_major, detail } => Some(format!(
+                "toolchain.jdk in {settings_file} requires JDK {expected_major} (`{configured}`), but no compatible \
+                 JDK was found ({detail})\n  help: install JDK {expected_major} via `mise` or set `SCPM_JAVA_HOME` / \
+                 `SCPM_JAVA`",
+            )),
+        }
+    }
+}
+
+/// Checks whether the detected JDK matches `toolchain.jdk` when configured.
+pub fn check_toolchain_jdk(configured: Option<&str>) -> ToolchainJdkCheck {
+    check_toolchain_jdk_with(configured, java())
+}
+
+pub(crate) fn check_toolchain_jdk_with(
+    configured: Option<&str>,
+    detected: Result<Java, WorkerError>,
+) -> ToolchainJdkCheck {
+    let Some(spec) = configured else {
+        return ToolchainJdkCheck::Ok;
+    };
+    let Some(expected_major) = crate::version::jdk_major(spec).and_then(|m| m.parse::<u32>().ok()).filter(|&m| m > 0)
+    else {
+        return ToolchainJdkCheck::Ok;
+    };
+    let configured = spec.to_string();
+    match detected {
+        Ok(java) if java.major == expected_major => ToolchainJdkCheck::Ok,
+        Ok(java) => ToolchainJdkCheck::Mismatch {
+            configured,
+            expected_major,
+            detected_major: java.major,
+            detected_version: java.version,
+            detected_path: java.path,
+            detected_source: java.source,
+        },
+        Err(err) => ToolchainJdkCheck::Missing { configured, expected_major, detail: err.to_string() },
+    }
+}
+
 #[cfg(test)]
 mod version_tests {
     use super::{CLASSPATH_SEP, ReleaseFile, java_version_of_home, join_classpath, parse_java_version};
@@ -593,5 +688,35 @@ mod java_home_tests {
         let path = std::env::join_paths([x64.join("bin"), arm.join("bin")]).unwrap();
         assert_eq!(find_in_path(&path, Path::new("java")), Some(arm.join("bin/java")), "what detect_java runs");
         assert_eq!(detected_java_home_from(None, &[None, None], Some(path)), Some(arm));
+    }
+}
+
+#[cfg(test)]
+mod toolchain_check_tests {
+    use super::{Java, ToolchainJdkCheck, WorkerError, check_toolchain_jdk_with};
+    use std::path::PathBuf;
+
+    #[test]
+    fn toolchain_jdk_check_reports_match_mismatch_and_missing() {
+        let ok_java = |major, version: &str| {
+            Ok(Java {
+                path: PathBuf::from("/jdk/bin/java"),
+                source: "$JAVA_HOME".into(),
+                version: version.into(),
+                major,
+            })
+        };
+        assert_eq!(check_toolchain_jdk_with(None, ok_java(25, "25.0.2")), ToolchainJdkCheck::Ok);
+        assert_eq!(check_toolchain_jdk_with(Some("temurin:21.0.5"), ok_java(21, "21.0.2")), ToolchainJdkCheck::Ok);
+
+        let mismatch = check_toolchain_jdk_with(Some("temurin:21"), ok_java(25, "25.0.2"));
+        let msg = mismatch.message("scpm-workspace.yaml").unwrap();
+        assert!(msg.contains("toolchain.jdk in scpm-workspace.yaml requires JDK 21 (`temurin:21`)"), "{msg}");
+        assert!(msg.contains("Java 25.0.2") && msg.contains("mise") && msg.contains("SCPM_JAVA_HOME"), "{msg}");
+
+        let missing = check_toolchain_jdk_with(Some("25"), Err(WorkerError::Setup("no java found".into())));
+        let single_msg = missing.message("scpm.yaml").unwrap();
+        assert!(single_msg.contains("toolchain.jdk in scpm.yaml requires JDK 25 (`25`)"), "{single_msg}");
+        assert!(single_msg.contains("no java found") && single_msg.contains("mise"), "{single_msg}");
     }
 }

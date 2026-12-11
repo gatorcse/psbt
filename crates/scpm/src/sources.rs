@@ -86,7 +86,7 @@ pub fn sources_jars(
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
-        let host = crate::system::host().system.clone();
+        let host = crate::jdk::host().system.clone();
         crate::resolver::Resolver::shared()
             .sources(machine, modules, &host, &tc.lock.jdk, &repos, &cache)
             .map_err(|e| e.to_string())

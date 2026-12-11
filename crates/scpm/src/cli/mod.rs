@@ -355,7 +355,7 @@ pub(super) fn check_system_name(system: &str) -> Result<(), Failure> {
 }
 
 pub(super) fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option<String>, Failure> {
-    let check = crate::system::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
+    let check = crate::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
     match check.message(ws.settings_file()) {
         Some(msg) if strict => Err(Failure::Command(msg)),
         other => Ok(other),

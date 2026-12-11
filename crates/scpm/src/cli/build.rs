@@ -125,7 +125,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock this only
     // restores from the lock, so it never runs the resolver. Frozen also leaves IDE files alone.
     let installed = if let Some(msg) =
-        crate::system::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
+        crate::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
     {
         Err(RunError::new(msg).in_file(ws.settings_file()))
     } else {

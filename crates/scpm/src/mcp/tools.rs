@@ -251,7 +251,7 @@ impl Server {
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
         let (lock, _, _) = install::ensure_without_restore(&ws, &graph, false, None)?;
-        let host = &crate::system::host().system;
+        let host = &crate::jdk::host().system;
         let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
         report.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(report)?)

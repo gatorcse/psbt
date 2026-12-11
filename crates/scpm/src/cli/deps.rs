@@ -236,7 +236,7 @@ pub(super) fn why(
     system: Option<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    let host = crate::system::host().system.clone();
+    let host = crate::jdk::host().system.clone();
     if let Some(s) = &system {
         super::check_system_name(s)?;
     }
