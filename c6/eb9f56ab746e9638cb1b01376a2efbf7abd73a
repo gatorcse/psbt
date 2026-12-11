@@ -1,0 +1,21 @@
+crates/scpm/src/compile/mod.rs
+  s_1a30d1353f49d8::t_0a3194346396c7 143-144,146,250-251,258-259,261,331,426-551,559,570,576,603,669-713
+crates/scpm/src/ide/idea.rs
+  s_1a30d1353f49d8::t_247579c4dff644 378-379
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c6eb9f56ab746e9638cb1b01376a2efbf7abd73a",
+  "prompts": {},
+  "sessions": {
+    "s_1a30d1353f49d8": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "01ce27fd-2572-479b-ba2b-0762fc1e4a49",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
