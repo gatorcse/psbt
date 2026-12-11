@@ -1,0 +1,18 @@
+crates/scpm/src/aot.rs
+  h_1f1269b1d0739b 366-367
+  h_1f1269b1d0739b 338-365
+crates/scpm/src/doctor.rs
+  h_1f1269b1d0739b 339,615-616,619-628,630-631,635,639-643
+  h_1f1269b1d0739b 338,340-345,350-354,617-618,629,632-634,636-638
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ee374ff713be20525bfd0ea8aef9b0e330b80375",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
