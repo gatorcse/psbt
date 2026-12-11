@@ -1,0 +1,54 @@
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 12,18,21-22,344-347,349,405,419
+crates/scpm/src/bsp/exec.rs
+  h_1f1269b1d0739b 2,9,12,14-16,23,255,542,673-675
+crates/scpm/src/bsp/mod.rs
+  h_1f1269b1d0739b 33,35,419-420
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 9,15
+crates/scpm/src/bsp/targets.rs
+  h_1f1269b1d0739b 12,14-15,47,127,132-136,240
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 152,1585,1688,1771-1777,1779-1784,1786,1788-1789
+crates/scpm/src/compile/mod.rs
+  h_1f1269b1d0739b 4-5,10-11,16-17,23-29,50,52,139,172-175,179,217,225-227,246,249,255,319-322,427-428
+crates/scpm/src/compile/portable.rs
+  h_1f1269b1d0739b 1-463
+crates/scpm/src/console.rs
+  h_1f1269b1d0739b 7,11-14,91,95,98-99,105,119,127,132,160,278,325,327,329-330,338,348,351,372
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 39-40,169,176,407,465-466,600-603,605-608,803-804
+crates/scpm/src/ide/metals.rs
+  h_1f1269b1d0739b 39-41,235-237,247
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 26,30
+crates/scpm/src/install/fetch.rs
+  h_1f1269b1d0739b 280-282
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 37,48,53
+crates/scpm/src/mcp.rs
+  h_1f1269b1d0739b 20,25,28-29,487-490,494-499,509-512
+crates/scpm/src/out_layout.rs
+  h_1f1269b1d0739b 1-231
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 17-18,21,24,26,29-30,73-75,105-125,127-147,149-151,153-156,158-159,161-163,165,197,371,420,581-584,645,652,687-688,692,705-708,723-724,727
+crates/scpm/src/toolchain.rs
+  h_1f1269b1d0739b 1-288
+crates/scpm/src/worker_slot.rs
+  h_1f1269b1d0739b 1-408
+crates/scpm/src/workspace/expand.rs
+  h_1f1269b1d0739b 550
+crates/scpm/src/worktree.rs
+  h_1f1269b1d0739b 473,490,521,525
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "adcd9faf23d31eaf623479e8bda43c4d48cc4185",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
