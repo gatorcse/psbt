@@ -9,21 +9,26 @@ description: >-
 
 # scpm Dev Loop
 
-Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier`, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`, `node` 26, `aube`). Run them via `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- <cmd>` (or permitted mise shims).
+Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier` for `crates/scpm/tests/integration/install.rs` Coursier-cache interop tests, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`, `node` 26, `aube`, `cargo-about`). Prefer `mise trust --worktrees` once per repo so all worktrees trust `mise.toml`, with `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise ...` as fallback in untrusted or sandboxed worktrees.
 
 ## Commands
-- **Pre-push checks:**
-  - `cargo fmt --check`
-  - `cargo clippy --all-targets -- -D warnings`
-  - `cargo nextest run --no-fail-fast --status-level pass` (matches CI; `--status-level pass` ensures per-test pass counts and summaries print in non-TTY/background task logs; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `deps::`, `ide::`, `import::`, `install::`, `resolver::`, `worktree::` in the `jvm` test-group at `max-threads = 6` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism; use `cargo nextest run -P fast --no-fail-fast --status-level pass` for quick local iteration).
+- **`mise run` tasks (defined in `mise.toml`):**
+  - `mise run check`: runs `fmt-check`, `clippy`, `test`, and `docs-check` in order (ensuring `target/debug/scpm` exists before `docs-check`).
+  - `mise run check-fast`: runs `fmt-check`, `clippy`, and `test-fast` (`cargo nextest run -P fast --no-fail-fast --status-level pass`) for quick local iteration.
+  - `mise run docs-check`: builds `scpm` (`cargo build -p scpm`) and runs `node docs/scripts/sync-reference.mjs --check`.
+  - `mise run worker`: rebuilds JVM helper JARs in `worker/` (`sbt --server -batch package`).
+  - `mise run schemas`: regenerates all four JSON schemas (`workspace`, `module`, `single-module`, `user-config`).
+  - `mise run lint-ci`: runs `jactionlint && shellcheck scripts/*.sh`.
+- **Pre-push details & test runner rules:**
+  - `mise run test` (`cargo nextest run --no-fail-fast --status-level pass`) matches CI; `--status-level pass` ensures per-test pass counts and summaries print in non-TTY/background task logs; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `deps::`, `ide::`, `import::`, `install::`, `resolver::`, `worktree::` in the `jvm` test-group at `max-threads = 6` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism.
   - Do **not** run raw `cargo test --no-fail-fast` for the full suite: `cargo test` ignores `.config/nextest.toml`'s `jvm` concurrency cap (`max-threads = 6`) and spawns simultaneous JVMs across all cores. Only if `nextest` is unavailable, pass `cargo test --no-fail-fast -- --test-threads=4`.
   - **Doc-tests:** `crates/scpm/src/` currently has 0 doc-tests (`cargo test --doc` spends 20–35s compiling only to report `0 passed`), so skip `cargo test --doc` locally unless you added or edited doc-test examples (CI shard 1 still runs it).
   - **Release clippy:** Run `cargo clippy --release --all-targets -- -D warnings` **only** when touching `#[cfg(...)]` or `debug_assertions` (skip it on normal edits to avoid 15–60s extra compile/lint time and doubling the `mbx` cache footprint).
 - **Targeted iteration & docs-only edits:**
   - All integration tests live in the single consolidated `integration` binary (`crates/scpm/tests/integration/main.rs`). During iteration, run only the relevant slice — e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass` or `cargo nextest run --lib --status-level pass` — and avoid re-running the full 251-test integration suite after docs, comment, or help-doc tweaks when no runtime logic changed.
   - To inspect stdout/stderr or `"skipping:"` lines on a targeted run, pass `--no-capture` or `--success-output final` to `cargo nextest run` (e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass --success-output final`) rather than re-running the full suite under `cargo test -- --nocapture`.
-  - `node docs/scripts/sync-reference.mjs --check` looks for `target/debug/scpm` (or `SCPM_BIN`), so run `cargo build -p scpm` (or run after `nextest`) rather than `--schemas-only` when CLI help text changed.
-- **Workflows & scripts:** Run `jactionlint` (checks `.github/workflows` from anywhere in the repo) and `shellcheck scripts/*.sh` before pushing changes to them.
+  - `node docs/scripts/sync-reference.mjs --check` looks for `target/debug/scpm` (or `SCPM_BIN`), so use `mise run docs-check` (or run after `nextest` / `cargo build -p scpm`) rather than `--schemas-only` when CLI help text changed.
+- **Workflows & scripts:** Run `mise run lint-ci` (`jactionlint` checks `.github/workflows` from anywhere in the repo, plus `shellcheck scripts/*.sh`) before pushing changes to them.
 - **Timing claims:** Measure startup / cold vs. warm timings with `hyperfine`, not a single `time` invocation.
 
 ## Shared Test Cache (`SCPM_TEST_CACHE_DIR`)
@@ -36,7 +41,7 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - Pass `--rebuild` to force a fresh local `sbt` build, or `--print-env` (e.g. `eval "$(scripts/ensure-helpers.sh --print-env)"`) to export `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR` directly.
 - After any change under `worker/`, or after switching to a branch that changed `worker/`, rebuild from the repository root before running Rust tests:
   ```bash
-  MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- sh -c 'cd worker && sbt --server -batch package'
+  mise run worker
   ```
   Stale jars cause failures that look like Rust bugs (e.g., BSP "unknown method").
 - **sbt 2 quirks:**
@@ -56,12 +61,10 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - If `mbx[gc]` logs that free disk space is below `gc.min_free_size` (45 GiB default) and repeatedly evicts shared cache objects (causing unexpected full rebuilds), free disk space (`git worktree prune`, stale caches/targets) or lower `gc.min_free_size` in user `mbx` config.
 
 ## JSON Schemas
-After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
+After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas (`mise run schemas`) or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
 
 ```bash
-for k in workspace module single-module user-config; do
-  cargo run -q -p scpm -- schema "$k" >| "schema/$k.json"
-done
+mise run schemas
 ```
 
 ## Running `scpm` by Hand

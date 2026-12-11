@@ -4,6 +4,13 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
 # A new push to a PR cancels that PR's run still in progress. Every other run gets its own
 # group (the run id): a shared group would let a newer pending main run replace an older
 # pending one, even with cancel-in-progress off, and every main commit should get a run.
@@ -16,7 +23,9 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Check Rust toolchain matches mise.toml
         run: |
           python3 - << 'PY'
@@ -56,7 +65,9 @@ jobs:
           PY
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
-          install_args: rust mr-boxington
+          install_args: rust mr-boxington jactionlint shellcheck
+      - name: Lint GitHub workflows and scripts
+        run: jactionlint && shellcheck scripts/*.sh
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: lint
@@ -82,19 +93,21 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
         with:
           install_args: rust mr-boxington coursier java sbt
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: test
-      - uses: taiki-e/install-action@v2
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
         with:
           tool: cargo-nextest
       # The tests' shared cache (~/.cache/scpm/test-cache: coursier-cache and fixture-locks),
       # kept between runs so release artifacts are downloaded once and fixture locks are reused.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/scpm/test-cache
           key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm/src/lockfile.rs', 'crates/scpm/src/natives.rs', 'crates/scpm/src/system.rs', 'worker/deps/**') }}
@@ -105,7 +118,7 @@ jobs:
       # sbt. The hash leaves out build output: the cache's post step hashes again after the
       # build, and must get the same key.
       - id: worker-jars
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: worker/target/out/jvm
           key: worker-jars-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
@@ -128,7 +141,7 @@ jobs:
           java_bin="$(readlink -f "$(command -v java)")"
           jdk_home="$(dirname "$(dirname "$java_bin")")"
           echo "hash=$(sha256sum "$jdk_home/release" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/scpm/aot
           key: aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-${{ hashFiles('mise.toml', 'worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
