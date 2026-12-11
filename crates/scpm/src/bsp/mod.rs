@@ -28,11 +28,12 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use crate::compile::WorkerSlot;
 use crate::lock;
+use crate::out_layout::VariantOut;
 use crate::rpc::error_reply;
 use crate::testing::CancelToken;
 use crate::uri::{dir_uri, uri_to_path};
+use crate::worker_slot::WorkerSlot;
 use crate::workspace;
 
 mod debug;
@@ -72,9 +73,6 @@ pub(super) const EXIT_GRACE: std::time::Duration = std::time::Duration::from_sec
 
 /// How long a program's output pipes are read after it exits (see `run_program`).
 pub(super) const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Per-variant test timeout for `buildTarget/test` (as `scpm test`'s default).
-pub(super) const TEST_TIMEOUT_SECS: u64 = 1800;
 
 /// The requests served on their own threads (lifecycle requests are answered inline).
 const METHODS: [&str; 19] = [
@@ -421,8 +419,8 @@ impl Server {
                         .collect();
                     return Ok(json!({"target": {"uri": r.uri}, "outputPaths": dirs}));
                 }
-                let out = m.display_root.join(".scpm/out").join(&r.variant);
-                Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": dir_uri(&out), "kind": 2}]}))
+                let out = VariantOut::new(&m.display_root, &r.variant);
+                Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": dir_uri(out.dir()), "kind": 2}]}))
             }),
             "buildTarget/inverseSources" => self.inverse_sources(params),
             "buildTarget/scalacOptions" => self.options(params, true),

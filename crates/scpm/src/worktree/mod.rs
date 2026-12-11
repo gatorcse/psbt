@@ -355,7 +355,7 @@ fn workspace_subpath(start: &Path, git_root: &Path) -> PathBuf {
 
 fn out_dir_for(wt_root: &Path, rel_ws: &Path) -> PathBuf {
     let base = if rel_ws.as_os_str().is_empty() { wt_root.to_path_buf() } else { wt_root.join(rel_ws) };
-    base.join(".scpm").join("out")
+    crate::out_layout::OutLayout::root(&base)
 }
 
 /// Picks `(source_worktree_root, source_out_dir)` to seed from.
@@ -372,7 +372,7 @@ fn choose_seed_source(
         if has_seedable_outputs(&out_with_rel) {
             return Some((from.to_path_buf(), out_with_rel));
         }
-        let direct_out = from.join(".scpm").join("out");
+        let direct_out = crate::out_layout::OutLayout::root(from);
         if has_seedable_outputs(&direct_out) {
             return Some((from.to_path_buf(), direct_out));
         }

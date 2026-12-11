@@ -33,11 +33,12 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{IdeError, write_if_changed};
-use crate::compile::{Toolchain, classes_dir, compiler_options};
 use crate::diag::slash_path;
 use crate::install::{ClasspathKind, InstallError};
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
+use crate::toolchain::{CompilerOptions, Toolchain, compiler_options};
 use crate::workspace::Variant;
 
 const MARKER: &str =
@@ -166,14 +167,14 @@ pub fn java_language_level(release: &str) -> String {
 /// SemanticDB into scpm's output directories; it is cut by position, so a user's own
 /// `-sourceroot` stays) and without the `compilerPlugins` (they go to the profile's plugin list;
 /// a `-Xplugin:` written in `scalacOptions` stays a parameter, as scpm passes it).
-fn profile_params(opts: &crate::compile::CompilerOptions) -> Vec<String> {
+fn profile_params(opts: &CompilerOptions) -> Vec<String> {
     let own = &opts.scalac[..opts.scalac.len().saturating_sub(opts.semanticdb.len())];
     let plugin_opts: Vec<String> = opts.plugins.iter().map(|p| format!("-Xplugin:{}", p.display())).collect();
     own.iter().filter(|o| !plugin_opts.contains(o)).cloned().collect()
 }
 
 /// Strips the trailing `--release <r>` pair that `compiler_options` appends from `opts.release`.
-fn additional_javac_options(opts: &crate::compile::CompilerOptions) -> &[String] {
+fn additional_javac_options(opts: &CompilerOptions) -> &[String] {
     match (&opts.release, opts.javac.as_slice()) {
         (Some(r), [rest @ .., flag, val]) if flag == "--release" && val == r => rest,
         _ => &opts.javac,
@@ -402,7 +403,7 @@ fn source_folders(root: &Path, v: &Variant) -> Vec<(PathBuf, &'static str)> {
 fn module_xml(paths: &Paths, m: &ModuleXml) -> String {
     let root = &paths.root;
     let v = m.v;
-    let out = root.join(".scpm/idea-out").join(&v.id);
+    let out = VariantOut::from_dir(root.join(".scpm/idea-out").join(&v.id));
     let folders = source_folders(root, v);
     let folder = |(dir, attrs): &(PathBuf, &str)| {
         format!("      <sourceFolder url=\"file://{}\" {attrs} />\n", esc(&paths.module(dir)))
@@ -460,8 +461,8 @@ fn module_xml(paths: &Paths, m: &ModuleXml) -> String {
     let level = m.language_level.as_ref().map(|l| format!(" LANGUAGE_LEVEL=\"{l}\"")).unwrap_or_default();
     xml_file(&format!(
         "<module type=\"JAVA_MODULE\" version=\"4\">\n  <component name=\"NewModuleRootManager\"{level} inherit-compiler-output=\"false\">\n    <output url=\"file://{}\" />\n    <output-test url=\"file://{}\" />\n    <exclude-output />\n{content}{entries}  </component>\n</module>\n",
-        esc(&paths.module(&out.join("classes"))),
-        esc(&paths.module(&out.join("test-classes")))
+        esc(&paths.module(&out.classes())),
+        esc(&paths.module(&out.test_classes()))
     ))
 }
 
@@ -595,15 +596,15 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
                                     slash_path(&Path::new(&ws.module(&up.module).map(|u| u.dir.clone()).unwrap_or_default()).join("scpm.yaml"))
                                 ));
                             }
-                            if *test {
-                                let mut roots = vec![crate::testing::test_classes_dir(root, module)];
-                                roots.extend(up.test_resources.iter().map(|r| root.join(r)));
-                                module_libraries.push((format!("{module}:test"), roots, entry_scope(e)));
+                            let mod_out = VariantOut::new(root, module);
+                            let mut roots = vec![mod_out.classes_for(*test)];
+                            let (label, res_dirs) = if *test {
+                                (format!("{module}:test"), &up.test_resources)
                             } else {
-                                let mut roots = vec![classes_dir(root, module)];
-                                roots.extend(up.resources.iter().map(|r| root.join(r)));
-                                module_libraries.push((module.clone(), roots, entry_scope(e)));
-                            }
+                                (module.clone(), &up.resources)
+                            };
+                            roots.extend(res_dirs.iter().map(|r| root.join(r)));
+                            module_libraries.push((label, roots, entry_scope(e)));
                         }
                     }
                 }
@@ -798,12 +799,8 @@ mod tests {
         let mut scalac: Vec<String> =
             ["-sourceroot", "/custom/root", "-Xplugin:/mine.jar", "-Xplugin:/locked.jar"].map(String::from).to_vec();
         scalac.extend(semanticdb.clone());
-        let opts = crate::compile::CompilerOptions {
-            scalac,
-            plugins: vec![PathBuf::from("/locked.jar")],
-            semanticdb,
-            ..Default::default()
-        };
+        let opts =
+            CompilerOptions { scalac, plugins: vec![PathBuf::from("/locked.jar")], semanticdb, ..Default::default() };
         assert_eq!(profile_params(&opts), ["-sourceroot", "/custom/root", "-Xplugin:/mine.jar"]);
     }
 

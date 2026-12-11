@@ -4,10 +4,14 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::compile::{self, CompileError, Toolchain};
+use crate::compile::CompileError;
 use crate::install::{self, ClasspathKind, InstallError};
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::platform::Platform;
+use crate::toolchain::{
+    Toolchain, compiler_options, existing_resource_dirs, push_classpath_entry, verify_required_paths,
+};
 use crate::worker::{self, Java};
 use crate::workspace::Variant;
 
@@ -81,24 +85,25 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
     let ws = tc.ws;
     let mut required = Vec::new();
     let mut cp = Vec::new();
+    let v_out = VariantOut::new(&ws.root, &v.id);
     if tests {
         // `compile::compile` removes `test-classes` when a module has no test sources; include it
         // if present without requiring it so `scpm console --tests` still works on testless modules.
-        let tc_dir = crate::testing::test_classes_dir(&ws.root, &v.id);
+        let tc_dir = v_out.test_classes();
         if tc_dir.is_dir() {
             cp.push(tc_dir);
         }
-        cp.extend(crate::testing::existing_resource_dirs(&ws.root, &v.test_resources));
+        cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
     }
     required.push(cp.len());
-    cp.push(compile::classes_dir(&ws.root, &v.id));
-    cp.extend(crate::testing::existing_resource_dirs(&ws.root, &v.resources));
+    cp.push(v_out.classes());
+    cp.extend(existing_resource_dirs(&ws.root, &v.resources));
 
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
 
     if tests {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
-            crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
+            push_classpath_entry(tc, entry, &mut cp, &mut required);
         }
     } else {
         let mut seen_modules = BTreeSet::new();
@@ -112,7 +117,7 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
                     seen_artifacts.insert(artifact_identity(key));
                 }
             }
-            crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
+            push_classpath_entry(tc, entry, &mut cp, &mut required);
         }
         for entry in ClasspathKind::Compile.entries(vlock) {
             let fresh = match entry {
@@ -120,12 +125,12 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
                 ClasspathEntry::Artifact(key) => seen_artifacts.insert(artifact_identity(key)),
             };
             if fresh {
-                crate::testing::push_classpath_entry(tc, entry, &mut cp, &mut required);
+                push_classpath_entry(tc, entry, &mut cp, &mut required);
             }
         }
     }
 
-    crate::testing::verify_required_paths(&cp, &required)?;
+    verify_required_paths(&cp, &required)?;
     Ok(cp)
 }
 
@@ -153,7 +158,7 @@ fn console_command_with(
 
     let boot_cp = repl_boot_classpath(tc, &scala.full)?;
     let user_cp = project_classpath(tc, v, opts.tests)?;
-    let compiler_opts = compile::compiler_options(tc, v, opts.tests)?;
+    let compiler_opts = compiler_options(tc, v, opts.tests)?;
     // Drop scpm's injected SemanticDB flags so the interactive REPL never tries to emit
     // SemanticDB files into the build output directory.
     let scalac = &compiler_opts.scalac[..compiler_opts.scalac.len().saturating_sub(compiler_opts.semanticdb.len())];
@@ -271,7 +276,7 @@ mod tests {
         fs::create_dir_all(root.join("modules/app/src/test/resources")).unwrap();
         fs::create_dir_all(root.join("modules/lib/src/main/resources")).unwrap();
         for id in ["app@jvm-3", "lib@jvm-3", "prov@jvm-3", "rt@jvm-3"] {
-            fs::create_dir_all(compile::classes_dir(root, id)).unwrap();
+            fs::create_dir_all(VariantOut::new(root, id).classes()).unwrap();
         }
 
         let mut lock = Lockfile::default();
@@ -318,12 +323,12 @@ mod tests {
         let app = ws.variant("app@jvm-3").unwrap();
 
         let main_cp = project_classpath(&tc, app, false).unwrap();
-        assert!(main_cp.contains(&compile::classes_dir(root, "app@jvm-3")));
+        assert!(main_cp.contains(&VariantOut::new(root, "app@jvm-3").classes()));
         assert!(main_cp.contains(&root.join("modules/app/src/main/resources")));
-        assert!(main_cp.contains(&compile::classes_dir(root, "lib@jvm-3")));
+        assert!(main_cp.contains(&VariantOut::new(root, "lib@jvm-3").classes()));
         assert!(main_cp.contains(&root.join("modules/lib/src/main/resources")));
-        assert!(main_cp.contains(&compile::classes_dir(root, "rt@jvm-3")));
-        assert!(main_cp.contains(&compile::classes_dir(root, "prov@jvm-3")));
+        assert!(main_cp.contains(&VariantOut::new(root, "rt@jvm-3").classes()));
+        assert!(main_cp.contains(&VariantOut::new(root, "prov@jvm-3").classes()));
         assert!(main_cp.contains(&tc.file("com.example:prov-only_3:1.0.0")));
         assert!(main_cp.contains(&tc.file("com.example:shared_3:2.0.0")));
         assert!(
@@ -331,7 +336,7 @@ mod tests {
             "runtime version of shared_3 wins over compile-only version"
         );
         assert_eq!(
-            main_cp.iter().filter(|p| **p == compile::classes_dir(root, "lib@jvm-3")).count(),
+            main_cp.iter().filter(|p| **p == VariantOut::new(root, "lib@jvm-3").classes()).count(),
             1,
             "workspace module present in both runtime and compile is not duplicated"
         );
@@ -341,10 +346,10 @@ mod tests {
         let test_cp_no_classes = project_classpath(&tc, app, true).unwrap();
         assert!(test_cp_no_classes.contains(&root.join("modules/app/src/test/resources")));
         assert!(test_cp_no_classes.contains(&tc.file("com.example:test-only_3:1.0.0")));
-        assert!(!test_cp_no_classes.contains(&crate::testing::test_classes_dir(root, "app@jvm-3")));
+        assert!(!test_cp_no_classes.contains(&VariantOut::new(root, "app@jvm-3").test_classes()));
 
         // When `test-classes` exists on disk, it comes first.
-        let tc_dir = crate::testing::test_classes_dir(root, "app@jvm-3");
+        let tc_dir = VariantOut::new(root, "app@jvm-3").test_classes();
         fs::create_dir_all(&tc_dir).unwrap();
         let test_cp_with_classes = project_classpath(&tc, app, true).unwrap();
         assert_eq!(test_cp_with_classes[0], tc_dir);
@@ -365,7 +370,7 @@ mod tests {
             ("modules/j/scpm.yaml", "scala: none\n"),
         ]);
         let root = &ws.root;
-        fs::create_dir_all(compile::classes_dir(root, "app@jvm-3")).unwrap();
+        fs::create_dir_all(VariantOut::new(root, "app@jvm-3").classes()).unwrap();
 
         let mut lock = Lockfile::default();
         for key in [

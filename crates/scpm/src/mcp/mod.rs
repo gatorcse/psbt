@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::compile::WorkerSlot;
 use crate::testing::CancelToken;
+use crate::worker_slot::WorkerSlot;
 
 mod protocol;
 mod schema;

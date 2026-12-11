@@ -9,15 +9,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::compile::{self, Toolchain, classes_dir};
+use crate::compile;
 use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::repo::{self, Repo};
 use crate::resolver::ResolveRequest;
 use crate::sources::{self, SourcesOptions};
-use crate::testing::{self, test_classes_dir};
+use crate::testing;
+use crate::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
 use crate::uri::uri_or_path;
 use crate::worker::{self, java_path};
 
@@ -340,11 +342,12 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
     };
 
     let mut push_module = |m: &crate::workspace::Variant, test: bool| -> Rpc<()> {
-        let opts = compile::compiler_options(tc, m, test).map_err(internal)?;
-        let (res, out_dir, src_dirs, name) = if test {
-            (&m.test_resources, test_classes_dir(&model.ws.root, &m.id), &m.test_sources, format!("{}:test", m.id))
+        let opts = compiler_options(tc, m, test).map_err(internal)?;
+        let out_dir = VariantOut::new(&model.ws.root, &m.id).classes_for(test);
+        let (res, src_dirs, name) = if test {
+            (&m.test_resources, &m.test_sources, format!("{}:test", m.id))
         } else {
-            (&m.resources, classes_dir(&model.ws.root, &m.id), &m.sources, m.id.clone())
+            (&m.resources, &m.sources, m.id.clone())
         };
         push_resources(res, &mut unmanaged_entries);
         modules.push(ModuleSpec {
@@ -400,7 +403,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         });
     }
 
-    let runtime_classpath = testing::runtime_classpath_unchecked(tc, v, is_test)
+    let runtime_classpath = runtime_classpath_unchecked(tc, v, is_test)
         .map_err(internal)?
         .into_iter()
         .map(|p| java_path(&model.display_path(&p)))
@@ -414,7 +417,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
 
     let test_run = (cfg.mode == "test").then(|| TestRunSpec {
         target: v.id.clone(),
-        test_classes_dirs: vec![java_path(&model.display_path(&test_classes_dir(&model.ws.root, &v.id)))],
+        test_classes_dirs: vec![java_path(&model.display_path(&VariantOut::new(&model.ws.root, &v.id).test_classes()))],
         filters: cfg.test_filters.clone(),
         test_names: cfg.test_names.clone(),
     });

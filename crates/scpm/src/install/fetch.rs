@@ -277,8 +277,9 @@ pub fn classpath_files(
         .entries(variant)
         .into_iter()
         .map(|e| match e {
-            ClasspathEntry::Module { module, test: true } => crate::testing::test_classes_dir(&ws.root, module),
-            ClasspathEntry::Module { module, test: false } => crate::compile::classes_dir(&ws.root, module),
+            ClasspathEntry::Module { module, test } => {
+                crate::out_layout::VariantOut::new(&ws.root, module).classes_for(*test)
+            }
             ClasspathEntry::Artifact(key) => by_key[key].dest.clone(),
         })
         .collect())

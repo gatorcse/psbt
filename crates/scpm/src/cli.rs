@@ -149,7 +149,7 @@ pub enum Command {
     /// a worker of its own, never the shared daemon, so nothing outlives the build.
     Ci {
         /// Kill a variant's test JVM after this many seconds (0: never).
-        #[arg(long, default_value_t = TEST_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = testing::DEFAULT_TEST_TIMEOUT_SECS)]
         timeout: u64,
     },
     /// Compile a module and run its main class with the remaining arguments. The program runs
@@ -1588,15 +1588,12 @@ fn run(cli: Cli) -> Result<(), Failure> {
     }
 }
 
-/// How long a variant's test JVM may run by default (`scpm test --timeout`, `scpm ci`).
-const TEST_TIMEOUT_SECS: u64 = 1800;
-
 fn test_timeout(explicit: Option<u64>, debug: bool) -> Option<std::time::Duration> {
     match explicit {
         Some(0) => None,
         Some(secs) => Some(std::time::Duration::from_secs(secs)),
         None if debug => None,
-        None => Some(std::time::Duration::from_secs(TEST_TIMEOUT_SECS)),
+        None => Some(std::time::Duration::from_secs(testing::DEFAULT_TEST_TIMEOUT_SECS)),
     }
 }
 
@@ -1701,7 +1698,7 @@ fn print_test_command(
     let module_dir = ws.module(&v.module).map(|m| ws.root.join(&m.dir)).unwrap_or_else(|| ws.root.clone());
     let params = crate::rpc::test_runner::RunParams {
         target: v.id.clone(),
-        test_classes_dirs: vec![testing::test_classes_dir(&ws.root, &v.id)],
+        test_classes_dirs: vec![crate::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
         frameworks: Vec::new(),
         filters: suites,
         test_names: tests,
@@ -1784,48 +1781,36 @@ fn compile_and_test(
     reporter: &std::sync::Arc<Reporter>,
     ws_lock: Option<std::fs::File>,
 ) -> (bool, Option<RunError>) {
-    let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
-    // Clear every selected variant's report first, including ones that no longer have tests,
-    // so no failure after this point (a missing JDK included) leaves the last run's reports.
-    testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-    let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
-        let variants = testing::with_tests(&tc, selected)?;
-        // Check the runner before compiling anything.
-        let runner_cp = if variants.is_empty() {
-            Vec::new()
-        } else {
-            report_helper_notice(crate::helpers::Helper::TestRunner);
-            testing::runner_classpath(&tc)?
-        };
-        report_helper_notice(crate::helpers::Helper::CompileWorker);
-        let handle = compile::WorkerHandle::new(&tc, reporter.clone());
-        let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
-        // The compile worker isn't needed while tests run.
-        handle.shutdown();
-        if !compiled? {
-            return Ok(Ok(false));
+    let tc = match compile::Toolchain::new(ws, lock) {
+        Ok(tc) => tc,
+        Err(e) => {
+            // Toolchain setup failed (e.g., missing JDK); clear stale reports before returning.
+            // On the normal path, `testing::compile_and_test` clears them first.
+            testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
+            return (false, Some(run_error_from_compile(&e)));
         }
-        // Release the workspace build lock before spawning suspended debug test JVMs so other
-        // commands in this workspace are not blocked while waiting for a debugger.
-        if opts.debug {
-            drop(ws_lock);
-        }
-        if variants.is_empty() {
-            if filtered {
-                return Ok(Err("no tests matched --suite / --test".to_string()));
-            }
+    };
+    let cancel = testing::CancelToken::new();
+    match testing::compile_and_test(
+        &tc,
+        graph,
+        selected,
+        opts,
+        reporter,
+        &cancel,
+        None,
+        ws_lock,
+        Some(report_helper_notice),
+    ) {
+        Ok(testing::CompileAndTestOutcome::Passed) => (true, None),
+        Ok(testing::CompileAndTestOutcome::Failed) => (false, None),
+        Ok(testing::CompileAndTestOutcome::NoTests) => {
             eprintln!("no test sources in the selected modules");
-            return Ok(Ok(true));
+            (true, None)
         }
-        let ok = testing::run_tests(&tc, &variants, &runner_cp, opts, reporter, &testing::CancelToken::new());
-        if filtered && reporter.tests_run() == 0 {
-            return Ok(Err("no tests matched --suite / --test".to_string()));
+        Ok(testing::CompileAndTestOutcome::NoFilteredMatch) => {
+            (false, Some(RunError::new("no tests matched --suite / --test")))
         }
-        Ok(Ok(ok))
-    });
-    match result {
-        Ok(Ok(ok)) => (ok, None),
-        Ok(Err(message)) => (false, Some(RunError::new(message))),
         Err(e) => (false, Some(run_error_from_compile(&e))),
     }
 }

@@ -5,12 +5,15 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::compile::{self, Toolchain, WorkerHandle};
+use crate::compile;
 use crate::filter;
 use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
+use crate::out_layout::{OutLayout, VariantOut};
 use crate::report::{Event, Mode, Reporter, TaskStatus};
 use crate::testing::{self, CancelToken};
+use crate::toolchain::Toolchain;
+use crate::worker_slot::WorkerHandle;
 use crate::workspace::{self, Workspace};
 
 use super::protocol::send_message;
@@ -182,38 +185,23 @@ impl Server {
     fn test(&self, args: &Value, progress: Progress, cancel: &CancelToken) -> Result<Value, ToolError> {
         let suites = string_array(args, "suites");
         let tests = string_array(args, "tests");
-        let filtered = !suites.is_empty() || !tests.is_empty();
         let opts = testing::TestOptions {
             filters: suites,
             test_names: tests,
-            timeout: Some(std::time::Duration::from_secs(args["timeoutSeconds"].as_u64().unwrap_or(1800)))
-                .filter(|d| !d.is_zero()),
+            timeout: Some(std::time::Duration::from_secs(
+                args["timeoutSeconds"].as_u64().unwrap_or(testing::DEFAULT_TEST_TIMEOUT_SECS),
+            ))
+            .filter(|d| !d.is_zero()),
             ..Default::default()
         };
         self.build(args, "test", progress, |tc, graph, selected, handle, reporter| {
-            // As in the CLI: clear every selected variant's report first, so a run that fails
-            // before its tests start can't leave a stale passing one.
-            let all: Vec<_> = selected.iter().filter_map(|id| tc.ws.variant(id)).collect();
-            testing::clear_reports(tc, &all);
-            let variants = testing::with_tests(tc, selected).map_err(|e| e.to_string())?;
-            let runner_cp = if variants.is_empty() {
-                Vec::new()
-            } else {
-                testing::runner_classpath(tc).map_err(|e| e.to_string())?
-            };
-            let scope = compile::Scope { tests: true, runtime: true };
-            if !compile::compile(tc, graph, selected, scope, handle).map_err(|e| e.to_string())? {
-                return Ok(false);
+            match testing::compile_and_test(tc, graph, selected, &opts, reporter, cancel, Some(handle), None, None)
+                .map_err(|e| e.to_string())?
+            {
+                testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
+                testing::CompileAndTestOutcome::Failed => Ok(false),
+                testing::CompileAndTestOutcome::NoFilteredMatch => Err("no tests matched `suites` / `tests`".into()),
             }
-            // As in the CLI: nothing to run is fine unless filters asked for tests.
-            if variants.is_empty() {
-                return if filtered { Err("no tests matched `suites` / `tests`".into()) } else { Ok(true) };
-            }
-            let ok = testing::run_tests(tc, &variants, &runner_cp, &opts, reporter, cancel);
-            if filtered && reporter.tests_run() == 0 {
-                return Err("no tests matched `suites` / `tests`".into());
-            }
-            Ok(ok)
         })
     }
 
@@ -222,10 +210,10 @@ impl Server {
         let ws = workspace::load(&self.start)?;
         let file = args["file"].as_str();
         let mut diags: Vec<Value> = Vec::new();
-        for entry in std::fs::read_dir(ws.root.join(".scpm/out")).into_iter().flatten().flatten() {
-            for name in ["fingerprint.diagnostics.json", "test-fingerprint.diagnostics.json"] {
-                let Ok(bytes) = std::fs::read(entry.path().join(name)) else { continue };
-                let Ok(list) = serde_json::from_slice::<Vec<Value>>(&bytes) else { continue };
+        for entry in std::fs::read_dir(OutLayout::root(&ws.root)).into_iter().flatten().flatten() {
+            let out = VariantOut::from_dir(entry.path());
+            for test in [false, true] {
+                let list: Vec<Value> = out.read_cached_diagnostics(test);
                 diags.extend(list.into_iter().filter(|d| {
                     file.is_none_or(|f| d["file"].as_str().is_some_and(|df| df == f || df.ends_with(&format!("/{f}"))))
                 }));

@@ -6,13 +6,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::compile::{self, Toolchain};
 use crate::fetch::sha256_hex;
 use crate::graph::Graph;
 use crate::ide;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::{LOCK_FILE, Lockfile};
+use crate::toolchain::{Toolchain, compiler_options};
 use crate::uri::{dir_uri, file_uri};
 use crate::workspace::{self, Variant, Workspace};
 
@@ -387,9 +387,8 @@ fn load_model(
         });
         let vlock = lock.variants.get(&v.id).map(|l| serde_json::to_string(l).unwrap_or_default());
         // Workspace-level settings (e.g. `ide.semanticdb`) change the options, not the variant.
-        let options = compile::compiler_options(&tc, v, *test)
-            .map(|o| format!("{:?} {:?}", o.scalac, o.javac))
-            .unwrap_or_default();
+        let options =
+            compiler_options(&tc, v, *test).map(|o| format!("{:?} {:?}", o.scalac, o.javac)).unwrap_or_default();
         signatures.insert(
             uri.clone(),
             sha256_hex(
