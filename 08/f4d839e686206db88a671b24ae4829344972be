@@ -1,0 +1,22 @@
+.agents/skills/scpm-dev-loop/SKILL.md
+  h_1f1269b1d0739b 12,15-23,30-31,44,64,67
+.github/workflows/ci.yml
+  h_1f1269b1d0739b 7-13,26-28,68-70,96-98,105,110,121,144
+.github/workflows/release.yml
+  h_1f1269b1d0739b 55,92-93,97,99-102,139,266
+AGENTS.md
+  h_1f1269b1d0739b 5,10,13,18,20,29-39
+mise.toml
+  h_1f1269b1d0739b 9-10,15-71
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "08f4d839e686206db88a671b24ae4829344972be",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
