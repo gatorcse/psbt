@@ -11,18 +11,19 @@ use serde_json::{Value, json};
 
 use crate::compile::{self, Toolchain, classes_dir};
 use crate::helpers::Helper;
-use crate::ide::{self, SourcesOptions};
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::ClasspathEntry;
 use crate::repo::{self, Repo};
 use crate::resolver::ResolveRequest;
+use crate::sources::{self, SourcesOptions};
 use crate::testing::{self, test_classes_dir};
+use crate::uri::uri_or_path;
 use crate::worker::{self, java_path};
 
 use super::exec::{TestRun, add_suites, kill_group};
 use super::model::{Model, TargetRef};
-use super::protocol::{internal, uri_or_path};
+use super::protocol::internal;
 use super::{
     INTERNAL_ERROR, INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, REQUEST_CANCELLED, Rpc,
     STATUS_CANCELLED, STATUS_OK, Server,
@@ -371,18 +372,18 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         .entries(vlock)
         .into_iter()
         .filter_map(|e| match e {
-            ClasspathEntry::Artifact(k) if ide::is_jar(k) => Some(k.clone()),
+            ClasspathEntry::Artifact(k) if sources::is_jar(k) => Some(k.clone()),
             _ => None,
         })
         .collect();
     let (sources_map, _) =
-        ide::sources_jars(tc, &jar_keys, SourcesOptions { fetch: false, refresh: false }, &mut Vec::new());
+        sources::sources_jars(tc, &jar_keys, SourcesOptions { fetch: false, refresh: false }, &mut Vec::new());
 
     let mut libraries = Vec::new();
     let mut seen_libs = BTreeSet::new();
     for entry in kind.entries(vlock) {
         let ClasspathEntry::Artifact(key) = entry else { continue };
-        if !ide::is_jar(key) || !seen_libs.insert(key.clone()) {
+        if !sources::is_jar(key) || !seen_libs.insert(key.clone()) {
             continue;
         }
         let mut parts = key.split(':');
@@ -390,7 +391,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         let Some(artifact_id) = parts.next() else { continue };
         let Some(version) = parts.next() else { continue };
         let path = tc.file(key);
-        let source_jar = ide::sources_module(key).and_then(|m| sources_map.get(&m)).map(|p| java_path(p));
+        let source_jar = sources::sources_module(key).and_then(|m| sources_map.get(&m)).map(|p| java_path(p));
         libraries.push(LibrarySpec {
             artifact_id: artifact_id.to_string(),
             version: version.to_string(),

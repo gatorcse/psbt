@@ -29,9 +29,10 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::compile::WorkerSlot;
-use crate::ide::bsp::BSP_VERSION;
 use crate::lock;
+use crate::rpc::error_reply;
 use crate::testing::CancelToken;
+use crate::uri::{dir_uri, uri_to_path};
 use crate::workspace;
 
 mod debug;
@@ -42,8 +43,11 @@ mod targets;
 
 use exec::kill_group;
 use model::{LoadFailure, Model};
-use protocol::{error_reply, read_message, uri_to_path};
+use protocol::read_message;
 use targets::main_classes;
+
+/// The BSP version scpm implements (a narrow subset of it; design §10.3).
+pub const BSP_VERSION: &str = "2.1.0";
 
 pub(super) const PARSE_ERROR: i64 = -32700;
 pub(super) const INVALID_REQUEST: i64 = -32600;
@@ -397,14 +401,14 @@ impl Server {
                 let dirs = if r.test { &v.test_sources } else { &v.sources };
                 let sources: Vec<Value> = dirs
                     .iter()
-                    .map(|d| json!({"uri": protocol::dir_uri(&m.display_root.join(d)), "kind": 2, "generated": false}))
+                    .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2, "generated": false}))
                     .collect();
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {
                 let v = m.variant(r);
                 let dirs = if r.test { &v.test_resources } else { &v.resources };
-                let uris: Vec<String> = dirs.iter().map(|d| protocol::dir_uri(&m.display_root.join(d))).collect();
+                let uris: Vec<String> = dirs.iter().map(|d| dir_uri(&m.display_root.join(d))).collect();
                 Ok(json!({"target": {"uri": r.uri}, "resources": uris}))
             }),
             "buildTarget/outputPaths" => self.per_target(params, |m, r| {
@@ -414,12 +418,12 @@ impl Server {
                 if at_root {
                     let dirs: Vec<Value> = [".scpm", ".metals", ".bsp"]
                         .iter()
-                        .map(|d| json!({"uri": protocol::dir_uri(&m.display_root.join(d)), "kind": 2}))
+                        .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2}))
                         .collect();
                     return Ok(json!({"target": {"uri": r.uri}, "outputPaths": dirs}));
                 }
                 let out = m.display_root.join(".scpm/out").join(&r.variant);
-                Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": protocol::dir_uri(&out), "kind": 2}]}))
+                Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": dir_uri(&out), "kind": 2}]}))
             }),
             "buildTarget/inverseSources" => self.inverse_sources(params),
             "buildTarget/scalacOptions" => self.options(params, true),
@@ -473,10 +477,10 @@ mod tests {
 
     use super::exec::{TestRun, add_suites};
     use super::model::mark_unseen;
-    use super::protocol::{bsp_diagnostic, classpath_uri, query_escape, strip_drive_slash, uri_or_path, uri_to_path};
+    use super::protocol::{bsp_diagnostic, query_escape};
     use super::*;
-    use crate::ide::{file_uri, modified_utf8};
     use crate::report::{Diagnostic, Severity};
+    use crate::uri::file_uri;
 
     #[test]
     fn test_selections_keep_cases_per_suite() {
@@ -542,23 +546,8 @@ mod tests {
 
     #[test]
     fn uris() {
-        let p = if cfg!(windows) { Path::new("C:/a b/c%d") } else { Path::new("/a b/c%d") };
-        assert_eq!(uri_to_path(&file_uri(p)).unwrap(), p);
-        #[cfg(windows)]
-        assert_eq!(uri_to_path("file:/C:/x/y").unwrap(), Path::new("C:/x/y"));
-        #[cfg(not(windows))]
-        assert_eq!(uri_to_path("file:/x/y").unwrap(), Path::new("/x/y"));
-        assert_eq!(strip_drive_slash("/C:/x/y"), "C:/x/y", "Windows drive");
-        assert_eq!(strip_drive_slash("/x/C:"), "/x/C:");
-        #[cfg(windows)]
-        assert_eq!(uri_to_path("file:///c%3A/x").unwrap(), Path::new("c:/x"));
-        let (a, prefix) = if cfg!(windows) { ("C:/a", "file:///C:/a") } else { ("/a", "file:///a") };
-        assert_eq!(protocol::dir_uri(Path::new(a)), format!("{prefix}/"));
-        assert_eq!(classpath_uri(&Path::new(a).join("b.jar")), format!("{prefix}/b.jar"));
-        assert_eq!(classpath_uri(&Path::new(a).join("classes")), format!("{prefix}/classes/"));
         assert_eq!(query_escape("core@jvm-3:test"), "core@jvm-3:test");
         assert_eq!(query_escape("a b&c"), "a%20b%26c");
-        assert_eq!(uri_or_path("/plain"), Path::new("/plain"));
     }
 
     #[test]
@@ -651,16 +640,6 @@ mod tests {
         std::fs::remove_file(&tests).unwrap();
         std::fs::create_dir(&tests).unwrap();
         assert_eq!(mark(entry.clone(), None, &seen_missing, &no_missed)[0].1, UNKNOWN);
-    }
-
-    #[test]
-    fn class_names_are_modified_utf8() {
-        assert_eq!(modified_utf8(b"a/b/Main").as_deref(), Some("a/b/Main"));
-        assert_eq!(modified_utf8("é/Ünï".as_bytes()).as_deref(), Some("é/Ünï"));
-        // U+1F600 as a surrogate pair, three bytes each (not 4-byte UTF-8).
-        assert_eq!(modified_utf8(&[0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80]).as_deref(), Some("😀"));
-        assert_eq!(modified_utf8(&[0xC0, 0x80]).as_deref(), Some("\0"));
-        assert_eq!(modified_utf8(&[0xF0, 0x9F, 0x98, 0x80]), None, "4-byte UTF-8 isn't modified UTF-8");
     }
 
     #[test]

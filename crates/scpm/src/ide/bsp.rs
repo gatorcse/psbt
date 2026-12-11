@@ -14,11 +14,10 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{IdeError, sha256_hex, write_if_changed};
+use crate::bsp::BSP_VERSION;
 
 /// The connection file, relative to the workspace root.
 pub const CONNECTION_FILE: &str = ".bsp/scpm.json";
-/// The BSP version scpm implements (a narrow subset of it; design §10.3).
-pub const BSP_VERSION: &str = "2.1.0";
 
 /// The sha256 of what scpm wrote, one per line: while a write is in progress it lists both the
 /// old and the new content, so an interrupted write leaves either one owned.

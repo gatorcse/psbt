@@ -335,6 +335,36 @@ fn is_temp_leftover_name(name: &str) -> bool {
     name.contains(".aot.tmp-")
 }
 
+/// Summary of a Leyden AOT cache directory for diagnostics (`scpm doctor`).
+pub(crate) struct CacheInspection {
+    pub archives: usize,
+    pub stale_temps: usize,
+}
+
+/// Counts `.aot` archives and stale `.aot.tmp-*` leftovers in `dir`, applying
+/// [`STALE_LEFTOVER_AGE`] so active in-flight training files are not flagged.
+pub(crate) fn inspect_cache_dir(dir: &Path) -> CacheInspection {
+    let now = SystemTime::now();
+    let mut archives = 0usize;
+    let mut stale_temps = 0usize;
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.ends_with(".aot") {
+            archives += 1;
+        } else if is_temp_leftover_name(&name) && is_stale(meta.modified().ok(), now, STALE_LEFTOVER_AGE) {
+            stale_temps += 1;
+        }
+    }
+    CacheInspection { archives, stale_temps }
+}
+
 fn is_stale(mtime: Option<SystemTime>, now: SystemTime, stale_age: Duration) -> bool {
     mtime.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > stale_age))
 }

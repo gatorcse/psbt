@@ -7,14 +7,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use crate::compile::{self, Toolchain, WorkerHandle};
-use crate::ide::file_uri;
 use crate::lock;
 use crate::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
 use crate::testing::{self, CancelToken};
+use crate::uri::{file_uri, uri_or_path};
 use crate::workspace::Variant;
 
 use super::model::{Model, TargetRef};
-use super::protocol::{internal, now_millis, uri_or_path};
+use super::protocol::{internal, now_millis};
 use super::{
     INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, OUTPUT_GRACE, Rpc, STATUS_CANCELLED, STATUS_ERROR,
     STATUS_OK, Server, TEST_TIMEOUT_SECS,

@@ -1,0 +1,282 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+
+use serde::Serialize;
+
+use crate::cache;
+use crate::coord::{Coord, CrossKind};
+use crate::diag::rel_slash_path;
+use crate::graph::Graph;
+use crate::install::{self, InstallSummary};
+use crate::lockfile::Lockfile;
+use crate::semver::MavenVersion;
+use crate::version::VersionSpec;
+use crate::version_scheme;
+use crate::workspace::{self, Module, Workspace};
+use crate::yaml_edit;
+
+use super::{
+    DepScope, DepsError, ParsedDepArg, ResolverCtx, commit_edits, fetch_common_versions, module_edit_path,
+    parse_dep_arg, read_file_cached, select_target_modules, settings_manifest_path,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct AddOptions {
+    pub dependencies: Vec<String>,
+    pub filter: Vec<String>,
+    pub scope: Option<DepScope>,
+    /// `None` = inline/existing, `Some("default")` = default `catalog:`, `Some(name)` = `catalogs.<name>`.
+    pub catalog: Option<String>,
+    pub variant: Option<String>,
+    pub no_install: bool,
+    pub dry_run: bool,
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddChange {
+    pub file: String,
+    pub module: Option<String>,
+    pub scope: String,
+    pub coord: String,
+    pub spec: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_version: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddReport {
+    pub ok: bool,
+    pub dry_run: bool,
+    pub changes: Vec<AddChange>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install: Option<InstallSummary>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(skip)]
+    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+}
+
+pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
+    if opts.dependencies.is_empty() {
+        return Err(DepsError::Usage("specify at least one dependency to add".into()));
+    }
+    let ws = workspace::load(start)?;
+    let graph = Graph::build(&ws)?;
+    let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
+    let scope = opts.scope.unwrap_or(DepScope::Compile);
+    if let Some(sel) = &opts.variant {
+        crate::selector::VariantSelector::parse(sel)
+            .map_err(|e| DepsError::Usage(format!("invalid variant selector `{sel}`: {e}")))?;
+    }
+
+    let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
+    let cache = cache::cache_dir();
+    let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+    let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
+    // Pre-parse all arguments and resolve bare versions before touching files.
+    let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
+    for raw in &opts.dependencies {
+        parsed_args.push(parse_dep_arg(raw, true)?);
+    }
+
+    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
+    let mut changes = Vec::new();
+    let ws_settings_path = settings_manifest_path(&ws);
+
+    let res: Result<(), DepsError> = (|| {
+        for arg in parsed_args {
+            match arg {
+                ParsedDepArg::Workspace { module: dep_mod, test: target_test } => {
+                    if opts.catalog.is_some() {
+                        return Err(DepsError::Usage(format!(
+                            "workspace module `{dep_mod}` cannot be added to a catalog"
+                        )));
+                    }
+                    if scope == DepScope::Plugin {
+                        return Err(DepsError::Usage(format!(
+                            "workspace module `{dep_mod}` cannot be added as a compiler plugin"
+                        )));
+                    }
+                    if target_test && scope != DepScope::Test {
+                        return Err(DepsError::Usage(
+                            "`workspace:test` is only allowed in `testDependencies` (pass `--test`)".into(),
+                        ));
+                    }
+                    if ws.module(&dep_mod).is_none() {
+                        return Err(DepsError::Usage(format!("unknown workspace module `{dep_mod}`")));
+                    }
+                    let ver_spec = if target_test { "workspace:test" } else { "workspace:*" };
+                    for m in &targets {
+                        if m.name == dep_mod {
+                            return Err(DepsError::Usage(format!("module `{}` cannot depend on itself", m.name)));
+                        }
+                        let path = ws.root.join(workspace::module_file(m));
+                        let text = read_file_cached(&mut file_bufs, &path)?;
+                        let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
+                        let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
+                        let updated = yaml_edit::set_entry(&text, &refs, &dep_mod, ver_spec)?;
+                        file_bufs.insert(path.clone(), updated);
+                        changes.push(AddChange {
+                            file: rel_slash_path(&ws.root, &path),
+                            module: Some(m.name.clone()),
+                            scope: scope.key().to_string(),
+                            coord: dep_mod.clone(),
+                            spec: ver_spec.into(),
+                            resolved_version: None,
+                        });
+                    }
+                }
+                ParsedDepArg::External { coord, spec } => {
+                    if scope == DepScope::Plugin && targets.iter().any(|m| m.variants.iter().all(|v| v.scala.is_none()))
+                    {
+                        return Err(DepsError::Usage("Java-only modules cannot have compiler plugins".into()));
+                    }
+                    let coord_str = coord.to_string();
+                    let (module_spec, catalog_write) = match (&opts.catalog, spec) {
+                        (Some(cat), Some(VersionSpec::Exact { version })) => {
+                            let cat_ref =
+                                if cat == "default" { "catalog".to_string() } else { format!("catalog:{cat}") };
+                            (cat_ref, Some((cat.clone(), version)))
+                        }
+                        (Some(_), Some(other)) => {
+                            return Err(DepsError::Usage(format!(
+                                "cannot use `{other}` with `--catalog`; pass an exact version or omit it"
+                            )));
+                        }
+                        (Some(cat), None) => {
+                            let existing = if cat == "default" {
+                                ws.config.catalog.get(&coord_str)
+                            } else {
+                                ws.config.catalogs.get(cat).and_then(|t| t.get(&coord_str))
+                            };
+                            let version = match existing {
+                                Some(v) => v.0.clone(),
+                                None => resolve_latest_stable(&rctx, &coord, &targets, &mut versions_cache)?,
+                            };
+                            let cat_ref =
+                                if cat == "default" { "catalog".to_string() } else { format!("catalog:{cat}") };
+                            (cat_ref, Some((cat.clone(), version)))
+                        }
+                        (None, Some(s)) => (s.to_string(), None),
+                        (None, None) => {
+                            if ws.config.catalog.contains_key(&coord_str) {
+                                ("catalog".to_string(), None)
+                            } else {
+                                let latest = resolve_latest_stable(&rctx, &coord, &targets, &mut versions_cache)?;
+                                (latest, None)
+                            }
+                        }
+                    };
+
+                    let resolved_ver = match catalog_write {
+                        Some((cat_name, ver)) => {
+                            let text = read_file_cached(&mut file_bufs, &ws_settings_path)?;
+                            let updated = if cat_name == "default" {
+                                yaml_edit::set_entry(&text, &["catalog"], &coord_str, &ver)?
+                            } else {
+                                yaml_edit::set_entry(&text, &["catalogs", &cat_name], &coord_str, &ver)?
+                            };
+                            file_bufs.insert(ws_settings_path.clone(), updated);
+                            changes.push(AddChange {
+                                file: rel_slash_path(&ws.root, &ws_settings_path),
+                                module: None,
+                                scope: if cat_name == "default" {
+                                    "catalog".into()
+                                } else {
+                                    format!("catalogs.{cat_name}")
+                                },
+                                coord: coord_str.clone(),
+                                spec: ver.clone(),
+                                resolved_version: Some(ver.clone()),
+                            });
+                            Some(ver)
+                        }
+                        None => resolve_spec_preview(&ws, &coord_str, &module_spec),
+                    };
+                    for m in &targets {
+                        let path = ws.root.join(workspace::module_file(m));
+                        let text = read_file_cached(&mut file_bufs, &path)?;
+                        let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
+                        let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
+                        let updated = yaml_edit::set_entry(&text, &refs, &coord_str, &module_spec)?;
+                        file_bufs.insert(path.clone(), updated);
+                        changes.push(AddChange {
+                            file: rel_slash_path(&ws.root, &path),
+                            module: Some(m.name.clone()),
+                            scope: scope.key().to_string(),
+                            coord: coord_str.clone(),
+                            spec: module_spec.clone(),
+                            resolved_version: resolved_ver.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    res?;
+
+    if opts.dry_run {
+        return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings, refresh: None });
+    }
+    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
+    Ok(AddReport {
+        ok: true,
+        dry_run: false,
+        changes,
+        install: committed.install,
+        warnings: committed.warnings,
+        refresh: committed.refresh,
+    })
+}
+
+fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<String> {
+    match VersionSpec::parse(spec).ok()? {
+        VersionSpec::Exact { version } => Some(version),
+        VersionSpec::Catalog { catalog: None } => ws.config.catalog.get(coord).map(|v| v.0.clone()),
+        VersionSpec::Catalog { catalog: Some(name) } => {
+            ws.config.catalogs.get(&name).and_then(|c| c.get(coord)).map(|v| v.0.clone())
+        }
+        VersionSpec::Workspace { .. } => None,
+    }
+}
+
+fn resolve_latest_stable(
+    ctx: &ResolverCtx<'_>,
+    coord: &Coord,
+    targets: &[&Module],
+    versions_cache: &mut HashMap<String, Vec<String>>,
+) -> Result<String, DepsError> {
+    let mut maven_modules = BTreeSet::new();
+    for m in targets {
+        for v in &m.variants {
+            if v.scala.is_none() && coord.cross != CrossKind::Java {
+                return Err(DepsError::Usage(format!(
+                    "`{coord}` needs a Scala version, but `{}` is Java-only (`scala: none`)",
+                    m.name
+                )));
+            }
+            let art = match &v.scala {
+                Some(s) => coord.artifact_name(&s.full, v.platform),
+                None => coord.name.clone(),
+            };
+            maven_modules.insert(format!("{}:{}", coord.org, art));
+        }
+    }
+    let all = fetch_common_versions(ctx, &maven_modules, versions_cache)?;
+    if all.is_empty() {
+        return Err(DepsError::Command(format!(
+            "no published versions found for `{coord}` ({}) in configured repositories",
+            maven_modules.into_iter().collect::<Vec<_>>().join(", ")
+        )));
+    }
+    let best_stable =
+        all.iter().filter(|v| !version_scheme::is_prerelease(v)).max_by_key(|v| MavenVersion::parse(v)).cloned();
+    let best = best_stable.or_else(|| all.iter().max_by_key(|v| MavenVersion::parse(v)).cloned());
+    Ok(best.expect("all is non-empty"))
+}

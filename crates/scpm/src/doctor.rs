@@ -335,26 +335,23 @@ fn check_aot_cache_dir(dir: &Path) -> Check {
     if !dir.exists() {
         return Check::ok("cache.aot", "cache", "AOT cache not created yet").with_detail(dir.display().to_string());
     }
-    let mut archives = 0usize;
-    let mut stale_temps = 0usize;
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.ends_with(".aot") && path.is_file() {
-            archives += 1;
-        } else if name.contains(".aot.") && name.ends_with(".tmp") && path.is_file() {
-            stale_temps += 1;
-        }
-    }
-    if stale_temps > 0 {
-        return Check::warn("cache.aot", "cache", format!("AOT cache has {stale_temps} leftover .tmp file(s)"))
-            .with_detail(dir.display().to_string());
+    let inspection = aot::inspect_cache_dir(dir);
+    if inspection.stale_temps > 0 {
+        return Check::warn(
+            "cache.aot",
+            "cache",
+            format!("AOT cache has {} leftover .aot.tmp-* file(s)", inspection.stale_temps),
+        )
+        .with_detail(dir.display().to_string());
     }
     Check::ok(
         "cache.aot",
         "cache",
-        format!("AOT cache is healthy ({archives} archive{})", if archives == 1 { "" } else { "s" }),
+        format!(
+            "AOT cache is healthy ({} archive{})",
+            inspection.archives,
+            if inspection.archives == 1 { "" } else { "s" }
+        ),
     )
     .with_detail(dir.display().to_string())
 }
@@ -638,6 +635,35 @@ mod tests {
         let check = check_helpers_dir(dir.path());
         assert_eq!(check.status, CheckStatus::Warn, "{check:?}");
         assert!(check.message.contains("1 corrupt verdict file(s)"), "{check:?}");
+    }
+
+    #[test]
+    fn aot_cache_counts_temp_leftovers_without_counting_archives() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("compile-worker-abc123.aot");
+        let lock = dir.path().join("compile-worker-abc123.lock");
+        fs::write(&archive, b"aot").unwrap();
+        fs::write(&lock, b"").unwrap();
+
+        let healthy = check_aot_cache_dir(dir.path());
+        assert_eq!(healthy.status, CheckStatus::Ok, "{healthy:?}");
+        assert!(healthy.message.contains("1 archive)"), "{healthy:?}");
+
+        // Fresh .aot.tmp-* within grace age (active training) must not warn.
+        let leftover = dir.path().join("compile-worker-abc123.aot.tmp-1234-1");
+        fs::write(&leftover, b"tmp").unwrap();
+        let active = check_aot_cache_dir(dir.path());
+        assert_eq!(active.status, CheckStatus::Ok, "{active:?}");
+        assert!(active.message.contains("1 archive)"), "{active:?}");
+
+        // Once older than STALE_LEFTOVER_AGE, it is reported as a leftover without counting the .aot archive.
+        let stale_mtime = SystemTime::now() - Duration::from_secs(120);
+        fs::OpenOptions::new().write(true).open(&leftover).unwrap().set_modified(stale_mtime).unwrap();
+        let warned = check_aot_cache_dir(dir.path());
+        assert_eq!(warned.status, CheckStatus::Warn, "{warned:?}");
+        assert!(warned.message.contains("1 leftover .aot.tmp-* file(s)"), "{warned:?}");
     }
 
     #[cfg(unix)]

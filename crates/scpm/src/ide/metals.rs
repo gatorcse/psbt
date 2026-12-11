@@ -29,15 +29,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::{
-    IdeError, SourcesOptions, SourcesReport, file_uri, is_jar, scan_main_classes, sha256_hex, sources_jars,
-    sources_module, write_if_changed,
-};
+use super::{IdeError, sha256_hex, write_if_changed};
+use crate::classfile::scan_main_classes;
 use crate::compile::{Toolchain, classes_dir, compiler_options};
 use crate::diag::slash_path;
 use crate::install::{ClasspathKind, InstallError};
 use crate::lockfile::ClasspathEntry;
+use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
 use crate::testing::{read_cached_discovered_tests, test_classes_dir};
+use crate::uri::file_uri;
 
 /// Where Metals v2 reads the build from, relative to the workspace root.
 pub const MBT_JSON: &str = ".metals/mbt.json";
