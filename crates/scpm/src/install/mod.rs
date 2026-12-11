@@ -1,5 +1,5 @@
-//! `scpm install`: lock stale variants with coursier, then restore every locked artifact into
-//! the coursier cache (design §5.2, §5.4, §5.5).
+//! `scpm install`: lock stale variants with the resolver, then restore every locked artifact
+//! into the coursier cache (design §5.2, §5.4, §5.5).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -14,7 +14,7 @@ use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, Lo
 use crate::machine::Machine;
 use crate::platform::Platform;
 use crate::repo::{self, Repo};
-use crate::resolver::{ResolveRequest, ResolvedArtifact};
+use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
 use crate::workspace::{Scope, Workspace};
 
 pub(crate) mod fetch;
@@ -522,25 +522,46 @@ fn acquire_install_lock(root: &Path) -> Result<std::fs::File, InstallError> {
     }
 }
 
-/// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
-fn install_moving(
-    ws: &Workspace,
-    graph: &Graph,
-    opts: InstallOptions,
-    moved_set: &mut Option<(Vec<String>, Vec<String>)>,
-    written_lock: Option<&mut Option<Vec<u8>>>,
-) -> Result<InstallSummary, InstallError> {
-    let _install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
-    // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
-    // never marks the newer entry stale and overwrites it.
-    let (reloaded_ws, reloaded_graph);
-    let (ws, graph) = if _install_lock.is_some() {
-        reloaded_ws = crate::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
-        reloaded_graph = Graph::build(&reloaded_ws).map_err(InstallError::Workspace)?;
-        (&reloaded_ws, &reloaded_graph)
-    } else {
-        (ws, graph)
-    };
+struct InstallEnv<'a> {
+    ws: &'a Workspace,
+    graph: &'a Graph,
+    opts: &'a InstallOptions,
+    previous: &'a Lockfile,
+    ctx: &'a LockContext,
+    repos: &'a [Repo],
+    machine: &'a Machine,
+    cache: &'a Path,
+}
+
+struct InstallMessages {
+    notes: Vec<String>,
+    warnings: Vec<String>,
+}
+
+struct StalePlan {
+    hashes: BTreeMap<String, String>,
+    stale: Vec<String>,
+    boot_names: BTreeSet<String>,
+    boot_inputs: Option<String>,
+    missing_boot: Vec<BootRoot>,
+    removed: Vec<String>,
+    relocks: bool,
+}
+
+struct RestoreOutcome {
+    lockfile_written: bool,
+    fetch: FetchReport,
+    notices: Vec<String>,
+    fetch_ms: u128,
+}
+
+fn push_unique(dst: &mut Vec<String>, item: String) {
+    if !dst.contains(&item) {
+        dst.push(item);
+    }
+}
+
+fn reject_unsupported_platforms(ws: &Workspace) -> Result<(), InstallError> {
     let unsupported: Vec<&str> = ws.variants().filter(|v| v.platform != Platform::Jvm).map(|v| v.id.as_str()).collect();
     if !unsupported.is_empty() {
         return Err(InstallError::Unsupported(format!(
@@ -548,28 +569,30 @@ fn install_moving(
             unsupported.join(", ")
         )));
     }
-    let (repos, machine) = repositories(ws)?;
-    let cache = cache::cache_dir();
-    let mut warnings = machine.warnings.clone();
-    let mut notes: Vec<String> = Vec::new();
-    let previous = read_previous(&ws.root, opts.frozen, &mut warnings)?;
-    let ChosenSystems { ctx, note: systems_note, moved } =
-        lock_context(ws, &previous, opts.reset_systems, !opts.frozen && opts.upgrade_systems);
-    *moved_set = moved.then(|| (ctx.systems.clone(), previous.systems.clone()));
+    Ok(())
+}
 
+/// Computes variant and boot staleness, checks frozen-mode/downgrade/credential preconditions,
+/// and surfaces system-set notes.
+fn find_stale(
+    env: &InstallEnv<'_>,
+    systems_note: Option<String>,
+    moved: bool,
+    msgs: &mut InstallMessages,
+) -> Result<StalePlan, InstallError> {
     let table = &crate::natives::BUILT_IN;
     let hashes: BTreeMap<String, String> =
-        ws.variants().map(|v| (v.id.clone(), inputs_hash(ws, graph, v, &repos, &ctx))).collect();
+        env.ws.variants().map(|v| (v.id.clone(), inputs_hash(env.ws, env.graph, v, env.repos, env.ctx))).collect();
     let mut stale: Vec<String> = hashes
         .iter()
-        .filter(|(id, hash)| previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
+        .filter(|(id, hash)| env.previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
         .map(|(id, _)| id.clone())
         .collect();
     // With a newer mapping table than the lock's, re-lock every variant holding a module whose
     // mapping changed since (design §5.4).
-    if !opts.frozen {
-        for (id, l) in &previous.variants {
-            let mapping_changed = previous.native_mappings.is_some_and(|n| {
+    if !env.opts.frozen {
+        for (id, l) in &env.previous.variants {
+            let mapping_changed = env.previous.native_mappings.is_some_and(|n| {
                 n < table.version
                     && l.classpaths()
                         .iter()
@@ -581,28 +604,35 @@ fn install_moving(
         }
         stale.sort();
     }
-    if opts.frozen
-        && let Some(n) = previous.native_mappings.filter(|n| *n != table.version)
+    if env.opts.frozen
+        && let Some(n) = env.previous.native_mappings.filter(|n| *n != table.version)
     {
-        notes.push(format!("the lock uses native mapping table {n}, this scpm has {}", table.version));
+        msgs.notes.push(format!("the lock uses native mapping table {n}, this scpm has {}", table.version));
     }
+
     // Compilers for every Scala version in use (Java-only variants drive Zinc with one too),
     // plus the JVM helpers.
-    let scala_versions: BTreeSet<String> = ws.variants().map(|v| compiler_scala(ws, v)).collect();
+    let scala_versions: BTreeSet<String> = env.ws.variants().map(|v| compiler_scala(env.ws, v)).collect();
     // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
     // these; commands that need a boot entry then say it is missing.
     let boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
-        scala_versions.iter().flat_map(|v| boot_roots(v)).chain(helper_roots()).chain(semanticdb_roots(ws)?).collect()
+        scala_versions
+            .iter()
+            .flat_map(|v| boot_roots(v))
+            .chain(helper_roots())
+            .chain(semanticdb_roots(env.ws)?)
+            .collect()
     };
-    let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(&repos, &ctx));
-    let boot_inputs_changed = previous.boot_inputs != boot_inputs;
-    let missing_boot: Vec<&BootRoot> =
-        boot.iter().filter(|b| boot_inputs_changed || !previous.boot.contains_key(&b.name)).collect();
-    let removed: Vec<String> = previous.variants.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
+    let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
+    let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
+    let boot_names: BTreeSet<String> = boot.iter().map(|b| b.name.clone()).collect();
+    let missing_boot: Vec<BootRoot> =
+        boot.into_iter().filter(|b| boot_inputs_changed || !env.previous.boot.contains_key(&b.name)).collect();
+    let removed: Vec<String> = env.previous.variants.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
 
-    if opts.frozen && (!stale.is_empty() || !missing_boot.is_empty() || !removed.is_empty()) {
+    if env.opts.frozen && (!stale.is_empty() || !missing_boot.is_empty() || !removed.is_empty()) {
         let mut what = stale.clone();
         what.extend(missing_boot.iter().map(|b| match b.name.split_once('@') {
             Some(("worker", _)) => "the compile worker's dependencies (they change with scpm versions)".to_string(),
@@ -615,10 +645,10 @@ fn install_moving(
     let relocks = !stale.is_empty() || !missing_boot.is_empty();
     if relocks && let Some(n) = systems_note {
         // The install before another command prints no notes, and a moved set is worth seeing.
-        if moved && !opts.upgrade_systems { warnings.push(n) } else { notes.push(n) }
+        if moved && !env.opts.upgrade_systems { msgs.warnings.push(n) } else { msgs.notes.push(n) }
     }
     // Never downgrade the mapping table: an older scpm can't re-lock what a newer one mapped.
-    if relocks && let Some(n) = previous.native_mappings.filter(|n| *n > table.version) {
+    if relocks && let Some(n) = env.previous.native_mappings.filter(|n| *n > table.version) {
         return Err(InstallError::Systems(format!(
             "{} uses native mapping table {n}, and this scpm has {}; re-locking with it would drop newer \
              mappings\n  help: upgrade scpm",
@@ -629,59 +659,160 @@ fn install_moving(
     // Two repositories on one origin with different credentials are a configuration error,
     // checked here before contacting any repository.
     if relocks {
-        repo::shared_credentials(&repos, &|var| std::env::var(var).ok(), &mut Vec::new())?;
-    }
-    // Re-hash cached helper jars before using or writing the lockfile,
-    // so `--verify` catches/repairs tampered embedded jars.
-    if opts.verify {
-        let helper_report = crate::helpers::verify_cached().map_err(|e| match e {
-            crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
-        })?;
-        if helper_report.repaired > 0 {
-            warnings.push(format!(
-                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
-                helper_report.repaired,
-                if helper_report.repaired == 1 { "" } else { "s" },
-                if helper_report.repaired == 1 { "was" } else { "were" }
-            ));
-        }
+        repo::shared_credentials(env.repos, &|var| std::env::var(var).ok(), &mut Vec::new())?;
     }
 
+    Ok(StalePlan { hashes, stale, boot_names, boot_inputs, missing_boot, removed, relocks })
+}
+
+/// Re-hashes cached helper jars before using or writing the lockfile so `--verify` catches and
+/// repairs tampered embedded jars.
+fn verify_cached_helpers(warnings: &mut Vec<String>) -> Result<(), InstallError> {
+    let helper_report = crate::helpers::verify_cached().map_err(|e| match e {
+        crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
+    })?;
+    if helper_report.repaired > 0 {
+        warnings.push(format!(
+            "{} cached helper jar{} did not match the built-in list and {} downloaded again",
+            helper_report.repaired,
+            if helper_report.repaired == 1 { "" } else { "s" },
+            if helper_report.repaired == 1 { "was" } else { "were" }
+        ));
+    }
+    Ok(())
+}
+
+/// Checks `versionScheme` eviction conflicts on variant resolutions (not internal boot closures).
+fn check_version_conflicts(
+    ws: &Workspace,
+    requests: &BTreeMap<(String, ClasspathKind), ResolveRequest>,
+    plugin_requests: &BTreeMap<String, ResolveRequest>,
+    results: &HashMap<&ResolveRequest, (Resolution, Vec<EvictionInfo>)>,
+    warnings: &mut Vec<String>,
+) -> Result<(), InstallError> {
+    let conflict_policy = ws.config.policy.version_conflicts.unwrap_or_default();
+    if conflict_policy == crate::config::VersionConflictPolicy::Off {
+        return Ok(());
+    }
+    let mut conflicts = Vec::new();
+    let mut seen_conflicts = BTreeSet::new();
+    let variant_reqs = requests
+        .iter()
+        .map(|((id, kind), req)| (format!("{id} ({})", kind.name()), req))
+        .chain(plugin_requests.iter().map(|(id, req)| (format!("{id} (compilerPlugins)"), req)));
+    for (label, req) in variant_reqs {
+        for ev in &results[req].1 {
+            if ev.forced || ev.compatible {
+                continue;
+            }
+            let scheme = ev.version_scheme.as_deref().unwrap_or("unknown");
+            let from = ev.from.as_deref().unwrap_or("direct dependency");
+            let msg = format!(
+                "{label}: `{}` eviction violates `info.versionScheme: {scheme}` ({from} requested `{}`, selected `{}`)",
+                ev.module, ev.requested, ev.selected
+            );
+            if seen_conflicts.insert(msg.clone()) {
+                conflicts.push((ev.module.clone(), ev.selected.clone(), msg));
+            }
+        }
+    }
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    match conflict_policy {
+        crate::config::VersionConflictPolicy::Error => {
+            let lines: Vec<String> = conflicts.iter().map(|(_, _, m)| m.clone()).collect();
+            let (sample_mod, sample_ver, _) = &conflicts[0];
+            Err(InstallError::Resolve(format!(
+                "versionScheme conflicts detected:\n  {}\n  help: add `{sample_mod}: {sample_ver}` to `overrides:` in {}, update the conflicting dependency, or set `policy.versionConflicts: warn`",
+                lines.join("\n  "),
+                ws.settings_file()
+            )))
+        }
+        crate::config::VersionConflictPolicy::Warn => {
+            for (_, _, m) in conflicts {
+                push_unique(warnings, m);
+            }
+            Ok(())
+        }
+        crate::config::VersionConflictPolicy::Off => Ok(()),
+    }
+}
+
+/// Collects native-jar notes, warnings, and errors from resolved requests (before writing the lock).
+fn collect_native_findings(
+    ws: &Workspace,
+    stale: &[String],
+    requests: &BTreeMap<(String, ClasspathKind), ResolveRequest>,
+    results: &HashMap<&ResolveRequest, (Resolution, Vec<EvictionInfo>)>,
+    systems: &[String],
+    msgs: &mut InstallMessages,
+) -> Result<(), InstallError> {
+    let mut errors: Vec<String> = Vec::new();
+    for req in requests.values() {
+        let found = native_notes(req, &results[req].0, systems);
+        for item in found.notes {
+            push_unique(&mut msgs.notes, item);
+        }
+        for item in found.warnings {
+            push_unique(&mut msgs.warnings, item);
+        }
+        for item in found.errors {
+            push_unique(&mut errors, item);
+        }
+    }
+    if !errors.is_empty() {
+        return Err(InstallError::Resolve(errors.join("\n")));
+    }
+    for note in hand_declared_native_notes(ws, stale, &crate::natives::BUILT_IN) {
+        push_unique(&mut msgs.notes, note);
+    }
+    Ok(())
+}
+
+/// Resolves stale variant/boot requests, validates conflicts and native mappings, and builds the
+/// updated [`Lockfile`] in memory.
+fn resolve_and_build_lock(
+    env: &InstallEnv<'_>,
+    plan: &StalePlan,
+    msgs: &mut InstallMessages,
+) -> Result<(Lockfile, u128), InstallError> {
     let started = Instant::now();
     let mut lock = Lockfile {
         lockfile_version: LOCKFILE_VERSION,
-        systems: ctx.systems.clone(),
-        default_systems: ctx.default_systems,
-        native_mappings: previous.native_mappings,
-        jdk: ctx.jdk.clone(),
-        boot_inputs,
-        boot: previous.boot.clone(),
+        systems: env.ctx.systems.clone(),
+        default_systems: env.ctx.default_systems,
+        native_mappings: env.previous.native_mappings,
+        jdk: env.ctx.jdk.clone(),
+        boot_inputs: plan.boot_inputs.clone(),
+        boot: env.previous.boot.clone(),
         variants: BTreeMap::new(),
-        artifacts: previous.artifacts.clone(),
+        artifacts: env.previous.artifacts.clone(),
     };
-    lock.boot.retain(|name, _| boot.iter().any(|b| &b.name == name));
+    lock.boot.retain(|name, _| plan.boot_names.contains(name));
 
     // Build every resolution request (labelled for error messages), then run them concurrently.
     let mut requests: BTreeMap<(String, ClasspathKind), ResolveRequest> = BTreeMap::new();
     let mut plugin_requests: BTreeMap<String, ResolveRequest> = BTreeMap::new();
     let mut labels: Vec<(ResolveRequest, String)> = Vec::new();
-    for id in &stale {
-        let v = ws.variant(id).expect("stale ids come from the workspace");
+    for id in &plan.stale {
+        let v = env.ws.variant(id).expect("stale ids come from the workspace");
         for kind in ClasspathKind::ALL {
-            let req = classpath_request(ws, graph, v, kind, &ctx.jdk);
+            let req = classpath_request(env.ws, env.graph, v, kind, &env.ctx.jdk);
             labels.push((req.clone(), format!("the {} classpath of {id}", kind.name())));
             requests.insert((id.clone(), kind), req);
         }
         if !v.compiler_plugins.is_empty() {
-            let req = plugin_request(ws, v, &ctx.jdk);
+            let req = plugin_request(env.ws, v, &env.ctx.jdk);
             labels.push((req.clone(), format!("the compiler plugins of {id}")));
             plugin_requests.insert(id.clone(), req);
         }
     }
-    let boot_requests: BTreeMap<String, ResolveRequest> = missing_boot
+    let boot_requests: BTreeMap<String, ResolveRequest> = plan
+        .missing_boot
         .iter()
         .map(|b| {
-            let mut req = ResolveRequest { jdk_version: Some(ctx.jdk.clone()), ..Default::default() };
+            let mut req = ResolveRequest { jdk_version: Some(env.ctx.jdk.clone()), ..Default::default() };
             if b.transitive {
                 req.dependencies.extend(b.roots.iter().cloned())
             } else {
@@ -697,91 +828,27 @@ fn install_moving(
     let results = if all.is_empty() {
         Ok(HashMap::new())
     } else {
-        resolve_requests(machine, &all, &labels, &ctx, &repos, &cache)
+        resolve_requests(env.machine, &all, &labels, env.ctx, env.repos, env.cache)
     }
-    .map_err(|e| with_notice(e, &repos, true))?;
+    .map_err(|e| with_notice(e, env.repos, true))?;
 
-    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].0.artifacts()), &repos)?;
-    // `versionScheme` eviction conflict check on variant resolutions (not internal boot closures).
-    let conflict_policy = ws.config.policy.version_conflicts.unwrap_or_default();
-    if conflict_policy != crate::config::VersionConflictPolicy::Off {
-        let mut conflicts = Vec::new();
-        let mut seen_conflicts = BTreeSet::new();
-        let variant_reqs = requests
-            .iter()
-            .map(|((id, kind), req)| (format!("{id} ({})", kind.name()), req))
-            .chain(plugin_requests.iter().map(|(id, req)| (format!("{id} (compilerPlugins)"), req)));
-        for (label, req) in variant_reqs {
-            for ev in &results[req].1 {
-                if ev.forced || ev.compatible {
-                    continue;
-                }
-                let scheme = ev.version_scheme.as_deref().unwrap_or("unknown");
-                let from = ev.from.as_deref().unwrap_or("direct dependency");
-                let msg = format!(
-                    "{label}: `{}` eviction violates `info.versionScheme: {scheme}` ({from} requested `{}`, selected `{}`)",
-                    ev.module, ev.requested, ev.selected
-                );
-                if seen_conflicts.insert(msg.clone()) {
-                    conflicts.push((ev.module.clone(), ev.selected.clone(), msg));
-                }
-            }
-        }
-        if !conflicts.is_empty() {
-            match conflict_policy {
-                crate::config::VersionConflictPolicy::Error => {
-                    let lines: Vec<String> = conflicts.iter().map(|(_, _, m)| m.clone()).collect();
-                    let (sample_mod, sample_ver, _) = &conflicts[0];
-                    return Err(InstallError::Resolve(format!(
-                        "versionScheme conflicts detected:\n  {}\n  help: add `{sample_mod}: {sample_ver}` to `overrides:` in {}, update the conflicting dependency, or set `policy.versionConflicts: warn`",
-                        lines.join("\n  "),
-                        ws.settings_file()
-                    )));
-                }
-                crate::config::VersionConflictPolicy::Warn => {
-                    for (_, _, m) in conflicts {
-                        if !warnings.contains(&m) {
-                            warnings.push(m);
-                        }
-                    }
-                }
-                crate::config::VersionConflictPolicy::Off => {}
-            }
-        }
-    }
+    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].0.artifacts()), env.repos)?;
+    check_version_conflicts(env.ws, &requests, &plugin_requests, &results, &mut msgs.warnings)?;
     // Systems a mapped module got no native jar on (design §5.4): unmapped ones are a note, a
     // built-in mapping's missing jar a warning, a user-written mapping's an error (before the
     // lock is written).
-    let mut errors: Vec<String> = Vec::new();
-    for req in requests.values() {
-        let found = native_notes(req, &results[req].0, &ctx.systems);
-        for (into, items) in [(&mut notes, found.notes), (&mut warnings, found.warnings), (&mut errors, found.errors)] {
-            for item in items {
-                if !into.contains(&item) {
-                    into.push(item);
-                }
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return Err(InstallError::Resolve(errors.join("\n")));
-    }
-    for note in hand_declared_native_notes(ws, &stale, table) {
-        if !notes.contains(&note) {
-            notes.push(note);
-        }
-    }
+    collect_native_findings(env.ws, &plan.stale, &requests, &results, &env.ctx.systems, msgs)?;
+
     for (name, req) in &boot_requests {
         lock.boot.insert(name.clone(), results[req].0.classpath(Vec::new()));
     }
-
-    for v in ws.variants() {
-        let entry = if stale.contains(&v.id) {
+    for v in env.ws.variants() {
+        let entry = if plan.stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
-                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_targets(graph, &v.id, kind))
+                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_targets(env.graph, &v.id, kind))
             };
             VariantLock {
-                inputs_hash: hashes[&v.id].clone(),
+                inputs_hash: plan.hashes[&v.id].clone(),
                 compile_classpath: classpath(ClasspathKind::Compile),
                 runtime_classpath: classpath(ClasspathKind::Runtime),
                 test_compile_classpath: classpath(ClasspathKind::TestCompile),
@@ -792,80 +859,136 @@ fn install_moving(
                     .unwrap_or_default(),
             }
         } else {
-            previous.variants[&v.id].clone()
+            env.previous.variants[&v.id].clone()
         };
         lock.variants.insert(v.id.clone(), entry);
     }
 
     lock.prune();
-    let resolve_ms = started.elapsed().as_millis();
+    Ok((lock, started.elapsed().as_millis()))
+}
 
+/// Runs pre-write host/restore checks, writes the lockfile under the install lock, releases the
+/// lock, and downloads any missing artifacts.
+fn write_and_restore(
+    env: &InstallEnv<'_>,
+    plan: &StalePlan,
+    mut lock: Lockfile,
+    install_lock: Option<std::fs::File>,
+    written_lock: Option<&mut Option<Vec<u8>>>,
+    msgs: &mut InstallMessages,
+) -> Result<RestoreOutcome, InstallError> {
     // Restores download only the host system's files (and those of systems asked for), and
     // only once the compile worker's JDK is known to be for the host system (design §5.4).
     // Checked before the lock is written, so a refused command leaves the lock as it was.
     crate::system::check_worker().map_err(InstallError::Systems)?;
     let host = crate::system::host();
-    notes.extend(host.note.clone());
-    let keys = restore_keys(&lock, &host.system, &opts.restore, &mut notes)?;
+    msgs.notes.extend(host.note.clone());
+    let keys = restore_keys(&lock, &host.system, &env.opts.restore, &mut msgs.notes)?;
+    let table = &crate::natives::BUILT_IN;
     // Every install, frozen included: a mapped module on the host's classpaths without its
     // native jar (the repository had none when it was locked) is said each time, not only on
     // the run that re-locked it (design §5.4, "Mapped modules contribute a jar").
-    for w in host_native_warnings(ws, graph, &lock, &host.system, table) {
-        if !warnings.contains(&w) {
-            warnings.push(w);
-        }
+    for w in host_native_warnings(env.ws, env.graph, &lock, &host.system, table) {
+        push_unique(&mut msgs.warnings, w);
     }
 
     // Whenever an install writes the lock at all, every variant was re-locked against this
     // scpm's mapping table (affected ones in this run), so the header becomes its version; a
     // newer header (only possible when nothing re-locked) stays (design §5.4). A re-lock always
     // raises it, even one whose result equals the lock: otherwise it would repeat.
-    if !opts.frozen
-        && previous.native_mappings.is_none_or(|n| n <= table.version)
-        && (relocks || std::fs::read_to_string(ws.root.join(crate::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
+    if !env.opts.frozen
+        && env.previous.native_mappings.is_none_or(|n| n <= table.version)
+        && (plan.relocks
+            || std::fs::read_to_string(env.ws.root.join(crate::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
     {
         lock.native_mappings = Some(table.version);
     }
-    let lockfile_written = if opts.frozen { false } else { lock.write(&ws.root)? };
+    let lockfile_written = if env.opts.frozen { false } else { lock.write(&env.ws.root)? };
     if lockfile_written && let Some(slot) = written_lock {
-        *slot = std::fs::read(ws.root.join(crate::lockfile::LOCK_FILE)).ok();
+        *slot = std::fs::read(env.ws.root.join(crate::lockfile::LOCK_FILE)).ok();
     }
-    drop(_install_lock);
+    drop(install_lock);
 
     // Re-locking contacted the repositories.
-    let resolved_any = !stale.is_empty() || !missing_boot.is_empty();
+    let resolved_any = plan.relocks;
     let fetch_started = Instant::now();
-    let fetch = if matches!(opts.restore, RestoreSystems::None) {
+    let fetch = if matches!(env.opts.restore, RestoreSystems::None) {
         FetchReport::default()
     } else {
-        let items = fetch_items_of(&lock, &keys, &repos, &cache, opts.verify, &mut warnings)?;
-        net_fetch::fetch_all(items, FetchOptions { verify: opts.verify, proxy: machine.proxy.clone() })
-            .map_err(|f| with_notice(InstallError::Fetch(f), &repos, resolved_any))?
+        let items = fetch_items_of(&lock, &keys, env.repos, env.cache, env.opts.verify, &mut msgs.warnings)?;
+        net_fetch::fetch_all(items, FetchOptions { verify: env.opts.verify, proxy: env.machine.proxy.clone() })
+            .map_err(|f| with_notice(InstallError::Fetch(f), env.repos, resolved_any))?
     };
     let contacted = resolved_any || fetch.downloaded > 0;
     let notices: Vec<String> =
-        if contacted { crate::foreign::take_notice(&repos, resolved_any).into_iter().collect() } else { Vec::new() };
-    warnings.extend(fetch.warnings.iter().cloned());
+        if contacted { crate::foreign::take_notice(env.repos, resolved_any).into_iter().collect() } else { Vec::new() };
+    msgs.warnings.extend(fetch.warnings.iter().cloned());
     if fetch.repaired > 0 {
-        warnings.push(format!(
+        msgs.warnings.push(format!(
             "{} cached artifact{} did not match the lock and {} downloaded again",
             fetch.repaired,
             if fetch.repaired == 1 { "" } else { "s" },
             if fetch.repaired == 1 { "was" } else { "were" }
         ));
     }
+
+    Ok(RestoreOutcome { lockfile_written, fetch, notices, fetch_ms: fetch_started.elapsed().as_millis() })
+}
+
+/// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
+fn install_moving(
+    ws: &Workspace,
+    graph: &Graph,
+    opts: InstallOptions,
+    moved_set: &mut Option<(Vec<String>, Vec<String>)>,
+    written_lock: Option<&mut Option<Vec<u8>>>,
+) -> Result<InstallSummary, InstallError> {
+    let install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
+    // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
+    // never marks the newer entry stale and overwrites it.
+    let (reloaded_ws, reloaded_graph);
+    let (ws, graph) = if install_lock.is_some() {
+        reloaded_ws = crate::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
+        reloaded_graph = Graph::build(&reloaded_ws).map_err(InstallError::Workspace)?;
+        (&reloaded_ws, &reloaded_graph)
+    } else {
+        (ws, graph)
+    };
+    reject_unsupported_platforms(ws)?;
+
+    let (repos, machine) = repositories(ws)?;
+    let cache = cache::cache_dir();
+    let mut msgs = InstallMessages { notes: Vec::new(), warnings: machine.warnings.clone() };
+    let previous = read_previous(&ws.root, opts.frozen, &mut msgs.warnings)?;
+    let ChosenSystems { ctx, note: systems_note, moved } =
+        lock_context(ws, &previous, opts.reset_systems, !opts.frozen && opts.upgrade_systems);
+    *moved_set = moved.then(|| (ctx.systems.clone(), previous.systems.clone()));
+
+    let env =
+        InstallEnv { ws, graph, opts: &opts, previous: &previous, ctx: &ctx, repos: &repos, machine, cache: &cache };
+    let plan = find_stale(&env, systems_note, moved, &mut msgs)?;
+    if opts.verify {
+        verify_cached_helpers(&mut msgs.warnings)?;
+    }
+
+    let (lock, resolve_ms) = resolve_and_build_lock(&env, &plan, &mut msgs)?;
+    let RestoreOutcome { lockfile_written, fetch, notices, fetch_ms } =
+        write_and_restore(&env, &plan, lock, install_lock, written_lock, &mut msgs)?;
+
+    let up_to_date = plan.hashes.len() - plan.stale.len();
     Ok(InstallSummary {
-        relocked: stale.clone(),
-        boot_relocked: missing_boot.iter().map(|b| b.name.clone()).collect(),
-        removed,
-        up_to_date: hashes.len() - stale.len(),
+        relocked: plan.stale,
+        boot_relocked: plan.missing_boot.into_iter().map(|b| b.name).collect(),
+        removed: plan.removed,
+        up_to_date,
         lockfile_written,
         fetch,
-        warnings,
-        notes,
+        warnings: msgs.warnings,
+        notes: msgs.notes,
         notices,
         resolve_ms,
-        fetch_ms: fetch_started.elapsed().as_millis(),
+        fetch_ms,
     })
 }
 
@@ -930,1201 +1053,4 @@ impl Resolution {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
-
-    use super::fetch::repo_for_url;
-    use super::lock::NativeFindings;
-    use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
-    use super::*;
-    use crate::fetch::{self as net_fetch};
-    use crate::lockfile::ArtifactLock;
-    use crate::repo::Auth;
-
-    #[test]
-    fn upstreams_by_distance_not_global_order() {
-        use crate::graph::{Edge, Graph};
-        use crate::workspace::Scope;
-        let e =
-            |from: &str, to: &str| Edge { from: from.into(), to: to.into(), scope: Scope::Compile, target_test: false };
-        // R depends on A and B; B depends on C. A is nearer than C whatever the global order.
-        let graph = Graph {
-            order: vec!["A".into(), "C".into(), "B".into(), "R".into()],
-            test_order: vec!["A".into(), "B".into(), "C".into(), "R".into()],
-            edges: vec![e("R", "A"), e("R", "B"), e("B", "C")],
-        };
-        assert_eq!(upstream_by_distance(&graph, "R", ClasspathKind::Compile), vec!["A", "B", "C"]);
-        // The old rule (reversed global order) put C before A.
-        let rev: Vec<String> = upstream_variants(&graph, "R", ClasspathKind::Compile).into_iter().rev().collect();
-        assert_eq!(rev, vec!["B", "C", "A"]);
-    }
-
-    fn boot_list(keys: &[&str]) -> Classpath {
-        Classpath::plain(keys.iter().map(|k| ClasspathEntry::Artifact(k.to_string())))
-    }
-
-    fn header(systems: &[&str], default_systems: Option<u32>) -> Lockfile {
-        Lockfile {
-            lockfile_version: LOCKFILE_VERSION,
-            systems: systems.iter().map(|s| s.to_string()).collect(),
-            default_systems,
-            jdk: "25".into(),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn a_failed_move_to_the_default_set_says_how_to_keep_the_old_one() {
-        let (to, from) =
-            (vec!["linux-x86_64".to_string(), "macos-aarch64".to_string()], vec!["linux-x86_64".to_string()]);
-        let hint = "set `lock: {systems: [linux-x86_64]}` in scpm-workspace.yaml (or scpm.yaml)";
-        let e = with_moved_set(InstallError::Resolve("boom".into()), &to, &from).to_string();
-        assert!(e.starts_with("boom\n  note: this install was moving the lock") && e.contains(hint), "{e}");
-        // Also inside a notice about other tools' settings.
-        let wrapped =
-            InstallError::WithNotice { error: Box::new(InstallError::Resolve("boom".into())), notice: "n".into() };
-        let InstallError::WithNotice { error, .. } = with_moved_set(wrapped, &to, &from) else { panic!() };
-        assert!(error.to_string().contains(hint));
-        // Other errors are left alone.
-        let e = with_moved_set(InstallError::Stale(vec!["a@jvm".into()]), &to, &from);
-        assert!(matches!(e, InstallError::Stale(_)));
-    }
-
-    #[test]
-    fn the_system_set_comes_from_config_then_the_header_then_the_default() {
-        let (dir, ws, _) = workspace(&[("a", "{}\n")]);
-        let ctx = |prev: &Lockfile, reset: bool, explicit: bool| {
-            let chosen = lock_context(&ws, prev, reset, explicit);
-            (chosen.ctx, chosen.note)
-        };
-        let standard = crate::system::DEFAULT_SYSTEMS;
-        // A new lock: the standard set (default set 1).
-        let (c, note) = ctx(&Lockfile::default(), false, false);
-        assert_eq!((c.default_systems, note), (Some(1), None));
-        assert_eq!(c.systems, standard);
-        // A header from a default set governs, even another version's (a newer binary's).
-        let newer = header(&["macos-aarch64", "linux-x86_64"], Some(2));
-        let (c, _) = ctx(&newer, false, true);
-        assert_eq!(c.systems, ["linux-x86_64", "macos-aarch64"], "sorted");
-        assert_eq!(c.default_systems, Some(2));
-        // An older default set's header stays as it is, unless an explicit install upgrades it,
-        // which says so.
-        let old = header(&["linux-x86_64"], Some(0));
-        let (c, note) = ctx(&old, false, false);
-        assert_eq!((c.systems, c.default_systems, note), (vec!["linux-x86_64".to_string()], Some(0), None));
-        let (c, note) = ctx(&old, false, true);
-        assert_eq!(
-            (&c.systems, c.default_systems),
-            (&standard.iter().map(|s| s.to_string()).collect::<Vec<_>>(), Some(1))
-        );
-        assert!(note.unwrap().starts_with("moved the lock from default system set 0 (linux-x86_64) to set 1 ("));
-        // `--reset-systems`, and a header written from a since-removed `lock.systems`: the default.
-        assert_eq!(ctx(&newer, true, false).0.systems, standard);
-        assert_eq!(ctx(&header(&["macos-aarch64"], None), false, false).0.systems, standard);
-        // `lock.systems` wins, and records no default version.
-        std::fs::write(
-            dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\nlock:\n  systems: [macos-aarch64, linux-aarch64, macos-aarch64]\n  jdk: 21\n",
-        )
-        .unwrap();
-        let ws = crate::workspace::load(dir.path()).unwrap();
-        let ChosenSystems { ctx, note, .. } = lock_context(&ws, &newer, false, true);
-        assert_eq!(note, None);
-        assert_eq!(
-            ctx,
-            LockContext {
-                systems: vec!["linux-aarch64".into(), "macos-aarch64".into()],
-                default_systems: None,
-                jdk: "21".into()
-            }
-        );
-    }
-
-    #[test]
-    fn native_classifiers_must_be_plain_names() {
-        for bad in ["''", "'../x'", "'a/b'", "'a\\b'"] {
-            let (dir, _, _) = workspace(&[("a", "{}\n")]);
-            std::fs::write(
-                dir.path().join("modules/a/scpm.yaml"),
-                format!("dependencies:\n  g:x: {{version: '1', natives: {{linux-x86_64: {bad}}}}}\n"),
-            )
-            .unwrap();
-            let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
-            assert!(err.contains("natives: invalid classifier"), "{bad}: {err}");
-            std::fs::write(dir.path().join("modules/a/scpm.yaml"), "{}\n").unwrap();
-            std::fs::write(
-                dir.path().join("scpm-workspace.yaml"),
-                format!(
-                    "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\nlock:\n  nativeClassifiers:\n    - {{module: 'g:x', natives: {{linux-x86_64: {bad}}}}}\n"
-                ),
-            )
-            .unwrap();
-            let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
-            assert!(err.contains("lock.nativeClassifiers[0].natives") && err.contains("invalid classifier"), "{err}");
-        }
-    }
-
-    /// Systems a mapped module gets no native jar on are noted, whether no row maps them at the
-    /// version or the repository lacked the mapped jar.
-    #[test]
-    fn missing_native_jars_are_noted() {
-        let art = |k: &str| ResolvedArtifact { key: k.into(), file: PathBuf::from(k), url: String::new() };
-        let systems: Vec<String> = ["linux-aarch64", "linux-x86_64", "macos-aarch64"].map(String::from).to_vec();
-        let epoll = "io.netty:netty-transport-native-epoll";
-        let req =
-            ResolveRequest { natives: crate::natives::specs(&crate::natives::BUILT_IN, &[]), ..Default::default() };
-        // 4.1.30: no aarch64 jar exists, and macOS has no epoll at all.
-        let old = Resolution::Merged(vec![
-            (art(&format!("{epoll}:4.1.30.Final")), None),
-            (art(&format!("{epoll}:4.1.30.Final:linux-x86_64")), Some(vec!["linux-x86_64".into()])),
-        ]);
-        let found = native_notes(&req, &old, &systems);
-        assert_eq!(
-            found.notes,
-            [format!(
-                "{epoll}:4.1.30.Final gets no native jar on linux-aarch64, macos-aarch64: no native mapping covers those systems at this version"
-            )]
-        );
-        assert!(found.warnings.is_empty() && found.errors.is_empty());
-        // 4.1.115 maps linux-aarch_64, which this repository didn't serve: a built-in row's warning.
-        let new = Resolution::Merged(vec![
-            (art(&format!("{epoll}:4.1.115.Final")), Some(vec!["linux-aarch64".into(), "linux-x86_64".into()])),
-            (art(&format!("{epoll}:4.1.115.Final:linux-x86_64")), Some(vec!["linux-x86_64".into()])),
-        ]);
-        let found = native_notes(&req, &new, &systems[..2]);
-        assert!(found.notes.is_empty() && found.errors.is_empty(), "{found:?}");
-        assert_eq!(found.warnings.len(), 1);
-        assert!(
-            found.warnings[0]
-                .starts_with(&format!("{epoll}:4.1.115.Final gets no native jar on linux-aarch64 (`linux-aarch_64`)"))
-        );
-        assert!(found.warnings[0].contains("404 or 403"), "{found:?}");
-        // The same for a mapping the user wrote: an error.
-        let mine = BTreeMap::from([("linux-aarch64".to_string(), "linux-aarch_64".to_string())]);
-        let written = ResolveRequest {
-            natives: crate::natives::specs(&crate::natives::BUILT_IN, &[(epoll.into(), mine)]),
-            ..Default::default()
-        };
-        let found = native_notes(&written, &new, &systems[..2]);
-        assert_eq!(found.errors.len(), 1, "{found:?}");
-        assert!(found.errors[0].contains("natives:"), "{found:?}");
-        // `natives: {}` turns mapping off: nothing to say.
-        let off = ResolveRequest {
-            natives: crate::natives::specs(&crate::natives::BUILT_IN, &[(epoll.into(), BTreeMap::new())]),
-            ..Default::default()
-        };
-        assert_eq!(native_notes(&off, &old, &systems), NativeFindings::default());
-        assert_eq!(native_notes(&ResolveRequest::default(), &new, &systems), NativeFindings::default());
-    }
-
-    #[test]
-    fn unknown_systems_are_config_errors() {
-        let (dir, _, _) = workspace(&[("a", "{}\n")]);
-        std::fs::write(
-            dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\nlock:\n  systems: [linux-amd64]\n  jdk: temurin\n",
-        )
-        .unwrap();
-        let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
-        assert!(err.contains("unknown system `linux-amd64`") && err.contains("linux-x86_64"), "{err}");
-        assert!(err.contains("`temurin` is not a JDK major version"), "{err}");
-    }
-
-    #[test]
-    fn a_system_outside_the_set_needs_a_lock_without_system_specific_entries() {
-        let mut lock = header(&["linux-aarch64", "linux-x86_64"], None);
-        lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        let (view, note) = projection(&lock, "linux-x86_64").unwrap();
-        assert_eq!((view.boot, note), (lock.boot.clone(), None));
-        let (view, note) = projection(&lock, "windows-x86_64").unwrap();
-        assert_eq!(view.boot["b"], boot_list(&["g:a:1"]), "the common projection");
-        assert!(
-            note.unwrap().contains("windows-x86_64 is not one of the lock's systems (linux-aarch64, linux-x86_64)")
-        );
-        let Some(Classpath::List(l)) = lock.boot.get_mut("b") else { unreachable!() };
-        l.push(LockEntry {
-            entry: ClasspathEntry::Artifact("g:n:1:linux-x86_64".into()),
-            systems: Some(vec!["linux-x86_64".into()]),
-        });
-        let err = projection(&lock, "windows-x86_64").unwrap_err().to_string();
-        assert!(err.contains("add windows-x86_64 to `lock.systems`"), "{err}");
-        // A system in the set gets exactly its own entries.
-        assert_eq!(projection(&lock, "linux-aarch64").unwrap().0.boot["b"], boot_list(&["g:a:1"]));
-        assert_eq!(projection(&lock, "linux-x86_64").unwrap().0.boot["b"], boot_list(&["g:a:1", "g:n:1:linux-x86_64"]));
-    }
-
-    #[test]
-    fn restores_download_only_the_host_systems_files() {
-        let mut lock = header(&["linux-x86_64", "macos-aarch64"], None);
-        let scoped = |k: &str, s: &str| LockEntry {
-            entry: ClasspathEntry::Artifact(k.into()),
-            systems: Some(vec![s.to_string()]),
-        };
-        let plain = |k: &str| LockEntry::plain(ClasspathEntry::Artifact(k.into()));
-        lock.variants.insert(
-            "a@jvm-3".into(),
-            VariantLock {
-                runtime_classpath: Classpath::List(vec![
-                    plain("g:a:1"),
-                    scoped("g:n:1:linux-x86_64", "linux-x86_64"),
-                    scoped("g:n:1:osx", "macos-aarch64"),
-                ]),
-                test_runtime_classpath: Classpath::BySystem(
-                    [
-                        ("linux-x86_64".to_string(), vec![ClasspathEntry::Artifact("g:t:1".into())]),
-                        ("macos-aarch64".to_string(), vec![ClasspathEntry::Artifact("g:t:2".into())]),
-                    ]
-                    .into(),
-                ),
-                ..Default::default()
-            },
-        );
-        lock.boot
-            .insert("b".into(), Classpath::List(vec![plain("g:c:1"), scoped("g:bn:1:linux-x86_64", "linux-x86_64")]));
-        let keys = |host: &str, restore: RestoreSystems| -> Vec<String> {
-            restore_keys(&lock, host, &restore, &mut Vec::new()).unwrap().into_iter().collect()
-        };
-        assert_eq!(keys("macos-aarch64", RestoreSystems::Host), ["g:a:1", "g:c:1", "g:n:1:osx", "g:t:2"]);
-        assert_eq!(
-            keys("linux-x86_64", RestoreSystems::Host),
-            ["g:a:1", "g:bn:1:linux-x86_64", "g:c:1", "g:n:1:linux-x86_64", "g:t:1"]
-        );
-        assert_eq!(keys("macos-aarch64", RestoreSystems::All).len(), 7);
-        assert_eq!(keys("macos-aarch64", RestoreSystems::Also(vec!["linux-x86_64".into()])).len(), 7);
-        // A host outside the set is refused before anything is downloaded.
-        let err = restore_keys(&lock, "windows-x86_64", &RestoreSystems::Host, &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("the lock has entries that differ by system"), "{err}");
-        // Unless only another system is asked for (`classpath --system`, packaging for Linux).
-        assert_eq!(
-            keys("windows-x86_64", RestoreSystems::Only("linux-x86_64".into())),
-            keys("linux-x86_64", RestoreSystems::Host)
-        );
-    }
-
-    /// An up-to-date lock with several systems resolves nothing, so no resolver is asked and
-    /// the install only restores, frozen or not.
-    #[test]
-    fn an_up_to_date_lock_with_several_systems_only_restores() {
-        let (dir, _, _) = workspace(&[("a", "scala: none\n")]);
-        std::fs::write(
-            dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\nlock:\n  systems: [linux-x86_64, macos-aarch64]\n",
-        )
-        .unwrap();
-        let ws = crate::workspace::load(dir.path()).unwrap();
-        let graph = Graph::build(&ws).unwrap();
-        let (repos, _) = repositories(&ws).unwrap();
-        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
-        assert_eq!(ctx.systems.len(), 2);
-        let mut lock = header(&["linux-x86_64", "macos-aarch64"], None);
-        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-        let boot: Vec<BootRoot> = boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()).collect();
-        for b in &boot {
-            lock.boot.insert(b.name.clone(), Classpath::default());
-        }
-        let v = ws.variant("a@jvm").unwrap();
-        lock.variants.insert(
-            v.id.clone(),
-            VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
-        );
-        lock.write(dir.path()).unwrap();
-        let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
-        for frozen in [true, false] {
-            let summary = install(&ws, &graph, InstallOptions { frozen, ..Default::default() }).unwrap();
-            assert!(summary.relocked.is_empty() && summary.boot_relocked.is_empty(), "{summary:?}");
-            assert_eq!(summary.fetch.downloaded, 0);
-        }
-        assert_eq!(std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap(), before);
-    }
-
-    /// A refused restore leaves the lock as it was: the checks run before it is written.
-    #[test]
-    fn a_refused_restore_writes_no_lock() {
-        let (dir, ws2, graph) = workspace(&[("a", "scala: none\n")]);
-        let (repos, _) = repositories(&ws2).unwrap();
-        let ctx = lock_context(&ws2, &Lockfile::default(), false, false).ctx;
-        // An up-to-date lock whose header differs from what this install writes (no
-        // `defaultSystems`), with a system-specific boot entry for another system.
-        let mut lock = header(&["linux-x86_64"], None);
-        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-        for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
-            lock.boot.insert(b.name, Classpath::default());
-        }
-        lock.boot.insert(
-            "compiler-bridge@2.13.18+zinc-2.1.0".into(),
-            Classpath::List(vec![LockEntry {
-                entry: ClasspathEntry::Artifact("g:n:1".into()),
-                systems: Some(vec!["linux-x86_64".into()]),
-            }]),
-        );
-        lock.artifacts.insert("g:n:1".into(), ArtifactLock { repo: "central".into(), sha256: "0".into(), size: 1 });
-        let v = ws2.variant("a@jvm").unwrap();
-        lock.variants.insert(
-            v.id.clone(),
-            VariantLock { inputs_hash: inputs_hash(&ws2, &graph, v, &repos, &ctx), ..Default::default() },
-        );
-        lock.write(dir.path()).unwrap();
-        let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
-        let opts =
-            InstallOptions { restore: RestoreSystems::Also(vec!["windows-aarch64".into()]), ..Default::default() };
-        let err = install(&ws2, &graph, opts).unwrap_err().to_string();
-        assert!(err.contains("is not one of the lock's systems"), "{err}");
-        assert_eq!(
-            std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap(),
-            before,
-            "not rewritten"
-        );
-    }
-
-    #[test]
-    fn resolutions_become_locked_classpaths() {
-        let art = |k: &str| ResolvedArtifact { key: k.into(), file: PathBuf::from(k), url: String::new() };
-        let merged = Resolution::Merged(vec![
-            (art("g:a:1"), None),
-            (art("g:n:1:linux-x86_64"), Some(vec!["linux-x86_64".into()])),
-        ]);
-        let u = |id: &str| UpstreamTarget { variant: id.into(), test: false };
-        let cp = merged.classpath(vec![u("util@jvm-3")]);
-        assert_eq!(cp.project("linux-x86_64").len(), 3);
-        assert_eq!(cp.project("linux-aarch64").len(), 2);
-        assert_eq!(cp.common().len(), 2, "the module and g:a:1");
-        let by = Resolution::BySystem(
-            [("linux-x86_64".to_string(), vec![art("g:a:1")]), ("macos-aarch64".to_string(), vec![])].into(),
-        );
-        let cp = by.classpath(vec![u("util@jvm-3")]);
-        assert_eq!(cp.project("macos-aarch64"), [ClasspathEntry::Module { module: "util@jvm-3".into(), test: false }]);
-        assert_eq!(by.artifacts().len(), 1);
-    }
-
-    #[test]
-    fn semanticdb_versions_are_published_ones() {
-        assert_eq!(semanticdb_version("2.13.18"), Some("4.17.4"));
-        assert_eq!(semanticdb_version("2.13.14"), Some("4.14.1"));
-        assert_eq!(semanticdb_version("2.12.17"), Some("4.14.2"));
-        assert_eq!(semanticdb_version("2.12.3"), None);
-        assert_eq!(semanticdb_version("2.13.99"), None, "newer than the table");
-        assert_eq!(semanticdb_version("3.9.0"), None);
-    }
-
-    #[test]
-    fn jdk_majors() {
-        assert_eq!(jdk_major("temurin:25.0.1").as_deref(), Some("25"));
-        assert_eq!(jdk_major("21").as_deref(), Some("21"));
-        assert_eq!(jdk_major("zulu:").as_deref(), None);
-    }
-
-    #[test]
-    fn boot_roots_per_scala_version() {
-        let s3 = boot_roots("3.9.0");
-        assert_eq!(s3.len(), 3);
-        assert_eq!(s3[0].roots[0], "org.scala-lang:scala3-compiler_3:3.9.0");
-        assert_eq!(s3[1].roots[0], "org.scala-lang:scala3-sbt-bridge:3.9.0");
-        assert_eq!(s3[1].name, "compiler-bridge@3.9.0");
-        assert_eq!(s3[2].name, "scala-repl@3.9.0");
-        assert_eq!(s3[2].roots, ["org.scala-lang:scala3-repl_3:3.9.0"]);
-        assert!(s3[2].transitive);
-
-        let s3_rc = boot_roots("3.8.0-RC1");
-        assert_eq!(s3_rc.len(), 3);
-        assert_eq!(s3_rc[2].name, "scala-repl@3.8.0-RC1");
-
-        for older in ["3.7.4", "3.3.4", "2.13.18", "2.12.21"] {
-            assert_eq!(boot_roots(older).len(), 2, "{older} bundles the REPL in scala-compiler");
-        }
-
-        let s2 = boot_roots("2.13.18");
-        assert_eq!(s2[1].roots[0], format!("org.scala-sbt:compiler-bridge_2.13:{ZINC_VERSION}"));
-        assert_eq!(s2[1].name, format!("compiler-bridge@2.13.18+zinc-{ZINC_VERSION}"), "a Zinc upgrade re-resolves it");
-    }
-
-    #[test]
-    fn scala3_repl_artifact_detection() {
-        for v in ["3.9.0", "3.8.0", "3.8.0-RC1", "3.10.2-RC2"] {
-            assert!(scala3_uses_repl_artifact(v), "{v} should use scala3-repl_3");
-        }
-        for v in ["3.7.4", "3.3.4", "2.13.18", "2.12.21", "3.foo.8"] {
-            assert!(!scala3_uses_repl_artifact(v), "{v} should not use scala3-repl_3");
-        }
-    }
-
-    #[test]
-    fn boot_inputs_track_repositories_and_context() {
-        let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "25".into() };
-        let central = vec![Repo {
-            id: "central".into(),
-            url: repo::CENTRAL_URL.into(),
-            credentials: None,
-            allow_insecure_credentials: false,
-            ..Default::default()
-        }];
-        let other = vec![Repo {
-            id: "apache".into(),
-            url: "https://repo.maven.apache.org/maven2/".into(),
-            credentials: None,
-            allow_insecure_credentials: false,
-            ..Default::default()
-        }];
-        let base = boot_inputs_hash(&central, &ctx);
-        assert_eq!(base, boot_inputs_hash(&central, &ctx));
-        assert_ne!(base, boot_inputs_hash(&other, &ctx));
-        assert_ne!(base, boot_inputs_hash(&central, &LockContext { jdk: "21".into(), ..ctx.clone() }));
-        assert_eq!(
-            base,
-            boot_inputs_hash(&central, &LockContext { default_systems: None, ..ctx.clone() }),
-            "where the set came from is not an input"
-        );
-        // `exclusiveGroups` and `alsoServes` are inputs; without them the hash is unchanged.
-        let grouped = vec![Repo { exclusive_groups: vec!["com.acme".into()], ..central[0].clone() }];
-        let also = vec![Repo { also_serves: vec!["org.apache.kafka".into()], ..central[0].clone() }];
-        assert_ne!(base, boot_inputs_hash(&grouped, &ctx));
-        assert_ne!(base, boot_inputs_hash(&also, &ctx));
-        assert_ne!(boot_inputs_hash(&grouped, &ctx), boot_inputs_hash(&also, &ctx));
-    }
-
-    /// Loads a workspace of `modules/<name>/scpm.yaml` files on Scala 3.9.0.
-    fn workspace(modules: &[(&str, &str)]) -> (tempfile::TempDir, Workspace, Graph) {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("scpm-workspace.yaml"), "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\n")
-            .unwrap();
-        for (name, manifest) in modules {
-            let module = dir.path().join("modules").join(name);
-            std::fs::create_dir_all(&module).unwrap();
-            std::fs::write(module.join("scpm.yaml"), manifest).unwrap();
-        }
-        let ws = crate::workspace::load(dir.path()).unwrap();
-        let graph = Graph::build(&ws).unwrap();
-        (dir, ws, graph)
-    }
-
-    fn hash_of(modules: &[(&str, &str)], id: &str) -> String {
-        let (_dir, ws, graph) = workspace(modules);
-        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
-        inputs_hash(&ws, &graph, ws.variant(id).unwrap(), &[], &ctx)
-    }
-
-    #[test]
-    fn upstream_edge_changes_reach_downstream_hashes() {
-        // a compile-depends on b and runtime-depends on c; b then gains a compile edge to c,
-        // which moves c into a's compile closure without changing the union of a's closures.
-        let a = "dependencies:\n  b: workspace:*\nruntimeDependencies:\n  c: workspace:*\n";
-        let c = "dependencies:\n  org.typelevel::cats-core: 2.13.0\n";
-        let before = hash_of(&[("a", a), ("b", "dependencies:\n  g:x: '1.0'\n"), ("c", c)], "a@jvm-3");
-        let after = hash_of(&[("a", a), ("b", "dependencies:\n  g:x: '1.0'\n  c: workspace:*\n"), ("c", c)], "a@jvm-3");
-        assert_ne!(before, after);
-        let runtime = hash_of(
-            &[("a", a), ("b", "dependencies:\n  g:x: '1.0'\nruntimeDependencies:\n  c: workspace:*\n"), ("c", c)],
-            "a@jvm-3",
-        );
-        assert_ne!(after, runtime, "an upstream edge changing scope re-locks downstream");
-    }
-
-    #[test]
-    fn moving_an_exact_version_to_a_catalog_keeps_inputs_hash() {
-        let inline = "dependencies:\n  g:x: '1.0'\n";
-        let via_catalog = "dependencies:\n  g:x: catalog\n";
-        let (dir, _, _) = workspace(&[("a", inline)]);
-        std::fs::write(
-            dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\ncatalog:\n  g:x: '1.0'\n",
-        )
-        .unwrap();
-        let hash = |manifest: &str| {
-            std::fs::write(dir.path().join("modules/a/scpm.yaml"), manifest).unwrap();
-            let ws = crate::workspace::load(dir.path()).unwrap();
-            let graph = Graph::build(&ws).unwrap();
-            inputs_hash(
-                &ws,
-                &graph,
-                ws.variant("a@jvm-3").unwrap(),
-                &[],
-                &lock_context(&ws, &Lockfile::default(), false, false).ctx,
-            )
-        };
-        assert_eq!(hash(inline), hash(via_catalog));
-    }
-
-    #[test]
-    fn a_repository_move_keeps_integrity_only_for_identical_bytes() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("x-1.jar");
-        std::fs::write(&file, b"bytes").unwrap();
-        let repos = vec![
-            Repo {
-                id: "a".into(),
-                url: "https://a.example/".into(),
-                credentials: None,
-                allow_insecure_credentials: false,
-                ..Default::default()
-            },
-            Repo {
-                id: "b".into(),
-                url: "https://b.example/".into(),
-                credentials: None,
-                allow_insecure_credentials: false,
-                ..Default::default()
-            },
-        ];
-        let resolved = |repo: &str| ResolvedArtifact {
-            key: "g:x:1".into(),
-            file: file.clone(),
-            url: format!("https://{repo}.example/g/x/1/x-1.jar"),
-        };
-        let mut lock = Lockfile::default();
-        record_artifacts(&mut lock, &[resolved("a")], &repos).unwrap();
-        let locked = lock.artifacts["g:x:1"].clone();
-        record_artifacts(&mut lock, &[resolved("b")], &repos).unwrap();
-        assert_eq!(lock.artifacts["g:x:1"], ArtifactLock { repo: "b".into(), ..locked.clone() });
-
-        std::fs::write(&file, b"other").unwrap();
-        let err = record_artifacts(&mut lock, &[resolved("a")], &repos).unwrap_err().to_string();
-        assert!(err.contains("serves different bytes"), "{err}");
-        assert_eq!(lock.artifacts["g:x:1"].repo, "b", "the lock entry is unchanged");
-
-        // `b` now points at another URL serving other bytes: the same id is no excuse.
-        let moved = vec![Repo { url: "https://a.example/".into(), ..repos[1].clone() }];
-        let resolved_from_a = ResolvedArtifact { url: "https://a.example/g/x/1/x-1.jar".into(), ..resolved("a") };
-        let err = record_artifacts(&mut lock, [&resolved_from_a], &moved).unwrap_err().to_string();
-        assert!(err.contains("serves different bytes") && err.contains("repository `b`"), "{err}");
-        std::fs::write(&file, b"bytes").unwrap();
-        record_artifacts(&mut lock, &[resolved_from_a], &moved).unwrap();
-        assert_eq!(lock.artifacts["g:x:1"], ArtifactLock { repo: "b".into(), ..locked });
-    }
-
-    #[test]
-    fn restores_try_the_hint_then_the_allowed_repositories() {
-        let repo = |id: &str, groups: &[&str]| Repo {
-            id: id.into(),
-            url: format!("https://{id}.example/m/"),
-            exclusive_groups: groups.iter().map(|g| g.to_string()).collect(),
-            ..Default::default()
-        };
-        let repos = vec![repo("central", &[]), repo("other", &[]), repo("acme", &["com.acme"])];
-        let mut lock = Lockfile::default();
-        let entry = |repo: &str| ArtifactLock { repo: repo.into(), sha256: "0".into(), size: 1 };
-        lock.boot.insert("x".into(), boot_list(&["g:x:1", "com.acme:y:1", "g:z:1"]));
-        lock.artifacts.insert("g:x:1".into(), entry("other"));
-        lock.artifacts.insert("com.acme:y:1".into(), entry("central"));
-        lock.artifacts.insert("g:z:1".into(), entry("removed"));
-        let dir = tempfile::tempdir().unwrap();
-        let items = fetch_items(&lock, &repos, dir.path(), &mut Vec::new()).unwrap();
-        let urls = |key: &str| -> Vec<String> {
-            let item = items.iter().find(|i| i.key == key).unwrap();
-            std::iter::once(item).chain(&item.fallbacks).map(|i| i.url.clone()).collect()
-        };
-        // The recorded repository first, then the others in declared order; never `acme`, whose
-        // `groups` don't cover `g`.
-        assert_eq!(urls("g:x:1"), ["https://other.example/m/g/x/1/x-1.jar", "https://central.example/m/g/x/1/x-1.jar"]);
-        // An internal artifact is restored only from the repository its group belongs to, whatever
-        // the hint says.
-        assert_eq!(urls("com.acme:y:1"), ["https://acme.example/m/com/acme/y/1/y-1.jar"]);
-        // A repository that is no longer configured is simply not asked.
-        assert_eq!(urls("g:z:1"), ["https://central.example/m/g/z/1/z-1.jar", "https://other.example/m/g/z/1/z-1.jar"]);
-        // Every repository restricted, none covering the group: an error.
-        let err = fetch_items(&lock, &repos[2..], dir.path(), &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("no repository serves group `g`"), "{err}");
-    }
-
-    #[test]
-    fn another_repositorys_cached_copy_is_used_only_if_its_sha256_matches() {
-        let repos: Vec<Repo> = ["central", "other"]
-            .iter()
-            .map(|id| Repo { id: id.to_string(), url: format!("https://{id}.example/"), ..Default::default() })
-            .collect();
-        let cache = tempfile::tempdir().unwrap();
-        let good = cache.path().join("good");
-        std::fs::write(&good, b"right").unwrap();
-        let mut lock = Lockfile::default();
-        lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
-        lock.artifacts.insert(
-            "g:x:1".into(),
-            ArtifactLock { repo: "central".into(), sha256: net_fetch::sha256_file(&good).unwrap(), size: 5 },
-        );
-        let other_copy = cache::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
-        std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
-        let first_url =
-            |lock: &Lockfile| fetch_items(lock, &repos, cache.path(), &mut Vec::new()).unwrap()[0].url.clone();
-        // Same size, other bytes: not used; the hint stays first (and is what a download asks).
-        std::fs::write(&other_copy, b"wrong").unwrap();
-        assert_eq!(first_url(&lock), "https://central.example/g/x/1/x-1.jar");
-        std::fs::write(&other_copy, b"right").unwrap();
-        assert_eq!(first_url(&lock), "https://other.example/g/x/1/x-1.jar");
-    }
-
-    #[test]
-    fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
-        use std::cell::Cell;
-        use std::time::Duration;
-
-        let repos: Vec<Repo> = ["central", "other"]
-            .iter()
-            .map(|id| Repo { id: id.to_string(), url: format!("https://{id}.example/"), ..Default::default() })
-            .collect();
-        let cache = tempfile::tempdir().unwrap();
-        let good = cache.path().join("good");
-        std::fs::write(&good, b"right").unwrap();
-        let expected_sha = net_fetch::sha256_file(&good).unwrap();
-        let mut lock = Lockfile::default();
-        lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
-        lock.artifacts
-            .insert("g:x:1".into(), ArtifactLock { repo: "central".into(), sha256: expected_sha.clone(), size: 5 });
-        let other_copy = cache::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
-        std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
-        std::fs::write(&other_copy, b"right").unwrap();
-
-        let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-        let probe = |verify: bool| -> (net_fetch::FetchItem, usize) {
-            let calls = Cell::new(0usize);
-            let items =
-                fetch::fetch_items_with_hasher(&lock, &keys, &repos, cache.path(), verify, &mut Vec::new(), |p| {
-                    calls.set(calls.get() + 1);
-                    net_fetch::sha256_file(p)
-                })
-                .unwrap();
-            (items.into_iter().next().unwrap(), calls.get())
-        };
-
-        // First restore hashes the fallback copy once and persists the verdict.
-        let (item, calls) = probe(false);
-        assert_eq!(item.url, "https://other.example/g/x/1/x-1.jar");
-        assert_eq!(calls, 1);
-        assert!(net_fetch::has_verdict(&other_copy));
-
-        // Second restore skips hashing completely.
-        let (item, calls) = probe(false);
-        assert_eq!(item.url, "https://other.example/g/x/1/x-1.jar");
-        assert_eq!(calls, 0);
-
-        // Changing mtime with corrupt content invalidates the verdict, hashes once, rejects
-        // promotion, marks the fallback copy for verification, and removes the stale verdict.
-        let t0 = std::fs::metadata(&other_copy).unwrap().modified().unwrap();
-        std::fs::write(&other_copy, b"wrong").unwrap();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&other_copy)
-            .unwrap()
-            .set_modified(t0 + Duration::from_secs(2))
-            .unwrap();
-        let (item, calls) = probe(false);
-        assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
-        assert_eq!(calls, 1);
-        assert!(item.fallbacks[0].verify_cached);
-        assert!(!net_fetch::has_verdict(&other_copy));
-
-        // Restore valid content and verify once; changing size invalidates and clears the verdict.
-        std::fs::write(&other_copy, b"right").unwrap();
-        let (item, calls) = probe(false);
-        assert_eq!((item.url.as_str(), calls), ("https://other.example/g/x/1/x-1.jar", 1));
-        assert!(net_fetch::has_verdict(&other_copy));
-        std::fs::write(&other_copy, b"tiny").unwrap();
-        let (item, calls) = probe(false);
-        assert_eq!((item.url.as_str(), calls), ("https://central.example/g/x/1/x-1.jar", 0));
-        assert!(!net_fetch::has_verdict(&other_copy));
-
-        // Restore valid content, seed verdict, then simulate silent corruption keeping `(len, mtime)`.
-        std::fs::write(&other_copy, b"right").unwrap();
-        let (_, calls) = probe(false);
-        assert_eq!(calls, 1);
-        let stamp_time = std::fs::metadata(&other_copy).unwrap().modified().unwrap();
-        std::fs::write(&other_copy, b"wrong").unwrap();
-        std::fs::OpenOptions::new().write(true).open(&other_copy).unwrap().set_modified(stamp_time).unwrap();
-        // `--verify` bypasses the cached verdict, detects corruption, and clears the verdict.
-        let (item, calls) = probe(true);
-        assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
-        assert_eq!(calls, 1);
-        assert!(item.fallbacks[0].verify_cached);
-        assert!(!net_fetch::has_verdict(&other_copy));
-    }
-
-    #[test]
-    fn an_internal_artifact_found_elsewhere_is_refused() {
-        let repos = vec![
-            Repo { id: "public".into(), url: "https://public.example/".into(), ..Default::default() },
-            Repo {
-                id: "acme".into(),
-                url: "https://acme.example/".into(),
-                exclusive_groups: vec!["com.acme".into()],
-                ..Default::default()
-            },
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("x.jar");
-        std::fs::write(&file, b"jar").unwrap();
-        let from = |host: &str, key: &str, path: &str| ResolvedArtifact {
-            key: key.into(),
-            file: file.clone(),
-            url: format!("https://{host}.example/{path}"),
-        };
-        let mut lock = Lockfile::default();
-        // `cs` missed at acme and took com.acme:x from public: refused, not locked.
-        let err = record_artifacts(&mut lock, &[from("public", "com.acme:x:1", "com/acme/x/1/x-1.jar")], &repos)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("com.acme:x:1 was found in repository `public`"), "{err}");
-        assert!(err.contains("may only come from `acme`") && err.contains("dependency confusion"), "{err}");
-        assert!(lock.artifacts.is_empty());
-        // The other direction: an uncovered group served by a repository with `exclusiveGroups` (a
-        // combined URL that also proxies Central) is refused too, not relabelled.
-        let err = record_artifacts(&mut lock, &[from("acme", "org.x:y:1", "org/x/y/1/y-1.jar")], &repos)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("org.x:y:1 was served by repository `acme`"), "{err}");
-        assert!(err.contains("may only come from `public`"), "{err}");
-        assert!(err.contains("internal-only repository URL") && err.contains("mirror of `central`"), "{err}");
-        assert!(lock.artifacts.is_empty());
-
-        // The same through a user config mirror: the mirror, one machine's setting, is to blame,
-        // not the repository's URL in the workspace.
-        let mirror = |url: &str| {
-            Some(repo::Mirror { url: url.into(), matched: "acme".into(), allow_insecure_credentials: false })
-        };
-        let mirrored =
-            vec![repos[0].clone(), Repo { mirror: mirror("https://nexus.example/group/"), ..repos[1].clone() }];
-        let err = record_artifacts(&mut lock, &[from("nexus", "org.x:y:1", "group/org/x/y/1/y-1.jar")], &mirrored)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("served by repository `acme` through the user config mirror https://nexus.example/group/"),
-            "{err}"
-        );
-        assert!(
-            err.contains("point the mirror at an internal-only URL") && err.contains("don't mirror `acme`"),
-            "{err}"
-        );
-        assert!(!err.contains("point `acme` at"), "the workspace URL is fine: {err}");
-        let mirrored =
-            vec![Repo { mirror: mirror("https://nexus.example/group/"), ..repos[0].clone() }, repos[1].clone()];
-        let err =
-            record_artifacts(&mut lock, &[from("nexus", "com.acme:x:1", "group/com/acme/x/1/x-1.jar")], &mirrored)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("found in repository `public` through the user config mirror"), "{err}");
-        assert!(err.contains("dependency confusion") && err.contains("don't mirror `public` with it"), "{err}");
-        assert!(lock.artifacts.is_empty());
-    }
-
-    #[test]
-    fn groups_pick_repositories_by_longest_prefix() {
-        let repo = |id: &str, exclusive: &[&str], also: &[&str]| Repo {
-            id: id.into(),
-            url: format!("https://{id}.example/"),
-            exclusive_groups: exclusive.iter().map(|g| g.to_string()).collect(),
-            also_serves: also.iter().map(|g| g.to_string()).collect(),
-            ..Default::default()
-        };
-        let repos = vec![
-            repo("central", &[], &[]),
-            repo("acme", &["com.acme"], &[]),
-            repo("internal", &["com.acme.internal"], &[]),
-            repo("mirror-of-internal", &["com.acme.internal", "org.x"], &[]),
-            repo("confluent", &["io.confluent"], &["org.apache.kafka"]),
-        ];
-        let ids = |group: &str| -> Vec<String> {
-            repo::allowed_repos(&repos, group).into_iter().map(|r| r.id.clone()).collect()
-        };
-        assert_eq!(ids("com.acme"), ["acme"]);
-        assert_eq!(ids("com.acme.util"), ["acme"]);
-        assert_eq!(ids("com.acme.internal.db"), ["internal", "mirror-of-internal"], "longest prefix; ties keep order");
-        assert_eq!(ids("com.acmes"), ["central"], "prefixes end at a dot");
-        assert_eq!(ids("org.x"), ["mirror-of-internal"]);
-        assert_eq!(ids("org.typelevel"), ["central"]);
-        assert_eq!(ids("io.confluent.kafka"), ["confluent"], "exclusiveGroups is exclusive");
-        assert_eq!(ids("org.apache.kafka"), ["central", "confluent"], "alsoServes is non-exclusive in declared order");
-        assert_eq!(ids("org.apache.kafka.clients"), ["central", "confluent"]);
-    }
-
-    #[test]
-    fn invalid_lock_keys_are_errors() {
-        let mut lock = Lockfile::default();
-        lock.boot.insert("x".into(), boot_list(&["g:..:1"]));
-        lock.artifacts.insert("g:..:1".into(), ArtifactLock { repo: "central".into(), sha256: "0".into(), size: 1 });
-        let repos = vec![Repo {
-            id: "central".into(),
-            url: repo::CENTRAL_URL.into(),
-            credentials: None,
-            allow_insecure_credentials: false,
-            ..Default::default()
-        }];
-        let err = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap_err();
-        assert!(err.to_string().contains("invalid artifact key"), "{err}");
-    }
-
-    #[test]
-    fn repo_matching_prefers_longest_prefix() {
-        let repos = vec![
-            Repo {
-                id: "a".into(),
-                url: "https://h/".into(),
-                credentials: None,
-                allow_insecure_credentials: false,
-                ..Default::default()
-            },
-            Repo {
-                id: "b".into(),
-                url: "https://h/maven/".into(),
-                credentials: None,
-                allow_insecure_credentials: false,
-                ..Default::default()
-            },
-        ];
-        assert_eq!(repo_for_url(&repos, "https://h/maven/x.jar").unwrap().id, "b");
-        assert_eq!(repo_for_url(&repos, "https://h/other/x.jar").unwrap().id, "a");
-        assert!(repo_for_url(&repos, "https://elsewhere/x.jar").is_none());
-    }
-
-    #[test]
-    fn mirror_urls_map_back_to_repository_ids() {
-        let mirror =
-            |url: &str| Some(repo::Mirror { url: url.into(), matched: "*".into(), allow_insecure_credentials: false });
-        let repos = vec![
-            Repo {
-                id: "central".into(),
-                url: "https://c/".into(),
-                mirror: mirror("https://m/all/"),
-                ..Default::default()
-            },
-            Repo {
-                id: "acme".into(),
-                url: "https://a/".into(),
-                mirror: mirror("https://m/all/"),
-                ..Default::default()
-            },
-            Repo {
-                id: "own".into(),
-                url: "https://o/".into(),
-                mirror: mirror("https://m/all/own/"),
-                ..Default::default()
-            },
-        ];
-        assert_eq!(repo_for_url(&repos, "https://m/all/g/a/1/a-1.jar").unwrap().id, "central", "the first sharer");
-        assert_eq!(repo_for_url(&repos, "https://m/all/own/g/a/1/a-1.jar").unwrap().id, "own");
-        assert!(repo_for_url(&repos, "https://c/g/a/1/a-1.jar").is_none(), "not downloaded from the mirror");
-
-        // The lock records the repository id, and the fetcher downloads from the mirror.
-        let mut lock = Lockfile::default();
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a-1.jar");
-        std::fs::write(&file, b"jar").unwrap();
-        let resolved = ResolvedArtifact { key: "g:a:1".into(), file, url: "https://m/all/own/g/a/1/a-1.jar".into() };
-        record_artifacts(&mut lock, [&resolved], &repos).unwrap();
-        assert_eq!(lock.artifacts["g:a:1"].repo, "own");
-        lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        let items = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap();
-        assert_eq!(items[0].url, "https://m/all/own/g/a/1/a-1.jar");
-        assert_eq!(items[0].dest, Path::new("/c/https/m/all/own/g/a/1/a-1.jar"));
-    }
-
-    #[test]
-    fn the_fetcher_sends_an_origins_credentials() {
-        let token = repo::RepoCredentials::Bearer { token: repo::Secret::Literal("t0k".into()) };
-        let repos = vec![
-            Repo {
-                id: "acme".into(),
-                url: "https://acme.example/libs/".into(),
-                credentials: Some(token),
-                ..Default::default()
-            },
-            Repo {
-                id: "central".into(),
-                url: repo::CENTRAL_URL.into(),
-                mirror: Some(repo::Mirror {
-                    url: "https://acme.example:443/remote/".into(),
-                    matched: "*".into(),
-                    allow_insecure_credentials: false,
-                }),
-                ..Default::default()
-            },
-        ];
-        let mut lock = Lockfile::default();
-        lock.artifacts.insert("g:a:1".into(), ArtifactLock { repo: "central".into(), sha256: "0".into(), size: 1 });
-        lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
-        let items = fetch_items(&lock, &repos, Path::new("/c"), &mut Vec::new()).unwrap();
-        assert_eq!(items[0].auth, Ok(Some(Auth::Bearer("t0k".into()))));
-        assert!(
-            items[0].dest.starts_with("/c/https/token%40acme.example%3A443/remote/"),
-            "{}",
-            items[0].dest.display()
-        );
-    }
-
-    #[test]
-    fn a_notice_keeps_the_error_it_is_added_to() {
-        let failure = net_fetch::FetchFailure {
-            errors: vec![net_fetch::FetchError::Proxy("HTTPS_PROXY: bad".into())],
-            attempted: BTreeMap::new(),
-        };
-        let e = InstallError::WithNotice {
-            error: Box::new(InstallError::Fetch(failure)),
-            notice: "settings.xml: …".into(),
-        };
-        assert_eq!(e.to_string(), "HTTPS_PROXY: bad\n  note: settings.xml: …");
-        let InstallError::WithNotice { error, .. } = e else { unreachable!() };
-        assert!(matches!(*error, InstallError::Fetch(ref f) if f.errors.len() == 1));
-    }
-
-    #[test]
-    fn relocking_through_a_shared_mirror_keeps_existing_repository_ids() {
-        let mirror =
-            Some(repo::Mirror { url: "https://m/all/".into(), matched: "*".into(), allow_insecure_credentials: false });
-        let repos = vec![
-            Repo { id: "central".into(), url: "https://c/".into(), mirror: mirror.clone(), ..Default::default() },
-            Repo { id: "acme".into(), url: "https://a/".into(), mirror, ..Default::default() },
-        ];
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("x-1.jar");
-        std::fs::write(&file, b"jar").unwrap();
-        let (size, sha256) = (3, net_fetch::sha256_file(&file).unwrap());
-        // Locked without the mirror: `g:x:1` exists only in acme.
-        let mut lock = Lockfile::default();
-        lock.artifacts.insert("g:x:1".into(), ArtifactLock { repo: "acme".into(), sha256: sha256.clone(), size });
-        lock.artifacts.insert("g:y:1".into(), ArtifactLock { repo: "central".into(), sha256: sha256.clone(), size });
-        let via_mirror = |key: &str, path: &str| ResolvedArtifact {
-            key: key.into(),
-            file: file.clone(),
-            url: format!("https://m/all/{path}"),
-        };
-        let resolved = [via_mirror("g:x:1", "g/x/1/x-1.jar"), via_mirror("g:y:1", "g/y/1/y-1.jar")];
-        record_artifacts(&mut lock, &resolved, &repos).unwrap();
-        assert_eq!(lock.artifacts["g:x:1"].repo, "acme", "a restore without the mirror still finds it");
-        assert_eq!(lock.artifacts["g:y:1"].repo, "central");
-        // A new artifact gets the first sharer: the id is a hint, and a restore without the
-        // mirror that misses there asks the others (no lookup, no error).
-        record_artifacts(&mut lock, &[via_mirror("g:z:1", "g/z/1/z-1.jar")], &repos).unwrap();
-        assert_eq!(lock.artifacts["g:z:1"], ArtifactLock { repo: "central".into(), sha256: sha256.clone(), size });
-        // `exclusiveGroups` decide among the sharers of one mirror.
-        let grouped = vec![repos[0].clone(), Repo { exclusive_groups: vec!["com.acme".into()], ..repos[1].clone() }];
-        record_artifacts(&mut lock, &[via_mirror("com.acme:w:1", "com/acme/w/1/w-1.jar")], &grouped).unwrap();
-        assert_eq!(lock.artifacts["com.acme:w:1"].repo, "acme");
-        record_artifacts(&mut lock, &[via_mirror("g:v:1", "g/v/1/v-1.jar")], &grouped).unwrap();
-        assert_eq!(lock.artifacts["g:v:1"].repo, "central");
-        let only_acme = vec![Repo { exclusive_groups: vec!["com.acme".into()], ..repos[1].clone() }];
-        let err = record_artifacts(&mut lock, &[via_mirror("g:u:1", "g/u/1/u-1.jar")], &only_acme).unwrap_err();
-        assert!(err.to_string().contains("no repository serves group `g`"), "{err}");
-        // An id that no longer shares the mirror is re-derived.
-        let unshared = vec![repos[0].clone(), Repo { mirror: None, ..repos[1].clone() }];
-        record_artifacts(&mut lock, &[via_mirror("g:x:1", "g/x/1/x-1.jar")], &unshared).unwrap();
-        assert_eq!(lock.artifacts["g:x:1"].repo, "central");
-    }
-
-    #[test]
-    fn inputs_hashes_are_deterministic_and_sensitive_to_context() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("scpm-workspace.yaml"),
-            "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\n  jdk: temurin:21\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(dir.path().join("modules/a")).unwrap();
-        std::fs::write(
-            dir.path().join("modules/a/scpm.yaml"),
-            "dependencies:\n  org.typelevel::cats-core: 2.13.0\n  g:x: '1.0'\n",
-        )
-        .unwrap();
-        let ws = crate::workspace::load(dir.path()).unwrap();
-        let graph = Graph::build(&ws).unwrap();
-        let repos = vec![Repo { id: "central".into(), url: repo::CENTRAL_URL.into(), ..Default::default() }];
-        let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "21".into() };
-        let v = ws.variant("a@jvm-3").unwrap();
-        let h1 = inputs_hash(&ws, &graph, v, &repos, &ctx);
-        assert_eq!(h1, inputs_hash(&ws, &graph, v, &repos, &ctx));
-        let two = LockContext { systems: vec!["linux-x86_64".into(), "macos-aarch64".into()], ..ctx.clone() };
-        assert_ne!(inputs_hash(&ws, &graph, v, &repos, &two), h1);
-        assert_ne!(boot_inputs_hash(&repos, &two), boot_inputs_hash(&repos, &ctx));
-    }
-
-    #[test]
-    fn install_lock_serializes_same_process_threads() {
-        let dir = tempfile::tempdir().unwrap();
-        let guard = acquire_install_lock(dir.path()).unwrap();
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-        let root = dir.path().to_path_buf();
-        let handle = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let _g = acquire_install_lock(&root).unwrap();
-            acquired_tx.send(()).unwrap();
-        });
-        started_rx.recv().unwrap();
-        assert!(
-            acquired_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
-            "second thread must wait while first thread holds the install lock"
-        );
-        drop(guard);
-        acquired_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn frozen_install_does_not_take_or_block_on_install_lock() {
-        let (dir, ws, graph) = workspace(&[("a", "scala: none\n")]);
-        let (repos, _) = repositories(&ws).unwrap();
-        let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
-        let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
-        let mut lock = header(&sys, ctx.default_systems);
-        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-        for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
-            lock.boot.insert(b.name, Classpath::default());
-        }
-        let v = ws.variant("a@jvm").unwrap();
-        lock.variants.insert(
-            v.id.clone(),
-            VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
-        );
-        lock.write(dir.path()).unwrap();
-
-        // A frozen install without an existing `.scpm` dir must not create `.scpm/install.lock`.
-        install(&ws, &graph, InstallOptions { frozen: true, ..Default::default() }).unwrap();
-        assert!(!dir.path().join(".scpm/install.lock").exists());
-
-        // Even while a non-frozen install holds `.scpm/install.lock`, `--frozen` does not block.
-        let _guard = acquire_install_lock(dir.path()).unwrap();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            let res = install(&ws, &graph, InstallOptions { frozen: true, ..Default::default() });
-            done_tx.send(res).unwrap();
-        });
-        done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-        handle.join().unwrap();
-    }
-
-    #[test]
-    fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() {
-        let (dir, ws_old, graph_old) = workspace(&[("a", "scala: none\n"), ("b", "scala: none\n")]);
-        let (repos, _) = repositories(&ws_old).unwrap();
-        let ctx = lock_context(&ws_old, &Lockfile::default(), false, false).ctx;
-        let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
-        let mut lock = header(&sys, ctx.default_systems);
-        lock.native_mappings = Some(crate::natives::BUILT_IN.version);
-        lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-        for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
-            lock.boot.insert(b.name, Classpath::default());
-        }
-        for id in ["a@jvm", "b@jvm"] {
-            let v = ws_old.variant(id).unwrap();
-            lock.variants.insert(
-                id.into(),
-                VariantLock { inputs_hash: inputs_hash(&ws_old, &graph_old, v, &repos, &ctx), ..Default::default() },
-            );
-        }
-        lock.write(dir.path()).unwrap();
-
-        // Install A loaded `(ws_old, graph_old)` before a manifest edit, then waited for `.scpm/install.lock`.
-        let guard = acquire_install_lock(dir.path()).unwrap();
-        std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n")
-            .unwrap();
-        let ws_new = crate::workspace::load(dir.path()).unwrap();
-        let graph_new = Graph::build(&ws_new).unwrap();
-        let b_new = ws_new.variant("b@jvm").unwrap();
-        let new_hash = inputs_hash(&ws_new, &graph_new, b_new, &repos, &ctx);
-        lock.variants.insert(
-            "b@jvm".into(),
-            VariantLock {
-                inputs_hash: new_hash.clone(),
-                compile_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }]),
-                runtime_classpath: Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }]),
-                test_compile_classpath: Classpath::plain([ClasspathEntry::Module {
-                    module: "a@jvm".into(),
-                    test: false,
-                }]),
-                test_runtime_classpath: Classpath::plain([ClasspathEntry::Module {
-                    module: "a@jvm".into(),
-                    test: false,
-                }]),
-                ..Default::default()
-            },
-        );
-        lock.write(dir.path()).unwrap();
-
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let handle = std::thread::spawn(move || {
-            started_tx.send(()).unwrap();
-            let res = install(&ws_old, &graph_old, InstallOptions { frozen: false, ..Default::default() });
-            done_tx.send(res).unwrap();
-        });
-        started_rx.recv().unwrap();
-        assert!(
-            done_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
-            "stale-snapshot install must wait on the install lock"
-        );
-        drop(guard);
-
-        let summary = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-        handle.join().unwrap();
-        assert!(summary.relocked.is_empty(), "reloaded workspace already matches the lock: {summary:?}");
-        let final_lock = Lockfile::read(dir.path()).unwrap().unwrap();
-        assert_eq!(final_lock.variants["b@jvm"].inputs_hash, new_hash);
-        assert_eq!(
-            final_lock.variants["b@jvm"].compile_classpath,
-            Classpath::plain([ClasspathEntry::Module { module: "a@jvm".into(), test: false }])
-        );
-    }
-
-    #[test]
-    fn rollback_lockfile_restores_only_when_unmodified_by_concurrent_install() {
-        let dir = tempfile::tempdir().unwrap();
-        let lock_path = dir.path().join(crate::lockfile::LOCK_FILE);
-        let prev = b"lockfileVersion: 1\n# previous\n";
-        let ours = b"lockfileVersion: 1\n# ours\n";
-        let newer = b"lockfileVersion: 1\n# newer\n";
-
-        std::fs::write(&lock_path, ours).unwrap();
-        rollback_lockfile(dir.path(), Some(prev), Some(ours));
-        assert_eq!(std::fs::read(&lock_path).unwrap(), prev);
-
-        // If another install overwrote the lock in the meantime, rollback must leave `newer` alone.
-        std::fs::write(&lock_path, newer).unwrap();
-        rollback_lockfile(dir.path(), Some(prev), Some(ours));
-        assert_eq!(std::fs::read(&lock_path).unwrap(), newer);
-
-        // When no previous lock existed and ours is still on disk, rollback removes it.
-        std::fs::write(&lock_path, ours).unwrap();
-        rollback_lockfile(dir.path(), None, Some(ours));
-        assert!(!lock_path.exists());
-    }
-
-    #[test]
-    fn upstream_targets_and_inputs_hash_follow_workspace_test_transitively() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        std::fs::write(root.join("scpm-workspace.yaml"), "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\n")
-            .unwrap();
-        for (m, body) in [
-            ("a", "testDependencies:\n  org.scalameta::munit: 1.2.1\n"),
-            ("b", "testDependencies:\n  a: workspace:test\n"),
-            ("c", "testDependencies:\n  b: workspace:test\n"),
-            ("d", "dependencies:\n  a: workspace:*\n"),
-        ] {
-            let p = root.join("modules").join(m);
-            std::fs::create_dir_all(&p).unwrap();
-            std::fs::write(p.join("scpm.yaml"), body).unwrap();
-        }
-        let ws = crate::workspace::load(root).unwrap();
-        let graph = Graph::build(&ws).unwrap();
-
-        let ups_c = upstream_targets(&graph, "c@jvm-3", ClasspathKind::TestCompile);
-        assert_eq!(
-            ups_c,
-            vec![
-                UpstreamTarget { variant: "a@jvm-3".into(), test: true },
-                UpstreamTarget { variant: "b@jvm-3".into(), test: true },
-                UpstreamTarget { variant: "a@jvm-3".into(), test: false },
-                UpstreamTarget { variant: "b@jvm-3".into(), test: false },
-            ]
-        );
-        // Main classpaths remain unaffected by `workspace:test`.
-        assert!(upstream_targets(&graph, "c@jvm-3", ClasspathKind::Compile).is_empty());
-
-        let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "25".into() };
-        let c_before = inputs_hash(&ws, &graph, ws.variant("c@jvm-3").unwrap(), &[], &ctx);
-        let d_before = inputs_hash(&ws, &graph, ws.variant("d@jvm-3").unwrap(), &[], &ctx);
-
-        // Changing `a`'s testDependencies must invalidate `c` (via `workspace:test`), NOT `d` (`workspace:*`).
-        std::fs::write(root.join("modules/a/scpm.yaml"), "testDependencies:\n  org.scalameta::munit: 1.2.2\n").unwrap();
-        let ws2 = crate::workspace::load(root).unwrap();
-        let graph2 = Graph::build(&ws2).unwrap();
-        let c_after = inputs_hash(&ws2, &graph2, ws2.variant("c@jvm-3").unwrap(), &[], &ctx);
-        let d_after = inputs_hash(&ws2, &graph2, ws2.variant("d@jvm-3").unwrap(), &[], &ctx);
-        assert_ne!(c_before, c_after, "c should re-lock when upstream a testDependencies changes");
-        assert_eq!(d_before, d_after, "d uses workspace:* so its inputsHash must not change");
-    }
-}
+mod tests;

@@ -201,7 +201,7 @@ fn groups_hint(msg: &str, repos: &[Repo]) -> String {
 }
 
 /// Adds artifacts from this run's resolutions to the lock. An artifact's identity is its key and
-/// sha256; its `repo` is a hint for restores (design §5.4), derived from where coursier
+/// sha256; its `repo` is a hint for restores (design §5.4), derived from where the resolver
 /// downloaded the file among the repositories allowed for its group: an existing entry keeps
 /// its id if that is still one of them (repositories sharing a mirror can't be told apart by
 /// URL), else the first of them in declared order. A file that came from a repository its group
@@ -304,7 +304,7 @@ pub(super) fn record_artifacts<'a>(
         let kept = lock.artifacts.get(&a.key).and_then(|e| candidates.iter().find(|r| r.id == e.repo));
         let repo = kept.or(candidates.first()).copied().expect("candidates is not empty");
         let path = cache::maven_path(&a.key)
-            .ok_or_else(|| InstallError::Resolve(format!("coursier resolved an invalid artifact key `{}`", a.key)))?;
+            .ok_or_else(|| InstallError::Resolve(format!("resolver returned an invalid artifact key `{}`", a.key)))?;
         let expected = format!("{}{path}", source.fetch_url());
         if expected != a.url {
             return Err(InstallError::Resolve(format!(
