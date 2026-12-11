@@ -1,0 +1,36 @@
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 1445-1446,1465-1466,1485-1486,1520-1521
+crates/scpm/src/deps/add.rs
+  h_1f1269b1d0739b 1-276
+crates/scpm/src/deps/dedupe.rs
+  h_1f1269b1d0739b 1-191
+crates/scpm/src/deps/mod.rs
+  h_1f1269b1d0739b 4-15,19,25,33,38-39,107-121,124,129,195,202-203,208,212,272-273,276-280,283-286,291-293,298,321,344-348,352,359-366,382,402,410,432,435,497-499,502-506,511,569-584,586-590,592,595,612,627,637-639,641,687-697
+crates/scpm/src/deps/outdated.rs
+  h_1f1269b1d0739b 1-113
+crates/scpm/src/deps/remove.rs
+  h_1f1269b1d0739b 1-287
+crates/scpm/src/deps/update.rs
+  h_1f1269b1d0739b 1-331
+crates/scpm/src/diag.rs
+  h_1f1269b1d0739b 101-105,277
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 413-429
+crates/scpm/src/install/lock.rs
+  h_1f1269b1d0739b 129
+crates/scpm/src/machine.rs
+  h_1f1269b1d0739b 364-373
+crates/scpm/src/mcp.rs
+  h_1f1269b1d0739b 595,602-603,611,618-619,635-636
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7a0605f0d4e6be3b49f9ec73331bedfbf308e231",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
