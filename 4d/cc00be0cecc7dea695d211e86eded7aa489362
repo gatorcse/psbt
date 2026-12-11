@@ -1,0 +1,38 @@
+crates/scpm/src/aot.rs
+  h_1f1269b1d0739b 200-201,609,632-633,706
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 24,77,557,608,695
+crates/scpm/src/bsp/exec.rs
+  h_1f1269b1d0739b 606,635
+crates/scpm/src/bsp/mod.rs
+  h_1f1269b1d0739b 367,458
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 314,317
+crates/scpm/src/cli.rs
+  h_1f1269b1d0739b 1022,1198,1296-1304,1306-1307,1394,1635,1690,1794-1800,1942-1949
+crates/scpm/src/compile.rs
+  h_1f1269b1d0739b 445,474,837,1379,1443
+crates/scpm/src/daemon/mod.rs
+  h_1f1269b1d0739b 265
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 327-330
+crates/scpm/src/jdk.rs
+  h_1f1269b1d0739b 1-603
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 33
+crates/scpm/src/system.rs
+  h_1f1269b1d0739b 72-73,78-79
+crates/scpm/src/worker.rs
+  h_1f1269b1d0739b 1-2,18-21,55,57,104-112,115-134,136,267,675,756-757,768-773
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4dcc00be0cecc7dea695d211e86eded7aa489362",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
