@@ -4,11 +4,11 @@ use std::path::{Path, PathBuf};
 use crate::cache;
 use crate::fetch::FetchItem;
 use crate::fs_util;
-use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::repo::{self, Auth, Repo};
 use crate::workspace::Workspace;
 
-use super::{ClasspathKind, InstallError, RestoreSystems, projection, repositories};
+use super::{InstallError, RestoreSystems, projection, repositories};
 
 pub(super) fn restore_keys(
     lock: &Lockfile,

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::compile;
 use crate::filter;
 use crate::graph::Graph;
-use crate::install::{self, ClasspathKind};
+use crate::install;
+use crate::lockfile::ClasspathKind;
 use crate::out_layout::{OutLayout, VariantOut};
 use crate::report::{Event, Mode, Reporter, TaskStatus};
 use crate::testing::{self, CancelToken};
@@ -268,12 +269,7 @@ impl Server {
         let [id] = selected.iter().collect::<Vec<_>>()[..] else {
             return Err(tool_error(format!("`{target}` matches {} variants; name one", selected.len())));
         };
-        let kind = match args["kind"].as_str().unwrap_or("compile") {
-            "runtime" => ClasspathKind::Runtime,
-            "test-compile" => ClasspathKind::TestCompile,
-            "test-runtime" => ClasspathKind::TestRuntime,
-            _ => ClasspathKind::Compile,
-        };
+        let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse()?;
         let (lock, _) = install::ensure(&ws, &graph, false)?;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {

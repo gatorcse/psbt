@@ -34,8 +34,8 @@ use serde::Serialize;
 
 use super::{IdeError, write_if_changed};
 use crate::diag::slash_path;
-use crate::install::{ClasspathKind, InstallError};
-use crate::lockfile::ClasspathEntry;
+use crate::install::InstallError;
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
 use crate::toolchain::{CompilerOptions, Toolchain, compiler_options};

@@ -11,9 +11,9 @@ use serde_json::{Value, json};
 
 use crate::compile;
 use crate::helpers::Helper;
-use crate::install::{self, ClasspathKind};
+use crate::install;
 use crate::lock;
-use crate::lockfile::ClasspathEntry;
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::repo::{self, Repo};
 use crate::resolver::ResolveRequest;

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::compile::CompileError;
-use crate::install::{self, ClasspathKind, InstallError};
-use crate::lockfile::ClasspathEntry;
+use crate::install::{self, InstallError};
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::platform::Platform;
 use crate::toolchain::{

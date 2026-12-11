@@ -15,8 +15,8 @@ use sha2::{Digest, Sha256};
 
 use crate::compile::{self, CompileError};
 use crate::graph::Graph;
-use crate::install::{self, ClasspathKind};
-use crate::lockfile::ClasspathEntry;
+use crate::install;
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
 use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};

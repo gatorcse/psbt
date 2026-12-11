@@ -5,12 +5,14 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use super::args::{ConfigCommand, ConvertTarget, GraphFormat, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg};
+use super::args::{
+    ClasspathKindArg, ConfigCommand, ConvertTarget, GraphFormat, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg,
+};
 use super::{Failure, render};
 use crate::config::{ModuleFile, WorkspaceFile};
 use crate::filter;
 use crate::ide;
-use crate::install::{self, ClasspathKind, InstallOptions};
+use crate::install::{self, InstallOptions};
 use crate::lockfile::Lockfile;
 use crate::workspace;
 
@@ -288,7 +290,7 @@ pub(super) fn classpath(
     filter: &[String],
     json: bool,
     target: String,
-    kind: ClasspathKind,
+    kind: ClasspathKindArg,
     frozen: bool,
     system: Option<String>,
 ) -> Result<(), Failure> {
@@ -305,7 +307,7 @@ pub(super) fn classpath(
         }
         None => super::ensure_installed(&ws, &graph, frozen)?.0,
     };
-    let files = install::classpath_files(&ws, &lock, &id, kind)?;
+    let files = install::classpath_files(&ws, &lock, &id, kind.into())?;
     if json {
         render::print_json(&files)?;
     } else {

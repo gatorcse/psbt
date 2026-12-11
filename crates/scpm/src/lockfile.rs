@@ -3,8 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
+
+use crate::workspace::Scope;
 
 pub const LOCK_FILE: &str = "scpm-lock.yaml";
 pub const LOCKFILE_VERSION: u32 = 1;
@@ -68,6 +71,73 @@ impl VariantLock {
             &mut self.test_runtime_classpath,
             &mut self.compiler_plugins,
         ]
+    }
+}
+
+/// The four locked classpaths of a variant (design §5.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClasspathKind {
+    Compile,
+    Runtime,
+    TestCompile,
+    TestRuntime,
+}
+
+impl ClasspathKind {
+    pub const ALL: [ClasspathKind; 4] =
+        [ClasspathKind::Compile, ClasspathKind::Runtime, ClasspathKind::TestCompile, ClasspathKind::TestRuntime];
+
+    /// Own dependency scopes included in this classpath.
+    pub(crate) fn own_scopes(self) -> &'static [Scope] {
+        match self {
+            ClasspathKind::Compile => &[Scope::Compile, Scope::Provided],
+            ClasspathKind::Runtime => &[Scope::Compile, Scope::Runtime],
+            ClasspathKind::TestCompile => &[Scope::Compile, Scope::Provided, Scope::Test],
+            ClasspathKind::TestRuntime => &[Scope::Compile, Scope::Runtime, Scope::Provided, Scope::Test],
+        }
+    }
+
+    /// Scopes an upstream module contributes (never its provided or test dependencies).
+    pub(crate) fn upstream_scopes(self) -> &'static [Scope] {
+        match self {
+            ClasspathKind::Compile | ClasspathKind::TestCompile => &[Scope::Compile],
+            ClasspathKind::Runtime | ClasspathKind::TestRuntime => &[Scope::Compile, Scope::Runtime],
+        }
+    }
+
+    pub fn classpath(self, lock: &VariantLock) -> &Classpath {
+        match self {
+            ClasspathKind::Compile => &lock.compile_classpath,
+            ClasspathKind::Runtime => &lock.runtime_classpath,
+            ClasspathKind::TestCompile => &lock.test_compile_classpath,
+            ClasspathKind::TestRuntime => &lock.test_runtime_classpath,
+        }
+    }
+
+    /// The classpath's entries, from a projected lock (`install::ensure` returns one): the host
+    /// system's classpath. On a lock that isn't projected, only the entries on every system.
+    pub fn entries(self, lock: &VariantLock) -> Vec<&ClasspathEntry> {
+        self.classpath(lock).common()
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ClasspathKind::Compile => "compile",
+            ClasspathKind::Runtime => "runtime",
+            ClasspathKind::TestCompile => "test-compile",
+            ClasspathKind::TestRuntime => "test-runtime",
+        }
+    }
+}
+
+impl FromStr for ClasspathKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL.into_iter().find(|k| k.name() == s).ok_or_else(|| {
+            format!("unknown classpath kind `{s}` (expected compile, runtime, test-compile or test-runtime)")
+        })
     }
 }
 
@@ -551,5 +621,40 @@ variants:
         let missing = dir.path().join("missing");
         let err = lock.write(&missing).unwrap_err().to_string();
         assert!(err.starts_with("cannot write") && err.contains("missing"), "{err}");
+    }
+
+    #[test]
+    fn classpath_kind_parses_and_selects_scopes_and_classpaths() {
+        for kind in ClasspathKind::ALL {
+            assert_eq!(kind.name().parse::<ClasspathKind>().unwrap(), kind);
+        }
+        assert!("bogus".parse::<ClasspathKind>().is_err());
+        assert!("Compile".parse::<ClasspathKind>().is_err());
+
+        assert_eq!(ClasspathKind::Compile.own_scopes(), &[Scope::Compile, Scope::Provided]);
+        assert_eq!(ClasspathKind::Runtime.own_scopes(), &[Scope::Compile, Scope::Runtime]);
+        assert_eq!(ClasspathKind::TestCompile.own_scopes(), &[Scope::Compile, Scope::Provided, Scope::Test]);
+        assert_eq!(
+            ClasspathKind::TestRuntime.own_scopes(),
+            &[Scope::Compile, Scope::Runtime, Scope::Provided, Scope::Test]
+        );
+        assert_eq!(ClasspathKind::Compile.upstream_scopes(), &[Scope::Compile]);
+        assert_eq!(ClasspathKind::TestCompile.upstream_scopes(), &[Scope::Compile]);
+        assert_eq!(ClasspathKind::Runtime.upstream_scopes(), &[Scope::Compile, Scope::Runtime]);
+        assert_eq!(ClasspathKind::TestRuntime.upstream_scopes(), &[Scope::Compile, Scope::Runtime]);
+
+        let entry = |name: &str| ClasspathEntry::Artifact(name.into());
+        let vlock = VariantLock {
+            inputs_hash: "sha256:x".into(),
+            compile_classpath: Classpath::plain([entry("c")]),
+            runtime_classpath: Classpath::plain([entry("r")]),
+            test_compile_classpath: Classpath::plain([entry("tc")]),
+            test_runtime_classpath: Classpath::plain([entry("tr")]),
+            ..Default::default()
+        };
+        assert_eq!(ClasspathKind::Compile.entries(&vlock), vec![&entry("c")]);
+        assert_eq!(ClasspathKind::Runtime.entries(&vlock), vec![&entry("r")]);
+        assert_eq!(ClasspathKind::TestCompile.entries(&vlock), vec![&entry("tc")]);
+        assert_eq!(ClasspathKind::TestRuntime.entries(&vlock), vec![&entry("tr")]);
     }
 }

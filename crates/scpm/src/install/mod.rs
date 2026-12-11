@@ -11,12 +11,14 @@ use crate::cache;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::fs_util;
 use crate::graph::Graph;
-use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock};
+use crate::lockfile::{
+    Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
+};
 use crate::machine::Machine;
 use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
-use crate::workspace::{Scope, Workspace};
+use crate::workspace::Workspace;
 
 pub(crate) mod fetch;
 mod lock;
@@ -140,63 +142,6 @@ pub fn repositories(ws: &Workspace) -> Result<(Vec<Repo>, &'static Machine), Ins
     let machine = crate::machine::current().map_err(InstallError::MachineConfig)?;
     let repos = repo::repositories(&ws.repositories())?;
     Ok((machine.apply(repos), machine))
-}
-
-/// The four locked classpaths of a variant (design §5.4).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum ClasspathKind {
-    Compile,
-    Runtime,
-    TestCompile,
-    TestRuntime,
-}
-
-impl ClasspathKind {
-    pub const ALL: [ClasspathKind; 4] =
-        [ClasspathKind::Compile, ClasspathKind::Runtime, ClasspathKind::TestCompile, ClasspathKind::TestRuntime];
-
-    /// Own dependency scopes included in this classpath.
-    pub(crate) fn own_scopes(self) -> &'static [Scope] {
-        match self {
-            ClasspathKind::Compile => &[Scope::Compile, Scope::Provided],
-            ClasspathKind::Runtime => &[Scope::Compile, Scope::Runtime],
-            ClasspathKind::TestCompile => &[Scope::Compile, Scope::Provided, Scope::Test],
-            ClasspathKind::TestRuntime => &[Scope::Compile, Scope::Runtime, Scope::Provided, Scope::Test],
-        }
-    }
-
-    /// Scopes an upstream module contributes (never its provided or test dependencies).
-    pub(crate) fn upstream_scopes(self) -> &'static [Scope] {
-        match self {
-            ClasspathKind::Compile | ClasspathKind::TestCompile => &[Scope::Compile],
-            ClasspathKind::Runtime | ClasspathKind::TestRuntime => &[Scope::Compile, Scope::Runtime],
-        }
-    }
-
-    pub fn classpath(self, lock: &VariantLock) -> &Classpath {
-        match self {
-            ClasspathKind::Compile => &lock.compile_classpath,
-            ClasspathKind::Runtime => &lock.runtime_classpath,
-            ClasspathKind::TestCompile => &lock.test_compile_classpath,
-            ClasspathKind::TestRuntime => &lock.test_runtime_classpath,
-        }
-    }
-
-    /// The classpath's entries, from a projected lock ([`ensure`] returns one): the host
-    /// system's classpath. On a lock that isn't projected, only the entries on every system.
-    pub fn entries(self, lock: &VariantLock) -> Vec<&ClasspathEntry> {
-        self.classpath(lock).common()
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            ClasspathKind::Compile => "compile",
-            ClasspathKind::Runtime => "runtime",
-            ClasspathKind::TestCompile => "test-compile",
-            ClasspathKind::TestRuntime => "test-runtime",
-        }
-    }
 }
 
 /// An upstream workspace variant classpath entry: main outputs (`test: false`) or test outputs

@@ -6,16 +6,14 @@ use sha2::{Digest, Sha256};
 use crate::coord::Coord;
 use crate::fs_util;
 use crate::graph::Graph;
-use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::platform::Platform;
 use crate::repo::Repo;
 use crate::resolver::ResolveRequest;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
 
 use super::lock::interval_contains;
-use super::{
-    ClasspathKind, InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance,
-};
+use super::{InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance};
 
 pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
     serde_json::json!({ "systems": ctx.systems, "jdk": ctx.jdk })

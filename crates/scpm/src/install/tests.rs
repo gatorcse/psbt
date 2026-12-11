@@ -6,7 +6,7 @@ use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
 use super::*;
 use crate::fetch::{self as net_fetch};
 use crate::fs_util;
-use crate::lockfile::ArtifactLock;
+use crate::lockfile::{ArtifactLock, ClasspathKind};
 use crate::repo::Auth;
 
 #[test]
