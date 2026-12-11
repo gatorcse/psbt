@@ -1,0 +1,18 @@
+crates/scpm/src/import/convert.rs
+  h_1f1269b1d0739b 1022,1046,2078-2089
+crates/scpm/src/import/sbt_plugin.rs
+  h_1f1269b1d0739b 286,846
+crates/scpm/tests/integration/import.rs
+  h_1f1269b1d0739b 622-633
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6decec478a669de2035ccf86b1e17cd8ada60d66",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
