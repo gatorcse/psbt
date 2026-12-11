@@ -41,7 +41,6 @@ mod model;
 mod protocol;
 mod targets;
 
-use exec::kill_group;
 use model::{LoadFailure, Model};
 use protocol::read_message;
 use targets::main_classes;
@@ -365,7 +364,7 @@ impl Server {
             self.slot.cancel("was stopped (request cancelled)");
             tests.cancel("was stopped (request cancelled)");
             if let Some(pid) = *lock(&self.program) {
-                kill_group(pid);
+                crate::worker::kill_process_group(pid);
             }
         }
         drop(current);
@@ -456,7 +455,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop_debug_sessions();
         if let Some(pid) = *lock(&self.program) {
-            kill_group(pid);
+            crate::worker::kill_process_group(pid);
         }
     }
 }

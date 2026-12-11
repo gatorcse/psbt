@@ -69,18 +69,14 @@ pub fn from_os_arch(os: &str, arch: &str) -> Option<String> {
 
 /// The system a JDK's `release` file names (`OS_NAME`, `OS_ARCH`), if it names one.
 pub fn from_release(text: &str) -> Option<String> {
-    let value = |key: &str| {
-        text.lines().find_map(|l| {
-            let v = l.trim().strip_prefix(key)?.trim_start().strip_prefix('=')?.trim();
-            Some(v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v).to_string())
-        })
-    };
-    from_os_arch(&value("OS_NAME")?, &value("OS_ARCH")?)
+    let release = crate::jdk::ReleaseFile::parse(text);
+    from_os_arch(release.get("OS_NAME")?, release.get("OS_ARCH")?)
 }
 
 /// The system of the JDK at `home`, from its `release` file.
 pub fn of_jdk(home: &Path) -> Option<String> {
-    from_release(&std::fs::read_to_string(home.join("release")).ok()?)
+    let release = crate::jdk::ReleaseFile::read(home)?;
+    from_os_arch(release.get("OS_NAME")?, release.get("OS_ARCH")?)
 }
 
 /// The OS and architecture scpm itself was built for.

@@ -1019,6 +1019,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             let reporter = std::sync::Arc::new(Reporter::new(Mode::detect(cli.json), &ws.root, &run_id()));
             reporter.emit(Event::RunStart { run: run_id(), command: "compile".into() });
             let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
+                report_helper_notice(crate::helpers::Helper::CompileWorker);
                 let handle = compile::WorkerHandle::new(&tc, reporter.clone());
                 let result =
                     compile::compile(&tc, &graph, &selected, compile::Scope { tests, runtime: false }, &handle);
@@ -1194,6 +1195,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
             {
                 let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
                 // Build output goes to stderr only; stdout and stdin belong to the REPL.
+                report_helper_notice(crate::helpers::Helper::CompileWorker);
                 let reporter = std::sync::Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id()));
                 let handle = compile::WorkerHandle::new(&tc, reporter.clone());
                 let target: std::collections::BTreeSet<String> = [v.id.clone()].into();
@@ -1291,12 +1293,18 @@ fn run(cli: Cli) -> Result<(), Failure> {
                     .map_err(|e| Failure::Command(e.to_string()))
             }
         },
-        Command::Bsp => match crate::bsp::serve(start) {
-            Ok(0) => Ok(()),
-            Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-            Err(e) => Err(Failure::Command(e.to_string())),
-        },
+        Command::Bsp => {
+            report_helper_notice(crate::helpers::Helper::CompileWorker);
+            report_helper_notice(crate::helpers::Helper::TestRunner);
+            match crate::bsp::serve(start) {
+                Ok(0) => Ok(()),
+                Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
+                Err(e) => Err(Failure::Command(e.to_string())),
+            }
+        }
         Command::Mcp => {
+            report_helper_notice(crate::helpers::Helper::CompileWorker);
+            report_helper_notice(crate::helpers::Helper::TestRunner);
             crate::mcp::serve(start).map_err(|e| Failure::Command(e.to_string()))?;
             Ok(())
         }
@@ -1382,9 +1390,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             if cli.json {
                 print_json(&files)?;
             } else {
-                let sep = if cfg!(windows) { ";" } else { ":" };
                 let mut out = io::stdout().lock();
-                writeln!(out, "{}", files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(sep))?;
+                writeln!(out, "{}", crate::jdk::join_classpath(&files))?;
                 out.flush()?;
             }
             Ok(())
@@ -1625,6 +1632,7 @@ fn compile_variant_for_launch(
         reporter.emit(Event::RunStart { run: run_id(), command: command.into() });
     }
     let handle = compile::WorkerHandle::new(tc, reporter.clone());
+    report_helper_notice(crate::helpers::Helper::CompileWorker);
     let target: std::collections::BTreeSet<String> = [variant_id.to_string()].into();
     let compiled = compile::compile(tc, graph, &target, scope, &handle);
     // Stop the compile worker handle before launching or printing the command.
@@ -1679,6 +1687,7 @@ fn print_test_command(
         )));
     };
     let runner_cp = testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?;
+    report_helper_notice(crate::helpers::Helper::TestRunner);
     compile_variant_for_launch(&tc, graph, &v.id, compile::Scope { tests: true, runtime: true }, "test", json)?;
     let mut classpath = runner_cp;
     classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
@@ -1782,7 +1791,13 @@ fn compile_and_test(
     let result = compile::Toolchain::new(ws, lock).and_then(|tc| {
         let variants = testing::with_tests(&tc, selected)?;
         // Check the runner before compiling anything.
-        let runner_cp = if variants.is_empty() { Vec::new() } else { testing::runner_classpath(&tc)? };
+        let runner_cp = if variants.is_empty() {
+            Vec::new()
+        } else {
+            report_helper_notice(crate::helpers::Helper::TestRunner);
+            testing::runner_classpath(&tc)?
+        };
+        report_helper_notice(crate::helpers::Helper::CompileWorker);
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let compiled = compile::compile(&tc, graph, selected, compile::Scope { tests: true, runtime: true }, &handle);
         // The compile worker isn't needed while tests run.
@@ -1921,6 +1936,14 @@ impl From<crate::convert::ConvertError> for Failure {
 fn maybe_print_test_dep_notice(ws: &Workspace, json: bool) {
     if !json && let Some(notice) = workspace::test_dep_notice(ws) {
         eprintln!("note: {notice}");
+    }
+}
+
+fn report_helper_notice(helper: crate::helpers::Helper) {
+    if let Ok(jars) = crate::worker::helper_jars(helper)
+        && let Some(n) = jars.notice
+    {
+        eprintln!("note: {n}");
     }
 }
 

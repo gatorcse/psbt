@@ -16,7 +16,7 @@ use crate::lockfile::{LOCK_FILE, Lockfile};
 use crate::uri::{dir_uri, file_uri};
 use crate::workspace::{self, Variant, Workspace};
 
-use super::protocol::{internal, java_version, query_escape};
+use super::protocol::{internal, query_escape};
 use super::{MSG_ERROR, MSG_INFO, MSG_WARNING, Rpc, Server, Stamp};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -311,10 +311,10 @@ fn load_model(
         ide::refresh_with(&ws, &lock, what).warnings.into_iter().for_each(warn);
     }
     let tc = Toolchain::new(&ws, &lock).map_err(|e| transient(e.to_string()))?;
-    let java_home = crate::worker::java_home();
+    let java_home = crate::jdk::java_home();
     let jvm = json!({
         "javaHome": java_home.as_deref().map(dir_uri),
-        "javaVersion": java_home.as_deref().and_then(java_version),
+        "javaVersion": java_home.as_deref().and_then(crate::jdk::java_version_of_home),
     });
     let (mut targets, mut by_uri, mut uris, mut signatures) =
         (Vec::new(), HashMap::new(), HashMap::new(), BTreeMap::new());

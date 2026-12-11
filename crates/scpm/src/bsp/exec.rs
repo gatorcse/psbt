@@ -330,21 +330,6 @@ pub(super) struct Build<'a> {
     pub(super) cancel: &'a CancelToken,
 }
 
-pub(super) fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    // SAFETY: plain syscall on a process group we started.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-    // No process groups: kill the process tree.
-    #[cfg(not(unix))]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-}
-
 impl Server {
     /// Runs a build: one at a time, on the shared worker, holding the workspace's build lock,
     /// with run events turned into per-target BSP notifications. Returns a `StatusCode`.
@@ -618,7 +603,7 @@ impl Server {
         *lock(&self.program) = Some(child.id());
         // A cancel that came before the program was registered.
         if b.flag.load(Ordering::SeqCst) {
-            kill_group(child.id());
+            crate::worker::kill_process_group(child.id());
         }
         let pipes: Vec<(Box<dyn Read + Send>, &str)> = vec![
             (Box::new(child.stdout.take().expect("piped")), "info"),
@@ -647,7 +632,7 @@ impl Server {
             (0..2).all(|_| done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok())
         };
         if !drained(OUTPUT_GRACE) {
-            kill_group(child.id());
+            crate::worker::kill_process_group(child.id());
             b.server.log_message(
                 MSG_WARNING,
                 format!("{} exited, but a process it started kept its output open; stopped it", spec.main),

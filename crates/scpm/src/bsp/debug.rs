@@ -21,7 +21,7 @@ use crate::testing::{self, test_classes_dir};
 use crate::uri::uri_or_path;
 use crate::worker::{self, java_path};
 
-use super::exec::{TestRun, add_suites, kill_group};
+use super::exec::{TestRun, add_suites};
 use super::model::{Model, TargetRef};
 use super::protocol::internal;
 use super::{
@@ -74,7 +74,7 @@ impl DebugSessionHandle {
         }
         let _lifecycle = lock(&self.lifecycle);
         if !self.exited.load(Ordering::SeqCst) {
-            kill_group(self.pid);
+            worker::kill_process_group(self.pid);
         }
     }
 }
@@ -554,8 +554,7 @@ impl Server {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
 
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(sep);
+        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(crate::jdk::CLASSPATH_SEP);
         let java = worker::java().map_err(internal)?;
         let mut cmd = StdCommand::new(&java.path);
         cmd.arg("-Djava.net.preferIPv4Stack=true")
@@ -606,7 +605,7 @@ impl Server {
                     drop(lock(&self.handle.stdin).take());
                     let _lifecycle = lock(&self.handle.lifecycle);
                     if !self.handle.exited.load(Ordering::SeqCst) {
-                        kill_group(self.handle.pid);
+                        worker::kill_process_group(self.handle.pid);
                         let _ = child.wait();
                         self.handle.exited.store(true, Ordering::SeqCst);
                     }
@@ -693,7 +692,7 @@ impl Server {
                     // Serialize process-group signals against `child.wait()` so `stop()` cannot
                     // signal a recycled PID after reaping.
                     let _lifecycle = lock(&handle.lifecycle);
-                    kill_group(handle.pid);
+                    worker::kill_process_group(handle.pid);
                     let _ = child.wait();
                     exited.store(true, Ordering::SeqCst);
                 }

@@ -324,12 +324,10 @@ fn library_name(key: &str) -> String {
 
 /// The JDK name and language level for `misc.xml`: the major version of the JDK scpm uses.
 fn project_jdk(tc: &Toolchain) -> Option<String> {
-    let from_release =
-        crate::worker::java_home().and_then(|h| fs::read_to_string(h.join("release")).ok()).and_then(|r| {
-            let line = r.lines().find(|l| l.starts_with("JAVA_VERSION="))?.to_string();
-            let version = line.trim_start_matches("JAVA_VERSION=").trim_matches('"').to_string();
-            crate::install::jdk_major(&version)
-        });
+    let from_release = crate::jdk::java_home()
+        .as_deref()
+        .and_then(crate::jdk::java_version_of_home)
+        .and_then(|v| crate::install::jdk_major(&v));
     from_release.or_else(|| tc.ws.config.toolchain.jdk.as_deref().and_then(crate::install::jdk_major))
 }
 

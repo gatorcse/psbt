@@ -30,6 +30,7 @@ pub mod ide;
 pub mod import;
 pub mod init;
 pub mod install;
+pub mod jdk;
 pub mod journal;
 pub mod lockfile;
 pub mod machine;

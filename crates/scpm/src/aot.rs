@@ -197,7 +197,8 @@ fn java_fingerprint(java: &Java) -> String {
     let release = resolved
         .parent()
         .and_then(Path::parent)
-        .and_then(|home| fs::read_to_string(home.join("release")).ok())
+        .and_then(crate::jdk::ReleaseFile::read)
+        .map(|r| r.fingerprint())
         .unwrap_or_default();
     format!("{}|{}|{len}|{mtime}|{release}", resolved.display(), java.version)
 }
@@ -605,13 +606,7 @@ fn prepare_cache_in_with(
 }
 
 fn kill_process_tree(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        // SAFETY: plain syscall targeting the process group created by `process_group(0)`.
-        unsafe {
-            libc::kill(-(child.id() as i32), libc::SIGKILL);
-        }
-    }
+    crate::worker::kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -634,12 +629,8 @@ fn train_cache(
     let _ = fs::remove_file(&tmp_path);
     let _ = fs::remove_file(&config_tmp);
 
-    let sep = if cfg!(windows) { ";" } else { ":" };
-    let cp = classpath
-        .iter()
-        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()).display().to_string())
-        .collect::<Vec<_>>()
-        .join(sep);
+    let abs_cp: Vec<PathBuf> = classpath.iter().map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone())).collect();
+    let cp = crate::jdk::join_classpath(&abs_cp);
 
     let mut cmd = Command::new(&java.path);
     if spec.clear_env {
@@ -712,7 +703,7 @@ mod tests {
     fn fake_java(dir: &Path, major: u32, version: &str) -> Java {
         let home = dir.join(format!("jdk-{version}"));
         fs::create_dir_all(home.join("bin")).unwrap();
-        let exe = home.join("bin").join(if cfg!(windows) { "java.exe" } else { "java" });
+        let exe = home.join("bin").join(crate::jdk::JAVA_EXE);
         fs::write(&exe, b"fake-java").unwrap();
         fs::write(home.join("release"), format!("JAVA_VERSION=\"{version}\"\nOS_ARCH=\"x86_64\"\n")).unwrap();
         Java { path: exe, source: "test".into(), version: version.into(), major }

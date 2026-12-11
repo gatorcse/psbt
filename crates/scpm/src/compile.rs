@@ -435,7 +435,6 @@ fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<String> {
             continue;
         }
         if let Some(plugins) = opt.strip_prefix("-Xplugin:") {
-            let sep = if cfg!(windows) { ";" } else { ":" };
             let normalized: Vec<String> = plugins
                 .split(',')
                 .map(|cp| {
@@ -443,7 +442,7 @@ fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<String> {
                         return String::new();
                     }
                     let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
-                    entries.join(sep)
+                    entries.join(crate::jdk::CLASSPATH_SEP)
                 })
                 .collect();
             out.push(format!("-Xplugin:{}", normalized.join(",")));
@@ -467,13 +466,12 @@ fn portable_javac_options(root: &Path, options: &[String]) -> Vec<String> {
         PathList,
         SinglePath,
     }
-    let sep = if cfg!(windows) { ";" } else { ":" };
     let normalize_list = |cp: &str| -> String {
         if cp.is_empty() {
             return String::new();
         }
         let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
-        entries.join(sep)
+        entries.join(crate::jdk::CLASSPATH_SEP)
     };
     let mut out = Vec::with_capacity(options.len());
     let mut next: Option<NextKind> = None;
@@ -836,7 +834,7 @@ fn worker_jvm_options_from(heap: Option<&str>) -> Result<Vec<String>, WorkerErro
     let Some(heap) = heap.filter(|h| !h.is_empty()) else {
         return Ok(Vec::new());
     };
-    if crate::daemon::parse_size(heap).is_none() {
+    if crate::worker::parse_size(heap).is_none() {
         return Err(WorkerError::Setup(format!("SCPM_WORKER_HEAP={heap} is not a heap size such as 4g or 2048m")));
     }
     Ok(vec![format!("-Xmx{heap}")])
@@ -1378,7 +1376,7 @@ mod tests {
         let opts = ["-Xplugin:tools/a.jar,/abs/b.jar".to_string(), "-deprecation".to_string()];
         assert_eq!(absolute_plugins(root, &opts), ["-Xplugin:/ws/tools/a.jar,/abs/b.jar", "-deprecation"]);
         // One plugin whose classpath has two entries.
-        let sep = if cfg!(windows) { ";" } else { ":" };
+        let sep = crate::jdk::CLASSPATH_SEP;
         let opts = [format!("-Xplugin:tools/p.jar{sep}tools/support.jar,c.jar")];
         assert_eq!(
             absolute_plugins(root, &opts),
@@ -1442,7 +1440,7 @@ mod tests {
         fs::create_dir_all(root_a.join("tools")).unwrap();
         fs::create_dir_all(root_b.join("tools")).unwrap();
 
-        let sep = if cfg!(windows) { ";" } else { ":" };
+        let sep = crate::jdk::CLASSPATH_SEP;
         let j_a = vec![
             "-processorpath".to_string(),
             format!("{}/tools/proc.jar{sep}/cache/ext.jar", root_a.display()),
