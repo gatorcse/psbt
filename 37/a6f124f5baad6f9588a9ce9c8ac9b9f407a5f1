@@ -1,0 +1,16 @@
+crates/scpm/src/jdk.rs
+  h_1f1269b1d0739b 385
+crates/scpm/src/system.rs
+  h_1f1269b1d0739b 70-73,76,81
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "37a6f124f5baad6f9588a9ce9c8ac9b9f407a5f1",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
