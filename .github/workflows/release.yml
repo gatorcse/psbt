@@ -13,6 +13,8 @@ on:
     paths:
       - .github/workflows/release.yml
       - scripts/prepare-release.sh
+      - about.toml
+      - about.hbs
   workflow_dispatch:
 
 permissions:
@@ -101,6 +103,9 @@ jobs:
         with:
           name: embed-helpers
           path: ${{ runner.temp }}/embed-helpers
+      - uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        with:
+          tool: cargo-about@0.9.3
       - name: Build
         env:
           SCPM_EMBED_HELPERS_DIR: ${{ runner.temp }}/embed-helpers
@@ -116,8 +121,10 @@ jobs:
             ! grep -q INTERP <<< "$headers" || { echo "::error::$bin has a dynamic loader"; exit 1; }
             ! grep -q NEEDED <<< "$dynamic" || { echo "::error::$bin needs shared libraries"; exit 1; }
           fi
+          cargo about generate --locked --fail --target "$TARGET" -o "target/$TARGET/release/THIRD-PARTY-LICENSES" about.hbs
+          [ -s "target/$TARGET/release/THIRD-PARTY-LICENSES" ] || { echo "::error::THIRD-PARTY-LICENSES is empty"; exit 1; }
           mkdir -p dist
-          tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm -C "$GITHUB_WORKSPACE" README.md LICENSE-MIT LICENSE-APACHE
+          tar -czf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "target/$TARGET/release" scpm THIRD-PARTY-LICENSES -C "$GITHUB_WORKSPACE" README.md LICENSE-MIT LICENSE-APACHE
       # A new project, locked by the built-in rustier resolver (the default), then built, tested
       # and run by the binary as installed (outside the checkout, so it can't find the checkout's
       # own jars). The 2 own helper jars must be extracted from the embedded bytes (zero network),
@@ -135,6 +142,7 @@ jobs:
           tmp="$RUNNER_TEMP/smoke"
           mkdir -p "$tmp/bin" "$tmp/home/.cache" "$tmp/coursier-cache"
           tar -xzf "dist/scpm-$VERSION-$TARGET.tar.gz" -C "$tmp/bin"
+          [ -s "$tmp/bin/THIRD-PARTY-LICENSES" ]
           python3 - "$tmp/mirror.log" "$tmp/reject-mirror" << 'PY' &
           import http.server, pathlib, sys
 
