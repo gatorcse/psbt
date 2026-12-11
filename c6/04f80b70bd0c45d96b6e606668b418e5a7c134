@@ -1,0 +1,19 @@
+crates/scpm/src/deps/mod.rs
+  s_ea678da214fb26::t_2a1582ac3af052 16-17,39,480
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c604f80b70bd0c45d96b6e606668b418e5a7c134",
+  "prompts": {},
+  "sessions": {
+    "s_ea678da214fb26": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "c01a197f-1519-469b-b22b-eacae12706e7",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
