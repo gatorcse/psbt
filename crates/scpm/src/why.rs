@@ -1,7 +1,7 @@
 //! `scpm why`: explain how an artifact ends up on a variant's classpath.
 //!
 //! The lock records classpaths, not the dependency graph (which would depend on the order
-//! variants were locked in), so `why` asks coursier: it rebuilds the variant's widest
+//! variants were locked in), so `why` asks the resolver: it rebuilds the variant's widest
 //! resolution request (the test runtime classpath) at the locked versions and queries the
 //! resolver's dependency graph on the system being explained (`graph`, design §5.2.1),
 //! computing chains from it.
@@ -37,14 +37,14 @@ pub struct WhyPath {
     pub variant: String,
     /// The workspace variant whose direct dependency starts the chain (itself or upstream).
     pub declared_by: String,
-    /// Coordinates from the direct dependency to the match, as coursier reports them.
+    /// Coordinates from the direct dependency to the match, as the resolver reports them.
     pub chain: Vec<String>,
     /// Edges in `chain` whose requested version differed from the resolved version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evictions: Vec<Eviction>,
 }
 
-/// A variant whose classpath holds a matching artifact that coursier found no chain to.
+/// A variant whose classpath holds a matching artifact that the resolver found no chain to.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Unexplained {
     pub variant: String,
