@@ -1,0 +1,16 @@
+crates/scpm/src/cli/deps.rs
+  h_1f1269b1d0739b 26-33,78-102,104
+crates/scpm/src/testkit.rs
+  h_1f1269b1d0739b 21,57-78,102-108,247-263,301,303-319,1002-1005,1078,1086-1087,1123-1125,1157-1158
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "facf7d611903365941ebef0aa388bc359a5e51c2",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
