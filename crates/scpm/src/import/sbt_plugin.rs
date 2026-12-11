@@ -272,18 +272,21 @@ object ScpmImportExportPlugin extends AutoPlugin {
         case (unitUri, proj) if scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).contains(Some(sv)) =>
           ProjectRef(unitUri, proj.id)
       }
+      val origBuildCross = extracted.getOpt(ThisBuild / Keys.crossScalaVersions).getOrElse(Nil)
       val scalaSettings: Seq[Setting[_]] =
         Seq(
           ThisBuild / Keys.scalaVersion := sv,
           ThisBuild / Keys.scalaBinaryVersion := binSv
-        ) ++ matchingRefs.flatMap { ref =>
-          Seq(
-            ref / Keys.scalaVersion := sv,
-            ref / Keys.scalaBinaryVersion := binSv
-          )
-        }
+        ) ++ (if (origBuildCross.nonEmpty) Seq(ThisBuild / Keys.crossScalaVersions := origBuildCross) else Nil) ++
+          matchingRefs.flatMap { ref =>
+            val origCross = extracted.getOpt(ref / Keys.crossScalaVersions).getOrElse(Nil)
+            Seq(
+              ref / Keys.scalaVersion := sv,
+              ref / Keys.scalaBinaryVersion := binSv
+            ) ++ (if (origCross.nonEmpty) Seq(ref / Keys.crossScalaVersions := origCross) else Nil)
+          }
       val snapState = extracted.appendWithoutSession(scalaSettings, state)
-      val noPluginState = Project.extract(snapState).appendWithoutSession(noPluginSettings, snapState)
+      val noPluginState = extracted.appendWithoutSession(scalaSettings ++ noPluginSettings, state)
       sv -> (snapState, noPluginState)
     }.toMap
 
@@ -832,18 +835,21 @@ object ScpmImportExportPlugin extends AutoPlugin:
         case (unitUri, proj) if scalaSnapshotsByProj(ProjectRef(unitUri, proj.id)).contains(Some(sv)) =>
           ProjectRef(unitUri, proj.id)
       }
+      val origBuildCross = extracted.getOpt(ThisBuild / Keys.crossScalaVersions).getOrElse(Nil)
       val scalaSettings: Seq[Setting[?]] =
         Seq(
           ThisBuild / Keys.scalaVersion := sv,
           ThisBuild / Keys.scalaBinaryVersion := binSv
-        ) ++ matchingRefs.flatMap { ref =>
-          Seq(
-            ref / Keys.scalaVersion := sv,
-            ref / Keys.scalaBinaryVersion := binSv
-          )
-        }
+        ) ++ (if origBuildCross.nonEmpty then Seq(ThisBuild / Keys.crossScalaVersions := origBuildCross) else Nil) ++
+          matchingRefs.flatMap { ref =>
+            val origCross = extracted.getOpt(ref / Keys.crossScalaVersions).getOrElse(Nil)
+            Seq(
+              ref / Keys.scalaVersion := sv,
+              ref / Keys.scalaBinaryVersion := binSv
+            ) ++ (if origCross.nonEmpty then Seq(ref / Keys.crossScalaVersions := origCross) else Nil)
+          }
       val snapState = extracted.appendWithoutSession(scalaSettings, state)
-      val noPluginState = Project.extract(snapState).appendWithoutSession(noPluginSettings, snapState)
+      val noPluginState = extracted.appendWithoutSession(scalaSettings ++ noPluginSettings, state)
       sv -> (snapState, noPluginState)
     }.toMap
 

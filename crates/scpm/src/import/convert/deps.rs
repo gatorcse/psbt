@@ -73,7 +73,7 @@ pub(super) fn parse_project_dep_scopes(
         let (lhs, rhs) = p.split_once("->").unwrap_or((&p, "compile"));
         let rhs_is_test = rhs.contains("test");
         match lhs.trim() {
-            "compile" | "" | "provided" | "runtime" => {
+            "compile" | "" | "provided" | "compile-internal" | "runtime" => {
                 if rhs_is_test {
                     warnings.push(ImportWarning {
                         scope: from_id.to_string(),
@@ -84,13 +84,13 @@ pub(super) fn parse_project_dep_scopes(
                     });
                 }
                 let sc = match lhs.trim() {
-                    "provided" => Scope::Provided,
+                    "provided" | "compile-internal" => Scope::Provided,
                     "runtime" => Scope::Runtime,
                     _ => Scope::Compile,
                 };
                 record(sc, false);
             }
-            "test" => {
+            "test" | "test-internal" => {
                 if rhs_is_test {
                     has_test_to_test = true;
                 }
@@ -305,6 +305,18 @@ mod tests {
         assert_eq!(
             parse_project_dep_scopes("app", "coreProj", "core", Some("test->compile"), &mut Vec::new()),
             vec![(Scope::Test, false)]
+        );
+
+        let mut warnings3 = Vec::new();
+        assert_eq!(
+            parse_project_dep_scopes("free", "tests", "cats-tests", Some("test-internal -> test"), &mut warnings3),
+            vec![(Scope::Test, true)]
+        );
+        assert_eq!(warnings3.len(), 1);
+        assert!(warnings3[0].message.contains("workspace:test"), "{warnings3:?}");
+        assert_eq!(
+            parse_project_dep_scopes("app", "coreProj", "core", Some("compile-internal->compile"), &mut Vec::new()),
+            vec![(Scope::Provided, false)]
         );
     }
 }
