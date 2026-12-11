@@ -19,7 +19,7 @@ scpm doctor --json
 | `jdk` | `jdk.toolchain` | Detected JDK major version matches configured `toolchain.jdk` |
 | `cache` | `cache.coursier` | Coursier artifact cache readability / writability |
 | `cache` | `cache.helpers` | Helper JAR cache health (`.jar` count, corrupt `.scpm-sha256` verdicts, leftover `.part` files) |
-| `cache` | `cache.aot` | AOT cache health (`.aot` archive count, leftover `.tmp` files) |
+| `cache` | `cache.aot` | AOT cache health (`.aot` archive count, stale leftover `.aot.tmp-*` files) |
 | `daemon` | `daemons` | Unresponsive compile daemons and recent startup failures |
 | `workspace` | `workspace` | Workspace config validity (skipped cleanly outside a project) |
 | `workspace` | `lockfile` | Presence and parseability of `scpm-lock.yaml` |
