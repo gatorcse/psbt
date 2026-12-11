@@ -4,7 +4,7 @@ on:
     paths:
       - docs/**
       - schema/**
-      - crates/scpm/src/cli.rs
+      - crates/scpm/src/cli/**
       - crates/scpm/src/config.rs
       - crates/scpm/src/machine.rs
       - mise.toml
@@ -14,7 +14,7 @@ on:
     paths:
       - docs/**
       - schema/**
-      - crates/scpm/src/cli.rs
+      - crates/scpm/src/cli/**
       - crates/scpm/src/config.rs
       - crates/scpm/src/machine.rs
       - mise.toml
