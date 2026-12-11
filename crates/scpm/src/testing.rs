@@ -13,13 +13,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::compile::{CompileError, Toolchain, classes_dir};
+use crate::compile::{self, CompileError};
+use crate::graph::Graph;
 use crate::install::{self, ClasspathKind};
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
 use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
+use crate::toolchain::Toolchain;
 use crate::worker::{self, Worker};
+use crate::worker_slot::WorkerHandle;
 use crate::workspace::Variant;
+
+pub use crate::toolchain::{runtime_classpath, runtime_classpath_unchecked, test_classes_dir};
 
 /// Cancellation handle for a single test run: tracks the cancellation flag and the test JVMs
 /// spawned for that run so cancelling kills only that run's workers and prevents starting more.
@@ -63,6 +69,9 @@ impl CancelToken {
     }
 }
 
+/// Default per-variant test timeout in seconds (30 minutes).
+pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 1800;
+
 /// How long a test JVM may take to exit after it reported its results.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
 
@@ -92,87 +101,78 @@ pub fn jdwp_option(port: u16) -> String {
     format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{port}")
 }
 
-/// `.scpm/out/<id>/test-classes`.
-pub fn test_classes_dir(root: &Path, id: &str) -> PathBuf {
-    root.join(".scpm/out").join(id).join("test-classes")
+/// Outcome of [`compile_and_test`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompileAndTestOutcome {
+    /// Compilation and all selected tests passed.
+    Passed,
+    /// Compilation failed or at least one test failed/crashed.
+    Failed,
+    /// No selected variant had test sources (and no suite/test filters were active).
+    NoTests,
+    /// Suite or test filters were active, but zero tests ran.
+    NoFilteredMatch,
 }
 
-/// Existing resource directories under `root`, in declared order.
-pub(crate) fn existing_resource_dirs(root: &Path, dirs: &[PathBuf]) -> Vec<PathBuf> {
-    dirs.iter().map(|r| root.join(r)).filter(|p| p.is_dir()).collect()
-}
-
-/// Appends one locked [`ClasspathEntry`] (classes dir + existing upstream resources, or artifact
-/// path) to `cp` and records its required-to-exist path index in `required`.
-pub(crate) fn push_classpath_entry(
+/// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
+///
+/// Clears stale JUnit reports for `selected` before compiling so any subsequent failure leaves
+/// no passing report from an earlier run. If `handle` is `None`, creates a one-shot
+/// [`WorkerHandle`] and shuts it down before running tests; if `ws_lock` is provided and
+/// `opts.debug` is set, releases it before spawning suspended debug JVMs.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_and_test(
     tc: &Toolchain,
-    entry: &ClasspathEntry,
-    cp: &mut Vec<PathBuf>,
-    required: &mut Vec<usize>,
-) {
-    required.push(cp.len());
-    match entry {
-        ClasspathEntry::Module { module, test: true } => {
-            cp.push(test_classes_dir(&tc.ws.root, module));
-            if let Some(up) = tc.ws.variant(module) {
-                cp.extend(existing_resource_dirs(&tc.ws.root, &up.test_resources));
-            }
+    graph: &Graph,
+    selected: &BTreeSet<String>,
+    opts: &TestOptions,
+    reporter: &Arc<Reporter>,
+    cancel: &CancelToken,
+    handle: Option<&WorkerHandle<'_>>,
+    ws_lock: Option<std::fs::File>,
+    on_helper: Option<fn(crate::helpers::Helper)>,
+) -> Result<CompileAndTestOutcome, CompileError> {
+    let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
+    clear_reports_of(&tc.ws.root, selected.iter().map(String::as_str));
+    let variants = with_tests(tc, selected)?;
+    // Check the runner before compiling anything.
+    let runner_cp = if variants.is_empty() {
+        Vec::new()
+    } else {
+        if let Some(notify) = on_helper {
+            notify(crate::helpers::Helper::TestRunner);
         }
-        ClasspathEntry::Module { module, test: false } => {
-            cp.push(classes_dir(&tc.ws.root, module));
-            if let Some(up) = tc.ws.variant(module) {
-                cp.extend(existing_resource_dirs(&tc.ws.root, &up.resources));
-            }
+        runner_classpath(tc)?
+    };
+    if let Some(notify) = on_helper {
+        notify(crate::helpers::Helper::CompileWorker);
+    }
+    let compiled = match handle {
+        Some(h) => compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, h),
+        None => {
+            let own = WorkerHandle::new(tc, reporter.clone());
+            let res = compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, &own);
+            // The compile worker isn't needed while tests run.
+            own.shutdown();
+            res
         }
-        ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
+    };
+    if !compiled? {
+        return Ok(CompileAndTestOutcome::Failed);
     }
-}
-
-/// Checks that every required classpath entry index in `cp` exists on disk.
-pub(crate) fn verify_required_paths(cp: &[PathBuf], required: &[usize]) -> Result<(), CompileError> {
-    if let Some(missing) = required.iter().map(|&i| &cp[i]).find(|p| !p.exists()) {
-        return Err(CompileError::Setup(format!(
-            "{} is missing; run `scpm install` / `scpm compile`",
-            missing.display()
-        )));
+    // Release the workspace build lock before spawning suspended debug test JVMs so other
+    // commands in this workspace are not blocked while waiting for a debugger.
+    if opts.debug {
+        drop(ws_lock);
     }
-    Ok(())
-}
-
-/// The runtime classpath of a variant as files: its own outputs and resources, upstream
-/// modules' outputs and resources, then locked jars. Missing outputs or jars are errors
-/// (missing resource directories are just skipped).
-pub fn runtime_classpath(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<PathBuf>, CompileError> {
-    let (cp, required) = runtime_entries(tc, v, test)?;
-    verify_required_paths(&cp, &required)?;
-    Ok(cp)
-}
-
-/// [`runtime_classpath`] without checking that outputs exist yet (for IDEs, which ask before
-/// building).
-pub fn runtime_classpath_unchecked(tc: &Toolchain, v: &Variant, test: bool) -> Result<Vec<PathBuf>, CompileError> {
-    Ok(runtime_entries(tc, v, test)?.0)
-}
-
-/// The runtime classpath, and the indices of the entries that must exist.
-fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathBuf>, Vec<usize>), CompileError> {
-    let ws = tc.ws;
-    let kind = if test { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
-    let mut required = Vec::new();
-    let mut cp = Vec::new();
-    if test {
-        required.push(cp.len());
-        cp.push(test_classes_dir(&ws.root, &v.id));
-        cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+    if variants.is_empty() {
+        return Ok(if filtered { CompileAndTestOutcome::NoFilteredMatch } else { CompileAndTestOutcome::NoTests });
     }
-    required.push(cp.len());
-    cp.push(classes_dir(&ws.root, &v.id));
-    cp.extend(existing_resource_dirs(&ws.root, &v.resources));
-    let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| install::InstallError::Stale(vec![v.id.clone()]))?;
-    for entry in kind.entries(vlock) {
-        push_classpath_entry(tc, entry, &mut cp, &mut required);
+    let ok = run_tests(tc, &variants, &runner_cp, opts, reporter, cancel);
+    if filtered && reporter.tests_run() == 0 {
+        return Ok(CompileAndTestOutcome::NoFilteredMatch);
     }
-    Ok((cp, required))
+    Ok(if ok { CompileAndTestOutcome::Passed } else { CompileAndTestOutcome::Failed })
 }
 
 /// The test runner's classpath, checked before anything is compiled.
@@ -204,7 +204,7 @@ pub fn clear_reports(tc: &Toolchain, variants: &[&Variant]) {
 /// A report that can't be removed is a warning: the run goes on, but CI may collect it.
 pub fn clear_reports_of<'a>(root: &Path, ids: impl IntoIterator<Item = &'a str>) {
     for id in ids {
-        let dir = root.join(".scpm/out").join(id).join("test-reports");
+        let dir = VariantOut::new(root, id).test_reports();
         match fs::remove_dir_all(&dir) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 eprintln!("warning: could not remove the old test reports in {}: {e}", dir.display())
@@ -378,7 +378,7 @@ fn fork_runner(
     });
     let params = RunParams {
         target: v.id.clone(),
-        test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)],
+        test_classes_dirs: vec![VariantOut::new(&tc.ws.root, &v.id).test_classes()],
         frameworks: Vec::new(),
         filters: opts.filters.clone(),
         test_names: opts.test_names.clone(),
@@ -427,7 +427,7 @@ fn write_junit(
     status: TaskStatus,
     message: Option<&str>,
 ) -> std::io::Result<()> {
-    let dir = root.join(".scpm/out").join(&v.id).join("test-reports");
+    let dir = VariantOut::new(root, &v.id).test_reports();
     fs::create_dir_all(&dir)?;
     let mut cases = cases.to_vec();
     if status == TaskStatus::Crashed {
@@ -588,7 +588,10 @@ fn discover_tests_with_cancel(
         cancel: None,
     };
     let runner = Arc::new(Worker::spawn(spec, |_| {})?);
-    let params = DiscoverParams { target: v.id.clone(), test_classes_dirs: vec![test_classes_dir(&tc.ws.root, &v.id)] };
+    let params = DiscoverParams {
+        target: v.id.clone(),
+        test_classes_dirs: vec![VariantOut::new(&tc.ws.root, &v.id).test_classes()],
+    };
     let (done_tx, done_rx) = mpsc::channel::<()>();
     let result: Result<DiscoverResult, _> = std::thread::scope(|s| {
         let runner_ref = runner.clone();
@@ -649,14 +652,14 @@ fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant)
             match entry {
                 ClasspathEntry::Module { module, test: true } => {
                     h.update(format!("MT:{module}\n").as_bytes());
-                    match fs::read_to_string(root.join(".scpm/out").join(module).join("test-fingerprint")) {
+                    match fs::read_to_string(VariantOut::new(root, module).test_fingerprint()) {
                         Ok(fp) => h.update(format!("MTF:{fp}\n").as_bytes()),
                         Err(_) => h.update(b"MTF:missing\n"),
                     }
                 }
                 ClasspathEntry::Module { module, test: false } => {
                     h.update(format!("M:{module}\n").as_bytes());
-                    match fs::read_to_string(root.join(".scpm/out").join(module).join("fingerprint")) {
+                    match fs::read_to_string(VariantOut::new(root, module).fingerprint()) {
                         Ok(fp) => h.update(format!("MF:{fp}\n").as_bytes()),
                         Err(_) => h.update(b"MF:missing\n"),
                     }
@@ -691,12 +694,12 @@ pub fn discover_tests_cached(
         },
         None => crate::compile::workspace_lock(&tc.ws.root)?,
     };
-    let out_dir = tc.ws.root.join(".scpm/out").join(&v.id);
-    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+    let out = VariantOut::new(&tc.ws.root, &v.id);
+    let Ok(fingerprint) = fs::read_to_string(out.test_fingerprint()) else {
         return Ok(DiscoveryOutcome::Uncompiled);
     };
     let runtime_hash = test_runtime_hash(&tc.ws.root, tc.lock, v);
-    let cache_path = out_dir.join("test-classes.json");
+    let cache_path = out.test_classes_cache();
     if let Ok(bytes) = fs::read(&cache_path)
         && let Ok(cached) = serde_json::from_slice::<CachedTestClasses>(&bytes)
         && cached.fingerprint == fingerprint
@@ -721,11 +724,11 @@ pub fn read_cached_discovered_tests(
     lock: &crate::lockfile::Lockfile,
     v: &Variant,
 ) -> Vec<(String, Vec<String>)> {
-    let out_dir = root.join(".scpm/out").join(&v.id);
-    let Ok(fingerprint) = fs::read_to_string(out_dir.join("test-fingerprint")) else {
+    let out = VariantOut::new(root, &v.id);
+    let Ok(fingerprint) = fs::read_to_string(out.test_fingerprint()) else {
         return Vec::new();
     };
-    let Ok(bytes) = fs::read(out_dir.join("test-classes.json")) else {
+    let Ok(bytes) = fs::read(out.test_classes_cache()) else {
         return Vec::new();
     };
     let runtime_hash = test_runtime_hash(root, lock, v);

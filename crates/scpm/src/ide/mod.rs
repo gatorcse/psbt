@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::compile::{CompileError, Toolchain};
+use crate::compile::CompileError;
 use crate::install::InstallError;
 use crate::lockfile::Lockfile;
+use crate::toolchain::Toolchain;
 use crate::workspace::Workspace;
 
 pub use crate::fetch::sha256_hex;

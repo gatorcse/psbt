@@ -1,5 +1,4 @@
 use std::io::{self, BufRead};
-use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,13 +24,6 @@ pub(super) fn query_escape(s: &str) -> String {
         }
     }
     out
-}
-
-/// `JAVA_VERSION` from a JDK's `release` file.
-pub(super) fn java_version(home: &Path) -> Option<String> {
-    let release = std::fs::read_to_string(home.join("release")).ok()?;
-    let line = release.lines().find(|l| l.starts_with("JAVA_VERSION="))?;
-    Some(line["JAVA_VERSION=".len()..].trim_matches('"').to_string())
 }
 
 pub(super) fn now_millis() -> u64 {

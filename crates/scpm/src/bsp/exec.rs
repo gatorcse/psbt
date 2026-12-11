@@ -1,23 +1,26 @@
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::compile::{self, Toolchain, WorkerHandle};
+use crate::compile;
 use crate::lock;
+use crate::out_layout::{CleanOutcome, VariantOut};
 use crate::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
-use crate::testing::{self, CancelToken};
+use crate::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
+use crate::toolchain::Toolchain;
 use crate::uri::{file_uri, uri_or_path};
+use crate::worker_slot::WorkerHandle;
 use crate::workspace::Variant;
 
 use super::model::{Model, TargetRef};
 use super::protocol::{internal, now_millis};
 use super::{
     INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, OUTPUT_GRACE, Rpc, STATUS_CANCELLED, STATUS_ERROR,
-    STATUS_OK, Server, TEST_TIMEOUT_SECS,
+    STATUS_OK, Server,
 };
 
 /// One test-runner request: these suites (all when empty), limited to these cases (all when
@@ -249,12 +252,7 @@ impl Tasks {
     /// Diagnostics `scpm compile` saved for an up-to-date task.
     fn persisted(&self, task: &str) -> Vec<Diagnostic> {
         let Some((variant, kind)) = task.rsplit_once('#') else { return Vec::new() };
-        let name =
-            if kind == "test-compile" { "test-fingerprint.diagnostics.json" } else { "fingerprint.diagnostics.json" };
-        std::fs::read(self.model.ws.root.join(".scpm/out").join(variant).join(name))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default()
+        VariantOut::new(&self.model.ws.root, variant).read_cached_diagnostics(kind == "test-compile")
     }
 }
 
@@ -328,21 +326,6 @@ pub(super) struct Build<'a> {
     pub(super) reporter: &'a Arc<Reporter>,
     pub(super) flag: &'a Arc<AtomicBool>,
     pub(super) cancel: &'a CancelToken,
-}
-
-pub(super) fn kill_group(pid: u32) {
-    #[cfg(unix)]
-    // SAFETY: plain syscall on a process group we started.
-    unsafe {
-        libc::kill(-(pid as i32), libc::SIGKILL);
-    }
-    // No process groups: kill the process tree.
-    #[cfg(not(unix))]
-    let _ = std::process::Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
 }
 
 impl Server {
@@ -541,7 +524,7 @@ impl Server {
                     let opts = testing::TestOptions {
                         filters: run.suites,
                         test_names: run.tests,
-                        timeout: Some(std::time::Duration::from_secs(TEST_TIMEOUT_SECS)),
+                        timeout: Some(std::time::Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS)),
                         // Each run keeps its own report: an earlier failure must not be overwritten.
                         report_name: (i > 0).then(|| format!("junit-{}.xml", i + 1)),
                         ..Default::default()
@@ -618,7 +601,7 @@ impl Server {
         *lock(&self.program) = Some(child.id());
         // A cancel that came before the program was registered.
         if b.flag.load(Ordering::SeqCst) {
-            kill_group(child.id());
+            crate::worker::kill_process_group(child.id());
         }
         let pipes: Vec<(Box<dyn Read + Send>, &str)> = vec![
             (Box::new(child.stdout.take().expect("piped")), "info"),
@@ -647,7 +630,7 @@ impl Server {
             (0..2).all(|_| done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok())
         };
         if !drained(OUTPUT_GRACE) {
-            kill_group(child.id());
+            crate::worker::kill_process_group(child.id());
             b.server.log_message(
                 MSG_WARNING,
                 format!("{} exited, but a process it started kept its output open; stopped it", spec.main),
@@ -672,30 +655,9 @@ impl Server {
         let Some(_ws_lock) = lock_file.map_err(internal)? else { return Ok(json!({"cleaned": false})) };
         let mut failed = Vec::new();
         for r in &refs {
-            let out = model.ws.root.join(".scpm/out").join(&r.variant);
-            let names: &[&str] = if r.test {
-                &[
-                    "test-classes",
-                    "test-classes.json",
-                    "test-analysis.zip",
-                    "test-fingerprint",
-                    "test-fingerprint.diagnostics.json",
-                    "test-reports",
-                ]
-            } else {
-                &["classes", "analysis.zip", "fingerprint", "fingerprint.diagnostics.json"]
-            };
-            for name in names {
-                if flag.load(Ordering::SeqCst) {
-                    return Ok(json!({"cleaned": false, "message": "cancelled"}));
-                }
-                let p = out.join(name);
-                let removed = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
-                if let Err(e) = removed
-                    && e.kind() != io::ErrorKind::NotFound
-                {
-                    failed.push(format!("{}: {e}", p.display()));
-                }
+            match VariantOut::new(&model.ws.root, &r.variant).clean_target(r.test, Some(flag)) {
+                CleanOutcome::Cancelled => return Ok(json!({"cleaned": false, "message": "cancelled"})),
+                CleanOutcome::Done(errs) => failed.extend(errs),
             }
         }
         if failed.is_empty() {

@@ -57,6 +57,7 @@ pub(super) const STOP_WAIT: Duration = Duration::from_secs(30);
 pub(super) const MAX_WORKSPACES: usize = 50;
 pub(super) const NAME: &str = "the scpm daemon";
 
+/// Process-wide override set by `--no-daemon` and `scpm ci` (each CLI process runs one command).
 static DISABLED: AtomicBool = AtomicBool::new(false);
 
 /// Turns the daemon off for this process (`--no-daemon`).
@@ -262,24 +263,9 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// daemon returns memory.
 pub(super) fn jvm_options() -> Result<Vec<String>, WorkerError> {
     let heap = std::env::var("SCPM_DAEMON_HEAP").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| DEFAULT_HEAP.into());
-    let bytes = parse_size(&heap)
+    let bytes = worker::parse_size(&heap)
         .ok_or_else(|| WorkerError::Setup(format!("SCPM_DAEMON_HEAP={heap} is not a heap size such as 4g or 2048m")))?;
     Ok(vec![format!("-Xmx{heap}"), "-XX:+UseZGC".into(), format!("-XX:SoftMaxHeapSize={}k", bytes / 2 / 1024)])
-}
-
-/// `4g` → bytes. At least 16 MB.
-pub(crate) fn parse_size(s: &str) -> Option<u64> {
-    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
-    let n: u64 = s[..digits].parse().ok()?;
-    let unit = match s[digits..].to_ascii_lowercase().as_str() {
-        "" => 1,
-        "k" => 1 << 10,
-        "m" => 1 << 20,
-        "g" => 1 << 30,
-        "t" => 1 << 40,
-        _ => return None,
-    };
-    n.checked_mul(unit).filter(|b| *b >= 16 << 20)
 }
 
 /// `path len mtime`, so a rebuilt file changes the key.
@@ -474,17 +460,6 @@ pub(super) fn peer_is_us(_: &std::os::unix::net::UnixStream) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
-    #[test]
-    fn heap_sizes() {
-        assert_eq!(parse_size("4g"), Some(4 << 30));
-        assert_eq!(parse_size("2048M"), Some(2048 << 20));
-        assert_eq!(parse_size("1k"), None, "too small");
-        assert_eq!(parse_size("lots"), None);
-        assert_eq!(parse_size("4gb"), None);
-    }
-
     #[cfg(unix)]
     #[test]
     fn decode_object_rejects_positional_arrays() {

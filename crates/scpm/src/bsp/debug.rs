@@ -9,19 +9,21 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::compile::{self, Toolchain, classes_dir};
+use crate::compile;
 use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::repo::{self, Repo};
 use crate::resolver::ResolveRequest;
 use crate::sources::{self, SourcesOptions};
-use crate::testing::{self, test_classes_dir};
+use crate::testing;
+use crate::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
 use crate::uri::uri_or_path;
 use crate::worker::{self, java_path};
 
-use super::exec::{TestRun, add_suites, kill_group};
+use super::exec::{TestRun, add_suites};
 use super::model::{Model, TargetRef};
 use super::protocol::internal;
 use super::{
@@ -74,7 +76,7 @@ impl DebugSessionHandle {
         }
         let _lifecycle = lock(&self.lifecycle);
         if !self.exited.load(Ordering::SeqCst) {
-            kill_group(self.pid);
+            worker::kill_process_group(self.pid);
         }
     }
 }
@@ -340,11 +342,12 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
     };
 
     let mut push_module = |m: &crate::workspace::Variant, test: bool| -> Rpc<()> {
-        let opts = compile::compiler_options(tc, m, test).map_err(internal)?;
-        let (res, out_dir, src_dirs, name) = if test {
-            (&m.test_resources, test_classes_dir(&model.ws.root, &m.id), &m.test_sources, format!("{}:test", m.id))
+        let opts = compiler_options(tc, m, test).map_err(internal)?;
+        let out_dir = VariantOut::new(&model.ws.root, &m.id).classes_for(test);
+        let (res, src_dirs, name) = if test {
+            (&m.test_resources, &m.test_sources, format!("{}:test", m.id))
         } else {
-            (&m.resources, classes_dir(&model.ws.root, &m.id), &m.sources, m.id.clone())
+            (&m.resources, &m.sources, m.id.clone())
         };
         push_resources(res, &mut unmanaged_entries);
         modules.push(ModuleSpec {
@@ -400,7 +403,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         });
     }
 
-    let runtime_classpath = testing::runtime_classpath_unchecked(tc, v, is_test)
+    let runtime_classpath = runtime_classpath_unchecked(tc, v, is_test)
         .map_err(internal)?
         .into_iter()
         .map(|p| java_path(&model.display_path(&p)))
@@ -414,7 +417,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
 
     let test_run = (cfg.mode == "test").then(|| TestRunSpec {
         target: v.id.clone(),
-        test_classes_dirs: vec![java_path(&model.display_path(&test_classes_dir(&model.ws.root, &v.id)))],
+        test_classes_dirs: vec![java_path(&model.display_path(&VariantOut::new(&model.ws.root, &v.id).test_classes()))],
         filters: cfg.test_filters.clone(),
         test_names: cfg.test_names.clone(),
     });
@@ -554,8 +557,7 @@ impl Server {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
 
-        let sep = if cfg!(windows) { ";" } else { ":" };
-        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(sep);
+        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(crate::jdk::CLASSPATH_SEP);
         let java = worker::java().map_err(internal)?;
         let mut cmd = StdCommand::new(&java.path);
         cmd.arg("-Djava.net.preferIPv4Stack=true")
@@ -606,7 +608,7 @@ impl Server {
                     drop(lock(&self.handle.stdin).take());
                     let _lifecycle = lock(&self.handle.lifecycle);
                     if !self.handle.exited.load(Ordering::SeqCst) {
-                        kill_group(self.handle.pid);
+                        worker::kill_process_group(self.handle.pid);
                         let _ = child.wait();
                         self.handle.exited.store(true, Ordering::SeqCst);
                     }
@@ -693,7 +695,7 @@ impl Server {
                     // Serialize process-group signals against `child.wait()` so `stop()` cannot
                     // signal a recycled PID after reaping.
                     let _lifecycle = lock(&handle.lifecycle);
-                    kill_group(handle.pid);
+                    worker::kill_process_group(handle.pid);
                     let _ = child.wait();
                     exited.store(true, Ordering::SeqCst);
                 }

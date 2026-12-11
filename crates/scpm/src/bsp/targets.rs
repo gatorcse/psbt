@@ -6,13 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::classfile::scan_main_classes;
-use crate::compile::{self, Toolchain, classes_dir};
 use crate::install::{self, ClasspathKind};
 use crate::lock;
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::report::{Diagnostic, Severity};
 use crate::sources::{self, SourcesOptions};
-use crate::testing::{self, DiscoveryOutcome, test_classes_dir};
+use crate::testing::{self, DiscoveryOutcome};
+use crate::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
 use crate::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
 
 use super::model::{Model, TargetRef};
@@ -45,7 +46,7 @@ fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String
 pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
     let v = model.variant(r);
     let mut classes: Vec<String> = if r.test { Vec::new() } else { v.main_class.iter().cloned().collect() };
-    let dir = if r.test { test_classes_dir(&model.ws.root, &v.id) } else { classes_dir(&model.ws.root, &v.id) };
+    let dir = VariantOut::new(&model.ws.root, &v.id).classes_for(r.test);
     for c in scan_main_classes(&dir) {
         if !classes.contains(&c) {
             classes.push(c);
@@ -125,17 +126,16 @@ impl Server {
             if scala && v.scala.is_none() {
                 continue;
             }
-            let opts = compile::compiler_options(&tc, v, r.test).map_err(internal)?;
+            let opts = compiler_options(&tc, v, r.test).map_err(internal)?;
             // Exactly the classpath `scpm compile` compiles against.
             let kind = if r.test { ClasspathKind::TestCompile } else { ClasspathKind::Compile };
             let mut classpath: Vec<PathBuf> =
                 tc.classpath(&v.id, kind).map_err(internal)?.into_iter().map(|(_, p)| p).collect();
-            let out = if r.test {
-                classpath.insert(0, classes_dir(&model.ws.root, &v.id));
-                test_classes_dir(&model.ws.root, &v.id)
-            } else {
-                classes_dir(&model.ws.root, &v.id)
-            };
+            let v_out = VariantOut::new(&model.ws.root, &v.id);
+            if r.test {
+                classpath.insert(0, v_out.classes());
+            }
+            let out = v_out.classes_for(r.test);
             items.push(json!({
                 "target": {"uri": r.uri},
                 "options": if scala { display_scalac_options(&model, opts.scalac) } else { opts.javac },
@@ -239,7 +239,7 @@ impl Server {
         for r in Self::refs(&model, &params["targets"], false)? {
             let v = model.variant(&r);
             let test = tests || r.test;
-            let classpath = testing::runtime_classpath_unchecked(&tc, v, test).map_err(internal)?;
+            let classpath = runtime_classpath_unchecked(&tc, v, test).map_err(internal)?;
             let cwd = if tests {
                 model
                     .ws

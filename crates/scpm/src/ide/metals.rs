@@ -31,12 +31,13 @@ use serde::Serialize;
 
 use super::{IdeError, sha256_hex, write_if_changed};
 use crate::classfile::scan_main_classes;
-use crate::compile::{Toolchain, classes_dir, compiler_options};
 use crate::diag::slash_path;
 use crate::install::{ClasspathKind, InstallError};
 use crate::lockfile::ClasspathEntry;
+use crate::out_layout::VariantOut;
 use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
-use crate::testing::{read_cached_discovered_tests, test_classes_dir};
+use crate::testing::read_cached_discovered_tests;
+use crate::toolchain::{Toolchain, compiler_options};
 use crate::uri::file_uri;
 
 /// Where Metals v2 reads the build from, relative to the workspace root.
@@ -231,11 +232,9 @@ pub fn build(
             }
             let mut depends_on = if test { vec![v.id.clone()] } else { Vec::new() };
             depends_on.extend(upstream);
-            let (dirs, out) = if test {
-                (&v.test_sources, test_classes_dir(&ws.root, &v.id))
-            } else {
-                (&v.sources, classes_dir(&ws.root, &v.id))
-            };
+            let v_out = VariantOut::new(&ws.root, &v.id);
+            let (dirs, out) =
+                if test { (&v.test_sources, v_out.test_classes()) } else { (&v.sources, v_out.classes()) };
             let (main_classes, test_classes) = if test {
                 let suites = read_cached_discovered_tests(&ws.root, tc.lock, v)
                     .into_iter()
@@ -245,7 +244,7 @@ pub fn build(
                 (Vec::new(), suites)
             } else {
                 let mut found: Vec<String> = v.main_class.iter().cloned().collect();
-                for c in scan_main_classes(&classes_dir(&ws.root, &v.id)) {
+                for c in scan_main_classes(&v_out.classes()) {
                     if !found.contains(&c) {
                         found.push(c);
                     }

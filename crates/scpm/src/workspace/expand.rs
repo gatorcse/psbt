@@ -547,7 +547,7 @@ fn build_variant(
     let resources = resolve_dirs(&cfg.resources, &["src/main/resources"], "main");
     let test_sources = resolve_dirs(&cfg.test_sources, &["src/test/scala", "src/test/java"], "test");
     let test_resources = resolve_dirs(&cfg.test_resources, &["src/test/resources"], "test");
-    let out_dir = PathBuf::from(".scpm/out").join(&id);
+    let out_dir = crate::out_layout::OutLayout::relative_variant_dir(&id);
     let mut tasks = ctx.config.tasks.clone();
     tasks.extend(cfg.tasks.clone());
     let variant = Variant {
