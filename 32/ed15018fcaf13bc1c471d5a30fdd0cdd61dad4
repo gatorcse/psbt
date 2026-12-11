@@ -1,0 +1,66 @@
+crates/scpm/src/aot.rs
+  h_1f1269b1d0739b 17,244,265,380,462,591,953
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 9,308
+crates/scpm/src/cli/build.rs
+  h_1f1269b1d0739b 30,81,182,235
+crates/scpm/src/cli/deps.rs
+  h_1f1269b1d0739b 195
+crates/scpm/src/cli/mod.rs
+  h_1f1269b1d0739b 334
+crates/scpm/src/compile/mod.rs
+  h_1f1269b1d0739b 19,62,193,207
+crates/scpm/src/compile/portable.rs
+  h_1f1269b1d0739b 10,249,267,284,405,435
+crates/scpm/src/daemon/mod.rs
+  h_1f1269b1d0739b 22,80,307
+crates/scpm/src/doctor.rs
+  h_1f1269b1d0739b 11,305,633
+crates/scpm/src/fetch.rs
+  h_1f1269b1d0739b 12,16,23,27-28,180,191,195,203,207,219-223,228,232,310,505,509-516,523-526,528,539,541,543-544,546,555,558,574-575,578,581,593,599,696
+crates/scpm/src/fs_util/env.rs
+  h_1f1269b1d0739b 1-6
+crates/scpm/src/fs_util/hash.rs
+  h_1f1269b1d0739b 1-47
+crates/scpm/src/fs_util/lock.rs
+  h_1f1269b1d0739b 1-161
+crates/scpm/src/fs_util/mod.rs
+  h_1f1269b1d0739b 1-7,13-23,126-137
+crates/scpm/src/fs_util/verdict.rs
+  h_1f1269b1d0739b 1-241
+crates/scpm/src/helpers.rs
+  h_1f1269b1d0739b 19,86-93,213,222-228,233-234,236,238,244,259,262-263,265,271,276-277,286,310,319,346,375-382
+crates/scpm/src/ide/bsp.rs
+  h_1f1269b1d0739b 57
+crates/scpm/src/ide/mod.rs
+  h_1f1269b1d0739b 27,48-49
+crates/scpm/src/install/fetch.rs
+  h_1f1269b1d0739b 5-6,167-168,173,211
+crates/scpm/src/install/lock.rs
+  h_1f1269b1d0739b 5,317
+crates/scpm/src/install/mod.rs
+  h_1f1269b1d0739b 12,349-350,369,386-387
+crates/scpm/src/install/plan.rs
+  h_1f1269b1d0739b 7,163,549
+crates/scpm/src/install/tests.rs
+  h_1f1269b1d0739b 8,583,607,621,631,652,658,662,676,886
+crates/scpm/src/mcp/tools.rs
+  h_1f1269b1d0739b 111-115
+crates/scpm/src/sources.rs
+  h_1f1269b1d0739b 10
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 671
+crates/scpm/src/worktree/mod.rs
+  h_1f1269b1d0739b 19,431
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "32ed15018fcaf13bc1c471d5a30fdd0cdd61dad4",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
