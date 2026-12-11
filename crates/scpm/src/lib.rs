@@ -23,6 +23,7 @@ pub mod explain;
 pub mod fetch;
 pub mod filter;
 pub mod foreign;
+pub mod fs_util;
 pub mod graph;
 pub mod helpers;
 pub mod ide;

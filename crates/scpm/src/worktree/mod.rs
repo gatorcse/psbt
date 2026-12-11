@@ -345,7 +345,7 @@ pub fn render_prune(report: &PruneReport) -> String {
 
 fn workspace_subpath(start: &Path, git_root: &Path) -> PathBuf {
     if let Ok((ws_root, _)) = crate::workspace::find_root(start) {
-        let ws_clean = without_verbatim_prefix(ws_root);
+        let ws_clean = crate::fs_util::without_verbatim_prefix(ws_root);
         if let Ok(rel) = ws_clean.strip_prefix(git_root) {
             return rel.to_path_buf();
         }
@@ -486,22 +486,7 @@ fn prune_metadata(common_dir: &Path, live_set: &BTreeSet<PathBuf>, dry_run: bool
 /// for both git and the JVM.
 pub(super) fn canonical_clean(path: &Path) -> io::Result<PathBuf> {
     let p = path.canonicalize()?;
-    Ok(without_verbatim_prefix(p))
-}
-
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    if cfg!(windows)
-        && let Some(plain) = path.to_str().and_then(strip_verbatim_drive)
-    {
-        return PathBuf::from(plain);
-    }
-    path
-}
-
-fn strip_verbatim_drive(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(r"\\?\")?;
-    let b = rest.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+    Ok(crate::fs_util::without_verbatim_prefix(p))
 }
 
 #[cfg(test)]
@@ -671,12 +656,5 @@ bare
         let real = prune_metadata(&common, &live_set, false);
         assert_eq!(real, vec![gone_wt.display().to_string()]);
         assert_eq!(fs::read_dir(metadata_dir(&common)).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn strips_windows_verbatim_drive_prefix() {
-        assert_eq!(strip_verbatim_drive(r"\\?\C:\repo\wt"), Some(r"C:\repo\wt"));
-        assert_eq!(strip_verbatim_drive(r"\\?\UNC\server\share"), None);
-        assert_eq!(strip_verbatim_drive("/unix/path"), None);
     }
 }

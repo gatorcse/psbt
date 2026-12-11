@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -709,11 +708,8 @@ pub fn discover_tests_cached(
         return Ok(DiscoveryOutcome::Cancelled);
     };
     let cached = CachedTestClasses { fingerprint: fingerprint.clone(), runtime_hash, suites: suites.clone() };
-    if let Ok(bytes) = serde_json::to_vec(&cached)
-        && let Ok(mut tmp) = tempfile::Builder::new().prefix(".test-classes.").suffix(".tmp").tempfile_in(&out_dir)
-        && tmp.write_all(&bytes).is_ok()
-    {
-        let _ = tmp.persist(&cache_path);
+    if let Ok(bytes) = serde_json::to_vec(&cached) {
+        let _ = crate::fs_util::atomic_write(&cache_path, &bytes);
     }
     Ok(DiscoveryOutcome::Suites(fingerprint, suites))
 }

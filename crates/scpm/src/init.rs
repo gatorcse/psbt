@@ -11,16 +11,15 @@
 //! What it wrote is loaded back as a workspace before it returns. If that fails, everything it
 //! created is removed again and the error says why.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::config::{MODULE_FILE, WORKSPACE_FILE};
-use crate::diag::Diagnostics;
+use crate::diag::{Diagnostics, rel_slash_path};
 use crate::graph::Graph;
-use crate::journal::{WriteError, Writer};
+use crate::journal::{WriteError, Writer, ensure_gitignored};
 use crate::workspace::{self, ScalaVersion};
 
 /// The Scala version and munit version a new workspace starts with: the ones scpm is tested with.
@@ -185,7 +184,7 @@ fn new_single(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<String, 
     ));
     w.write(&dir.join(MODULE_FILE), &yaml)?;
     write_sources(dir, &pkg, "Main", true, true, w)?;
-    gitignore(dir, w)?;
+    ensure_gitignored(dir, w)?;
     Ok(name)
 }
 
@@ -238,7 +237,7 @@ fn new_workspace(root: &Path, opts: &InitOptions, w: &mut Writer) -> Result<Stri
         ),
     )?;
     write_sources(&module_dir, &pkg, "Main", true, true, w)?;
-    gitignore(root, w)?;
+    ensure_gitignored(root, w)?;
     Ok(name)
 }
 
@@ -323,25 +322,6 @@ fn write_sources(
         )?;
     }
     Ok(())
-}
-
-/// Adds `.scpm/` (build output, run logs) to the workspace's `.gitignore` unless it is there.
-fn gitignore(root: &Path, w: &mut Writer) -> Result<(), InitError> {
-    let path = root.join(".gitignore");
-    match fs::read(&path) {
-        Ok(bytes) => {
-            // Read leniently: a .gitignore that isn't UTF-8 is still appended to, byte for byte.
-            let text = String::from_utf8_lossy(&bytes);
-            let ignored = text.lines().map(str::trim).any(|l| matches!(l, ".scpm" | ".scpm/" | "/.scpm" | "/.scpm/"));
-            if !ignored {
-                let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-                w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())?;
-            }
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(w.write(&path, ".scpm/\n")?),
-        Err(e) => Err(InitError::Io(format!("cannot read {}: {e}", path.display()))),
-    }
 }
 
 fn check_scala(v: &str) -> Result<(), InitError> {
@@ -453,8 +433,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 fn rel(root: &Path, path: &Path) -> String {
-    let p = path.strip_prefix(root).unwrap_or(path);
-    let s = p.to_string_lossy().replace('\\', "/");
+    let s = rel_slash_path(root, path);
     if s.is_empty() { ".".to_string() } else { s }
 }
 
@@ -471,6 +450,7 @@ impl From<WriteError> for InitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn ws() -> InitOptions {
         InitOptions { workspace: true, ..Default::default() }
