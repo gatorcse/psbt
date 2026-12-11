@@ -160,6 +160,48 @@ impl Writer {
     }
 }
 
+/// What [`plan_gitignore`] intends to do to `<root>/.gitignore`.
+pub enum GitignorePlan {
+    Create,
+    Append(Vec<u8>),
+    Noop,
+}
+
+/// Plans whether `<root>/.gitignore` needs `.scpm/` created or appended.
+pub fn plan_gitignore(root: &Path) -> Result<GitignorePlan, WriteError> {
+    let path = root.join(".gitignore");
+    match fs::read(&path) {
+        Ok(bytes) => {
+            // Read leniently: a .gitignore that isn't UTF-8 is still appended to, byte for byte.
+            let text = String::from_utf8_lossy(&bytes);
+            let ignored = text.lines().map(str::trim).any(|l| matches!(l, ".scpm" | ".scpm/" | "/.scpm" | "/.scpm/"));
+            if ignored { Ok(GitignorePlan::Noop) } else { Ok(GitignorePlan::Append(bytes)) }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GitignorePlan::Create),
+        Err(e) => Err(io_error("read", &path, e)),
+    }
+}
+
+/// Applies a planned [`GitignorePlan`] through `w`, recording the change for [`Writer::undo`].
+pub fn apply_gitignore(root: &Path, plan: GitignorePlan, w: &mut Writer) -> Result<(), WriteError> {
+    let path = root.join(".gitignore");
+    match plan {
+        GitignorePlan::Create => w.write(&path, ".scpm/\n"),
+        GitignorePlan::Append(bytes) => {
+            let sep = if bytes.is_empty() || bytes.ends_with(b"\n") { "" } else { "\n" };
+            w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())
+        }
+        GitignorePlan::Noop => Ok(()),
+    }
+}
+
+/// Ensures `.scpm/` (build output, run logs) is in `<root>/.gitignore`, recording the write or
+/// append in `w`.
+pub fn ensure_gitignored(root: &Path, w: &mut Writer) -> Result<(), WriteError> {
+    let plan = plan_gitignore(root)?;
+    apply_gitignore(root, plan, w)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -231,5 +273,29 @@ mod tests {
         let mut w = Writer::default();
         assert!(w.write_or_replace(&link, "clobbered\n").is_err());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
+    }
+
+    #[test]
+    fn ensure_gitignored_preserves_non_utf8_and_rolls_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let mut w = Writer::default();
+        ensure_gitignored(root, &mut w).unwrap();
+        assert_eq!(fs::read(root.join(".gitignore")).unwrap(), b".scpm/\n");
+        w.undo();
+        assert!(!root.join(".gitignore").exists());
+
+        let original = b"target\xff";
+        fs::write(root.join(".gitignore"), original).unwrap();
+        let mut w = Writer::default();
+        ensure_gitignored(root, &mut w).unwrap();
+        assert_eq!(fs::read(root.join(".gitignore")).unwrap(), b"target\xff\n.scpm/\n");
+        w.undo();
+        assert_eq!(fs::read(root.join(".gitignore")).unwrap(), original);
+
+        let mut w = Writer::default();
+        fs::write(root.join(".gitignore"), "/.scpm/\n").unwrap();
+        ensure_gitignored(root, &mut w).unwrap();
+        assert!(w.updated_files().is_empty());
     }
 }

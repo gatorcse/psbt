@@ -4,6 +4,7 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use crate::diag::slash_path;
 use crate::platform::Platform;
 use crate::workspace::{ScalaVersion, source_suffixes};
 
@@ -70,26 +71,12 @@ fn dir_has_source_files(dir: &Path) -> bool {
 
 pub(super) fn relative_dir(export_root: &Path, actual_root: &Path, target: &Path) -> Option<String> {
     if let Ok(rel) = target.strip_prefix(export_root) {
-        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_str(rel) });
+        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_path(rel) });
     }
     if let Ok(rel) = target.strip_prefix(actual_root) {
-        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_str(rel) });
+        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_path(rel) });
     }
     None
-}
-
-pub(super) fn relative_display(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root).map(slash_str).unwrap_or_else(|_| path.display().to_string())
-}
-
-fn slash_str(p: &Path) -> String {
-    p.components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("/")
 }
 
 pub(super) fn default_source_dirs(
@@ -161,7 +148,7 @@ pub(super) fn compute_custom_dirs(
 
 fn relative_from_module(from: &Path, to: &Path) -> Option<String> {
     if let Ok(rel) = to.strip_prefix(from) {
-        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_str(rel) });
+        return Some(if rel.as_os_str().is_empty() { ".".into() } else { slash_path(rel) });
     }
     let from_norm = normalize_lexically(from);
     let to_norm = normalize_lexically(to);

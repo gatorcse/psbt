@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use indexmap::IndexMap;
 
 use crate::config::{ModuleFile, Repository, VersionScheme};
+use crate::diag::rel_slash_path;
 use crate::version::Ver;
 use crate::workspace::{ScalaVersion, valid_module_name};
 
@@ -28,7 +29,7 @@ use deps::set_dep_version;
 use options::{merge_compile_test_list, merge_compile_test_map};
 use repos::{collect_overrides, collect_repositories};
 use snapshots::{NormalizedSnapshot, build_module_file, normalize_snapshots};
-use sources::{compute_modules_patterns, is_empty_aggregate, relative_dir, relative_display};
+use sources::{compute_modules_patterns, is_empty_aggregate, relative_dir};
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePlan {
@@ -354,7 +355,7 @@ fn collect_raw_modules<'a>(
                 scope: name.clone(),
                 message: format!(
                     "unmanaged JARs found in `{}` (`unmanagedBase`) are not automatically imported",
-                    relative_display(root, Path::new(&proj.unmanaged_base))
+                    rel_slash_path(root, Path::new(&proj.unmanaged_base))
                 ),
                 help: Some(
                     "publish local JARs to a Maven repo or declare them via `repositories:` + `dependencies:`".into(),

@@ -90,27 +90,12 @@ pub fn worker_out(dir: &Path) -> PathBuf {
     ["worker", "target", "out", "jvm"].iter().fold(dir.to_path_buf(), |p, c| p.join(c))
 }
 
-/// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, error
-/// messages and string joins expect. UNC and other verbatim forms are kept as they are.
-pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
-    if cfg!(windows)
-        && let Some(plain) = path.to_str().and_then(strip_verbatim_drive)
-    {
-        return PathBuf::from(plain);
-    }
-    path
-}
+pub(crate) use crate::fs_util::without_verbatim_prefix;
 
 /// Converts a path into an absolute plain string suitable for passing to a child JVM.
 pub(crate) fn java_path(path: &Path) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     without_verbatim_prefix(abs).display().to_string()
-}
-
-fn strip_verbatim_drive(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix(r"\\?\")?;
-    let b = rest.as_bytes();
-    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
 }
 
 /// The JDK used for helper JVMs and forked runs.
@@ -1256,19 +1241,6 @@ mod java_home_tests {
         let path = std::env::join_paths([x64.join("bin"), arm.join("bin")]).unwrap();
         assert_eq!(find_in_path(&path, Path::new("java")), Some(arm.join("bin/java")), "what detect_java runs");
         assert_eq!(detected_java_home_from(None, &[None, None], Some(path)), Some(arm));
-    }
-}
-
-#[cfg(test)]
-mod checkout_tests {
-    use super::strip_verbatim_drive;
-
-    #[test]
-    fn the_verbatim_prefix_is_stripped_from_drive_paths_only() {
-        assert_eq!(strip_verbatim_drive(r"\\?\C:\co\target\release\scpm.exe"), Some(r"C:\co\target\release\scpm.exe"));
-        assert_eq!(strip_verbatim_drive(r"\\?\UNC\server\share\scpm.exe"), None);
-        assert_eq!(strip_verbatim_drive(r"C:\co\scpm.exe"), None);
-        assert_eq!(strip_verbatim_drive(r"\\?\C:"), None);
     }
 }
 

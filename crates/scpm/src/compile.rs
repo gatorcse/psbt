@@ -1306,10 +1306,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     // Without the ANSI rendering (agents read these), written atomically.
     let diagnostics: Vec<Diagnostic> =
         worker.reporter.diagnostics_for(&task).into_iter().map(|d| Diagnostic { rendered: None, ..d }).collect();
-    let tmp = diagnostics_file.with_extension(format!("tmp-{}", std::process::id()));
-    if fs::write(&tmp, serde_json::to_vec(&diagnostics).unwrap_or_default()).is_ok() {
-        let _ = fs::rename(&tmp, &diagnostics_file);
-    }
+    let _ = crate::fs_util::atomic_write(&diagnostics_file, &serde_json::to_vec(&diagnostics).unwrap_or_default());
     let compiled_sources = (status == TaskStatus::Ok).then_some(result.compiled_sources);
     end(status, elapsed, result.message, compiled_sources);
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))

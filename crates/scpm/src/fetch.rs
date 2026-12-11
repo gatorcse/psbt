@@ -705,23 +705,15 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 /// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
 /// `0600`). Returns whether the file was written.
 pub(crate) fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
-    use std::io::Write;
-    if fs::read(path).is_ok_and(|old| old == content.as_bytes()) {
-        return Ok(false);
-    }
-    let dir = path.parent().unwrap_or(Path::new("."));
-    fs::create_dir_all(dir)?;
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let mut tmp = tempfile::Builder::new().prefix(&format!(".{name}.")).suffix(".tmp").tempfile_in(dir)?;
-    tmp.write_all(content.as_bytes())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let perms = fs::metadata(path).map(|m| m.permissions()).unwrap_or_else(|_| fs::Permissions::from_mode(0o644));
-        tmp.as_file().set_permissions(perms)?;
-    }
-    tmp.persist(path).map_err(|e| e.error)?;
-    Ok(true)
+    crate::fs_util::atomic_write_if_changed(
+        path,
+        content.as_bytes(),
+        crate::fs_util::AtomicWriteOptions {
+            create_parents: true,
+            mode: crate::fs_util::WriteMode::PreserveOrPublic,
+            ..Default::default()
+        },
+    )
 }
 
 /// sha256 of a file on disk, as lowercase hex.
@@ -860,16 +852,7 @@ fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
 }
 
 pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
-    use std::io::Write;
     let vpath = verdict_path(path);
-    let dir = vpath.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let prefix = match path.file_name().and_then(|n| n.to_str()) {
-        Some(name) => format!(".{name}."),
-        None => ".download.".to_string(),
-    };
-    let Ok(mut tmp) = tempfile::Builder::new().prefix(&prefix).suffix(".scpm-tmp").tempfile_in(dir) else {
-        return;
-    };
     let verdict = Sha256Verdict {
         version: VERDICT_VERSION,
         path: stamp.path.clone(),
@@ -881,15 +864,11 @@ pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let Ok(json) = serde_json::to_vec(&verdict) else {
         return;
     };
-    if tmp.write_all(&json).is_err() || tmp.flush().is_err() {
-        return;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = tmp.as_file().set_permissions(fs::Permissions::from_mode(0o644));
-    }
-    let _ = tmp.persist(&vpath);
+    let _ = crate::fs_util::atomic_write_with(
+        &vpath,
+        &json,
+        crate::fs_util::AtomicWriteOptions { mode: crate::fs_util::WriteMode::Public, ..Default::default() },
+    );
 }
 
 pub(crate) fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
@@ -1140,8 +1119,10 @@ mod tests {
         // First verification hashes once and persists the verdict cleanly.
         assert_eq!(count_hash(&p, &expected, false), (true, 1));
         assert!(has_verdict(&p));
-        let entries: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name()).collect();
-        assert!(!entries.iter().any(|n| n.to_string_lossy().ends_with(".scpm-tmp")), "{entries:?}");
+        let mut entries: Vec<_> =
+            fs::read_dir(dir.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        entries.sort();
+        assert_eq!(entries, vec![".a-1.0.jar.scpm-sha256", "a-1.0.jar"]);
 
         // Second verification trusts the persisted verdict without hashing.
         assert_eq!(count_hash(&p, &expected, false), (true, 0));

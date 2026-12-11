@@ -275,5 +275,7 @@ mod tests {
     fn backslashes_are_file_name_characters_on_unix() {
         assert_eq!(slash_path(Path::new("modules/a\\b")), "modules/a\\b");
         assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b/scpm.yaml")), "modules/a\\b/scpm.yaml");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b")), "modules/a\\b");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/other/a\\b")), "/other/a\\b");
     }
 }

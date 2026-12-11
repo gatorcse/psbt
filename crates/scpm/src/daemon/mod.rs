@@ -248,11 +248,8 @@ pub(super) fn read_info(path: &Path) -> DaemonInfo {
 }
 
 pub(super) fn write_info(path: &Path, info: &DaemonInfo) {
-    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
-    let _ = fs::remove_file(&tmp);
-    if write_new(&tmp, &serde_json::to_vec_pretty(info).expect("info serializes")).is_ok() {
-        let _ = fs::rename(&tmp, path);
-    }
+    let bytes = serde_json::to_vec_pretty(info).expect("info serializes");
+    let _ = crate::fs_util::atomic_write(path, &bytes);
 }
 
 /// Writes a file that must not exist yet (so never through a planted symlink).

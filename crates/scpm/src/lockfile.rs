@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -387,17 +386,12 @@ impl Lockfile {
 /// Atomically writes `bytes` to `scpm-lock.yaml` in `root` via a same-directory temporary file.
 pub(crate) fn write_lock_bytes(root: &Path, bytes: &[u8]) -> Result<(), LockError> {
     let path = root.join(LOCK_FILE);
-    // A unique temporary file in the same directory, renamed into place: concurrent
-    // writers/readers never see (or clobber) each other's partial files.
-    let write_err = |source: std::io::Error| LockError::Write { path: path.clone(), source };
-    let mut tmp = tempfile::Builder::new()
-        .prefix(&format!(".{LOCK_FILE}."))
-        .suffix(".tmp")
-        .tempfile_in(root)
-        .map_err(write_err)?;
-    tmp.write_all(bytes).and_then(|()| tmp.as_file().sync_all()).map_err(write_err)?;
-    tmp.persist(&path).map_err(|e| write_err(e.error))?;
-    Ok(())
+    crate::fs_util::atomic_write_with(
+        &path,
+        bytes,
+        crate::fs_util::AtomicWriteOptions { sync: true, ..Default::default() },
+    )
+    .map_err(|source| LockError::Write { path, source })
 }
 
 #[cfg(test)]

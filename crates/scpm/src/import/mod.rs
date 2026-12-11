@@ -2,15 +2,14 @@
 //! `scpm.yaml` files.
 
 use std::fs;
-use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
 use crate::config::{MODULE_FILE, ModuleFile, WORKSPACE_FILE, WorkspaceFile};
-use crate::diag::Diagnostics;
+use crate::diag::{Diagnostics, rel_slash_path};
 use crate::graph::Graph;
-use crate::journal::{WriteError, Writer};
+use crate::journal::{GitignorePlan, WriteError, Writer, apply_gitignore, plan_gitignore};
 use crate::workspace;
 
 pub mod convert;
@@ -183,9 +182,9 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
             }
         }
         match gitignore {
-            GitignoreAction::Create => created.push(".gitignore".into()),
-            GitignoreAction::Append(_) => updated.push(".gitignore".into()),
-            GitignoreAction::Noop => {}
+            GitignorePlan::Create => created.push(".gitignore".into()),
+            GitignorePlan::Append(_) => updated.push(".gitignore".into()),
+            GitignorePlan::Noop => {}
         }
         return Ok(ImportReport {
             kind,
@@ -223,8 +222,8 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         return Err(e);
     }
 
-    let created = w.created_files().iter().map(|p| rel_path(&root, p)).collect();
-    let updated = w.updated_files().iter().map(|p| rel_path(&root, p)).collect();
+    let created = w.created_files().iter().map(|p| rel_slash_path(&root, p)).collect();
+    let updated = w.updated_files().iter().map(|p| rel_slash_path(&root, p)).collect();
 
     Ok(ImportReport {
         kind,
@@ -257,41 +256,4 @@ fn validate_dry_run(files: &[(String, String)], single_module: bool) -> Result<(
         }
     }
     Ok(())
-}
-
-enum GitignoreAction {
-    Create,
-    Append(Vec<u8>),
-    Noop,
-}
-
-fn plan_gitignore(root: &Path) -> Result<GitignoreAction, ImportError> {
-    let path = root.join(".gitignore");
-    match fs::read(&path) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let ignored = text.lines().map(str::trim).any(|l| matches!(l, ".scpm" | ".scpm/" | "/.scpm" | "/.scpm/"));
-            if ignored { Ok(GitignoreAction::Noop) } else { Ok(GitignoreAction::Append(bytes)) }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(GitignoreAction::Create),
-        Err(e) => Err(ImportError::Io(format!("cannot read {}: {e}", path.display()))),
-    }
-}
-
-fn apply_gitignore(root: &Path, action: GitignoreAction, w: &mut Writer) -> Result<(), ImportError> {
-    let path = root.join(".gitignore");
-    match action {
-        GitignoreAction::Create => Ok(w.write(&path, ".scpm/\n")?),
-        GitignoreAction::Append(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let sep = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-            Ok(w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())?)
-        }
-        GitignoreAction::Noop => Ok(()),
-    }
-}
-
-fn rel_path(root: &Path, p: &Path) -> String {
-    let s = p.strip_prefix(root).unwrap_or(p).to_string_lossy().into_owned();
-    if cfg!(windows) { s.replace('\\', "/") } else { s }
 }
