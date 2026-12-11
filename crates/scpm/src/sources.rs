@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use crate::cache;
-use crate::fetch::{sha256_hex, write_if_changed};
+use crate::fs_util::{sha256_hex, write_if_changed};
 use crate::resolver::SourcesFetch;
 use crate::toolchain::Toolchain;
 use crate::workspace::Workspace;

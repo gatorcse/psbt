@@ -6,7 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::fetch::sha256_hex;
+use crate::fs_util::sha256_hex;
 use crate::graph::Graph;
 use crate::ide;
 use crate::install::{self, ClasspathKind};
@@ -305,7 +305,7 @@ fn load_model(
     let lock_seen =
         std::fs::metadata(ws.root.join(LOCK_FILE)).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));
     summary.warnings.iter().for_each(|w| warn(w.clone()));
-    if !install::in_ci() {
+    if !crate::fs_util::in_ci() {
         // Not the native IntelliJ files: rewriting them while IntelliJ imports over BSP fights it.
         let what = ide::RefreshOptions { idea: false };
         ide::refresh_with(&ws, &lock, what).warnings.into_iter().for_each(warn);

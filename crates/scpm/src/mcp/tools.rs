@@ -108,7 +108,11 @@ impl Server {
             &graph,
             // An explicit install, as `scpm install` is: it may move the lock to the current
             // default system set.
-            install::InstallOptions { frozen: frozen || install::in_ci(), upgrade_systems: true, ..Default::default() },
+            install::InstallOptions {
+                frozen: frozen || crate::fs_util::in_ci(),
+                upgrade_systems: true,
+                ..Default::default()
+            },
         )?;
         summary.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(summary)?)

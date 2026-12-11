@@ -5,6 +5,7 @@ use super::lock::NativeFindings;
 use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
 use super::*;
 use crate::fetch::{self as net_fetch};
+use crate::fs_util;
 use crate::lockfile::ArtifactLock;
 use crate::repo::Auth;
 
@@ -579,7 +580,7 @@ fn another_repositorys_cached_copy_is_used_only_if_its_sha256_matches() {
     lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
     lock.artifacts.insert(
         "g:x:1".into(),
-        ArtifactLock { repo: "central".into(), sha256: net_fetch::sha256_file(&good).unwrap(), size: 5 },
+        ArtifactLock { repo: "central".into(), sha256: fs_util::sha256_file(&good).unwrap(), size: 5 },
     );
     let other_copy = cache::cache_path(cache.path(), "https://other.example/g/x/1/x-1.jar", None).unwrap();
     std::fs::create_dir_all(other_copy.parent().unwrap()).unwrap();
@@ -603,7 +604,7 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
     let cache = tempfile::tempdir().unwrap();
     let good = cache.path().join("good");
     std::fs::write(&good, b"right").unwrap();
-    let expected_sha = net_fetch::sha256_file(&good).unwrap();
+    let expected_sha = fs_util::sha256_file(&good).unwrap();
     let mut lock = Lockfile::default();
     lock.boot.insert("x".into(), boot_list(&["g:x:1"]));
     lock.artifacts
@@ -617,7 +618,7 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
         let calls = Cell::new(0usize);
         let items = fetch::fetch_items_with_hasher(&lock, &keys, &repos, cache.path(), verify, &mut Vec::new(), |p| {
             calls.set(calls.get() + 1);
-            net_fetch::sha256_file(p)
+            fs_util::sha256_file(p)
         })
         .unwrap();
         (items.into_iter().next().unwrap(), calls.get())
@@ -627,7 +628,7 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
     let (item, calls) = probe(false);
     assert_eq!(item.url, "https://other.example/g/x/1/x-1.jar");
     assert_eq!(calls, 1);
-    assert!(net_fetch::has_verdict(&other_copy));
+    assert!(fs_util::has_verdict(&other_copy));
 
     // Second restore skips hashing completely.
     let (item, calls) = probe(false);
@@ -648,17 +649,17 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
     assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
     assert_eq!(calls, 1);
     assert!(item.fallbacks[0].verify_cached);
-    assert!(!net_fetch::has_verdict(&other_copy));
+    assert!(!fs_util::has_verdict(&other_copy));
 
     // Restore valid content and verify once; changing size invalidates and clears the verdict.
     std::fs::write(&other_copy, b"right").unwrap();
     let (item, calls) = probe(false);
     assert_eq!((item.url.as_str(), calls), ("https://other.example/g/x/1/x-1.jar", 1));
-    assert!(net_fetch::has_verdict(&other_copy));
+    assert!(fs_util::has_verdict(&other_copy));
     std::fs::write(&other_copy, b"tiny").unwrap();
     let (item, calls) = probe(false);
     assert_eq!((item.url.as_str(), calls), ("https://central.example/g/x/1/x-1.jar", 0));
-    assert!(!net_fetch::has_verdict(&other_copy));
+    assert!(!fs_util::has_verdict(&other_copy));
 
     // Restore valid content, seed verdict, then simulate silent corruption keeping `(len, mtime)`.
     std::fs::write(&other_copy, b"right").unwrap();
@@ -672,7 +673,7 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
     assert_eq!(item.url, "https://central.example/g/x/1/x-1.jar");
     assert_eq!(calls, 1);
     assert!(item.fallbacks[0].verify_cached);
-    assert!(!net_fetch::has_verdict(&other_copy));
+    assert!(!fs_util::has_verdict(&other_copy));
 }
 
 #[test]
@@ -882,7 +883,7 @@ fn relocking_through_a_shared_mirror_keeps_existing_repository_ids() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("x-1.jar");
     std::fs::write(&file, b"jar").unwrap();
-    let (size, sha256) = (3, net_fetch::sha256_file(&file).unwrap());
+    let (size, sha256) = (3, fs_util::sha256_file(&file).unwrap());
     // Locked without the mirror: `g:x:1` exists only in acme.
     let mut lock = Lockfile::default();
     lock.artifacts.insert("g:x:1".into(), ArtifactLock { repo: "acme".into(), sha256: sha256.clone(), size });

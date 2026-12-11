@@ -1,9 +1,25 @@
-//! Filesystem and path helpers shared across crates/modules: Windows verbatim-prefix
-//! stripping, `/`-separated path formatting, and atomic temporary-file writes.
+//! Filesystem, hashing, file-locking, verdict-sidecar, and environment helpers shared across
+//! modules without depending on `fetch` or `install`.
+
+mod env;
+mod hash;
+mod lock;
+mod verdict;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+pub(crate) use env::in_ci;
+pub(crate) use hash::hex;
+pub use hash::{sha256_file, sha256_hex};
+pub(crate) use lock::{FileLockError, acquire, lock_path, part_path, release, try_lock};
+#[cfg(test)]
+pub(crate) use verdict::verdict_path;
+pub(crate) use verdict::{
+    FileStamp, file_stamp, file_stamp_from_meta, has_verdict, is_valid_verdict_file, read_verdict, remove_verdict,
+    take_verdict_flag, verify_cached_sha256_with, write_verdict, write_verdict_if_unchanged,
+};
 
 /// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, git,
 /// error messages, and string joins expect. UNC and other verbatim forms are kept as they are.
@@ -105,6 +121,18 @@ pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWri
     }
     atomic_write_with(path, bytes, opts)?;
     Ok(true)
+}
+
+/// Writes `content` to `path` (creating parent directories) unless the file already has exactly
+/// that content. The write is atomic: a temporary file in the same directory renamed into place.
+/// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
+/// `0600`). Returns whether the file was written.
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
+    atomic_write_if_changed(
+        path,
+        content.as_bytes(),
+        AtomicWriteOptions { create_parents: true, mode: WriteMode::PreserveOrPublic, ..Default::default() },
+    )
 }
 
 #[cfg(test)]

@@ -192,7 +192,7 @@ pub(super) fn install_cmd(
     reset_systems: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load_quiet(start)?;
-    let frozen = frozen || install::in_ci();
+    let frozen = frozen || crate::fs_util::in_ci();
     let toolchain_jdk_warning = super::check_toolchain_jdk(&ws, frozen)?;
     for s in &systems {
         super::check_system_name(s)?;

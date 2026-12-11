@@ -9,6 +9,7 @@ use serde::Serialize;
 
 use crate::cache;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
+use crate::fs_util;
 use crate::graph::Graph;
 use crate::lockfile::{Classpath, ClasspathEntry, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock};
 use crate::machine::Machine;
@@ -345,7 +346,8 @@ pub struct ChosenSystems {
 }
 
 pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
-    let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::Host, ..Default::default() };
+    let opts =
+        InstallOptions { frozen: frozen || fs_util::in_ci(), restore: RestoreSystems::Host, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
     let (lock, _) = projection(&lock, &crate::jdk::host().system)?;
@@ -364,7 +366,7 @@ pub fn ensure_for(
         Some(s) => RestoreSystems::Only(s.to_string()),
         None => RestoreSystems::Host,
     };
-    let opts = InstallOptions { frozen: frozen || in_ci(), restore, ..Default::default() };
+    let opts = InstallOptions { frozen: frozen || fs_util::in_ci(), restore, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
     let system = system.unwrap_or(&crate::jdk::host().system);
@@ -381,7 +383,8 @@ pub fn ensure_without_restore(
     frozen: bool,
     system: Option<&str>,
 ) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
-    let opts = InstallOptions { frozen: frozen || in_ci(), restore: RestoreSystems::None, ..Default::default() };
+    let opts =
+        InstallOptions { frozen: frozen || fs_util::in_ci(), restore: RestoreSystems::None, ..Default::default() };
     let summary = install(ws, graph, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
     let system = system.unwrap_or(&crate::jdk::host().system);
@@ -415,11 +418,6 @@ pub fn projection(lock: &Lockfile, system: &str) -> Result<(Lockfile, Option<Str
          the classpaths common to all of them"
     );
     Ok((lock.project(system), Some(note)))
-}
-
-/// CI mode (implied `--frozen`) is `CI=true` (any case: AppVeyor sets `True`).
-pub fn in_ci() -> bool {
-    std::env::var("CI").is_ok_and(|v| v.eq_ignore_ascii_case("true"))
 }
 
 /// Reads the previous lock. A corrupt or merge-conflicted lock is re-built from scratch

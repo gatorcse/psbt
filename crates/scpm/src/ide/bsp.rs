@@ -54,7 +54,7 @@ fn lock_connection(root: &Path) -> Result<std::fs::File, IdeError> {
     let file =
         std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
     let started = std::time::Instant::now();
-    while !crate::fetch::try_lock(&file).map_err(err)? {
+    while !crate::fs_util::try_lock(&file).map_err(err)? {
         if started.elapsed() > std::time::Duration::from_secs(30) {
             return Err(IdeError::Other(format!("{} is locked by another scpm process", path.display())));
         }

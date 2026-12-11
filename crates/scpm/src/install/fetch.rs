@@ -2,7 +2,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use crate::cache;
-use crate::fetch::{self, FetchItem};
+use crate::fetch::FetchItem;
+use crate::fs_util;
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::repo::{self, Auth, Repo};
 use crate::workspace::Workspace;
@@ -163,13 +164,13 @@ pub(crate) fn promote_cached_source(
             continue;
         };
         if meta.len() != size {
-            if (i > 0 || !trust_primary_by_size) && fetch::has_verdict(&s.dest) {
-                fetch::remove_verdict(&s.dest);
+            if (i > 0 || !trust_primary_by_size) && fs_util::has_verdict(&s.dest) {
+                fs_util::remove_verdict(&s.dest);
             }
             continue;
         }
         if (i == 0 && trust_primary_by_size)
-            || fetch::verify_cached_sha256_with(&s.dest, &meta, sha256, verify, &mut hash_file)
+            || fs_util::verify_cached_sha256_with(&s.dest, &meta, sha256, verify, &mut hash_file)
         {
             chosen = Some(i);
             break;
@@ -207,7 +208,7 @@ pub(super) fn fetch_items_of(
     verify: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
-    fetch_items_with_hasher(lock, keys, repos, cache, verify, warnings, fetch::sha256_file)
+    fetch_items_with_hasher(lock, keys, repos, cache, verify, warnings, fs_util::sha256_file)
 }
 
 #[allow(clippy::too_many_arguments)]

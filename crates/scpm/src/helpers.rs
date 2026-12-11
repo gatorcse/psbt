@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::fetch::{self, FetchReport};
+use crate::fs_util;
 
 #[derive(Clone, Copy)]
 pub(crate) struct EmbeddedHelper {
@@ -81,6 +81,14 @@ impl Helper {
 pub enum HelperError {
     #[error("{0}")]
     Setup(String),
+}
+
+/// Summary of [`verify_cached`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub verified: usize,
+    pub present: usize,
+    pub repaired: usize,
 }
 
 /// A helper's jars, and a note to print when they replace embedded/pinned ones.
@@ -202,7 +210,7 @@ fn materialize_embedded_parts(
     let dest = dir.join(format!("{sha256}.jar"));
     if let Ok(meta) = fs::metadata(&dest)
         && meta.len() == size
-        && fetch::verify_cached_sha256_with(&dest, &meta, sha256, verify, fetch::sha256_file)
+        && fs_util::verify_cached_sha256_with(&dest, &meta, sha256, verify, fs_util::sha256_file)
     {
         return Ok((dest, false));
     }
@@ -211,25 +219,25 @@ fn materialize_embedded_parts(
     fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
     let thread_lock = embedded_dest_lock(&dest);
     let _thread_guard = crate::lock(&thread_lock);
-    let lock_path = fetch::lock_path(&dest);
-    let lock = fetch::acquire(&lock_path, name)
-        .map_err(|e| HelperError::Setup(format!("cannot lock {}: {e}", dest.display())))?;
+    let lock_path = fs_util::lock_path(&dest);
+    let lock = fs_util::acquire(&lock_path)
+        .map_err(|e| HelperError::Setup(format!("cannot lock {name} ({}): {e}", dest.display())))?;
 
     if let Ok(meta) = fs::metadata(&dest)
         && meta.len() == size
     {
-        let before = fetch::file_stamp(&dest);
-        if fetch::sha256_file(&dest).is_ok_and(|h| h == sha256) {
+        let before = fs_util::file_stamp(&dest);
+        if fs_util::sha256_file(&dest).is_ok_and(|h| h == sha256) {
             if let Some(stamp) = before {
-                fetch::write_verdict(&dest, &stamp, sha256);
+                fs_util::write_verdict(&dest, &stamp, sha256);
             }
-            fetch::release(lock, &lock_path);
+            fs_util::release(lock, &lock_path);
             return Ok((dest, false));
         }
     }
 
     let was_present = dest.exists();
-    let part = fetch::part_path(&dest);
+    let part = fs_util::part_path(&dest);
     let write_res = (|| -> std::io::Result<()> {
         let mut f = OpenOptions::new().write(true).create(true).truncate(true).open(&part)?;
         f.write_all(bytes)?;
@@ -244,25 +252,25 @@ fn materialize_embedded_parts(
     })();
     if let Err(e) = write_res {
         let _ = fs::remove_file(&part);
-        fetch::release(lock, &lock_path);
+        fs_util::release(lock, &lock_path);
         return Err(io_err(&dest, e));
     }
-    if let Some(stamp) = fetch::file_stamp(&dest) {
-        fetch::write_verdict(&dest, &stamp, sha256);
+    if let Some(stamp) = fs_util::file_stamp(&dest) {
+        fs_util::write_verdict(&dest, &stamp, sha256);
     }
-    fetch::release(lock, &lock_path);
+    fs_util::release(lock, &lock_path);
     Ok((dest, was_present))
 }
 
 /// Re-hashes materialized embedded helper JARs in `<cache>/scpm/helpers`, bypassing `.scpm-sha256`
 /// verdict caching and repairing mismatched jars. Used by `scpm install --verify`.
-pub fn verify_cached() -> Result<FetchReport, HelperError> {
+pub fn verify_cached() -> Result<VerifyReport, HelperError> {
     let helpers_dir = cache_dir().ok();
     verify_cached_in(helpers_dir.as_deref())
 }
 
-fn verify_cached_in(helpers_dir: Option<&Path>) -> Result<FetchReport, HelperError> {
-    let mut report = FetchReport::default();
+fn verify_cached_in(helpers_dir: Option<&Path>) -> Result<VerifyReport, HelperError> {
+    let mut report = VerifyReport::default();
 
     if let Some(dir) = helpers_dir
         && dir.is_dir()
@@ -271,7 +279,7 @@ fn verify_cached_in(helpers_dir: Option<&Path>) -> Result<FetchReport, HelperErr
             let Some(emb) = embedded_helper(helper) else { continue };
             let dest = dir.join(format!("{}.jar", emb.sha256));
             if !dest.exists() {
-                fetch::remove_verdict(&dest);
+                fs_util::remove_verdict(&dest);
                 continue;
             }
             report.verified += 1;
@@ -295,7 +303,7 @@ mod tests {
     fn embedded_helpers_materialize_verify_and_repair_atomically() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"embedded-helper-bytes";
-        let sha = fetch::hex(&sha2::Sha256::digest(bytes));
+        let sha = fs_util::hex(&sha2::Sha256::digest(bytes));
         let size = bytes.len() as u64;
 
         // First materialization writes the jar and persists its .scpm-sha256 verdict.
@@ -304,7 +312,7 @@ mod tests {
         assert!(!repaired);
         assert_eq!(path, dir.path().join(format!("{sha}.jar")));
         assert_eq!(fs::read(&path).unwrap(), bytes);
-        assert!(fetch::has_verdict(&path));
+        assert!(fs_util::has_verdict(&path));
 
         // Second call hits the verdict without error.
         let (path2, repaired2) =
@@ -331,7 +339,7 @@ mod tests {
     fn concurrent_embedded_materialization_uses_in_process_lock() {
         let dir = tempfile::tempdir().unwrap();
         let bytes = b"concurrent-embedded-helper-bytes";
-        let sha = fetch::hex(&sha2::Sha256::digest(bytes));
+        let sha = fs_util::hex(&sha2::Sha256::digest(bytes));
         let size = bytes.len() as u64;
         let expected_dest = dir.path().join(format!("{sha}.jar"));
 
@@ -360,6 +368,13 @@ mod tests {
             assert!(!repaired);
         }
         assert_eq!(fs::read(&expected_dest).unwrap(), bytes);
-        assert!(fetch::has_verdict(&expected_dest));
+        assert!(fs_util::has_verdict(&expected_dest));
+    }
+
+    #[test]
+    fn verify_cached_in_missing_dir_returns_empty_report() {
+        assert_eq!(verify_cached_in(None).unwrap(), VerifyReport::default());
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(verify_cached_in(Some(&dir.path().join("missing"))).unwrap(), VerifyReport::default());
     }
 }

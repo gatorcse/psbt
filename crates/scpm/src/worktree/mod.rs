@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fetch;
+use crate::fs_util;
 
 pub use cow::seed_out_dir;
 use cow::should_skip_entry;
@@ -428,7 +428,7 @@ fn metadata_dir(common_dir: &Path) -> PathBuf {
 
 fn metadata_file_name(wt_path: &Path) -> String {
     let digest = Sha256::digest(wt_path.to_string_lossy().as_bytes());
-    format!("{}.json", &fetch::hex(&digest)[..16])
+    format!("{}.json", &fs_util::hex(&digest)[..16])
 }
 
 fn record_metadata(common_dir: &Path, wt_path: &Path, seed: &SeedReport) {

@@ -668,7 +668,7 @@ fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant)
             }
         }
     }
-    crate::fetch::hex(&h.finalize())
+    crate::fs_util::hex(&h.finalize())
 }
 
 /// Result of [`discover_tests_cached`].

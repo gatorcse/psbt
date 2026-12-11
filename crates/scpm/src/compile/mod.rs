@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use portable::{hash_workspace_option_paths, portable_javac_options, portable_path, portable_scalac_options};
 
 use crate::cache;
-use crate::fetch;
+use crate::fs_util;
 use crate::graph::Graph;
 use crate::helpers::Helper;
 use crate::install::{self, ClasspathKind, InstallError};
@@ -59,7 +59,7 @@ pub fn workspace_lock_unless(root: &Path, cancelled: &AtomicBool) -> Result<Opti
         .map_err(|e| CompileError::Setup(format!("{}: {e}", path.display())))?;
     let mut warned = false;
     loop {
-        match fetch::try_lock(&file) {
+        match fs_util::try_lock(&file) {
             Ok(true) => return Ok(Some(file)),
             Ok(false) if cancelled.load(Ordering::SeqCst) => return Ok(None),
             Ok(false) => {
@@ -190,7 +190,7 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     h.update(format!("v3\n{}\n{scala}\n{}\n{tools}", node.task(), install::bridge_boot(&scala)));
     for f in &sources {
         let len = fs::metadata(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?.len();
-        let digest = fetch::sha256_file(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
+        let digest = fs_util::sha256_file(f).map_err(|e| CompileError::Setup(format!("{}: {e}", f.display())))?;
         let rel = portable_path(&ws.root, f);
         h.update(format!("src {rel} {len} {digest}\n"));
     }
@@ -204,7 +204,7 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
     let hashed_javac = portable_javac_options(&ws.root, &javac_options);
     h.update(format!("scalac {hashed_scalac:?}\njavac {hashed_javac:?}\n"));
     hash_workspace_option_paths(&mut h, &ws.root, &scalac_options, &javac_options)?;
-    let fingerprint = fetch::hex(&h.finalize());
+    let fingerprint = fs_util::hex(&h.finalize());
 
     // The Scala library goes to the worker separately (after hashing, so a library change
     // still changes the fingerprint).

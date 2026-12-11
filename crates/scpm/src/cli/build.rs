@@ -27,7 +27,7 @@ pub(super) fn compile(
     frozen: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || install::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     if tests {
@@ -78,7 +78,7 @@ pub(super) fn test(
     frozen: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || install::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     if !print_command {
@@ -179,7 +179,7 @@ pub(super) fn run_main(
     args: Vec<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || install::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     let id = super::select_single_variant(&ws, &graph, target, filter, start, "run")?;
@@ -232,7 +232,7 @@ pub(super) fn console(
     args: Vec<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || install::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     let id = super::select_single_variant(&ws, &graph, target, filter, start, "start a console for")?;

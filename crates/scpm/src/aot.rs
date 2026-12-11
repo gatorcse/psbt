@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::fetch;
+use crate::fs_util;
 use crate::helpers::Helper;
 use crate::worker::{Java, Spawn};
 
@@ -241,7 +241,7 @@ pub fn cache_key(input: &CacheKeyInput<'_>) -> String {
         let (len, mtime) = fs::metadata(&abs).map_or((0, 0), |m| (m.len(), mtime_secs(&m)));
         h.update(format!("cp={} {len} {mtime}\n", abs.display()));
     }
-    fetch::hex(&h.finalize())[..KEY_LEN].to_string()
+    fs_util::hex(&h.finalize())[..KEY_LEN].to_string()
 }
 
 /// `<dir>/<helper>-<key16>.aot`.
@@ -262,7 +262,7 @@ pub fn invalidate_cache(archive: &AotArchive) {
     else {
         return;
     };
-    let Ok(true) = fetch::try_lock(&lock_file) else {
+    let Ok(true) = fs_util::try_lock(&lock_file) else {
         return;
     };
     if let Ok(meta) = fs::metadata(&archive.path)
@@ -377,7 +377,7 @@ fn try_evict_archive(aot_path: &Path, lock_path: &Path) -> bool {
     let Ok(lock_file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path) else {
         return false;
     };
-    if !matches!(fetch::try_lock(&lock_file), Ok(true)) {
+    if !matches!(fs_util::try_lock(&lock_file), Ok(true)) {
         return false;
     }
     let aot_removed = match fs::remove_file(aot_path) {
@@ -459,7 +459,7 @@ fn prune_cache_in(dir: &Path, keep_path: Option<&Path>, max_bytes: u64, max_per_
         let Ok(lock_file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
             continue;
         };
-        if matches!(fetch::try_lock(&lock_file), Ok(true)) && !aot_path.exists() {
+        if matches!(fs_util::try_lock(&lock_file), Ok(true)) && !aot_path.exists() {
             let _ = fs::remove_file(&lock_path);
         }
         drop(lock_file);
@@ -588,7 +588,7 @@ fn prepare_cache_in_with(
 
     let _in_process = InProcessGuard::try_acquire(&aot_path)?;
     let lock_file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock_path).ok()?;
-    if !fetch::try_lock(&lock_file).ok()? {
+    if !fs_util::try_lock(&lock_file).ok()? {
         return None;
     }
     // Another process may have finished training just before we acquired the lock.
@@ -950,7 +950,7 @@ mod tests {
             return;
         };
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path).unwrap();
-        assert!(fetch::try_lock(&file).unwrap(), "child must acquire lock");
+        assert!(fs_util::try_lock(&file).unwrap(), "child must acquire lock");
         println!("LOCKED");
         let _ = std::io::stdout().flush();
         let mut buf = Vec::new();

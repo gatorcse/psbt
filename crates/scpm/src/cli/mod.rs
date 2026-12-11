@@ -331,7 +331,7 @@ pub(super) fn ensure_installed(
 ) -> Result<(Lockfile, Vec<String>), Failure> {
     let (lock, summary) = install::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
-    if !frozen && !install::in_ci() {
+    if !frozen && !crate::fs_util::in_ci() {
         render::report_refresh(&ide::refresh(ws, &lock));
     }
     Ok((lock, summary.notices))

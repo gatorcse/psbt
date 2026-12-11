@@ -8,7 +8,7 @@ use serde::Serialize;
 
 use crate::aot::{self, AotAvailability};
 use crate::explain::{self, SecretInfo};
-use crate::fetch;
+use crate::fs_util;
 use crate::jdk;
 use crate::lockfile::Lockfile;
 use crate::worker;
@@ -302,7 +302,7 @@ pub(crate) fn check_helpers_dir(dir: &Path) -> Check {
         if name.ends_with(".jar") && path.is_file() {
             jars += 1;
         } else if name.ends_with(".scpm-sha256") && path.is_file() {
-            if !fetch::is_valid_verdict_file(&path) {
+            if !fs_util::is_valid_verdict_file(&path) {
                 bad_verdicts += 1;
             }
         } else if name.ends_with(".part") && path.is_file() {
@@ -630,7 +630,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jar = dir.path().join("abc.jar");
         fs::write(&jar, b"jar").unwrap();
-        let verdict = fetch::verdict_path(&jar);
+        let verdict = fs_util::verdict_path(&jar);
         fs::write(&verdict, b"{not valid json").unwrap();
         let check = check_helpers_dir(dir.path());
         assert_eq!(check.status, CheckStatus::Warn, "{check:?}");

@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fetch;
+use crate::fs_util;
 
 mod client;
 mod lifecycle;
@@ -77,7 +77,7 @@ pub fn enabled() -> bool {
         && cfg!(unix)
         && !DISABLED.load(Ordering::Relaxed)
         && std::env::var_os("SCPM_NO_DAEMON").is_none_or(|v| v.is_empty() || v == "0")
-        && !crate::install::in_ci()
+        && !fs_util::in_ci()
 }
 
 pub(super) fn setup(path: &Path, e: impl std::fmt::Display) -> WorkerError {
@@ -304,7 +304,7 @@ pub(super) fn key(classpath: &[PathBuf], jvm_options: &[String]) -> Result<Strin
     if !crate::aot::enabled() {
         h.update("no-aot\n");
     }
-    Ok(fetch::hex(&h.finalize())[..KEY_LEN].to_string())
+    Ok(fs_util::hex(&h.finalize())[..KEY_LEN].to_string())
 }
 
 /// Takes `path`'s exclusive lock without waiting; `None` if another process holds it.

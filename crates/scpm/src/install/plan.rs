@@ -4,7 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::coord::Coord;
-use crate::fetch;
+use crate::fs_util;
 use crate::graph::Graph;
 use crate::lockfile::{ClasspathEntry, Lockfile};
 use crate::platform::Platform;
@@ -160,7 +160,7 @@ pub(super) fn repo_inputs(repos: &[Repo]) -> Vec<serde_json::Value> {
 
 pub(super) fn sha256_json(doc: &serde_json::Value) -> String {
     let digest = Sha256::digest(serde_json::to_vec(doc).expect("inputs serialize"));
-    format!("sha256:{}", fetch::hex(&digest))
+    format!("sha256:{}", fs_util::hex(&digest))
 }
 
 pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[Repo], ctx: &LockContext) -> String {
@@ -546,7 +546,7 @@ pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootRoot>, InstallE
 /// list (a new scpm version) re-locks it.
 pub fn helper_boot_name(helper: &str, deps: &str) -> String {
     let digest = Sha256::digest(deps.as_bytes());
-    format!("{helper}@{}", &fetch::hex(&digest)[..12])
+    format!("{helper}@{}", &fs_util::hex(&digest)[..12])
 }
 
 /// The compile worker's boot entry name.
