@@ -328,7 +328,7 @@ pub(super) fn ensure_installed(
     graph: &Graph,
     frozen: bool,
 ) -> Result<(Lockfile, Vec<String>), Failure> {
-    let (lock, summary) = install::ensure(ws, graph, frozen)?;
+    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     if !frozen && !crate::fs_util::in_ci() {
         render::report_refresh(&ide::refresh(ws, &lock));
@@ -338,7 +338,7 @@ pub(super) fn ensure_installed(
 
 /// Install-before-run without the IDE refresh (for the commands that generate IDE files).
 pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Lockfile, Failure> {
-    let (lock, summary) = install::ensure(ws, graph, frozen)?;
+    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
 }

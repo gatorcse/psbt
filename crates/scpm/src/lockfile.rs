@@ -453,6 +453,22 @@ impl Lockfile {
     }
 }
 
+/// Specification for a boot dependency closure locked under [`Lockfile::boot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootSpec {
+    pub name: String,
+    pub roots: Vec<String>,
+    pub transitive: bool,
+    /// Human-readable description shown in `--frozen` stale-lock errors (defaults to `name`).
+    pub frozen_label: Option<String>,
+}
+
+/// Boot entry name for a JVM helper: keyed by a hash of its dependency list, so changing the
+/// list (a new scpm version) re-locks it.
+pub fn helper_boot_name(helper: &str, deps: &str) -> String {
+    format!("{helper}@{}", &crate::fs_util::sha256_hex(deps.as_bytes())[..12])
+}
+
 /// Atomically writes `bytes` to `scpm-lock.yaml` in `root` via a same-directory temporary file.
 pub(crate) fn write_lock_bytes(root: &Path, bytes: &[u8]) -> Result<(), LockError> {
     let path = root.join(LOCK_FILE);

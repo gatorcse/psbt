@@ -12,7 +12,7 @@ use super::{Failure, render};
 use crate::config::{ModuleFile, WorkspaceFile};
 use crate::filter;
 use crate::ide;
-use crate::install::{self, InstallOptions};
+use crate::install;
 use crate::lockfile::Lockfile;
 use crate::workspace;
 
@@ -80,8 +80,8 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
             let mut install_summary = None;
             if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
                 let prev_lock = std::fs::read(loaded.root.join(crate::lockfile::LOCK_FILE)).ok();
-                let (res, written_lock) =
-                    install::install_tracking_lock(&loaded, &loaded_graph, InstallOptions::default());
+                let install_opts = crate::toolchain::install_options();
+                let (res, written_lock) = crate::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts);
                 let mut summary = match res {
                     Ok(s) => s,
                     Err(e) => {
@@ -95,7 +95,7 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
                 let refresh_target = Lockfile::read(&loaded.root)
                     .ok()
                     .flatten()
-                    .and_then(|lock| install::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj)));
+                    .and_then(|lock| crate::toolchain::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj)));
                 ide::refresh_for_report(refresh_target, Some(&mut summary), &mut staged.report.warnings);
                 install_summary = Some(summary);
             }
@@ -229,11 +229,26 @@ pub(super) fn install_cmd(
     } else {
         install::RestoreSystems::Also(systems)
     };
-    let mut summary = install::install(
-        &ws,
-        &graph,
-        InstallOptions { frozen, verify, restore, reset_systems, upgrade_systems: true },
-    )?;
+    let mut helper_warnings = Vec::new();
+    if verify {
+        let helper_report = crate::helpers::verify_cached().map_err(|e| Failure::Command(e.to_string()))?;
+        if helper_report.repaired > 0 {
+            helper_warnings.push(format!(
+                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
+                helper_report.repaired,
+                if helper_report.repaired == 1 { "" } else { "s" },
+                if helper_report.repaired == 1 { "was" } else { "were" }
+            ));
+        }
+    }
+    let mut opts = crate::toolchain::install_options();
+    opts.frozen = frozen;
+    opts.verify = verify;
+    opts.restore = restore;
+    opts.reset_systems = reset_systems;
+    opts.upgrade_systems = true;
+    let mut summary = crate::toolchain::install(&ws, &graph, opts)?;
+    summary.warnings.extend(helper_warnings);
     summary.warnings.splice(0..0, ws.warnings.iter().cloned());
     if let Some(warning) = toolchain_jdk_warning {
         summary.warnings.push(warning);
@@ -247,7 +262,7 @@ pub(super) fn install_cmd(
         render::print_install_summary(&summary)?;
     }
     if !frozen && let Some(lock) = Lockfile::read(&ws.root).map_err(|e| Failure::Command(e.to_string()))? {
-        let (lock, _) = install::host_projection(&lock)?;
+        let (lock, _) = crate::toolchain::host_projection(&lock)?;
         render::report_refresh(&ide::refresh(&ws, &lock));
     }
     Ok(())
@@ -268,7 +283,7 @@ pub(super) fn why(
     let target = system.unwrap_or_else(|| host.clone());
     // Query-only install: re-locks if stale, restores no JARs (graph needs POMs only,
     // so `why --system S` works offline without cached JARs).
-    let (lock, summary, outside_note) = install::ensure_without_restore(&ws, &graph, false, Some(&target))?;
+    let (lock, summary, outside_note) = crate::toolchain::ensure_without_restore(&ws, &graph, false, Some(&target))?;
     render::report_ensure(&summary);
     let install_notices = summary.notices;
     let selected: Vec<String> =
@@ -324,7 +339,7 @@ pub(super) fn classpath(
     let id = super::select_single_variant(&ws, &graph, Some(target), filter, start, "print the classpath of")?;
     let lock = match &system {
         Some(s) => {
-            let (lock, summary) = install::ensure_for(&ws, &graph, frozen, Some(s))?;
+            let (lock, summary) = crate::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
             render::report_ensure(&summary);
             lock
         }

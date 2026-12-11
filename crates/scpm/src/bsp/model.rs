@@ -300,7 +300,7 @@ fn load_model(
     let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
     let graph = Graph::build(&ws).map_err(config)?;
-    let (lock, summary) = install::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
+    let (lock, summary) = crate::toolchain::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
     // The lock revision this model is built from (`ensure` may just have written it).
     let lock_seen =
         std::fs::metadata(ws.root.join(LOCK_FILE)).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));

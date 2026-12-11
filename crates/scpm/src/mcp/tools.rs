@@ -104,17 +104,12 @@ impl Server {
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
         let (ws, graph) = self.load()?;
         let frozen = args["frozen"].as_bool().unwrap_or(false);
-        let mut summary = install::install(
-            &ws,
-            &graph,
-            // An explicit install, as `scpm install` is: it may move the lock to the current
-            // default system set.
-            install::InstallOptions {
-                frozen: frozen || crate::fs_util::in_ci(),
-                upgrade_systems: true,
-                ..Default::default()
-            },
-        )?;
+        let mut opts = crate::toolchain::install_options();
+        opts.frozen = frozen || crate::fs_util::in_ci();
+        // An explicit install, as `scpm install` is: it may move the lock to the current
+        // default system set.
+        opts.upgrade_systems = true;
+        let mut summary = crate::toolchain::install(&ws, &graph, opts)?;
         summary.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(summary)?)
     }
@@ -126,7 +121,7 @@ impl Server {
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
-        let (lock, _) = install::ensure(&ws, &graph, false)?;
+        let (lock, _) = crate::toolchain::ensure(&ws, &graph, false)?;
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let run = format!("{millis}-{}-mcp", std::process::id());
         let reporter = Arc::new(Reporter::new(Mode::Quiet, &ws.root, &run));
@@ -255,7 +250,7 @@ impl Server {
         let (ws, graph) = self.load()?;
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let (lock, _, _) = install::ensure_without_restore(&ws, &graph, false, None)?;
+        let (lock, _, _) = crate::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
         let host = &crate::jdk::host().system;
         let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
         report.warnings.splice(0..0, ws.warnings);
@@ -270,7 +265,7 @@ impl Server {
             return Err(tool_error(format!("`{target}` matches {} variants; name one", selected.len())));
         };
         let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse()?;
-        let (lock, _) = install::ensure(&ws, &graph, false)?;
+        let (lock, _) = crate::toolchain::ensure(&ws, &graph, false)?;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);

@@ -129,7 +129,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     {
         Err(RunError::new(msg).in_file(ws.settings_file()))
     } else {
-        match install::ensure(&ws, &graph, true) {
+        match crate::toolchain::ensure(&ws, &graph, true) {
             Ok((lock, summary)) => {
                 render::report_ensure(&summary);
                 Ok(lock)

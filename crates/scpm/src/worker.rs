@@ -16,7 +16,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 pub use crate::jdk::{
-    CLASSPATH_SEP, JAVA_EXE, Java, MIN_JAVA, detected_java_home, find_in_path, find_on_path, java, java_home,
+    CLASSPATH_SEP, JAVA_EXE, Java, MIN_JAVA, detected_java_home, find_in_path, find_on_path, host, java, java_home,
     java_identity, java_in_home, join_classpath,
 };
 use crate::rpc;
@@ -26,6 +26,37 @@ pub const PROTOCOL_VERSION: u64 = 1;
 /// The worker's third-party dependencies, pinned in the lock's boot section.
 pub const COMPILE_WORKER_DEPS: &str = include_str!("../../../worker/deps/compile-worker.txt");
 pub const TEST_RUNNER_DEPS: &str = include_str!("../../../worker/deps/test-runner.txt");
+
+/// The compile worker's boot entry name.
+pub fn worker_boot() -> String {
+    crate::lockfile::helper_boot_name("worker", COMPILE_WORKER_DEPS)
+}
+
+/// The test runner's boot entry name.
+pub fn test_runner_boot() -> String {
+    crate::lockfile::helper_boot_name("test-runner", TEST_RUNNER_DEPS)
+}
+
+/// Boot dependency closures required by the JVM compile worker and test runner.
+pub fn boot_specs() -> Vec<crate::lockfile::BootSpec> {
+    let lines = |text: &str| -> Vec<String> {
+        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
+    };
+    vec![
+        crate::lockfile::BootSpec {
+            name: worker_boot(),
+            roots: lines(COMPILE_WORKER_DEPS),
+            transitive: true,
+            frozen_label: Some("the compile worker's dependencies (they change with scpm versions)".to_string()),
+        },
+        crate::lockfile::BootSpec {
+            name: test_runner_boot(),
+            roots: lines(TEST_RUNNER_DEPS),
+            transitive: true,
+            frozen_label: Some("the test runner's dependencies (they change with scpm versions)".to_string()),
+        },
+    ]
+}
 
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum WorkerError {

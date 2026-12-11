@@ -663,7 +663,7 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
     scpm_cached(dir).args(["compile", "--tests"]).assert().success();
     let loaded_ws = scpm::workspace::load(dir).unwrap();
     let lock = scpm::lockfile::Lockfile::read(dir).unwrap().unwrap();
-    let (lock, _) = scpm::install::host_projection(&lock).unwrap();
+    let (lock, _) = scpm::install::host_projection(&lock, &scpm::worker::host().system).unwrap();
     let tc = scpm::compile::Toolchain::with_cache(&loaded_ws, &lock, &shared_cache()).unwrap();
     for v in loaded_ws.variants() {
         if !v.test_sources.is_empty() {

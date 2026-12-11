@@ -162,7 +162,7 @@ fn tool_identity() -> Result<String, CompileError> {
         }
         (None, None) => return Err(CompileError::Setup("no jar for the compile worker".into())),
     };
-    Ok(format!("java {java}\nworker {worker} {}\n", install::worker_boot()))
+    Ok(format!("java {java}\nworker {worker} {}\n", worker::worker_boot()))
 }
 
 /// `upstream`: fingerprints of the main nodes this node depends on.

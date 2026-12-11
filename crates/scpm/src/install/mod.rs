@@ -12,37 +12,38 @@ use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::fs_util;
 use crate::graph::Graph;
 use crate::lockfile::{
-    Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
+    BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
 };
 use crate::machine::Machine;
 use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
+use crate::system::Host;
 use crate::workspace::Workspace;
 
 pub(crate) mod fetch;
 mod lock;
 mod plan;
 
+pub use crate::lockfile::helper_boot_name;
 pub use fetch::{classpath_files, fetch_items};
 pub(crate) use plan::classpath_request;
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, helper_boot_name, repl_boot, scala3_uses_repl_artifact,
-    semanticdb_boot, semanticdb_enabled, semanticdb_version, test_runner_boot, worker_boot,
+    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, repl_boot, scala3_uses_repl_artifact, semanticdb_boot,
+    semanticdb_enabled, semanticdb_version,
 };
 
 use fetch::{fetch_items_of, restore_keys};
 use lock::{native_notes, record_artifacts, resolve_requests};
 pub(crate) use plan::plugin_request;
 use plan::{
-    BootRoot, boot_inputs_hash, boot_roots, hand_declared_native_notes, helper_roots, host_native_warnings,
-    inputs_hash, semanticdb_roots,
+    boot_inputs_hash, boot_roots, hand_declared_native_notes, host_native_warnings, inputs_hash, semanticdb_roots,
 };
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
 pub const ZINC_VERSION: &str = "2.1.0";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct InstallOptions {
     /// Fail instead of re-locking stale variants (the default when `CI=true`).
     pub frozen: bool,
@@ -56,6 +57,31 @@ pub struct InstallOptions {
     /// Move a lock whose header came from an older default set to the current one (an explicit
     /// `scpm install`, not the install before `compile`, `test` or `run`); never when frozen.
     pub upgrade_systems: bool,
+    /// Additional boot dependency closures (such as JVM helper workers) to lock alongside the
+    /// workspace's Scala compiler, bridge, REPL, and SemanticDB boot entries.
+    pub boot_specs: Vec<BootSpec>,
+}
+
+impl InstallOptions {
+    /// Creates install options pre-populated with the caller's additional boot closures
+    /// (`boot_specs`).
+    pub fn with_boot_specs(boot_specs: Vec<BootSpec>) -> Self {
+        Self {
+            frozen: false,
+            verify: false,
+            restore: RestoreSystems::default(),
+            reset_systems: false,
+            upgrade_systems: false,
+            boot_specs,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self::with_boot_specs(Vec::new())
+    }
 }
 
 /// Which systems' files a restore downloads.
@@ -290,12 +316,21 @@ pub struct ChosenSystems {
     pub moved: bool,
 }
 
-pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
-    let opts =
-        InstallOptions { frozen: frozen || fs_util::in_ci(), restore: RestoreSystems::Host, ..Default::default() };
-    let summary = install(ws, graph, opts)?;
+pub fn ensure(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    host: &Host,
+    boot_specs: &[BootSpec],
+) -> Result<(Lockfile, InstallSummary), InstallError> {
+    let opts = InstallOptions {
+        frozen: frozen || fs_util::in_ci(),
+        restore: RestoreSystems::Host,
+        ..InstallOptions::with_boot_specs(boot_specs.to_vec())
+    };
+    let summary = install(ws, graph, host, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let (lock, _) = projection(&lock, &crate::jdk::host().system)?;
+    let (lock, _) = host_projection(&lock, &host.system)?;
     Ok((lock, summary))
 }
 
@@ -306,16 +341,22 @@ pub fn ensure_for(
     graph: &Graph,
     frozen: bool,
     system: Option<&str>,
+    host: &Host,
+    boot_specs: &[BootSpec],
 ) -> Result<(Lockfile, InstallSummary), InstallError> {
     let restore = match system {
         Some(s) => RestoreSystems::Only(s.to_string()),
         None => RestoreSystems::Host,
     };
-    let opts = InstallOptions { frozen: frozen || fs_util::in_ci(), restore, ..Default::default() };
-    let summary = install(ws, graph, opts)?;
+    let opts = InstallOptions {
+        frozen: frozen || fs_util::in_ci(),
+        restore,
+        ..InstallOptions::with_boot_specs(boot_specs.to_vec())
+    };
+    let summary = install(ws, graph, host, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let system = system.unwrap_or(&crate::jdk::host().system);
-    let (lock, _) = projection(&lock, system)?;
+    let target = system.unwrap_or(&host.system);
+    let (lock, _) = projection_with_host(&lock, target, Some(&host.system))?;
     Ok((lock, summary))
 }
 
@@ -327,30 +368,43 @@ pub fn ensure_without_restore(
     graph: &Graph,
     frozen: bool,
     system: Option<&str>,
+    host: &Host,
+    boot_specs: &[BootSpec],
 ) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
-    let opts =
-        InstallOptions { frozen: frozen || fs_util::in_ci(), restore: RestoreSystems::None, ..Default::default() };
-    let summary = install(ws, graph, opts)?;
+    let opts = InstallOptions {
+        frozen: frozen || fs_util::in_ci(),
+        restore: RestoreSystems::None,
+        ..InstallOptions::with_boot_specs(boot_specs.to_vec())
+    };
+    let summary = install(ws, graph, host, opts)?;
     let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let system = system.unwrap_or(&crate::jdk::host().system);
-    let (lock, note) = projection(&lock, system)?;
+    let target = system.unwrap_or(&host.system);
+    let (lock, note) = projection_with_host(&lock, target, Some(&host.system))?;
     Ok((lock, summary, note))
 }
 
 /// The host system's view of a lock ([`projection`]).
-pub fn host_projection(lock: &Lockfile) -> Result<(Lockfile, Option<String>), InstallError> {
-    projection(lock, &crate::jdk::host().system)
+pub fn host_projection(lock: &Lockfile, host: &str) -> Result<(Lockfile, Option<String>), InstallError> {
+    projection_with_host(lock, host, Some(host))
 }
 
 /// `system`'s view of a lock (design §5.4, "Using it"): its projection. A system outside the
 /// lock's set is an error only when the lock has system-specific entries; otherwise it gets the
 /// entries common to every system, with a note (returned). scpm never guesses a nearby system.
 pub fn projection(lock: &Lockfile, system: &str) -> Result<(Lockfile, Option<String>), InstallError> {
+    projection_with_host(lock, system, None)
+}
+
+pub(super) fn projection_with_host(
+    lock: &Lockfile,
+    system: &str,
+    host_system: Option<&str>,
+) -> Result<(Lockfile, Option<String>), InstallError> {
     if lock.systems.iter().any(|s| s == system) {
         return Ok((lock.project(system), None));
     }
     let set = lock.systems.join(", ");
-    let host = if system == crate::jdk::host().system { "the host system " } else { "" };
+    let host = if host_system == Some(system) { "the host system " } else { "" };
     if lock.has_system_specific_entries() {
         return Err(InstallError::Systems(format!(
             "{host}{system} is not one of the lock's systems ({set}), and the lock has entries that differ by system, \
@@ -381,18 +435,24 @@ pub(super) fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String
 
 /// Locks stale variants (unless frozen), writes the lockfile, and restores every locked
 /// artifact into the coursier cache.
-pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
-    install_tracking_lock(ws, graph, opts).0
+pub fn install(
+    ws: &Workspace,
+    graph: &Graph,
+    host: &Host,
+    opts: InstallOptions,
+) -> Result<InstallSummary, InstallError> {
+    install_tracking_lock(ws, graph, host, opts).0
 }
 
 pub(crate) fn install_tracking_lock(
     ws: &Workspace,
     graph: &Graph,
+    host: &Host,
     opts: InstallOptions,
 ) -> (Result<InstallSummary, InstallError>, Option<Vec<u8>>) {
     let mut moved = None;
     let mut written_lock = None;
-    let res = install_moving(ws, graph, opts, &mut moved, Some(&mut written_lock)).map_err(|e| match moved {
+    let res = install_moving(ws, graph, host, opts, &mut moved, Some(&mut written_lock)).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
     });
@@ -468,6 +528,7 @@ fn acquire_install_lock(root: &Path) -> Result<std::fs::File, InstallError> {
 struct InstallEnv<'a> {
     ws: &'a Workspace,
     graph: &'a Graph,
+    host: &'a Host,
     opts: &'a InstallOptions,
     previous: &'a Lockfile,
     ctx: &'a LockContext,
@@ -486,7 +547,7 @@ struct StalePlan {
     stale: Vec<String>,
     boot_names: BTreeSet<String>,
     boot_inputs: Option<String>,
-    missing_boot: Vec<BootRoot>,
+    missing_boot: Vec<BootSpec>,
     removed: Vec<String>,
     relocks: bool,
 }
@@ -554,34 +615,30 @@ fn find_stale(
     }
 
     // Compilers for every Scala version in use (Java-only variants drive Zinc with one too),
-    // plus the JVM helpers.
+    // plus any caller-provided helper boot closures.
     let scala_versions: BTreeSet<String> = env.ws.variants().map(|v| compiler_scala(env.ws, v)).collect();
     // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
     // these; commands that need a boot entry then say it is missing.
-    let boot: Vec<BootRoot> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
+    let boot: Vec<BootSpec> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
         Vec::new()
     } else {
         scala_versions
             .iter()
             .flat_map(|v| boot_roots(v))
-            .chain(helper_roots())
+            .chain(env.opts.boot_specs.iter().cloned())
             .chain(semanticdb_roots(env.ws)?)
             .collect()
     };
     let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
     let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
     let boot_names: BTreeSet<String> = boot.iter().map(|b| b.name.clone()).collect();
-    let missing_boot: Vec<BootRoot> =
+    let missing_boot: Vec<BootSpec> =
         boot.into_iter().filter(|b| boot_inputs_changed || !env.previous.boot.contains_key(&b.name)).collect();
     let removed: Vec<String> = env.previous.variants.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
 
     if env.opts.frozen && (!stale.is_empty() || !missing_boot.is_empty() || !removed.is_empty()) {
         let mut what = stale.clone();
-        what.extend(missing_boot.iter().map(|b| match b.name.split_once('@') {
-            Some(("worker", _)) => "the compile worker's dependencies (they change with scpm versions)".to_string(),
-            Some(("test-runner", _)) => "the test runner's dependencies (they change with scpm versions)".to_string(),
-            _ => b.name.clone(),
-        }));
+        what.extend(missing_boot.iter().map(|b| b.frozen_label.clone().unwrap_or_else(|| b.name.clone())));
         what.extend(removed.iter().map(|id| format!("{id} (removed)")));
         return Err(InstallError::Stale(what));
     }
@@ -606,23 +663,6 @@ fn find_stale(
     }
 
     Ok(StalePlan { hashes, stale, boot_names, boot_inputs, missing_boot, removed, relocks })
-}
-
-/// Re-hashes cached helper jars before using or writing the lockfile so `--verify` catches and
-/// repairs tampered embedded jars.
-fn verify_cached_helpers(warnings: &mut Vec<String>) -> Result<(), InstallError> {
-    let helper_report = crate::helpers::verify_cached().map_err(|e| match e {
-        crate::helpers::HelperError::Setup(s) => InstallError::Resolve(s),
-    })?;
-    if helper_report.repaired > 0 {
-        warnings.push(format!(
-            "{} cached helper jar{} did not match the built-in list and {} downloaded again",
-            helper_report.repaired,
-            if helper_report.repaired == 1 { "" } else { "s" },
-            if helper_report.repaired == 1 { "was" } else { "were" }
-        ));
-    }
-    Ok(())
 }
 
 /// Checks `versionScheme` eviction conflicts on variant resolutions (not internal boot closures).
@@ -821,18 +861,14 @@ fn write_and_restore(
     written_lock: Option<&mut Option<Vec<u8>>>,
     msgs: &mut InstallMessages,
 ) -> Result<RestoreOutcome, InstallError> {
-    // Restores download only the host system's files (and those of systems asked for), and
-    // only once the compile worker's JDK is known to be for the host system (design §5.4).
-    // Checked before the lock is written, so a refused command leaves the lock as it was.
-    crate::jdk::check_worker().map_err(InstallError::Systems)?;
-    let host = crate::jdk::host();
-    msgs.notes.extend(host.note.clone());
-    let keys = restore_keys(&lock, &host.system, &env.opts.restore, &mut msgs.notes)?;
+    // Restores download only the host system's files (and those of systems asked for).
+    msgs.notes.extend(env.host.note.clone());
+    let keys = restore_keys(&lock, &env.host.system, &env.opts.restore, &mut msgs.notes)?;
     let table = &crate::natives::BUILT_IN;
     // Every install, frozen included: a mapped module on the host's classpaths without its
     // native jar (the repository had none when it was locked) is said each time, not only on
     // the run that re-locked it (design §5.4, "Mapped modules contribute a jar").
-    for w in host_native_warnings(env.ws, env.graph, &lock, &host.system, table) {
+    for w in host_native_warnings(env.ws, env.graph, &lock, &env.host.system, table) {
         push_unique(&mut msgs.warnings, w);
     }
 
@@ -883,6 +919,7 @@ fn write_and_restore(
 fn install_moving(
     ws: &Workspace,
     graph: &Graph,
+    host: &Host,
     opts: InstallOptions,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
     written_lock: Option<&mut Option<Vec<u8>>>,
@@ -908,12 +945,18 @@ fn install_moving(
         lock_context(ws, &previous, opts.reset_systems, !opts.frozen && opts.upgrade_systems);
     *moved_set = moved.then(|| (ctx.systems.clone(), previous.systems.clone()));
 
-    let env =
-        InstallEnv { ws, graph, opts: &opts, previous: &previous, ctx: &ctx, repos: &repos, machine, cache: &cache };
+    let env = InstallEnv {
+        ws,
+        graph,
+        host,
+        opts: &opts,
+        previous: &previous,
+        ctx: &ctx,
+        repos: &repos,
+        machine,
+        cache: &cache,
+    };
     let plan = find_stale(&env, systems_note, moved, &mut msgs)?;
-    if opts.verify {
-        verify_cached_helpers(&mut msgs.warnings)?;
-    }
 
     let (lock, resolve_ms) = resolve_and_build_lock(&env, &plan, &mut msgs)?;
     let RestoreOutcome { lockfile_written, fetch, notices, fetch_ms } =

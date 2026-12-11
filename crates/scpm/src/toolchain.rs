@@ -5,12 +5,70 @@ use std::path::{Path, PathBuf};
 
 use crate::cache;
 use crate::compile::CompileError;
+use crate::graph::Graph;
 use crate::helpers::Helper;
-use crate::install::{self, InstallError};
+use crate::install::{self, InstallError, InstallOptions, InstallSummary};
+use crate::jdk;
 use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::out_layout::VariantOut;
 use crate::worker;
 use crate::workspace::{Variant, Workspace};
+
+/// Default [`InstallOptions`] pre-populated with the JVM helper boot closures.
+pub fn install_options() -> InstallOptions {
+    InstallOptions::with_boot_specs(worker::boot_specs())
+}
+
+/// Checks the worker JDK matches the host JDK and runs [`install::install`] with the detected host.
+pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
+    jdk::check_worker().map_err(InstallError::Systems)?;
+    install::install(ws, graph, jdk::host(), opts)
+}
+
+/// Checks the worker JDK and runs [`install::install_tracking_lock`] with the detected host.
+pub fn install_tracking_lock(
+    ws: &Workspace,
+    graph: &Graph,
+    opts: InstallOptions,
+) -> (Result<InstallSummary, InstallError>, Option<Vec<u8>>) {
+    if let Err(e) = jdk::check_worker() {
+        return (Err(InstallError::Systems(e)), None);
+    }
+    install::install_tracking_lock(ws, graph, jdk::host(), opts)
+}
+
+/// Checks the worker JDK and runs [`install::ensure`] with the detected host and JVM helper boot closures.
+pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
+    jdk::check_worker().map_err(InstallError::Systems)?;
+    install::ensure(ws, graph, frozen, jdk::host(), &worker::boot_specs())
+}
+
+/// Checks the worker JDK and runs [`install::ensure_for`] with the detected host and JVM helper boot closures.
+pub fn ensure_for(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    system: Option<&str>,
+) -> Result<(Lockfile, InstallSummary), InstallError> {
+    jdk::check_worker().map_err(InstallError::Systems)?;
+    install::ensure_for(ws, graph, frozen, system, jdk::host(), &worker::boot_specs())
+}
+
+/// Checks the worker JDK and runs [`install::ensure_without_restore`] with the detected host and JVM helper boot closures.
+pub fn ensure_without_restore(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    system: Option<&str>,
+) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
+    jdk::check_worker().map_err(InstallError::Systems)?;
+    install::ensure_without_restore(ws, graph, frozen, system, jdk::host(), &worker::boot_specs())
+}
+
+/// [`install::host_projection`] for the detected host JDK system.
+pub fn host_projection(lock: &Lockfile) -> Result<(Lockfile, Option<String>), InstallError> {
+    install::host_projection(lock, &jdk::host().system)
+}
 
 /// Compatibility wrapper for [`VariantOut::classes`] (`.scpm/out/<id>/classes`).
 pub fn classes_dir(root: &Path, id: &str) -> PathBuf {
@@ -78,7 +136,7 @@ impl<'a> Toolchain<'a> {
     /// Classpath for the compile worker process itself.
     pub fn worker_classpath(&self) -> Result<Vec<PathBuf>, CompileError> {
         let mut cp = vec![worker::helper_jar(Helper::CompileWorker)?];
-        cp.extend(self.boot(&install::worker_boot())?);
+        cp.extend(self.boot(&worker::worker_boot())?);
         Ok(cp)
     }
 }

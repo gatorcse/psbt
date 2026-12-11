@@ -8,7 +8,7 @@ use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::repo::{self, Auth, Repo};
 use crate::workspace::Workspace;
 
-use super::{InstallError, RestoreSystems, projection, repositories};
+use super::{InstallError, RestoreSystems, projection_with_host, repositories};
 
 pub(super) fn restore_keys(
     lock: &Lockfile,
@@ -21,7 +21,7 @@ pub(super) fn restore_keys(
     }
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if !matches!(restore, RestoreSystems::Only(_)) {
-        let (view, outside) = projection(lock, host)?;
+        let (view, outside) = projection_with_host(lock, host, Some(host))?;
         notes.extend(outside);
         keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
     }
@@ -32,7 +32,7 @@ pub(super) fn restore_keys(
         RestoreSystems::Only(system) => vec![system],
     };
     for system in others {
-        let (view, _) = projection(lock, system)?;
+        let (view, _) = projection_with_host(lock, system, Some(host))?;
         keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
     }
     Ok(keys)

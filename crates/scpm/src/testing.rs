@@ -15,7 +15,6 @@ use sha2::{Digest, Sha256};
 
 use crate::compile::{self, CompileError};
 use crate::graph::Graph;
-use crate::install;
 use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
@@ -178,7 +177,7 @@ pub fn compile_and_test(
 /// The test runner's classpath, checked before anything is compiled.
 pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
     let mut cp = vec![worker::helper_jar(crate::helpers::Helper::TestRunner)?];
-    cp.extend(tc.boot(&install::test_runner_boot())?);
+    cp.extend(tc.boot(&worker::test_runner_boot())?);
     Ok(cp)
 }
 

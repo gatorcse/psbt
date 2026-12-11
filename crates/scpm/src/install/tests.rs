@@ -30,6 +30,10 @@ fn boot_list(keys: &[&str]) -> Classpath {
     Classpath::plain(keys.iter().map(|k| ClasspathEntry::Artifact(k.to_string())))
 }
 
+fn test_host() -> Host {
+    Host { system: crate::system::own(), jdk: None, note: None }
+}
+
 fn header(systems: &[&str], default_systems: Option<u32>) -> Lockfile {
     Lockfile {
         lockfile_version: LOCKFILE_VERSION,
@@ -275,7 +279,7 @@ fn an_up_to_date_lock_with_several_systems_only_restores() {
     assert_eq!(ctx.systems.len(), 2);
     let mut lock = header(&["linux-x86_64", "macos-aarch64"], None);
     lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-    let boot: Vec<BootRoot> = boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()).collect();
+    let boot: Vec<BootSpec> = boot_roots(JAVA_ONLY_SCALA);
     for b in &boot {
         lock.boot.insert(b.name.clone(), Classpath::default());
     }
@@ -286,8 +290,9 @@ fn an_up_to_date_lock_with_several_systems_only_restores() {
     );
     lock.write(dir.path()).unwrap();
     let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
+    let host = test_host();
     for frozen in [true, false] {
-        let summary = install(&ws, &graph, InstallOptions { frozen, ..Default::default() }).unwrap();
+        let summary = install(&ws, &graph, &host, InstallOptions { frozen, ..Default::default() }).unwrap();
         assert!(summary.relocked.is_empty() && summary.boot_relocked.is_empty(), "{summary:?}");
         assert_eq!(summary.fetch.downloaded, 0);
     }
@@ -304,7 +309,7 @@ fn a_refused_restore_writes_no_lock() {
     // `defaultSystems`), with a system-specific boot entry for another system.
     let mut lock = header(&["linux-x86_64"], None);
     lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-    for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
+    for b in boot_roots(JAVA_ONLY_SCALA) {
         lock.boot.insert(b.name, Classpath::default());
     }
     lock.boot.insert(
@@ -323,7 +328,7 @@ fn a_refused_restore_writes_no_lock() {
     lock.write(dir.path()).unwrap();
     let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
     let opts = InstallOptions { restore: RestoreSystems::Also(vec!["windows-aarch64".into()]), ..Default::default() };
-    let err = install(&ws2, &graph, opts).unwrap_err().to_string();
+    let err = install(&ws2, &graph, &test_host(), opts).unwrap_err().to_string();
     assert!(err.contains("is not one of the lock's systems"), "{err}");
     assert_eq!(std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap(), before, "not rewritten");
 }
@@ -972,7 +977,7 @@ fn frozen_install_does_not_take_or_block_on_install_lock() {
     let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
     let mut lock = header(&sys, ctx.default_systems);
     lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-    for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
+    for b in boot_roots(JAVA_ONLY_SCALA) {
         lock.boot.insert(b.name, Classpath::default());
     }
     let v = ws.variant("a@jvm").unwrap();
@@ -983,14 +988,15 @@ fn frozen_install_does_not_take_or_block_on_install_lock() {
     lock.write(dir.path()).unwrap();
 
     // A frozen install without an existing `.scpm` dir must not create `.scpm/install.lock`.
-    install(&ws, &graph, InstallOptions { frozen: true, ..Default::default() }).unwrap();
+    let host = test_host();
+    install(&ws, &graph, &host, InstallOptions { frozen: true, ..Default::default() }).unwrap();
     assert!(!dir.path().join(".scpm/install.lock").exists());
 
     // Even while a non-frozen install holds `.scpm/install.lock`, `--frozen` does not block.
     let _guard = acquire_install_lock(dir.path()).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
-        let res = install(&ws, &graph, InstallOptions { frozen: true, ..Default::default() });
+        let res = install(&ws, &graph, &test_host(), InstallOptions { frozen: true, ..Default::default() });
         done_tx.send(res).unwrap();
     });
     done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
@@ -1006,7 +1012,7 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     let mut lock = header(&sys, ctx.default_systems);
     lock.native_mappings = Some(crate::natives::BUILT_IN.version);
     lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
-    for b in boot_roots(JAVA_ONLY_SCALA).into_iter().chain(helper_roots()) {
+    for b in boot_roots(JAVA_ONLY_SCALA) {
         lock.boot.insert(b.name, Classpath::default());
     }
     for id in ["a@jvm", "b@jvm"] {
@@ -1042,7 +1048,7 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
-        let res = install(&ws_old, &graph_old, InstallOptions { frozen: false, ..Default::default() });
+        let res = install(&ws_old, &graph_old, &test_host(), InstallOptions { frozen: false, ..Default::default() });
         done_tx.send(res).unwrap();
     });
     started_rx.recv().unwrap();
@@ -1129,4 +1135,36 @@ fn upstream_targets_and_inputs_hash_follow_workspace_test_transitively() {
     let d_after = inputs_hash(&ws2, &graph2, ws2.variant("d@jvm-3").unwrap(), &[], &ctx);
     assert_ne!(c_before, c_after, "c should re-lock when upstream a testDependencies changes");
     assert_eq!(d_before, d_after, "d uses workspace:* so its inputsHash must not change");
+}
+
+#[test]
+fn frozen_install_reports_caller_boot_spec_frozen_label() {
+    let (dir, ws, graph) = workspace(&[("a", "scala: none\n")]);
+    let (repos, _) = repositories(&ws).unwrap();
+    let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
+    let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
+    let mut lock = header(&sys, ctx.default_systems);
+    lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
+    for b in boot_roots(JAVA_ONLY_SCALA) {
+        lock.boot.insert(b.name, Classpath::default());
+    }
+    let v = ws.variant("a@jvm").unwrap();
+    lock.variants.insert(
+        v.id.clone(),
+        VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
+    );
+    lock.write(dir.path()).unwrap();
+
+    let opts = InstallOptions {
+        frozen: true,
+        boot_specs: vec![BootSpec {
+            name: "worker@abc123".into(),
+            roots: vec!["com.example:worker:1.0".into()],
+            transitive: true,
+            frozen_label: Some("the compile worker's dependencies (they change with scpm versions)".into()),
+        }],
+        ..Default::default()
+    };
+    let err = install(&ws, &graph, &test_host(), opts).unwrap_err();
+    assert!(err.to_string().contains("the compile worker's dependencies (they change with scpm versions)"), "{err}");
 }

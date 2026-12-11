@@ -27,7 +27,7 @@ use crate::coord::{Coord, CrossKind};
 use crate::diag::Diagnostics;
 use crate::filter;
 use crate::graph::Graph;
-use crate::install::{self, InstallError, InstallOptions, InstallSummary, classpath_request};
+use crate::install::{self, InstallError, InstallSummary, classpath_request};
 use crate::journal::Writer;
 use crate::lockfile::{ClasspathKind, Lockfile};
 use crate::machine::Machine;
@@ -276,8 +276,8 @@ pub(super) fn commit_edits(
         writer.undo();
         return Err(e);
     }
-    let opts = InstallOptions { frozen: false, ..Default::default() };
-    let (res, written_lock) = install::install_tracking_lock(&new_ws, &new_graph, opts);
+    let opts = crate::toolchain::install_options();
+    let (res, written_lock) = crate::toolchain::install_tracking_lock(&new_ws, &new_graph, opts);
     let mut summary = match res {
         Ok(s) => s,
         Err(e) => {
@@ -296,7 +296,7 @@ pub(super) fn commit_edits(
     let refresh = Lockfile::read(&new_ws.root)
         .ok()
         .flatten()
-        .and_then(|lock| install::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
+        .and_then(|lock| crate::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
     Ok(CommitResult { install: Some(summary), warnings, refresh })
 }
 
