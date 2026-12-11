@@ -156,7 +156,6 @@ impl From<crate::convert::ConvertError> for Failure {
             }
             crate::convert::ConvertError::Io(_) => Failure::Command(message),
             crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
-            crate::convert::ConvertError::Install(ie) => Failure::from(ie),
         }
     }
 }

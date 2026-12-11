@@ -23,6 +23,14 @@ struct LsRow {
     dir: String,
 }
 
+#[derive(Serialize)]
+struct TestkitJsonReport<'a> {
+    #[serde(flatten)]
+    report: &'a crate::testkit::ExtractTestkitReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install: Option<crate::install::InstallSummary>,
+}
+
 pub(super) fn init(
     start: &Path,
     json: bool,
@@ -67,18 +75,33 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
         }
         ConvertTarget::Testkit { module, name, module_dir, files, all, dry_run, no_install } => {
             super::reject_filter(filter, "convert testkit")?;
-            let opts = crate::testkit::ExtractTestkitOptions {
-                module,
-                name,
-                dir: module_dir,
-                files,
-                all,
-                dry_run,
-                no_install,
-            };
-            let report = crate::testkit::extract_testkit(start, &opts).map_err(Failure::from)?;
+            let opts = crate::testkit::ExtractTestkitOptions { module, name, dir: module_dir, files, all, dry_run };
+            let mut staged = crate::testkit::extract_testkit_staged(start, &opts).map_err(Failure::from)?;
+            let mut install_summary = None;
+            if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
+                let prev_lock = std::fs::read(loaded.root.join(crate::lockfile::LOCK_FILE)).ok();
+                let (res, written_lock) =
+                    install::install_tracking_lock(&loaded, &loaded_graph, InstallOptions::default());
+                let mut summary = match res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let root = loaded.root.clone();
+                        staged.rollback();
+                        install::rollback_lockfile(&root, prev_lock.as_deref(), written_lock.as_deref());
+                        return Err(Failure::from(e));
+                    }
+                };
+                staged.report.warnings.extend(summary.warnings.iter().cloned());
+                let refresh_target = Lockfile::read(&loaded.root)
+                    .ok()
+                    .flatten()
+                    .and_then(|lock| install::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj)));
+                ide::refresh_for_report(refresh_target, Some(&mut summary), &mut staged.report.warnings);
+                install_summary = Some(summary);
+            }
+            let report = staged.finish();
             if json {
-                render::print_json(&report)?;
+                render::print_json(&TestkitJsonReport { report: &report, install: install_summary })?;
             } else {
                 render::print_extract_testkit(&report)?;
             }

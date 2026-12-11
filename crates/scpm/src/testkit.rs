@@ -15,11 +15,10 @@ use crate::convert::{ConvertError, Move};
 use crate::diag::slash_path;
 use crate::graph::Graph;
 use crate::import::render::render_module_yaml_with_header;
-use crate::install::{self, InstallOptions, InstallSummary};
 use crate::journal::Writer;
 use crate::version::{Ver, VersionSpec};
 use crate::workspace::{self, Module, Workspace, valid_module_name};
-use crate::{ide, yaml_edit};
+use crate::yaml_edit;
 
 #[derive(Debug, Default, Clone)]
 pub struct ExtractTestkitOptions {
@@ -35,8 +34,6 @@ pub struct ExtractTestkitOptions {
     pub all: bool,
     /// Show the extraction plan without writing or moving any files.
     pub dry_run: bool,
-    /// Edit manifests and move files without running `scpm install`.
-    pub no_install: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -53,10 +50,30 @@ pub struct ExtractTestkitReport {
     pub created: Vec<String>,
     pub updated: Vec<String>,
     pub rewritten_dependents: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub install: Option<InstallSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Result of applying a testkit extraction before optional post-convert install / IDE refresh.
+/// Call [`Self::finish`] once post-extraction steps succeed, or [`Self::rollback`] if they fail.
+pub(crate) struct StagedTestkit {
+    pub report: ExtractTestkitReport,
+    pub workspace: Option<(Workspace, Graph)>,
+    writer: Writer,
+    prune_dir: Option<PathBuf>,
+}
+
+impl StagedTestkit {
+    pub(crate) fn finish(self) -> ExtractTestkitReport {
+        if let Some(dir) = &self.prune_dir {
+            prune_empty_dirs(dir);
+        }
+        self.report
+    }
+
+    pub(crate) fn rollback(mut self) {
+        self.writer.undo();
+    }
 }
 
 const ROOT_ONLY: &[&str] = &[".scpm", ".git", ".gitignore", ".bsp", ".idea", ".metals", "scpm-lock.yaml"];
@@ -82,8 +99,13 @@ struct FileSummary {
     text: String,
 }
 
-/// Extracts shared test helpers from a module into a dedicated testkit module.
-pub fn extract_testkit(start: &Path, opts: &ExtractTestkitOptions) -> Result<ExtractTestkitReport, ConvertError> {
+/// Extracts shared test helpers from a module into a dedicated testkit module, returning a
+/// [`StagedTestkit`] so callers can run post-convert install/IDE refresh before finalizing or
+/// rolling back on failure.
+pub(crate) fn extract_testkit_staged(
+    start: &Path,
+    opts: &ExtractTestkitOptions,
+) -> Result<StagedTestkit, ConvertError> {
     let (root, workspace_file) = workspace::find_root(start).map_err(ConvertError::Project)?;
     if workspace_file.is_none() {
         return Err(ConvertError::Usage(format!(
@@ -222,19 +244,23 @@ pub fn extract_testkit(start: &Path, opts: &ExtractTestkitOptions) -> Result<Ext
     }
 
     if opts.dry_run {
-        return Ok(ExtractTestkitReport {
-            root,
-            dry_run: true,
-            source_module: source_mod.name.clone(),
-            testkit_module: testkit_name,
-            testkit_dir,
-            files_moved,
-            files_kept,
-            created,
-            updated,
-            rewritten_dependents,
-            install: None,
-            warnings,
+        return Ok(StagedTestkit {
+            report: ExtractTestkitReport {
+                root,
+                dry_run: true,
+                source_module: source_mod.name.clone(),
+                testkit_module: testkit_name,
+                testkit_dir,
+                files_moved,
+                files_kept,
+                created,
+                updated,
+                rewritten_dependents,
+                warnings,
+            },
+            workspace: None,
+            writer: Writer::default(),
+            prune_dir: None,
         });
     }
 
@@ -272,42 +298,25 @@ pub fn extract_testkit(start: &Path, opts: &ExtractTestkitOptions) -> Result<Ext
         }
     };
 
-    // Best-effort cleanup and optional install; roll back everything if `scpm install` fails.
-    let install = if opts.no_install {
-        None
-    } else {
-        let summary = match install::install(&loaded, &loaded_graph, InstallOptions::default()) {
-            Ok(s) => s,
-            Err(e) => {
-                w.undo();
-                return Err(ConvertError::Install(e));
-            }
-        };
-        if let Ok(Some(lock)) = crate::lockfile::Lockfile::read(&loaded.root)
-            && let Ok((proj, _)) = install::host_projection(&lock)
-        {
-            let refreshed = ide::refresh(&loaded, &proj);
-            warnings.extend(refreshed.warnings);
-        }
-        warnings.extend(summary.warnings.iter().cloned());
-        Some(summary)
-    };
+    let prune_dir = root.join(&source_mod.dir).join("src/test");
 
-    prune_empty_dirs(&root.join(&source_mod.dir).join("src/test"));
-
-    Ok(ExtractTestkitReport {
-        root,
-        dry_run: false,
-        source_module: source_mod.name.clone(),
-        testkit_module: testkit_name,
-        testkit_dir,
-        files_moved,
-        files_kept,
-        created,
-        updated,
-        rewritten_dependents,
-        install,
-        warnings,
+    Ok(StagedTestkit {
+        report: ExtractTestkitReport {
+            root,
+            dry_run: false,
+            source_module: source_mod.name.clone(),
+            testkit_module: testkit_name,
+            testkit_dir,
+            files_moved,
+            files_kept,
+            created,
+            updated,
+            rewritten_dependents,
+            warnings,
+        },
+        workspace: Some((loaded, loaded_graph)),
+        writer: w,
+        prune_dir: Some(prune_dir),
     })
 }
 
@@ -990,6 +999,10 @@ fn prune_empty_dirs(dir: &Path) {
 mod tests {
     use super::*;
 
+    fn extract_testkit(start: &Path, opts: &ExtractTestkitOptions) -> Result<ExtractTestkitReport, ConvertError> {
+        extract_testkit_staged(start, opts).map(StagedTestkit::finish)
+    }
+
     #[test]
     fn analyzes_helpers_vs_concrete_suites() {
         let helper = analyze_source(
@@ -1062,7 +1075,7 @@ mod tests {
         // Dry run must leave disk completely unchanged.
         let dry = extract_testkit(
             root,
-            &ExtractTestkitOptions { module: "core".into(), dry_run: true, no_install: true, ..Default::default() },
+            &ExtractTestkitOptions { module: "core".into(), dry_run: true, ..Default::default() },
         )
         .unwrap();
         assert!(dry.dry_run);
@@ -1070,11 +1083,8 @@ mod tests {
         assert!(!root.join("modules/core-testkit").exists());
 
         // Real extract moves helpers, keeps CoreSuite, and rewrites manifests.
-        let report = extract_testkit(
-            root,
-            &ExtractTestkitOptions { module: "core".into(), no_install: true, ..Default::default() },
-        )
-        .unwrap();
+        let report =
+            extract_testkit(root, &ExtractTestkitOptions { module: "core".into(), ..Default::default() }).unwrap();
         assert!(!report.dry_run);
         assert_eq!(report.rewritten_dependents, vec!["app"]);
         assert!(root.join("modules/core-testkit/scpm.yaml").is_file());
@@ -1110,12 +1120,9 @@ mod tests {
             fs::create_dir_all(root.join("modules").join(m).join("src/test/scala")).unwrap();
             fs::write(root.join("modules").join(m).join("scpm.yaml"), cfg).unwrap();
         }
-        let err = extract_testkit(
-            root,
-            &ExtractTestkitOptions { module: "b".into(), no_install: true, ..Default::default() },
-        )
-        .unwrap_err()
-        .to_string();
+        let err = extract_testkit(root, &ExtractTestkitOptions { module: "b".into(), ..Default::default() })
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("extract `a` first"), "{err}");
     }
 
@@ -1147,11 +1154,8 @@ mod tests {
         )
         .unwrap();
 
-        let report = extract_testkit(
-            root,
-            &ExtractTestkitOptions { module: "core".into(), no_install: true, ..Default::default() },
-        )
-        .unwrap();
+        let report =
+            extract_testkit(root, &ExtractTestkitOptions { module: "core".into(), ..Default::default() }).unwrap();
         assert!(root.join("modules/core/src/test/scala/CoreSuite.scala").is_file());
         assert!(root.join("modules/core-testkit/src/main/scala/Helper.scala").is_file());
         let tk_yaml = fs::read_to_string(root.join("modules/core-testkit/scpm.yaml")).unwrap();
