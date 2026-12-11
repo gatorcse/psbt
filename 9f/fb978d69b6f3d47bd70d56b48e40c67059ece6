@@ -1,0 +1,50 @@
+crates/scpm/src/bsp/debug.rs
+  h_1f1269b1d0739b 14,16
+crates/scpm/src/bsp/model.rs
+  h_1f1269b1d0739b 12,14
+crates/scpm/src/bsp/targets.rs
+  h_1f1269b1d0739b 9,11
+crates/scpm/src/cli/args.rs
+  h_1f1269b1d0739b 206-207,588-606
+crates/scpm/src/cli/deps.rs
+  h_1f1269b1d0739b 8-10,15,293,310
+crates/scpm/src/compile/mod.rs
+  h_1f1269b1d0739b 22-23
+crates/scpm/src/console.rs
+  h_1f1269b1d0739b 8-9
+crates/scpm/src/deps/mod.rs
+  h_1f1269b1d0739b 30,32
+crates/scpm/src/ide/idea.rs
+  h_1f1269b1d0739b 37-38
+crates/scpm/src/ide/metals.rs
+  h_1f1269b1d0739b 35-36
+crates/scpm/src/install/fetch.rs
+  h_1f1269b1d0739b 7,11
+crates/scpm/src/install/mod.rs
+  h_1f1269b1d0739b 14-16,21
+crates/scpm/src/install/plan.rs
+  h_1f1269b1d0739b 9,16
+crates/scpm/src/install/tests.rs
+  h_1f1269b1d0739b 9
+crates/scpm/src/lockfile.rs
+  h_1f1269b1d0739b 6,10-11,77-143,625-659
+crates/scpm/src/mcp/tools.rs
+  h_1f1269b1d0739b 11-12,272
+crates/scpm/src/testing.rs
+  h_1f1269b1d0739b 18-19
+crates/scpm/src/toolchain.rs
+  h_1f1269b1d0739b 9-10
+crates/scpm/src/why.rs
+  h_1f1269b1d0739b 15-16
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9ffb978d69b6f3d47bd70d56b48e40c67059ece6",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
