@@ -1,0 +1,21 @@
+crates/scpm/src/import/sbt_plugin.rs
+  s_a3a5c144a69952::t_8a321b9a9c8adf 275,280-287,838,843-850
+crates/scpm/tests/integration/import.rs
+  s_a3a5c144a69952::t_9ab247aad0152d 541,552,573,634-635
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bcf50ff4ee10863f6e8f2a16012a494e262e7df1",
+  "prompts": {},
+  "sessions": {
+    "s_a3a5c144a69952": {
+      "agent_id": {
+        "tool": "claude",
+        "id": "17042c66-91a5-4f8a-bf5a-53d04f8f5ce7",
+        "model": "unknown"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
