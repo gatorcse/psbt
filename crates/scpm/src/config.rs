@@ -111,6 +111,10 @@ pub struct WorkspaceFile {
     pub policy: Policy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub versioning: Option<Versioning>,
+    /// Default working directory for forked test JVMs: `module` (default) or `workspace`
+    /// (workspace root). Modules and variants may override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_working_dir: Option<TestWorkingDir>,
     #[serde(default)]
     pub lock: LockSettings,
     /// IDE project files that a non-frozen `scpm install` keeps up to date (design §10).
@@ -449,6 +453,9 @@ pub struct ModuleFile {
     pub publish: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version_scheme: Option<VersionScheme>,
+    /// Working directory for forked test JVMs: `module` (default) or `workspace` (workspace root).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_working_dir: Option<TestWorkingDir>,
     /// Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub variants: IndexMap<String, ModuleFile>,
@@ -467,6 +474,17 @@ pub enum VersionScheme {
     Pvp,
     Strict,
     Always,
+}
+
+/// Working directory for forked test JVMs (`scpm test`, BSP, and IDE runners).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "kebab-case")]
+pub enum TestWorkingDir {
+    /// Run tests with the module's directory as the working directory (default).
+    #[default]
+    Module,
+    /// Run tests with the workspace root as the working directory.
+    Workspace,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]

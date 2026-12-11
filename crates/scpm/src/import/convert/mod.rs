@@ -29,7 +29,7 @@ use deps::set_dep_version;
 use options::{merge_compile_test_list, merge_compile_test_map};
 use repos::{collect_overrides, collect_repositories};
 use snapshots::{NormalizedSnapshot, build_module_file, normalize_snapshots};
-use sources::{compute_modules_patterns, is_empty_aggregate, relative_dir};
+use sources::{compute_modules_patterns, is_empty_aggregate, is_empty_non_aggregate, relative_dir};
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePlan {
@@ -204,7 +204,9 @@ fn classify_projects<'a>(
     let mut depended_on_ids: HashSet<&str> = HashSet::new();
     for p in &export.projects {
         for d in &p.dependencies {
-            depended_on_ids.insert(d.project.as_str());
+            if deps::has_classpath_project_dep(d.configuration.as_deref()) {
+                depended_on_ids.insert(d.project.as_str());
+            }
         }
     }
 
@@ -264,6 +266,19 @@ fn classify_projects<'a>(
                 help: None,
             });
             skipped_projects.insert(proj.id.clone(), format!("unsupported Scala version: {found}"));
+            continue;
+        }
+
+        if export.projects.len() > 1 && is_empty_non_aggregate(root, &rel_dir, proj, &depended_on_ids) {
+            warnings.push(ImportWarning {
+                scope: proj.id.clone(),
+                message: format!(
+                    "skipped empty sbt project `{}` (no sources, resources, `mainClass`, or dependencies)",
+                    proj.id
+                ),
+                help: None,
+            });
+            skipped_projects.insert(proj.id.clone(), "empty project".to_string());
             continue;
         }
 
@@ -823,5 +838,118 @@ mod tests {
         let ws = plan.workspace.unwrap();
         assert!(!ws.overrides.contains_key("org.scala-lang::scala3-compiler"));
         assert_eq!(ws.overrides.get("org.scala-lang.modules::scala-xml").map(|v| v.as_str()), Some("2.4.0"));
+    }
+
+    #[test]
+    fn skips_non_classpath_project_deps_empty_root_and_empty_unidocs_module() {
+        use crate::import::sbt_export::SbtProjectDep;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("core/src/main/scala")).unwrap();
+        fs::write(root.join("core/src/main/scala/Core.scala"), "object Core\n").unwrap();
+        fs::create_dir_all(root.join("scalafix-internal/src/main/scala")).unwrap();
+        fs::write(root.join("scalafix-internal/src/main/scala/Rule.scala"), "object Rule\n").unwrap();
+        fs::create_dir_all(root.join("res-only/src/main/resources")).unwrap();
+        fs::write(root.join("res-only/src/main/resources/app.conf"), "k = 1\n").unwrap();
+
+        let export = SbtBuildExport {
+            sbt_version: "1.10.7".into(),
+            root_base: root.display().to_string(),
+            root_project_id: "root".into(),
+            projects: vec![
+                SbtProjectExport {
+                    id: "root".into(),
+                    name: "root".into(),
+                    base: root.display().to_string(),
+                    is_root: true,
+                    aggregate: vec!["core".into()],
+                    dependencies: vec![SbtProjectDep {
+                        project: "scalafixInternalRules".into(),
+                        configuration: Some("scalafix".into()),
+                    }],
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "unidocs".into(),
+                    name: "otel4s-docs".into(),
+                    base: root.join("docs").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot {
+                        scala_version: Some("2.13.18".into()),
+                        library_dependencies: vec![SbtModuleDep {
+                            organization: "org.typelevel".into(),
+                            name: "scalac-compat-annotation".into(),
+                            revision: "0.1.4".into(),
+                            cross_version: "binary".into(),
+                            configurations: Some("provided".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "core".into(),
+                    name: "core".into(),
+                    base: root.join("core").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    dependencies: vec![SbtProjectDep {
+                        project: "scalafixInternalRules".into(),
+                        configuration: Some("scalafix".into()),
+                    }],
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "scalafixInternalRules".into(),
+                    name: "scalafix-internal".into(),
+                    base: root.join("scalafix-internal").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "resOnly".into(),
+                    name: "res-only".into(),
+                    base: root.join("res-only").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let plan = plan_import(root, &export, &ImportOptions::default()).unwrap();
+        assert_eq!(plan.skipped_aggregates, vec!["root"]);
+        let names: Vec<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["core", "scalafix-internal", "res-only"]);
+        let core = plan.modules.iter().find(|m| m.name == "core").unwrap();
+        assert!(core.file.dependencies.is_empty(), "scalafix dep must not become compile dep: {:?}", core.file);
+        assert!(
+            plan.warnings.iter().any(|w| w.scope == "unidocs" && w.message.contains("skipped empty sbt project")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.scope == "core" && w.message.contains("unsupported sbt configuration `scalafix`")),
+            "{:?}",
+            plan.warnings
+        );
     }
 }

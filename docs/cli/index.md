@@ -19,7 +19,7 @@ Commands:
   graph      Print the module graph
   install    Lock stale variants and restore every locked artifact into the coursier cache
   compile    Compile modules (and what they depend on). Unchanged variants are skipped without a JVM
-  test       Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports). Tests run with the module directory as their working directory
+  test       Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports). Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root)
   ci         What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build
   run        Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would
   console    Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s)
@@ -62,7 +62,7 @@ Options:
 | [`scpm graph`](/cli/graph) | Print the module graph |
 | [`scpm install`](/cli/install) | Lock stale variants and restore every locked artifact into the coursier cache |
 | [`scpm compile`](/cli/compile) | Compile modules (and what they depend on). Unchanged variants are skipped without a JVM |
-| [`scpm test`](/cli/test) | Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/&lt;id&gt;/test-reports). Tests run with the module directory as their working directory |
+| [`scpm test`](/cli/test) | Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/&lt;id&gt;/test-reports). Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root) |
 | [`scpm ci`](/cli/ci) | What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build |
 | [`scpm run`](/cli/run) | Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would |
 | [`scpm console`](/cli/console) | Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s) |

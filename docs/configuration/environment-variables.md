@@ -11,6 +11,8 @@
 | `SCPM_NO_DAEMON` | Set to any non-empty value other than `"0"` to disable the shared compile daemon |
 | `SCPM_DAEMON_DIR` | Override directory for shared daemon sockets, locks, metadata, and logs |
 | `SCPM_DAEMON_HEAP` | Override daemon JVM `-Xmx` heap size (default `4g`, minimum `16m`; sets `SoftMaxHeapSize` to half) |
+| `SCPM_WORKER_HEAP` | Override foreground compile-worker JVM `-Xmx` heap size (minimum `16m`) |
+| `SCPM_WORKER_STACK` | Override compile-worker and daemon JVM `-Xss` thread stack size (default `8m`, minimum `256k`) |
 | `SCPM_DAEMON_IDLE_SECS` | Idle timeout in seconds before a shared daemon shuts down (default `3600`) |
 | `SCPM_NO_AOT` | Set to any non-empty value other than `"0"` to disable JDK 25+ Leyden AOT caching |
 | `SCPM_AOT_DIR` | Override directory for Project Leyden `.aot` cache files (default `<cache>/scpm/aot`) |

@@ -575,6 +575,7 @@ fn build_variant(
         out_dir,
         publish: cfg.publish.unwrap_or(false),
         version_scheme: cfg.version_scheme,
+        test_working_dir: cfg.test_working_dir.or(ctx.config.test_working_dir).unwrap_or_default(),
         tasks,
     };
     diags.into_result(variant)

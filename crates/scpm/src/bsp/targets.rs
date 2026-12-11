@@ -241,11 +241,7 @@ impl Server {
             let test = tests || r.test;
             let classpath = runtime_classpath_unchecked(&tc, v, test).map_err(internal)?;
             let cwd = if tests {
-                model
-                    .ws
-                    .module(&v.module)
-                    .map(|m| model.display_root.join(&m.dir))
-                    .unwrap_or_else(|| model.display_root.clone())
+                model.ws.test_working_dir_under(&model.display_root, v)
             } else {
                 model.display_root.clone()
             };

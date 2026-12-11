@@ -55,6 +55,8 @@ impl VariantOut {
     pub const TEST_FINGERPRINT_FILE: &str = "test-fingerprint";
     pub const DIAGNOSTICS_FILE: &str = "fingerprint.diagnostics.json";
     pub const TEST_DIAGNOSTICS_FILE: &str = "test-fingerprint.diagnostics.json";
+    pub const RESOURCES_MANIFEST_FILE: &str = "resources.manifest";
+    pub const TEST_RESOURCES_MANIFEST_FILE: &str = "test-resources.manifest";
     pub const TEST_CLASSES_CACHE_FILE: &str = "test-classes.json";
     pub const TEST_REPORTS_DIR: &str = "test-reports";
     pub const TEST_CLASSES_TMP_PREFIX: &str = ".test-classes.";
@@ -123,6 +125,18 @@ impl VariantOut {
         if test { self.test_diagnostics() } else { self.diagnostics() }
     }
 
+    pub fn resources_manifest(&self) -> PathBuf {
+        self.dir.join(Self::RESOURCES_MANIFEST_FILE)
+    }
+
+    pub fn test_resources_manifest(&self) -> PathBuf {
+        self.dir.join(Self::TEST_RESOURCES_MANIFEST_FILE)
+    }
+
+    pub fn resources_manifest_for(&self, test: bool) -> PathBuf {
+        if test { self.test_resources_manifest() } else { self.resources_manifest() }
+    }
+
     pub fn test_classes_cache(&self) -> PathBuf {
         self.dir.join(Self::TEST_CLASSES_CACHE_FILE)
     }
@@ -154,11 +168,12 @@ impl VariantOut {
                 self.test_classes_cache(),
                 self.test_analysis(),
                 self.test_classes(),
+                self.test_resources_manifest(),
                 self.test_diagnostics(),
                 self.test_reports(),
             ]
         } else {
-            vec![self.fingerprint(), self.analysis(), self.classes(), self.diagnostics()]
+            vec![self.fingerprint(), self.analysis(), self.classes(), self.resources_manifest(), self.diagnostics()]
         };
         let mut failed = Vec::new();
         for p in paths {

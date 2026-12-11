@@ -59,6 +59,7 @@ function formatSchemaType(prop, defs) {
     if (refName === 'OneOrMany') return 'Ver | Ver[]'
     if (refName === 'DepSpec') return 'Ver | DepDetails'
     if (refName === 'Platform') return '`jvm` | `js` | `native`'
+    if (refName === 'TestWorkingDir') return '`module` | `workspace`'
     if (refName === 'VersionScheme') return '`early-semver` | `semver-spec` | `pvp` | `strict` | `always`'
     if (refName === 'Repository') return '`central` | RepositoryDef'
     if (refName === 'Credentials') return 'string | { user, password }'

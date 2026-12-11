@@ -23,7 +23,7 @@ scpm test --timeout 120 --frozen
 
 <!-- BEGIN:CLI:test -->
 ```text
-Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports). Tests run with the module directory as their working directory
+Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports). Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root)
 
 Usage: scpm test [OPTIONS] [TARGETS]...
 

@@ -2032,6 +2032,126 @@ fn console_single_module_omits_target_inherits_cwd_and_loads_provided_and_runtim
     assert!(stdout.contains(&format!("solo-ok|org.slf4j.Logger|42|{}", expected_cwd.display())), "stdout:\n{stdout}");
 }
 
+#[test]
+fn test_get_resource_root_resolves_test_resources_and_updates_incrementally() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let app_dir = ws.path().join("modules/app");
+    let mut app_yaml = fs::read_to_string(app_dir.join("scpm.yaml")).unwrap();
+    app_yaml.push_str("testResources:\n  - src/test/resources\n  - src/test/extra-resources\n");
+    fs::write(app_dir.join("scpm.yaml"), app_yaml).unwrap();
+    fs::create_dir_all(app_dir.join("src/test/resources")).unwrap();
+    fs::create_dir_all(app_dir.join("src/test/extra-resources")).unwrap();
+    fs::write(app_dir.join("src/test/resources/testresource.txt"), "hello-root").unwrap();
+    fs::write(app_dir.join("src/test/extra-resources/extra.txt"), "hello-extra").unwrap();
+    fs::write(
+        app_dir.join("src/test/scala/app/ResourceRootSuite.scala"),
+        concat!(
+            "package app\n",
+            "import java.nio.file.{Files, Paths}\n",
+            "class ResourceRootSuite extends munit.FunSuite:\n",
+            "  test(\"getResource('/') resolves testResources\") {\n",
+            "    val url = getClass.getResource(\"/\")\n",
+            "    assert(url != null)\n",
+            "    val root = Paths.get(url.toURI)\n",
+            "    val expected = sys.props(\"expected.res\")\n",
+            "    assertEquals(Files.readString(root.resolve(\"testresource.txt\")), expected)\n",
+            "    assertEquals(Files.readString(root.resolve(\"extra.txt\")), \"hello-extra\")\n",
+            "    val urls = scala.jdk.CollectionConverters.EnumerationHasAsScala(getClass.getClassLoader.getResources(\"testresource.txt\")).asScala.toList\n",
+            "    assertEquals(urls.size, 1, s\"expected no duplicate classpath resources: $urls\")\n",
+            "  }\n",
+        ),
+    )
+    .unwrap();
+
+    scpm(ws.path())
+        .args(["test", "app@jvm-3", "--suite", "app.ResourceRootSuite", "--jvm-opt", "-Dexpected.res=hello-root"])
+        .assert()
+        .success();
+
+    // Edit only a resource file (Scala sources unchanged); `scpm test` must sync it on UpToDate.
+    fs::write(app_dir.join("src/test/resources/testresource.txt"), "hello-updated").unwrap();
+    scpm(ws.path())
+        .args(["test", "app@jvm-3", "--suite", "app.ResourceRootSuite", "--jvm-opt", "-Dexpected.res=hello-updated"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn test_working_dir_defaults_to_module_and_supports_workspace_root() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let app_dir = ws.path().join("modules/app");
+    fs::write(ws.path().join("ws-marker.txt"), "root").unwrap();
+    fs::write(app_dir.join("mod-marker.txt"), "module").unwrap();
+    fs::write(
+        app_dir.join("src/test/scala/app/CwdSuite.scala"),
+        concat!(
+            "package app\n",
+            "import java.nio.file.{Files, Path}\n",
+            "class CwdSuite extends munit.FunSuite:\n",
+            "  test(\"working directory\") {\n",
+            "    val expected = Path.of(sys.props(\"expected.cwd\")).toRealPath()\n",
+            "    val actual = Path.of(\".\").toRealPath()\n",
+            "    assertEquals(actual, expected)\n",
+            "    val marker = sys.props(\"expected.marker\")\n",
+            "    assert(Files.isRegularFile(Path.of(marker)), s\"missing $marker in $actual\")\n",
+            "  }\n",
+        ),
+    )
+    .unwrap();
+
+    // Default (`module`): `scpm config --json` reports `module` and `scpm test` runs in `modules/app`.
+    let cfg_out =
+        scpm(ws.path()).args(["--json", "config", "app@jvm-3"]).assert().success().get_output().stdout.clone();
+    let cfg: Value = serde_json::from_slice(&cfg_out).unwrap();
+    assert_eq!(cfg[0]["testWorkingDir"], "module");
+
+    let mod_real = app_dir.canonicalize().unwrap();
+    scpm(ws.path())
+        .args([
+            "test",
+            "app@jvm-3",
+            "--suite",
+            "app.CwdSuite",
+            "--jvm-opt",
+            &format!("-Dexpected.cwd={}", mod_real.display()),
+            "--jvm-opt",
+            "-Dexpected.marker=mod-marker.txt",
+        ])
+        .assert()
+        .success();
+
+    // Opt-in (`workspace`): `scpm config --json` reports `workspace` and `scpm test` runs in workspace root.
+    let mut app_yaml = fs::read_to_string(app_dir.join("scpm.yaml")).unwrap();
+    app_yaml.push_str("testWorkingDir: workspace\n");
+    fs::write(app_dir.join("scpm.yaml"), app_yaml).unwrap();
+
+    let cfg_out2 =
+        scpm(ws.path()).args(["--json", "config", "app@jvm-3"]).assert().success().get_output().stdout.clone();
+    let cfg2: Value = serde_json::from_slice(&cfg_out2).unwrap();
+    assert_eq!(cfg2[0]["testWorkingDir"], "workspace");
+
+    let ws_real = ws.path().canonicalize().unwrap();
+    scpm(ws.path())
+        .args([
+            "test",
+            "app@jvm-3",
+            "--suite",
+            "app.CwdSuite",
+            "--jvm-opt",
+            &format!("-Dexpected.cwd={}", ws_real.display()),
+            "--jvm-opt",
+            "-Dexpected.marker=ws-marker.txt",
+        ])
+        .assert()
+        .success();
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

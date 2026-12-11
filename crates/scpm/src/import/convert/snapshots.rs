@@ -14,8 +14,8 @@ use crate::workspace::ScalaVersion;
 use super::super::ImportWarning;
 use super::super::sbt_export::{SbtProjectExport, SbtVariantSnapshot};
 use super::deps::{
-    build_dep_spec, format_coord, is_auto_scala_dep, is_internal_sbt_config, parse_external_dep_scopes,
-    parse_project_dep_scopes,
+    build_dep_spec, format_coord, has_classpath_project_dep, is_auto_scala_dep, is_internal_sbt_config,
+    parse_external_dep_scopes, parse_project_dep_scopes,
 };
 use super::options::{clean_scalac_options, diff_option_lists, extract_javac_release, strip_semanticdb_flags};
 use super::sources::{compute_custom_dirs, default_source_dirs};
@@ -306,6 +306,9 @@ fn collect_project_deps(
                 out.scope_map_mut(DepScope::from_scope(sc))
                     .insert(target_mod.clone(), DepSpec::Version(Ver(spec.into())));
             }
+        } else if !has_classpath_project_dep(dep.configuration.as_deref()) {
+            let _ =
+                parse_project_dep_scopes(&proj.id, &dep.project, &dep.project, dep.configuration.as_deref(), warnings);
         } else if let Some(reason) = skipped_projects.get(&dep.project) {
             warnings.push(ImportWarning {
                 scope: proj.id.clone(),

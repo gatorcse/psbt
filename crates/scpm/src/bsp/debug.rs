@@ -200,11 +200,7 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
     let v = model.variant(&target);
     let mut env: HashMap<String, String> = v.env.iter().map(|(k, val)| (k.clone(), val.clone())).collect();
     merge_env(&mut env, &params["environmentVariables"]);
-    let module_dir = model
-        .ws
-        .module(&v.module)
-        .map(|m| model.display_root.join(&m.dir))
-        .unwrap_or_else(|| model.display_root.clone());
+    let test_cwd = model.ws.test_working_dir_under(&model.display_root, v);
 
     match params["dataKind"].as_str() {
         Some("scala-attach-remote") => Ok(LaunchConfig {
@@ -266,7 +262,7 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
                 arguments: Vec::new(),
                 jvm_options: v.jvm_options.clone(),
                 env,
-                working_directory: module_dir,
+                working_directory: test_cwd,
                 test_filters: filters,
                 test_names: Vec::new(),
             })
@@ -303,7 +299,7 @@ fn parse_launch_config(model: &Model, params: &Value) -> Rpc<LaunchConfig> {
                 .as_str()
                 .or_else(|| params["workingDirectory"].as_str())
                 .map(uri_or_path)
-                .unwrap_or(module_dir);
+                .unwrap_or(test_cwd);
             Ok(LaunchConfig {
                 mode: "test",
                 target,

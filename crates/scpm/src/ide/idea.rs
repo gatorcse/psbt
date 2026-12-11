@@ -375,8 +375,8 @@ struct ModuleXml<'a> {
     libraries: Vec<(String, Option<&'static str>)>,
     modules: Vec<(String, Option<&'static str>)>,
     /// Upstream variants that aren't IntelliJ modules: (variant id, classes dir, scope).
-    /// Its roots are the classes directory and the variant's resource directories, as on scpm's
-    /// runtime classpath (scpm doesn't copy resources into `classes`).
+    /// Its roots are the classes directory (which receives synced resources on compile) and the
+    /// variant's resource directories (available even before compile), matching scpm's runtime classpath.
     module_libraries: Vec<(String, Vec<PathBuf>, Option<&'static str>)>,
     excludes: Vec<PathBuf>,
     /// Directories outside the module directory that another module already has as a content

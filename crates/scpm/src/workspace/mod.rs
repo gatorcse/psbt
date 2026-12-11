@@ -19,8 +19,8 @@ use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 
 use crate::config::{
-    MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, VersionScheme, WORKSPACE_FILE, WORKSPACE_IDE_KEYS,
-    WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
+    MODULE_FILE, ModuleFile, ModuleIde, Repository, TaskDef, TestWorkingDir, VersionScheme, WORKSPACE_FILE,
+    WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS, WorkspaceFile, WorkspaceIde,
 };
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths};
@@ -115,6 +115,7 @@ pub struct Variant {
     pub publish: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version_scheme: Option<VersionScheme>,
+    pub test_working_dir: TestWorkingDir,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub tasks: IndexMap<String, TaskDef>,
 }
@@ -268,6 +269,21 @@ impl Workspace {
 
     pub fn module(&self, name: &str) -> Option<&Module> {
         self.modules.iter().find(|m| m.name == name)
+    }
+
+    /// Working directory for `v`'s tests under `base_root` (`ws.root`, or BSP's `display_root`).
+    pub fn test_working_dir_under(&self, base_root: &Path, v: &Variant) -> PathBuf {
+        match v.test_working_dir {
+            TestWorkingDir::Module => {
+                self.module(&v.module).map(|m| base_root.join(&m.dir)).unwrap_or_else(|| base_root.to_path_buf())
+            }
+            TestWorkingDir::Workspace => base_root.to_path_buf(),
+        }
+    }
+
+    /// Working directory for `v`'s tests: the module directory or the workspace root.
+    pub fn test_working_dir(&self, v: &Variant) -> PathBuf {
+        self.test_working_dir_under(&self.root, v)
     }
 
     /// Repositories in resolution order; `[central]` when none are configured.
@@ -1063,5 +1079,39 @@ mod tests {
             let err = load(root).unwrap_err().to_string();
             assert!(err.contains("`workspace:test` is only allowed in `testDependencies`"), "{scope_key}: {err}");
         }
+    }
+
+    #[test]
+    fn test_working_dir_defaults_to_module_and_inherits_with_overrides() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join(WORKSPACE_FILE),
+            "toolchain: {scala: '3.9.0'}\ntestWorkingDir: workspace\nmodules: ['modules/*']\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("modules/inherited")).unwrap();
+        fs::write(root.join("modules/inherited/scpm.yaml"), "").unwrap();
+        fs::create_dir_all(root.join("modules/overridden")).unwrap();
+        fs::write(root.join("modules/overridden/scpm.yaml"), "testWorkingDir: module\n").unwrap();
+
+        let ws = load(root).unwrap();
+        let inherited = ws.variant("inherited@jvm-3").unwrap();
+        let overridden = ws.variant("overridden@jvm-3").unwrap();
+        assert_eq!(inherited.test_working_dir, TestWorkingDir::Workspace);
+        assert_eq!(overridden.test_working_dir, TestWorkingDir::Module);
+        assert_eq!(ws.test_working_dir(inherited), ws.root);
+        assert_eq!(ws.test_working_dir(overridden), ws.root.join("modules/overridden"));
+
+        // Without workspace setting, default is `module` unless module sets `workspace`.
+        fs::write(root.join(WORKSPACE_FILE), "toolchain: {scala: '3.9.0'}\nmodules: ['modules/*']\n").unwrap();
+        fs::write(root.join("modules/overridden/scpm.yaml"), "testWorkingDir: workspace\n").unwrap();
+        let ws2 = load(root).unwrap();
+        let def_v = ws2.variant("inherited@jvm-3").unwrap();
+        let ws_v = ws2.variant("overridden@jvm-3").unwrap();
+        assert_eq!(def_v.test_working_dir, TestWorkingDir::Module);
+        assert_eq!(ws_v.test_working_dir, TestWorkingDir::Workspace);
+        assert_eq!(ws2.test_working_dir(def_v), ws2.root.join("modules/inherited"));
+        assert_eq!(ws2.test_working_dir(ws_v), ws2.root);
     }
 }
