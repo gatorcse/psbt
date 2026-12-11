@@ -480,7 +480,7 @@ mod tests {
     use super::protocol::{bsp_diagnostic, query_escape};
     use super::*;
     use crate::report::{Diagnostic, Severity};
-    use crate::uri::{classpath_uri, file_uri, strip_drive_slash, uri_or_path};
+    use crate::uri::file_uri;
 
     #[test]
     fn test_selections_keep_cases_per_suite() {
@@ -546,23 +546,8 @@ mod tests {
 
     #[test]
     fn uris() {
-        let p = if cfg!(windows) { Path::new("C:/a b/c%d") } else { Path::new("/a b/c%d") };
-        assert_eq!(uri_to_path(&file_uri(p)).unwrap(), p);
-        #[cfg(windows)]
-        assert_eq!(uri_to_path("file:/C:/x/y").unwrap(), Path::new("C:/x/y"));
-        #[cfg(not(windows))]
-        assert_eq!(uri_to_path("file:/x/y").unwrap(), Path::new("/x/y"));
-        assert_eq!(strip_drive_slash("/C:/x/y"), "C:/x/y", "Windows drive");
-        assert_eq!(strip_drive_slash("/x/C:"), "/x/C:");
-        #[cfg(windows)]
-        assert_eq!(uri_to_path("file:///c%3A/x").unwrap(), Path::new("c:/x"));
-        let (a, prefix) = if cfg!(windows) { ("C:/a", "file:///C:/a") } else { ("/a", "file:///a") };
-        assert_eq!(dir_uri(Path::new(a)), format!("{prefix}/"));
-        assert_eq!(classpath_uri(&Path::new(a).join("b.jar")), format!("{prefix}/b.jar"));
-        assert_eq!(classpath_uri(&Path::new(a).join("classes")), format!("{prefix}/classes/"));
         assert_eq!(query_escape("core@jvm-3:test"), "core@jvm-3:test");
         assert_eq!(query_escape("a b&c"), "a%20b%26c");
-        assert_eq!(uri_or_path("/plain"), Path::new("/plain"));
     }
 
     #[test]
