@@ -1,0 +1,44 @@
+crates/scpm-jvm/Cargo.toml
+  h_1f1269b1d0739b 1-29
+crates/scpm-jvm/src/daemon/mod.rs
+  h_1f1269b1d0739b 22,93,253
+crates/scpm-jvm/src/worker.rs
+  h_1f1269b1d0739b 32,37,41,46,52,115,118,156,248,262,272,451,466,476,500,577,588,602,614,619,627,638,666,676,695-696,704,711,717,731,734,748,752,764,773
+crates/scpm-jvm/src/helpers.rs
+  h_1f1269b1d0739b 19,105,198,221
+.agents/skills/scpm-helper-jars/SKILL.md
+  h_1f1269b1d0739b 5-6
+Cargo.lock
+  h_1f1269b1d0739b 1604,1646-1660
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 34-35
+crates/scpm-jvm/src/daemon/server.rs
+  h_1f1269b1d0739b 116,136,142,361,497,513,534,551,556,560,585,606,616
+internal-docs/design.md
+  h_1f1269b1d0739b 797
+crates/scpm-jvm/src/aot.rs
+  h_1f1269b1d0739b 19,48,60,91,340,347
+crates/scpm-jvm/src/jdk.rs
+  h_1f1269b1d0739b 40,386-387,389,397-402,464-465
+crates/scpm-jvm/src/lib.rs
+  h_1f1269b1d0739b 1-10
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 17
+Cargo.toml
+  h_1f1269b1d0739b 15
+crates/scpm-jvm/src/classfile.rs
+  h_1f1269b1d0739b 8
+crates/scpm-jvm/src/rpc.rs
+  h_1f1269b1d0739b 207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "9ab64c8a1ced4ed352f537339c3c231baa516e7b",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
