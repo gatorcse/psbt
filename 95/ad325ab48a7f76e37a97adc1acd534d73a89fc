@@ -1,0 +1,42 @@
+.github/workflows/docs.yml
+  h_1f1269b1d0739b 8,18
+crates/scpm-model/Cargo.toml
+  h_1f1269b1d0739b 1-30
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 43-46
+crates/scpm-model/src/system.rs
+  h_1f1269b1d0739b 70
+Cargo.lock
+  h_1f1269b1d0739b 1604,1628-1646
+crates/scpm-model/src/workspace/mod.rs
+  h_1f1269b1d0739b 689,703
+Cargo.toml
+  h_1f1269b1d0739b 14
+crates/scpm/tests/integration/fixture_lock.rs
+  h_1f1269b1d0739b 142,146-147,153-159
+crates/scpm-model/src/diag.rs
+  h_1f1269b1d0739b 95
+crates/scpm-model/src/lockfile.rs
+  h_1f1269b1d0739b 92,102,469,473,475,478
+crates/scpm-model/src/lib.rs
+  h_1f1269b1d0739b 1-24
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 16
+.agents/skills/scpm-dev-loop/SKILL.md
+  h_1f1269b1d0739b 64
+.github/workflows/ci.yml
+  h_1f1269b1d0739b 113
+README.md
+  h_1f1269b1d0739b 140
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "95ad325ab48a7f76e37a97adc1acd534d73a89fc",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
