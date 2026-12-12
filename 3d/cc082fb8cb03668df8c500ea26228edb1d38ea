@@ -1,0 +1,44 @@
+Cargo.lock
+  h_1f1269b1d0739b 1603,1628-1644
+Cargo.toml
+  h_1f1269b1d0739b 14
+crates/scpm-import/Cargo.toml
+  h_1f1269b1d0739b 1-28
+crates/scpm-import/src/convert.rs
+  h_1f1269b1d0739b 21-26,38,532
+crates/scpm-import/src/import/convert/deps.rs
+  h_1f1269b1d0739b 5-8
+crates/scpm-import/src/import/convert/mod.rs
+  h_1f1269b1d0739b 8-11,679
+crates/scpm-import/src/import/convert/repos.rs
+  h_1f1269b1d0739b 7-8
+crates/scpm-import/src/import/convert/snapshots.rs
+  h_1f1269b1d0739b 8-11
+crates/scpm-import/src/import/convert/sources.rs
+  h_1f1269b1d0739b 7-10
+crates/scpm-import/src/import/mod.rs
+  h_1f1269b1d0739b 9-13,61
+crates/scpm-import/src/import/render.rs
+  h_1f1269b1d0739b 7-8,106-108,420,450
+crates/scpm-import/src/init.rs
+  h_1f1269b1d0739b 19-24,49
+crates/scpm-import/src/lib.rs
+  h_1f1269b1d0739b 1-9
+crates/scpm-import/src/testkit.rs
+  h_1f1269b1d0739b 15-21,42,59,67,74,105
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 16
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 39-40,42
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3dcc082fb8cb03668df8c500ea26228edb1d38ea",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
