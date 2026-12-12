@@ -40,6 +40,9 @@ fn boms<'de, D: Deserializer<'de>>(d: D) -> Result<IndexMap<String, Ver>, D::Err
 pub const WORKSPACE_FILE: &str = "scpm-workspace.yaml";
 pub const MODULE_FILE: &str = "scpm.yaml";
 
+/// Maven Central, as coursier names it.
+pub const CENTRAL_URL: &str = "https://repo1.maven.org/maven2/";
+
 /// The keys of [`WorkspaceFile`] that a module file doesn't have. A single-module project's
 /// `scpm.yaml` may hold all of them except `modules`; the keys both files have (`organization`,
 /// `boms`, `tasks`, `$schema`) are the module's there, which for one module means the same.

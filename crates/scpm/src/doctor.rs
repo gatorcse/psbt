@@ -8,9 +8,9 @@ use serde::Serialize;
 
 use crate::aot::{self, AotAvailability};
 use crate::explain::{self, SecretInfo};
-use crate::fetch;
+use crate::fs_util;
+use crate::jdk;
 use crate::lockfile::Lockfile;
-use crate::system;
 use crate::worker;
 use crate::workspace;
 
@@ -131,7 +131,7 @@ fn split_help(msg: String) -> (String, Option<String>) {
 fn check_jdks_and_aot(checks: &mut Vec<Check>) {
     let java = match worker::java() {
         Ok(java) => {
-            let host = system::host();
+            let host = jdk::host();
             let check = if let Some(note) = &host.note {
                 Check::warn("jdk", "jdk", format!("JDK {} (from {}); {note}", java.version, java.source))
             } else {
@@ -154,11 +154,11 @@ fn check_jdks_and_aot(checks: &mut Vec<Check>) {
     };
 
     if let Some(java) = java {
-        let arch_check = match system::check_worker() {
+        let arch_check = match jdk::check_worker() {
             Ok(()) => Check::ok(
                 "jdk.arch",
                 "jdk",
-                format!("project and compile worker JDK architectures match ({})", system::host().system),
+                format!("project and compile worker JDK architectures match ({})", jdk::host().system),
             ),
             Err(msg) => {
                 let (head, help) = split_help(msg);
@@ -302,7 +302,7 @@ pub(crate) fn check_helpers_dir(dir: &Path) -> Check {
         if name.ends_with(".jar") && path.is_file() {
             jars += 1;
         } else if name.ends_with(".scpm-sha256") && path.is_file() {
-            if !fetch::is_valid_verdict_file(&path) {
+            if !fs_util::is_valid_verdict_file(&path) {
                 bad_verdicts += 1;
             }
         } else if name.ends_with(".part") && path.is_file() {
@@ -444,16 +444,16 @@ fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
     }
 
     if let Some(configured) = ws.config.toolchain.jdk.as_deref() {
-        let res = system::check_toolchain_jdk(Some(configured));
+        let res = jdk::check_toolchain_jdk(Some(configured));
         let settings = ws.settings_file();
         let check = match res.message(settings) {
             None => Check::ok("jdk.toolchain", "jdk", format!("detected JDK matches `toolchain.jdk` (`{configured}`)")),
             Some(msg) => {
                 let (head, help) = split_help(msg);
                 let mut c = match res {
-                    crate::system::ToolchainJdkCheck::Mismatch { .. } => Check::warn("jdk.toolchain", "jdk", head),
-                    crate::system::ToolchainJdkCheck::Missing { .. } => Check::error("jdk.toolchain", "jdk", head),
-                    crate::system::ToolchainJdkCheck::Ok => unreachable!(),
+                    jdk::ToolchainJdkCheck::Mismatch { .. } => Check::warn("jdk.toolchain", "jdk", head),
+                    jdk::ToolchainJdkCheck::Missing { .. } => Check::error("jdk.toolchain", "jdk", head),
+                    jdk::ToolchainJdkCheck::Ok => unreachable!(),
                 };
                 if let Some(help) = help {
                     c = c.with_help(help);
@@ -630,7 +630,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let jar = dir.path().join("abc.jar");
         fs::write(&jar, b"jar").unwrap();
-        let verdict = fetch::verdict_path(&jar);
+        let verdict = fs_util::verdict_path(&jar);
         fs::write(&verdict, b"{not valid json").unwrap();
         let check = check_helpers_dir(dir.path());
         assert_eq!(check.status, CheckStatus::Warn, "{check:?}");

@@ -156,7 +156,6 @@ impl From<crate::convert::ConvertError> for Failure {
             }
             crate::convert::ConvertError::Io(_) => Failure::Command(message),
             crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
-            crate::convert::ConvertError::Install(ie) => Failure::from(ie),
         }
     }
 }
@@ -329,9 +328,9 @@ pub(super) fn ensure_installed(
     graph: &Graph,
     frozen: bool,
 ) -> Result<(Lockfile, Vec<String>), Failure> {
-    let (lock, summary) = install::ensure(ws, graph, frozen)?;
+    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
-    if !frozen && !install::in_ci() {
+    if !frozen && !crate::fs_util::in_ci() {
         render::report_refresh(&ide::refresh(ws, &lock));
     }
     Ok((lock, summary.notices))
@@ -339,7 +338,7 @@ pub(super) fn ensure_installed(
 
 /// Install-before-run without the IDE refresh (for the commands that generate IDE files).
 pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Lockfile, Failure> {
-    let (lock, summary) = install::ensure(ws, graph, frozen)?;
+    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
 }
@@ -355,7 +354,7 @@ pub(super) fn check_system_name(system: &str) -> Result<(), Failure> {
 }
 
 pub(super) fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option<String>, Failure> {
-    let check = crate::system::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
+    let check = crate::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
     match check.message(ws.settings_file()) {
         Some(msg) if strict => Err(Failure::Command(msg)),
         other => Ok(other),

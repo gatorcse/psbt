@@ -6,9 +6,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::classfile::scan_main_classes;
-use crate::install::{self, ClasspathKind};
+use crate::install;
 use crate::lock;
-use crate::lockfile::ClasspathEntry;
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::report::{Diagnostic, Severity};
 use crate::sources::{self, SourcesOptions};

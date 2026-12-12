@@ -1,9 +1,25 @@
-//! Filesystem and path helpers shared across crates/modules: Windows verbatim-prefix
-//! stripping and atomic temporary-file writes.
+//! Filesystem, hashing, file-locking, verdict-sidecar, and environment helpers shared across
+//! modules without depending on `fetch` or `install`.
+
+mod env;
+mod hash;
+mod lock;
+mod verdict;
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+
+pub(crate) use env::in_ci;
+pub(crate) use hash::hex;
+pub use hash::{sha256_file, sha256_hex};
+pub(crate) use lock::{FileLockError, acquire, lock_path, part_path, release, try_lock};
+#[cfg(test)]
+pub(crate) use verdict::verdict_path;
+pub(crate) use verdict::{
+    FileStamp, file_stamp, file_stamp_from_meta, has_verdict, is_valid_verdict_file, read_verdict, remove_verdict,
+    take_verdict_flag, verify_cached_sha256_with, write_verdict, write_verdict_if_unchanged,
+};
 
 /// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, git,
 /// error messages, and string joins expect. UNC and other verbatim forms are kept as they are.
@@ -22,6 +38,17 @@ pub(crate) fn strip_verbatim_drive(path: &str) -> Option<&str> {
     let rest = path.strip_prefix(r"\\?\")?;
     let b = rest.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\').then_some(rest)
+}
+
+/// A path for output: `/`-separated on every OS. Only the platform's separator is converted;
+/// a backslash is an ordinary file name character on Unix.
+pub(crate) fn slash_path(path: &Path) -> String {
+    path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
+}
+
+/// Relative path for output: strips `root` if present and formats with `/`-separators on every OS.
+pub(crate) fn rel_slash_path(root: &Path, path: &Path) -> String {
+    slash_path(path.strip_prefix(root).unwrap_or(path))
 }
 
 /// Permission policy for files written via [`atomic_write_with`].
@@ -96,6 +123,18 @@ pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWri
     Ok(true)
 }
 
+/// Writes `content` to `path` (creating parent directories) unless the file already has exactly
+/// that content. The write is atomic: a temporary file in the same directory renamed into place.
+/// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
+/// `0600`). Returns whether the file was written.
+pub(crate) fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
+    atomic_write_if_changed(
+        path,
+        content.as_bytes(),
+        AtomicWriteOptions { create_parents: true, mode: WriteMode::PreserveOrPublic, ..Default::default() },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -139,5 +178,14 @@ mod tests {
             assert!(atomic_write_if_changed(&path, b"v3", opts).unwrap());
             assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o664);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn backslashes_are_file_name_characters_on_unix() {
+        assert_eq!(slash_path(Path::new("modules/a\\b")), "modules/a\\b");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b/scpm.yaml")), "modules/a\\b/scpm.yaml");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/ws/modules/a\\b")), "modules/a\\b");
+        assert_eq!(rel_slash_path(Path::new("/ws"), Path::new("/other/a\\b")), "/other/a\\b");
     }
 }

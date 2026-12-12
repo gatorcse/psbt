@@ -6,10 +6,8 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
+pub use crate::config::CENTRAL_URL;
 use crate::config::{Credentials, Repository};
-
-/// Maven Central, as coursier names it.
-pub const CENTRAL_URL: &str = "https://repo1.maven.org/maven2/";
 
 pub fn user_agent() -> String {
     format!("scpm/{} (+https://github.com/gatorcse/scpm)", env!("CARGO_PKG_VERSION"))

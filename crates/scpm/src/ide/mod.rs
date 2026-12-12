@@ -24,7 +24,7 @@ use crate::lockfile::Lockfile;
 use crate::toolchain::Toolchain;
 use crate::workspace::Workspace;
 
-pub use crate::fetch::sha256_hex;
+pub use crate::fs_util::sha256_hex;
 pub use crate::sources::SourcesOptions;
 pub use crate::uri::file_uri;
 
@@ -45,7 +45,8 @@ pub enum IdeError {
 /// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
 /// `0600`). Returns whether the file was written.
 pub fn write_if_changed(path: &Path, content: &str) -> Result<bool, IdeError> {
-    crate::fetch::write_if_changed(path, content).map_err(|source| IdeError::Write { path: path.to_path_buf(), source })
+    crate::fs_util::write_if_changed(path, content)
+        .map_err(|source| IdeError::Write { path: path.to_path_buf(), source })
 }
 
 /// What [`refresh`] regenerated.

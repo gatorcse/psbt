@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use crate::cache;
-use crate::fetch;
+use crate::fs_util;
 use crate::lockfile::{ArtifactLock, Lockfile};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
@@ -314,7 +314,7 @@ pub(super) fn record_artifacts<'a>(
         }
         let file_err = |e: std::io::Error| InstallError::Resolve(format!("{}: {e}", a.file.display()));
         let size = std::fs::metadata(&a.file).map_err(file_err)?.len();
-        let sha256 = fetch::sha256_file(&a.file).map_err(file_err)?;
+        let sha256 = fs_util::sha256_file(&a.file).map_err(file_err)?;
         match lock.artifacts.get_mut(&a.key) {
             // The locked integrity stays only if the repository serves the same bytes;
             // otherwise a restore could never pass the lock's checks.

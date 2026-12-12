@@ -4,18 +4,16 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::coord::Coord;
-use crate::fetch;
+use crate::fs_util;
 use crate::graph::Graph;
-use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::lockfile::{BootSpec, ClasspathEntry, ClasspathKind, Lockfile};
 use crate::platform::Platform;
 use crate::repo::Repo;
 use crate::resolver::ResolveRequest;
 use crate::workspace::{Dependency, Scope, Variant, Workspace};
 
 use super::lock::interval_contains;
-use super::{
-    ClasspathKind, InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance,
-};
+use super::{InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance};
 
 pub(super) fn context_input(ctx: &LockContext) -> serde_json::Value {
     serde_json::json!({ "systems": ctx.systems, "jdk": ctx.jdk })
@@ -54,13 +52,6 @@ pub fn scala3_uses_repl_artifact(scala: &str) -> bool {
 /// Boot entry name of the Scala 3 REPL closure (Scala 3.8+).
 pub fn repl_boot(scala: &str) -> String {
     format!("scala-repl@{scala}")
-}
-
-/// `temurin:25.0.1` → `25`, `21` → `21`.
-pub fn jdk_major(id: &str) -> Option<String> {
-    let version = id.rsplit(':').next()?;
-    let major: String = version.chars().take_while(char::is_ascii_digit).collect();
-    (!major.is_empty()).then_some(major)
 }
 
 /// The inputs that determine a variant's own resolution (design §5.4, `inputsHash`).
@@ -167,7 +158,7 @@ pub(super) fn repo_inputs(repos: &[Repo]) -> Vec<serde_json::Value> {
 
 pub(super) fn sha256_json(doc: &serde_json::Value) -> String {
     let digest = Sha256::digest(serde_json::to_vec(doc).expect("inputs serialize"));
-    format!("sha256:{}", fetch::hex(&digest))
+    format!("sha256:{}", fs_util::hex(&digest))
 }
 
 pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[Repo], ctx: &LockContext) -> String {
@@ -452,19 +443,17 @@ fn native_specs(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind)
     crate::natives::specs(&crate::natives::BUILT_IN, &overrides)
 }
 
-/// A boot closure (design §5.4): its lock name, root dependencies, and whether they are fetched transitively.
-pub(super) struct BootRoot {
-    pub(super) name: String,
-    pub(super) roots: Vec<String>,
-    pub(super) transitive: bool,
-}
-
 /// Boot closures (compiler, bridge, and for Scala 3.8+, the separate REPL) for a Scala version.
 /// The Scala 2 bridge comes from Zinc, so its name carries the Zinc version and a Zinc upgrade
 /// re-resolves it.
-pub(super) fn boot_roots(full: &str) -> Vec<BootRoot> {
+pub(super) fn boot_roots(full: &str) -> Vec<BootSpec> {
     let binary = crate::coord::scala_binary_version(full);
-    let root = |name: String, root: String, transitive: bool| BootRoot { name, roots: vec![root], transitive };
+    let root = |name: String, root: String, transitive: bool| BootSpec {
+        name,
+        roots: vec![root],
+        transitive,
+        frozen_label: None,
+    };
     if binary == "3" {
         let mut roots = vec![
             root(format!("scala-compiler@{full}"), format!("org.scala-lang:scala3-compiler_3:{full}"), true),
@@ -526,7 +515,7 @@ pub fn semanticdb_boot(scala: &str) -> Option<String> {
 /// The SemanticDB plugin closures (`ide.semanticdb`): one per Scala 2 version of a Scala
 /// variant (Scala 3 compilers write SemanticDB themselves). A Scala 2 version without a
 /// published plugin is an error naming it, rather than a resolution failure.
-pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootRoot>, InstallError> {
+pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootSpec>, InstallError> {
     if !semanticdb_enabled(ws) {
         return Ok(Vec::new());
     }
@@ -540,40 +529,14 @@ pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootRoot>, InstallE
                     "`ide.semanticdb` needs the semanticdb-scalac plugin, which scpm knows for Scala 2.12.4–2.12.21 and 2.13.0–2.13.18, not Scala {full}\n  help: use a supported Scala version or turn `ide.semanticdb` off"
                 ))
             })?;
-            Ok(BootRoot {
+            Ok(BootSpec {
                 name: format!("semanticdb@{full}+{version}"),
                 roots: vec![format!("org.scalameta:semanticdb-scalac_{full}:{version}")],
                 transitive: false,
+                frozen_label: None,
             })
         })
         .collect()
-}
-
-/// Boot entry name for a JVM helper: keyed by a hash of its dependency list, so changing the
-/// list (a new scpm version) re-locks it.
-pub fn helper_boot_name(helper: &str, deps: &str) -> String {
-    let digest = Sha256::digest(deps.as_bytes());
-    format!("{helper}@{}", &fetch::hex(&digest)[..12])
-}
-
-/// The compile worker's boot entry name.
-pub fn worker_boot() -> String {
-    helper_boot_name("worker", crate::worker::COMPILE_WORKER_DEPS)
-}
-
-/// The test runner's boot entry name.
-pub fn test_runner_boot() -> String {
-    helper_boot_name("test-runner", crate::worker::TEST_RUNNER_DEPS)
-}
-
-pub(super) fn helper_roots() -> Vec<BootRoot> {
-    let lines = |text: &str| -> Vec<String> {
-        text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
-    };
-    vec![
-        BootRoot { name: worker_boot(), roots: lines(crate::worker::COMPILE_WORKER_DEPS), transitive: true },
-        BootRoot { name: test_runner_boot(), roots: lines(crate::worker::TEST_RUNNER_DEPS), transitive: true },
-    ]
 }
 
 pub(super) fn bom_string(v: &Variant, bom: &Dependency) -> String {

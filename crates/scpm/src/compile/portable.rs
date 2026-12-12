@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::CompileError;
-use crate::fetch;
+use crate::fs_util;
 
 /// Normalizes paths inside `root` to `${WS}`-prefixed `/` form for portable fingerprints.
 pub(super) fn portable_path(root: &Path, path: &Path) -> String {
@@ -246,7 +246,7 @@ pub(super) fn hash_workspace_option_paths(
                         let len = fs::metadata(&jar)
                             .map_err(|e| CompileError::Setup(format!("{}: {e}", jar.display())))?
                             .len();
-                        let digest = fetch::sha256_file(&jar)
+                        let digest = fs_util::sha256_file(&jar)
                             .map_err(|e| CompileError::Setup(format!("{}: {e}", jar.display())))?;
                         h.update(format!("optglobfile {} {len} {digest}\n", portable_path(root, &jar)));
                     }
@@ -264,7 +264,7 @@ pub(super) fn hash_workspace_option_paths(
         let rel = portable_path(root, &resolved);
         match fs::metadata(&resolved) {
             Ok(meta) if meta.is_file() => {
-                let digest = fetch::sha256_file(&resolved)
+                let digest = fs_util::sha256_file(&resolved)
                     .map_err(|e| CompileError::Setup(format!("{}: {e}", resolved.display())))?;
                 h.update(format!("optfile {rel} {} {digest}\n", meta.len()));
             }
@@ -281,7 +281,7 @@ pub(super) fn hash_workspace_option_paths(
                 for file in files {
                     let len =
                         fs::metadata(&file).map_err(|e| CompileError::Setup(format!("{}: {e}", file.display())))?.len();
-                    let digest = fetch::sha256_file(&file)
+                    let digest = fs_util::sha256_file(&file)
                         .map_err(|e| CompileError::Setup(format!("{}: {e}", file.display())))?;
                     h.update(format!("optdirfile {} {len} {digest}\n", portable_path(root, &file)));
                 }
@@ -402,7 +402,7 @@ mod tests {
             let scalac = vec![format!("-Xplugin:{}", plugin.display())];
             let javac = vec!["-processorpath".to_string(), proc_jar.display().to_string()];
             hash_workspace_option_paths(&mut h, root, &scalac, &javac).unwrap();
-            fetch::hex(&h.finalize())
+            fs_util::hex(&h.finalize())
         };
 
         let h_a1 = hash_for(&root_a, &plugin_a, &proc_a);
@@ -432,7 +432,7 @@ mod tests {
         let hash_opts = |javac: Vec<String>| -> String {
             let mut h = Sha256::new();
             hash_workspace_option_paths(&mut h, root, &[], &javac).unwrap();
-            fetch::hex(&h.finalize())
+            fs_util::hex(&h.finalize())
         };
 
         let cp_opts = || vec!["-cp".to_string(), format!("{}/lib/*", root.display())];

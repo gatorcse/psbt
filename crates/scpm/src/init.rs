@@ -20,7 +20,8 @@ use crate::config::{MODULE_FILE, WORKSPACE_FILE};
 use crate::diag::{Diagnostics, rel_slash_path};
 use crate::graph::Graph;
 use crate::journal::{WriteError, Writer, ensure_gitignored};
-use crate::workspace::{self, ScalaVersion};
+use crate::version::ScalaVersion;
+use crate::workspace;
 
 /// The Scala version and munit version a new workspace starts with: the ones scpm is tested with.
 pub const DEFAULT_SCALA: &str = "3.9.0";

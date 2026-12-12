@@ -10,7 +10,7 @@ pub fn file_uri(path: &Path) -> String {
     // directory first; encoded as is, `./cache` would read as `/./cache`.
     let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     // Only Windows uses `\\` as a separator; on Unix it is an ordinary (percent-encoded) byte.
-    let text = crate::diag::slash_path(&path);
+    let text = crate::fs_util::slash_path(&path);
     let mut out = String::from("file://");
     let drive = !text.starts_with('/');
     if drive {

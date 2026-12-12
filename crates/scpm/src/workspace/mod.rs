@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 
 mod discover;
 mod expand;
@@ -26,7 +27,7 @@ use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest, ser_opt_path, ser_path, ser_paths};
 use crate::merge::{has_replace_tags, parse_with_visible_tags, strip_replace_tags, unknown_tags};
 use crate::platform::Platform;
-use crate::selector::full_version_parts;
+use crate::version::ScalaVersion;
 use crate::yaml_blocks::{Blocks, parses_to, subset, subset_or_odd};
 
 /// A loaded, fully resolved workspace.
@@ -119,30 +120,6 @@ pub struct Variant {
     pub tasks: IndexMap<String, TaskDef>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ScalaVersion {
-    pub full: String,
-    pub binary: String,
-}
-
-impl ScalaVersion {
-    /// Parses a full Scala version, `major.minor.patch[-qualifier]`, for Scala 2.12, 2.13 or 3.
-    pub fn parse(full: &str) -> Result<ScalaVersion, String> {
-        let Some((major, minor, _, _)) = full_version_parts(full) else {
-            return Err(format!(
-                "`{full}` is not a full Scala version; expected `major.minor.patch[-qualifier]`, e.g. `3.9.0`"
-            ));
-        };
-        let binary = match (major, minor) {
-            ("3", _) => "3".to_string(),
-            ("2", "12" | "13") => format!("2.{minor}"),
-            _ => return Err(format!("Scala {major}.{minor} is not supported; use Scala 2.12, 2.13 or 3")),
-        };
-        Ok(ScalaVersion { full: full.to_string(), binary })
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
@@ -160,6 +137,56 @@ impl Scope {
             Scope::Provided => "providedDependencies",
             Scope::Runtime => "runtimeDependencies",
             Scope::Test => "testDependencies",
+        }
+    }
+}
+
+/// Which manifest key a dependency belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DepScope {
+    Compile,
+    Provided,
+    Runtime,
+    Test,
+    Plugin,
+}
+
+impl DepScope {
+    pub const ALL: [DepScope; 5] =
+        [DepScope::Compile, DepScope::Provided, DepScope::Runtime, DepScope::Test, DepScope::Plugin];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            DepScope::Compile => "dependencies",
+            DepScope::Provided => "providedDependencies",
+            DepScope::Runtime => "runtimeDependencies",
+            DepScope::Test => "testDependencies",
+            DepScope::Plugin => "compilerPlugins",
+        }
+    }
+
+    pub fn from_scope(s: Scope) -> Self {
+        match s {
+            Scope::Compile => DepScope::Compile,
+            Scope::Provided => DepScope::Provided,
+            Scope::Runtime => DepScope::Runtime,
+            Scope::Test => DepScope::Test,
+        }
+    }
+}
+
+impl FromStr for DepScope {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "compile" => Ok(DepScope::Compile),
+            "provided" => Ok(DepScope::Provided),
+            "runtime" => Ok(DepScope::Runtime),
+            "test" => Ok(DepScope::Test),
+            "plugin" => Ok(DepScope::Plugin),
+            other => Err(format!("unknown scope `{other}`")),
         }
     }
 }
@@ -698,14 +725,14 @@ mod tests {
     use crate::diag::slash_path;
 
     #[test]
-    fn scala_versions() {
-        assert_eq!(ScalaVersion::parse("3.9.0").unwrap().binary, "3");
-        assert_eq!(ScalaVersion::parse("3.8.0-RC1").unwrap().binary, "3");
-        assert_eq!(ScalaVersion::parse("2.13.18").unwrap().binary, "2.13");
-        assert_eq!(ScalaVersion::parse("2.12.20").unwrap().binary, "2.12");
-        for bad in ["3", "3.9", "2.11.12", "4.0.0", "3.9.0-", "banana"] {
-            assert!(ScalaVersion::parse(bad).is_err(), "{bad}");
-        }
+    fn parses_dep_scope_from_str() {
+        assert_eq!("compile".parse::<DepScope>().unwrap(), DepScope::Compile);
+        assert_eq!("provided".parse::<DepScope>().unwrap(), DepScope::Provided);
+        assert_eq!("runtime".parse::<DepScope>().unwrap(), DepScope::Runtime);
+        assert_eq!("test".parse::<DepScope>().unwrap(), DepScope::Test);
+        assert_eq!("plugin".parse::<DepScope>().unwrap(), DepScope::Plugin);
+        let err = "bogus".parse::<DepScope>().unwrap_err();
+        assert_eq!(err, "unknown scope `bogus`");
     }
 
     #[test]

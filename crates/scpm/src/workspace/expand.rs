@@ -10,14 +10,14 @@ use crate::diag::{Diagnostic, Diagnostics, slash_path};
 use crate::merge::{merge_module, untag_replace};
 use crate::platform::Platform;
 use crate::selector::VariantSelector;
-use crate::version::{Ver, VersionSpec};
+use crate::version::{ScalaVersion, Ver, VersionSpec};
 
 use super::validate::{
     INSIDE_WORKSPACE, Kind, depth_of, is_absolute, leaves_root, module_checks, normalize, normalize_variant_keys,
     unknown_preset,
 };
 use super::{
-    Ctx, Dependency, Module, ScalaVersion, Scope, Variant, VersionSource, WorkspaceDependency, from_value, parse_file,
+    Ctx, Dependency, Module, Scope, Variant, VersionSource, WorkspaceDependency, from_value, parse_file,
     source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
 

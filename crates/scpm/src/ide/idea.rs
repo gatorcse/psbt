@@ -34,8 +34,8 @@ use serde::Serialize;
 
 use super::{IdeError, write_if_changed};
 use crate::diag::slash_path;
-use crate::install::{ClasspathKind, InstallError};
-use crate::lockfile::ClasspathEntry;
+use crate::install::InstallError;
+use crate::lockfile::{ClasspathEntry, ClasspathKind};
 use crate::out_layout::VariantOut;
 use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
 use crate::toolchain::{CompilerOptions, Toolchain, compiler_options};
@@ -328,8 +328,8 @@ fn project_jdk(tc: &Toolchain) -> Option<String> {
     let from_release = crate::jdk::java_home()
         .as_deref()
         .and_then(crate::jdk::java_version_of_home)
-        .and_then(|v| crate::install::jdk_major(&v));
-    from_release.or_else(|| tc.ws.config.toolchain.jdk.as_deref().and_then(crate::install::jdk_major))
+        .and_then(|v| crate::version::jdk_major(&v));
+    from_release.or_else(|| tc.ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
 }
 
 /// The project SDK name for `misc.xml`. scpm names the SDK by the JDK's major version (`21`),

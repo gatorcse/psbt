@@ -4,8 +4,6 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::install::ClasspathKind;
-
 #[derive(Debug, Parser)]
 #[command(name = "scpm", version, about = "A fast, package-manager-first workspace tool for Scala")]
 pub(super) struct Cli {
@@ -205,8 +203,8 @@ pub(super) enum Command {
     Classpath {
         /// Variant id, e.g. `core@jvm-3`, or a module with a single variant.
         target: String,
-        #[arg(long, value_enum, default_value_t = ClasspathKind::Compile)]
-        kind: ClasspathKind,
+        #[arg(long, value_enum, default_value_t = ClasspathKindArg::Compile)]
+        kind: ClasspathKindArg,
         #[arg(long)]
         frozen: bool,
         /// Print this system's classpath (e.g. `linux-x86_64`) instead of the host system's;
@@ -585,6 +583,25 @@ pub(super) enum GraphFormat {
     Text,
     Json,
     Dot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ClasspathKindArg {
+    Compile,
+    Runtime,
+    TestCompile,
+    TestRuntime,
+}
+
+impl From<ClasspathKindArg> for crate::lockfile::ClasspathKind {
+    fn from(k: ClasspathKindArg) -> Self {
+        match k {
+            ClasspathKindArg::Compile => Self::Compile,
+            ClasspathKindArg::Runtime => Self::Runtime,
+            ClasspathKindArg::TestCompile => Self::TestCompile,
+            ClasspathKindArg::TestRuntime => Self::TestRuntime,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

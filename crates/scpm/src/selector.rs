@@ -10,7 +10,7 @@
 use globset::{GlobBuilder, GlobMatcher};
 
 use crate::platform::Platform;
-use crate::workspace::ScalaVersion;
+use crate::version::{ScalaVersion, full_version_parts};
 
 #[derive(Debug, Clone)]
 pub struct VariantSelector {
@@ -149,26 +149,6 @@ fn glob(s: &str) -> Result<GlobMatcher, SelectorError> {
     GlobBuilder::new(s).build().map(|g| g.compile_matcher()).map_err(|e| SelectorError::new(e.to_string()))
 }
 
-/// Splits a full version `major.minor.patch[-qualifier]` into its numeric parts and qualifier.
-pub fn full_version_parts(s: &str) -> Option<(&str, &str, &str, Option<&str>)> {
-    let (numbers, qualifier) = match s.split_once('-') {
-        Some((n, q)) => (n, Some(q)),
-        None => (s, None),
-    };
-    let numeric = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit());
-    let mut it = numbers.split('.');
-    let (major, minor, patch) = (it.next()?, it.next()?, it.next()?);
-    if it.next().is_some() || ![major, minor, patch].into_iter().all(numeric) {
-        return None;
-    }
-    if let Some(q) = qualifier
-        && (q.is_empty() || !q.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'))
-    {
-        return None;
-    }
-    Some((major, minor, patch, qualifier))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,13 +202,5 @@ mod tests {
         let err = VariantSelector::parse_glob("jvm-3.7").unwrap_err();
         assert!(err.help().is_some_and(|h| h.contains("binary version 3")));
         assert!(VariantSelector::parse("2.12").is_ok());
-    }
-
-    #[test]
-    fn splits_full_versions() {
-        assert_eq!(full_version_parts("3.8.0-RC1"), Some(("3", "8", "0", Some("RC1"))));
-        assert_eq!(full_version_parts("2.13.18"), Some(("2", "13", "18", None)));
-        assert_eq!(full_version_parts("3.9"), None);
-        assert_eq!(full_version_parts("3.9.0.1"), None);
     }
 }

@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use crate::cache;
 use crate::graph::Graph;
-use crate::install::{ClasspathKind, InstallError, classpath_request, collapsed_upstream_variants};
-use crate::lockfile::{ClasspathEntry, Lockfile};
+use crate::install::{InstallError, classpath_request, collapsed_upstream_variants};
+use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::workspace::{Dependency, Variant, Workspace};
 
 /// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
