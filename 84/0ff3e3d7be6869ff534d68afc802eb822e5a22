@@ -1,0 +1,40 @@
+crates/scpm/src/deps/mod.rs
+  h_1f1269b1d0739b 10-14
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 9,12
+crates/scpm/src/mcp/mod.rs
+  h_1f1269b1d0739b 92-93
+crates/scpm/tests/integration/bsp.rs
+  h_1f1269b1d0739b 27-29,130,247,251,440,995,1060,1506,1576
+crates/scpm/tests/integration/cli.rs
+  h_1f1269b1d0739b 14,1974
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 16,21-23,63,1292,1334,1373-1374,1489,1623-1624,1661,1665-1666
+crates/scpm/tests/integration/fetch.rs
+  h_1f1269b1d0739b 7-10
+crates/scpm/tests/integration/ide.rs
+  h_1f1269b1d0739b 16,643-644,664-667,670,846-847,880-881
+crates/scpm/tests/integration/import.rs
+  h_1f1269b1d0739b 10,523
+crates/scpm/tests/integration/install.rs
+  h_1f1269b1d0739b 1219,1279
+crates/scpm/tests/integration/resolver.rs
+  h_1f1269b1d0739b 129-133,285-289,414,452-456,773,775-776,784-787,841-844,881-883,953-956
+crates/scpm/tests/integration/shared_daemon.rs
+  h_1f1269b1d0739b 29,61
+crates/scpm/tests/integration/test_deps.rs
+  h_1f1269b1d0739b 13-16,35
+crates/scpm/tests/integration/worktree.rs
+  h_1f1269b1d0739b 14-16,34,410,435,478
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "840ff3e3d7be6869ff534d68afc802eb822e5a22",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
