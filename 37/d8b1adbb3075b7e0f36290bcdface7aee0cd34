@@ -1,0 +1,44 @@
+Cargo.lock
+  h_1f1269b1d0739b 1598,1613-1629
+Cargo.toml
+  h_1f1269b1d0739b 13
+crates/scpm-build/Cargo.toml
+  h_1f1269b1d0739b 1-26
+crates/scpm-build/src/compile/mod.rs
+  h_1f1269b1d0739b 19-27,360,365,371,375,395,399,406,475
+crates/scpm-build/src/compile/portable.rs
+  h_1f1269b1d0739b 10,46,75,361
+crates/scpm-build/src/console.rs
+  h_1f1269b1d0739b 11-16,210,216,223,231
+crates/scpm-build/src/lib.rs
+  h_1f1269b1d0739b 1-14
+crates/scpm-build/src/report.rs
+  h_1f1269b1d0739b 234,239,243,246,250,316,321,332,360,364,663,665,675,909-912
+crates/scpm-build/src/sources.rs
+  h_1f1269b1d0739b 10-13,63,87,89-90
+crates/scpm-build/src/testing.rs
+  h_1f1269b1d0739b 20-25,49,59,132,142,147,179,235,238,242,285,355,646,670,714,723,799,801,804-805
+crates/scpm-build/src/toolchain.rs
+  h_1f1269b1d0739b 7-15,180-181,208,336
+crates/scpm-build/src/worker_slot.rs
+  h_1f1269b1d0739b 13-15,108,126,134,140,154,172,191,198,201,212,214,219,263,265,272,285-286,293,296,307-308,336,345,374
+crates/scpm-build/src/worktree/cow.rs
+  h_1f1269b1d0739b 11,15
+crates/scpm-build/src/worktree/mod.rs
+  h_1f1269b1d0739b 19,269,347-348,358,375,489
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 15,38
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 16-18
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "37d8b1adbb3075b7e0f36290bcdface7aee0cd34",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
