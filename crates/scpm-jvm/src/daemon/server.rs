@@ -113,7 +113,7 @@ const WORKER_STATS_TIMEOUT: Duration = Duration::from_millis(200);
 #[cfg(unix)]
 impl State {
     fn touch(&self) {
-        *crate::lock(&self.last_activity) = Instant::now();
+        *scpm_fs::lock(&self.last_activity) = Instant::now();
     }
 
     fn worker_stats(&self) -> Option<StatsResult> {
@@ -133,13 +133,13 @@ impl State {
             pid: Some(std::process::id()),
             scpm_version: Some(env!("CARGO_PKG_VERSION").into()),
             uptime_seconds: Some(self.started.elapsed().as_secs()),
-            idle_seconds: Some(if active > 0 { 0 } else { crate::lock(&self.last_activity).elapsed().as_secs() }),
+            idle_seconds: Some(if active > 0 { 0 } else { scpm_fs::lock(&self.last_activity).elapsed().as_secs() }),
             active_requests: Some(active),
             requests: Some(self.requests.load(Ordering::SeqCst)),
             // Connected clients, not counting the one asking.
             clients: Some(self.clients.load(Ordering::SeqCst).saturating_sub(1)),
             clients_total: Some(self.clients_total.load(Ordering::SeqCst)),
-            workspaces: Some(crate::lock(&self.workspaces).iter().cloned().collect()),
+            workspaces: Some(scpm_fs::lock(&self.workspaces).iter().cloned().collect()),
             heap: Some(heap),
             heap_used_bytes: stats.map(|s| s.heap_used_bytes),
             heap_committed_bytes: stats.map(|s| s.heap_committed_bytes),
@@ -358,7 +358,7 @@ pub fn serve(args: ServeArgs) -> Result<(), WorkerError> {
                     state.wait_idle(Duration::from_secs(1));
                     state.exit(1, "the compile worker exited");
                 }
-                let last = crate::lock(&state.last_activity);
+                let last = scpm_fs::lock(&state.last_activity);
                 if state.active.load(Ordering::SeqCst) == 0
                     && last.elapsed() >= idle
                     && !state.stopping.swap(true, Ordering::SeqCst)
@@ -494,7 +494,7 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
             "shutdown" => client.send(&ResultResponse { id: cid, result: Empty {} }),
             "daemon/status" => client.send(&ResultResponse { id: cid, result: state.status() }),
             "daemon/pruneWorkspaces" => {
-                let mut w = crate::lock(&state.workspaces);
+                let mut w = scpm_fs::lock(&state.workspaces);
                 let removed = prune_missing_workspaces(&mut w);
                 client.send(&ResultResponse { id: cid, result: PruneWorkspacesResult { removed } });
             }
@@ -510,7 +510,7 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
             "cancel" => {
                 let wid = decode_object::<CancelParams>(params).and_then(|p| {
                     let c = p.request_id;
-                    let mut r = crate::lock(&client.requests);
+                    let mut r = scpm_fs::lock(&client.requests);
                     match r.ids.get(&c).copied() {
                         Some(Some(wid)) => Some(wid),
                         // Not sent to the worker yet: cancel it as soon as it is.
@@ -531,7 +531,7 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                 // sees it active and waits for it.
                 {
                     // Under the lock the idle monitor holds while it decides to exit.
-                    let mut last = crate::lock(&state.last_activity);
+                    let mut last = scpm_fs::lock(&state.last_activity);
                     *last = Instant::now();
                     state.active.fetch_add(1, Ordering::SeqCst);
                 }
@@ -548,16 +548,16 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
                     continue;
                 }
                 if let Some(ws) = params.pointer("/rootPaths/WS").and_then(Value::as_str) {
-                    let mut w = crate::lock(&state.workspaces);
+                    let mut w = scpm_fs::lock(&state.workspaces);
                     w.retain(|x| x != ws);
                     w.push_front(ws.to_string());
                     w.truncate(MAX_WORKSPACES);
                 }
-                crate::lock(&client.requests).ids.insert(cid, None);
+                scpm_fs::lock(&client.requests).ids.insert(cid, None);
                 state.requests.fetch_add(1, Ordering::SeqCst);
                 let (st, cl) = (state.clone(), client.clone());
                 if !spawn(move || compile(st, cl, cid, params)) {
-                    crate::lock(&client.requests).ids.remove(&cid);
+                    scpm_fs::lock(&client.requests).ids.remove(&cid);
                     state.active.fetch_sub(1, Ordering::SeqCst);
                     client.send(&ErrorResponse {
                         id: Some(cid),
@@ -582,7 +582,7 @@ fn serve_client(state: Arc<State>, conn: std::os::unix::net::UnixStream) {
     // The client is gone: cancel its requests (one that isn't sent yet is cancelled when it is).
     client.disconnect("");
     state.clients.fetch_sub(1, Ordering::SeqCst);
-    let in_flight: Vec<u64> = crate::lock(&client.requests).ids.values().flatten().copied().collect();
+    let in_flight: Vec<u64> = scpm_fs::lock(&client.requests).ids.values().flatten().copied().collect();
     if !in_flight.is_empty() {
         eprintln!("a client went away; cancelling its {} request(s)", in_flight.len());
     }
@@ -603,7 +603,7 @@ fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
     };
     let on_id = |wid: u64| {
         let cancel = {
-            let mut r = crate::lock(&client.requests);
+            let mut r = scpm_fs::lock(&client.requests);
             r.ids.insert(cid, Some(wid));
             r.early_cancels.remove(&cid) || client.dead.load(Ordering::SeqCst)
         };
@@ -613,7 +613,7 @@ fn compile(state: Arc<State>, client: Arc<Client>, cid: u64, params: Value) {
     };
     let reply = state.worker.request_routed("compile", params, Some(sink), on_id);
     {
-        let mut r = crate::lock(&client.requests);
+        let mut r = scpm_fs::lock(&client.requests);
         r.ids.remove(&cid);
         r.early_cancels.remove(&cid);
     }

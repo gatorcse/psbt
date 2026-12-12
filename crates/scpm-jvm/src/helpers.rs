@@ -16,7 +16,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::fs_util;
+use scpm_fs::fs_util;
 
 #[derive(Clone, Copy)]
 pub(crate) struct EmbeddedHelper {
@@ -102,7 +102,7 @@ pub struct Jars {
 
 /// `<scpm-cache>/helpers`: the materialized embedded jars, named by their sha256.
 pub fn cache_dir() -> Result<PathBuf, HelperError> {
-    crate::cache::scpm_cache_dir()
+    scpm_fs::cache::scpm_cache_dir()
         .map(|c| c.join("helpers"))
         .ok_or_else(|| HelperError::Setup("cannot find the user cache directory; set SCPM_CACHE_DIR".into()))
 }
@@ -195,7 +195,7 @@ pub(crate) fn materialize_embedded(
 fn embedded_dest_lock(dest: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = crate::lock(map);
+    let mut guard = scpm_fs::lock(map);
     Arc::clone(guard.entry(dest.to_path_buf()).or_insert_with(|| Arc::new(Mutex::new(()))))
 }
 
@@ -218,7 +218,7 @@ fn materialize_embedded_parts(
     let io_err = |path: &Path, e: std::io::Error| HelperError::Setup(format!("cannot write {}: {e}", path.display()));
     fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
     let thread_lock = embedded_dest_lock(&dest);
-    let _thread_guard = crate::lock(&thread_lock);
+    let _thread_guard = scpm_fs::lock(&thread_lock);
     let lock_path = fs_util::lock_path(&dest);
     let lock = fs_util::acquire(&lock_path)
         .map_err(|e| HelperError::Setup(format!("cannot lock {name} ({}): {e}", dest.display())))?;

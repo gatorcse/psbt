@@ -29,27 +29,27 @@ pub const TEST_RUNNER_DEPS: &str = include_str!("../../../worker/deps/test-runne
 
 /// The compile worker's boot entry name.
 pub fn worker_boot() -> String {
-    crate::lockfile::helper_boot_name("worker", COMPILE_WORKER_DEPS)
+    scpm_model::lockfile::helper_boot_name("worker", COMPILE_WORKER_DEPS)
 }
 
 /// The test runner's boot entry name.
 pub fn test_runner_boot() -> String {
-    crate::lockfile::helper_boot_name("test-runner", TEST_RUNNER_DEPS)
+    scpm_model::lockfile::helper_boot_name("test-runner", TEST_RUNNER_DEPS)
 }
 
 /// Boot dependency closures required by the JVM compile worker and test runner.
-pub fn boot_specs() -> Vec<crate::lockfile::BootSpec> {
+pub fn boot_specs() -> Vec<scpm_model::lockfile::BootSpec> {
     let lines = |text: &str| -> Vec<String> {
         text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_string).collect()
     };
     vec![
-        crate::lockfile::BootSpec {
+        scpm_model::lockfile::BootSpec {
             name: worker_boot(),
             roots: lines(COMPILE_WORKER_DEPS),
             transitive: true,
             frozen_label: Some("the compile worker's dependencies (they change with scpm versions)".to_string()),
         },
-        crate::lockfile::BootSpec {
+        scpm_model::lockfile::BootSpec {
             name: test_runner_boot(),
             roots: lines(TEST_RUNNER_DEPS),
             transitive: true,
@@ -112,10 +112,10 @@ pub fn worker_out(dir: &Path) -> PathBuf {
     ["worker", "target", "out", "jvm"].iter().fold(dir.to_path_buf(), |p, c| p.join(c))
 }
 
-pub(crate) use crate::fs_util::without_verbatim_prefix;
+use scpm_fs::fs_util::without_verbatim_prefix;
 
 /// Converts a path into an absolute plain string suitable for passing to a child JVM.
-pub(crate) fn java_path(path: &Path) -> String {
+pub fn java_path(path: &Path) -> String {
     let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     without_verbatim_prefix(abs).display().to_string()
 }
@@ -156,7 +156,7 @@ pub fn kill_process_group(pid: u32) {
 pub(crate) const DEFAULT_WORKER_STACK: &str = "8m";
 
 /// `4g` → bytes. At least 16 MB.
-pub(crate) fn parse_size(s: &str) -> Option<u64> {
+pub fn parse_size(s: &str) -> Option<u64> {
     parse_size_min(s, 16 << 20)
 }
 
@@ -165,7 +165,7 @@ pub(crate) fn parse_stack_size(s: &str) -> Option<u64> {
     parse_size_min(s, 256 << 10)
 }
 
-pub(crate) fn worker_stack_option_from(stack: Option<&str>) -> Result<String, WorkerError> {
+pub fn worker_stack_option_from(stack: Option<&str>) -> Result<String, WorkerError> {
     let stack = stack.filter(|s| !s.is_empty()).unwrap_or(DEFAULT_WORKER_STACK);
     if parse_stack_size(stack).is_none() {
         return Err(WorkerError::Setup(format!(
@@ -267,7 +267,7 @@ pub struct Worker {
 }
 
 fn push_tail(tail: &Mutex<VecDeque<String>>, line: String) {
-    let mut t = crate::lock(tail);
+    let mut t = scpm_fs::lock(tail);
     if t.len() == 40 {
         t.pop_front();
     }
@@ -281,7 +281,7 @@ impl Worker {
             let on_event = Arc::new(Mutex::new(on_event));
             let forward = {
                 let on_event = on_event.clone();
-                move |v| crate::lock(&on_event)(v)
+                move |v| scpm_fs::lock(&on_event)(v)
             };
             let worker = Self::spawn_inner(&spec, forward, true)?;
             return match worker.initialize(None) {
@@ -291,7 +291,7 @@ impl Worker {
                         crate::aot::invalidate_cache(archive);
                     }
                     drop(worker);
-                    let retry = Self::spawn_inner(&spec, move |v| crate::lock(&on_event)(v), false)?;
+                    let retry = Self::spawn_inner(&spec, move |v| scpm_fs::lock(&on_event)(v), false)?;
                     retry.initialize(None)?;
                     Ok(retry)
                 }
@@ -470,7 +470,7 @@ impl Worker {
                             let params = msg["params"].clone();
                             // Called outside the lock: one sink must never hold up the others.
                             let sink =
-                                params["requestId"].as_u64().and_then(|id| crate::lock(&sinks).get(&id).cloned());
+                                params["requestId"].as_u64().and_then(|id| scpm_fs::lock(&sinks).get(&id).cloned());
                             match sink {
                                 Some(sink) => sink(params),
                                 None => on_event(params),
@@ -485,7 +485,7 @@ impl Worker {
                                     }),
                                     None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
                                 };
-                                let sender = crate::lock(&pending).as_mut().and_then(|p| p.remove(&id));
+                                let sender = scpm_fs::lock(&pending).as_mut().and_then(|p| p.remove(&id));
                                 if let Some(tx) = sender {
                                     let _ = tx.send(reply);
                                 }
@@ -495,7 +495,7 @@ impl Worker {
                 }
                 // EOF: fail everything still waiting, and refuse new requests.
                 let context = format!("{name} exited unexpectedly{}", tail_context(&tail));
-                let waiting = crate::lock(&pending).take().unwrap_or_default();
+                let waiting = scpm_fs::lock(&pending).take().unwrap_or_default();
                 for (_, tx) in waiting {
                     let _ = tx.send(Err(WorkerError::Exited(context.clone())));
                 }
@@ -519,7 +519,7 @@ impl Worker {
 
     /// The child process id (not for a daemon connection).
     pub fn pid(&self) -> Option<u32> {
-        crate::lock(&self.child).as_ref().map(Child::id)
+        scpm_fs::lock(&self.child).as_ref().map(Child::id)
     }
 
     /// Sends `initialize` and checks the protocol version (for a worker spawned without it).
@@ -596,7 +596,7 @@ impl Worker {
         let (tx, rx) = channel();
         // Release `pending` before `exited()`, which locks `child` (`is_alive` takes `child`
         // first): holding both in opposite orders deadlocks.
-        let registered = match crate::lock(&self.pending).as_mut() {
+        let registered = match scpm_fs::lock(&self.pending).as_mut() {
             Some(p) => {
                 p.insert(id, tx);
                 true
@@ -607,7 +607,7 @@ impl Worker {
             return Err(self.exited());
         }
         if let Some(sink) = sink {
-            crate::lock(&self.sinks).insert(id, sink);
+            scpm_fs::lock(&self.sinks).insert(id, sink);
         }
         let reply = if self.write_raw_line(&line) {
             on_id(id);
@@ -621,7 +621,7 @@ impl Worker {
                 Ok(Err(WorkerError::Exited(m))) if m.contains("exited unexpectedly") => Err(self.exited()),
                 Ok(reply) => reply,
                 Err(RecvTimeoutError::Timeout) => {
-                    if let Some(p) = crate::lock(&self.pending).as_mut() {
+                    if let Some(p) = scpm_fs::lock(&self.pending).as_mut() {
                         p.remove(&id);
                     }
                     Err(WorkerError::Timeout(format!(
@@ -633,12 +633,12 @@ impl Worker {
                 Err(RecvTimeoutError::Disconnected) => Err(self.exited()),
             }
         } else {
-            if let Some(p) = crate::lock(&self.pending).as_mut() {
+            if let Some(p) = scpm_fs::lock(&self.pending).as_mut() {
                 p.remove(&id);
             }
             Err(self.exited())
         };
-        crate::lock(&self.sinks).remove(&id);
+        scpm_fs::lock(&self.sinks).remove(&id);
         reply
     }
 
@@ -646,7 +646,7 @@ impl Worker {
     /// unusable: it is closed and everything waiting on it fails.
     fn write_raw_line(&self, line: &str) -> bool {
         let failed = {
-            let mut writer = crate::lock(&self.writer);
+            let mut writer = scpm_fs::lock(&self.writer);
             let Some(w) = writer.as_mut() else { return false };
             match writeln!(w, "{line}").and_then(|()| w.flush()) {
                 Ok(()) => return true,
@@ -657,7 +657,7 @@ impl Worker {
             }
         };
         self.close_socket();
-        let waiting = crate::lock(&self.pending).take().unwrap_or_default();
+        let waiting = scpm_fs::lock(&self.pending).take().unwrap_or_default();
         for (_, tx) in waiting {
             let _ = tx.send(Err(WorkerError::Exited(format!("{} cannot be sent requests: {failed}", self.name))));
         }
@@ -685,7 +685,7 @@ impl Worker {
         if let Some(s) = &self.socket {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        crate::lock(&self.writer).take();
+        scpm_fs::lock(&self.writer).take();
     }
 
     /// An `Exited` error with the exit status (if known) and the end of stderr.
@@ -695,7 +695,7 @@ impl Worker {
             return WorkerError::Exited(format!("{} closed the connection (see `scpm daemon logs`)", self.name));
         }
         let status = {
-            let mut c = crate::lock(&self.child);
+            let mut c = scpm_fs::lock(&self.child);
             c.as_mut().and_then(|c| {
                 // Give the process a moment to finish exiting so its status is available.
                 for _ in 0..20 {
@@ -714,8 +714,8 @@ impl Worker {
     /// Whether the process is still running (or the daemon connection still open).
     pub fn is_alive(&self) -> bool {
         // One lock at a time: `child` and `pending` are never held together.
-        let running = crate::lock(&self.child).as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)));
-        running && crate::lock(&self.pending).is_some()
+        let running = scpm_fs::lock(&self.child).as_mut().is_none_or(|c| matches!(c.try_wait(), Ok(None)));
+        running && scpm_fs::lock(&self.pending).is_some()
     }
 
     /// Kills the process (and its process group, if it has its own) and fails pending
@@ -723,20 +723,20 @@ impl Worker {
     /// may keep it open). For a daemon connection, the requests in flight are cancelled and
     /// the connection is closed (the daemon stays up).
     pub fn kill(&self, reason: &str) {
-        if let Some(child) = crate::lock(&self.child).as_mut() {
+        if let Some(child) = scpm_fs::lock(&self.child).as_mut() {
             if self.own_group {
                 kill_process_group(child.id());
             }
             let _ = child.kill();
         } else {
             let in_flight: Vec<u64> =
-                crate::lock(&self.pending).as_ref().map(|p| p.keys().copied().collect()).unwrap_or_default();
+                scpm_fs::lock(&self.pending).as_ref().map(|p| p.keys().copied().collect()).unwrap_or_default();
             for id in in_flight {
                 self.send_cancel(id);
             }
             self.close_socket();
         }
-        let waiting = crate::lock(&self.pending).take().unwrap_or_default();
+        let waiting = scpm_fs::lock(&self.pending).take().unwrap_or_default();
         for (_, tx) in waiting {
             let _ = tx.send(Err(WorkerError::Exited(format!("{} {reason}", self.name))));
         }
@@ -750,10 +750,10 @@ impl Worker {
 
     /// [`Worker::wait_timeout`] for a worker that may be shared.
     pub fn close(&self, limit: Option<std::time::Duration>) -> Option<std::process::ExitStatus> {
-        crate::lock(&self.writer).take();
+        scpm_fs::lock(&self.writer).take();
         let started = std::time::Instant::now();
         loop {
-            if let Ok(Some(status)) = crate::lock(&self.child).as_mut()?.try_wait() {
+            if let Ok(Some(status)) = scpm_fs::lock(&self.child).as_mut()?.try_wait() {
                 return Some(status);
             }
             if limit.is_some_and(|l| started.elapsed() >= l) {
@@ -767,11 +767,11 @@ impl Worker {
     /// Asks a child worker to exit and waits for it; a daemon connection is just closed (the
     /// daemon is shared and stays up).
     pub fn shutdown(self) {
-        if crate::lock(&self.child).is_some() {
+        if scpm_fs::lock(&self.child).is_some() {
             let _: Result<Value, _> = self.send_request("shutdown", &rpc::envelope::Empty {}, None, |_| {}, None);
         }
         self.close_socket();
-        if let Some(c) = crate::lock(&self.child).as_mut() {
+        if let Some(c) = scpm_fs::lock(&self.child).as_mut() {
             let _ = c.wait();
         }
     }
@@ -783,7 +783,7 @@ fn absolute(p: &Path) -> PathBuf {
 }
 
 fn tail_context(tail: &Mutex<VecDeque<String>>) -> String {
-    let t = crate::lock(tail);
+    let t = scpm_fs::lock(tail);
     if t.is_empty() { String::new() } else { format!(":\n{}", t.iter().cloned().collect::<Vec<_>>().join("\n")) }
 }
 
@@ -792,7 +792,7 @@ impl Drop for Worker {
         // Closing stdin is a clean shutdown for the worker; make sure it doesn't outlive us.
         // A daemon connection is closed both ways, so the daemon drops what it runs for us.
         self.close_socket();
-        let mut child = crate::lock(&self.child);
+        let mut child = scpm_fs::lock(&self.child);
         if let Some(child) = child.as_mut()
             && matches!(child.try_wait(), Ok(None))
         {

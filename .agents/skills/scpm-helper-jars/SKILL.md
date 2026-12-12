@@ -2,8 +2,8 @@
 name: scpm-helper-jars
 description: >-
   Use whenever a change touches worker/ (compile-worker, test-runner), worker/build.sbt,
-  scripts/prepare-release.sh, .github/workflows/release.yml, crates/scpm/build.rs, or helper code
-  (crates/scpm/src/helpers.rs). Covers embedded helper JARs and the release flow.
+  scripts/prepare-release.sh, .github/workflows/release.yml, crates/scpm-jvm/build.rs, or helper code
+  (crates/scpm-jvm/src/helpers.rs). Covers embedded helper JARs and the release flow.
 ---
 
 # Embedded Helper JARs

@@ -19,7 +19,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fs_util;
+use scpm_fs::fs_util;
 
 mod client;
 mod lifecycle;
@@ -90,7 +90,7 @@ fn configured_dir() -> Result<PathBuf, WorkerError> {
         // Absolute: the daemon runs in this directory and resolves it again.
         return std::path::absolute(&d).map_err(|e| setup(Path::new(&d), e));
     }
-    crate::cache::scpm_cache_dir().map(|c| c.join("daemons")).ok_or_else(|| {
+    scpm_fs::cache::scpm_cache_dir().map(|c| c.join("daemons")).ok_or_else(|| {
         WorkerError::Setup("cannot find the user cache directory; set SCPM_DAEMON_DIR or SCPM_CACHE_DIR".into())
     })
 }
@@ -250,7 +250,7 @@ pub(super) fn read_info(path: &Path) -> DaemonInfo {
 
 pub(super) fn write_info(path: &Path, info: &DaemonInfo) {
     let bytes = serde_json::to_vec_pretty(info).expect("info serializes");
-    let _ = crate::fs_util::atomic_write(path, &bytes);
+    let _ = fs_util::atomic_write(path, &bytes);
 }
 
 /// Writes a file that must not exist yet (so never through a planted symlink).

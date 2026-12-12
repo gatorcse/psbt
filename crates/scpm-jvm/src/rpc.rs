@@ -204,7 +204,7 @@ pub mod compile {
     }
 }
 
-/// Wire contract matching the compile daemon (`crates/scpm/src/daemon.rs`).
+/// Wire contract matching the compile daemon ([`crate::daemon`]).
 pub mod daemon {
     use std::path::PathBuf;
 

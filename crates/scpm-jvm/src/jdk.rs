@@ -37,7 +37,7 @@ impl ReleaseFile {
     /// Parses a JDK `release` file's contents.
     pub fn parse(text: &str) -> Self {
         let mut entries = BTreeMap::new();
-        for (key, val) in crate::system::release_entries(text) {
+        for (key, val) in scpm_model::system::release_entries(text) {
             entries.entry(key.to_string()).or_insert_with(|| val.to_string());
         }
         Self { entries }
@@ -383,10 +383,10 @@ pub fn worker_jdk() -> Option<PathBuf> {
 
 /// The host system: the project JDK's, read from its `release` file, else (with a note) the OS
 /// and architecture scpm runs on. Computed once per process.
-pub fn host() -> &'static crate::system::Host {
-    static HOST: OnceLock<crate::system::Host> = OnceLock::new();
+pub fn host() -> &'static scpm_model::system::Host {
+    static HOST: OnceLock<scpm_model::system::Host> = OnceLock::new();
     let scpm_java = env::var_os("SCPM_JAVA").filter(|j| !j.is_empty()).map(PathBuf::from);
-    HOST.get_or_init(|| crate::system::host_from(project_jdk(), crate::system::own(), scpm_java))
+    HOST.get_or_init(|| scpm_model::system::host_from(project_jdk(), scpm_model::system::own(), scpm_java))
 }
 
 /// The compile worker's JDK must be the host system's: macros and compiler plugins run inside
@@ -394,7 +394,12 @@ pub fn host() -> &'static crate::system::Host {
 pub fn check_worker() -> Result<(), String> {
     let host = host();
     let (Some(project), Some(worker)) = (&host.jdk, worker_jdk()) else { return Ok(()) };
-    crate::system::check_worker_system(project, &host.system, &worker, crate::system::of_jdk(&worker).as_deref())
+    scpm_model::system::check_worker_system(
+        project,
+        &host.system,
+        &worker,
+        scpm_model::system::of_jdk(&worker).as_deref(),
+    )
 }
 
 /// Result of comparing the detected JDK against `toolchain.jdk`.
@@ -456,7 +461,8 @@ pub(crate) fn check_toolchain_jdk_with(
     let Some(spec) = configured else {
         return ToolchainJdkCheck::Ok;
     };
-    let Some(expected_major) = crate::version::jdk_major(spec).and_then(|m| m.parse::<u32>().ok()).filter(|&m| m > 0)
+    let Some(expected_major) =
+        scpm_model::version::jdk_major(spec).and_then(|m| m.parse::<u32>().ok()).filter(|&m| m > 0)
     else {
         return ToolchainJdkCheck::Ok;
     };

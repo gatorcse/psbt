@@ -14,6 +14,7 @@ doctest = false
 [dependencies]
 scpm-fs.workspace = true
 scpm-import.workspace = true
+scpm-jvm.workspace = true
 scpm-model.workspace = true
 
 clap.workspace = true
@@ -39,6 +40,3 @@ assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
-
-[build-dependencies]
-sha2.workspace = true

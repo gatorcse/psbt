@@ -1601,6 +1601,7 @@ dependencies = [
  "schemars",
  "scpm-fs",
  "scpm-import",
+ "scpm-jvm",
  "scpm-model",
  "serde",
  "serde_json",
@@ -1638,6 +1639,21 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "scpm-jvm"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "libc",
+ "scpm-fs",
+ "scpm-model",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

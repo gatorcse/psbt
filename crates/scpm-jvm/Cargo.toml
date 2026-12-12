@@ -1,0 +1,29 @@
+[package]
+name = "scpm-jvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# crates/scpm-jvm/src/ currently has no doc-tests, avoiding a separate doc-test
+# compilation pass during `cargo test`.
+[lib]
+doctest = false
+
+[dependencies]
+scpm-fs.workspace = true
+scpm-model.workspace = true
+
+ignore.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[build-dependencies]
+sha2.workspace = true

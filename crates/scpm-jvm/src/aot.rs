@@ -14,9 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
-use crate::fs_util;
 use crate::helpers::Helper;
 use crate::worker::{Java, Spawn};
+use scpm_fs::fs_util;
 
 /// Project Leyden AOT ergonomics (`-XX:AOTCacheOutput` / `-XX:AOTCache`) arrived in JDK 25 (JEP 514).
 pub const MIN_JAVA: u32 = 25;
@@ -45,7 +45,7 @@ struct InProcessGuard(PathBuf);
 impl InProcessGuard {
     fn try_acquire(path: &Path) -> Option<Self> {
         let map = IN_PROCESS_TRAINING.get_or_init(|| Mutex::new(HashSet::new()));
-        let mut guard = crate::lock(map);
+        let mut guard = scpm_fs::lock(map);
         if guard.contains(path) {
             return None;
         }
@@ -57,7 +57,7 @@ impl InProcessGuard {
 impl Drop for InProcessGuard {
     fn drop(&mut self) {
         if let Some(map) = IN_PROCESS_TRAINING.get() {
-            crate::lock(map).remove(&self.0);
+            scpm_fs::lock(map).remove(&self.0);
         }
     }
 }
@@ -88,7 +88,7 @@ pub fn eligible_helper(helper: Helper) -> bool {
 
 /// `<SCPM_AOT_DIR>` if non-empty, else `<scpm-cache>/aot`.
 pub fn cache_dir() -> Option<PathBuf> {
-    cache_dir_from(std::env::var_os(AOT_DIR_ENV).as_deref(), crate::cache::scpm_cache_dir())
+    cache_dir_from(std::env::var_os(AOT_DIR_ENV).as_deref(), scpm_fs::cache::scpm_cache_dir())
 }
 
 fn cache_dir_from(override_dir: Option<&OsStr>, scpm_cache: Option<PathBuf>) -> Option<PathBuf> {
@@ -337,14 +337,14 @@ fn is_temp_leftover_name(name: &str) -> bool {
 }
 
 /// Summary of a Leyden AOT cache directory for diagnostics (`scpm doctor`).
-pub(crate) struct CacheInspection {
+pub struct CacheInspection {
     pub archives: usize,
     pub stale_temps: usize,
 }
 
 /// Counts `.aot` archives and stale `.aot.tmp-*` leftovers in `dir`, applying
 /// [`STALE_LEFTOVER_AGE`] so active in-flight training files are not flagged.
-pub(crate) fn inspect_cache_dir(dir: &Path) -> CacheInspection {
+pub fn inspect_cache_dir(dir: &Path) -> CacheInspection {
     let now = SystemTime::now();
     let mut archives = 0usize;
     let mut stale_temps = 0usize;
