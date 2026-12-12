@@ -1,0 +1,34 @@
+Cargo.lock
+  h_1f1269b1d0739b 1603,1615-1627
+Cargo.toml
+  h_1f1269b1d0739b 12-37
+crates/scpm-fs/Cargo.toml
+  h_1f1269b1d0739b 1-21
+crates/scpm-fs/src/fs_util/env.rs
+  h_1f1269b1d0739b 4
+crates/scpm-fs/src/fs_util/hash.rs
+  h_1f1269b1d0739b 10
+crates/scpm-fs/src/fs_util/lock.rs
+  h_1f1269b1d0739b 12,20,26,33,71,78,100
+crates/scpm-fs/src/fs_util/mod.rs
+  h_1f1269b1d0739b 13-16,18,23,42,47,53,65,76,82,115,127
+crates/scpm-fs/src/fs_util/verdict.rs
+  h_1f1269b1d0739b 12,37,55,60,70,74,79,86,94,117,133,144
+crates/scpm-fs/src/lib.rs
+  h_1f1269b1d0739b 1-54
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 15-35,38-41,44
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 60
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "839a66070c7b8126edb5a6a19d86eae41ddf8ae6",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
