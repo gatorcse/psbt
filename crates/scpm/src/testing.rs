@@ -310,7 +310,7 @@ fn fork_runner(
 ) -> Result<(TaskStatus, Option<String>), CompileError> {
     let mut classpath = runner_cp.to_vec();
     classpath.extend(runtime_classpath(tc, v, true)?);
-    let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let test_cwd = tc.ws.test_working_dir(v);
     let mut jvm_options = v.jvm_options.clone();
     jvm_options.extend(opts.extra_jvm_options.iter().cloned());
     let spec = worker::Spawn {
@@ -319,7 +319,7 @@ fn fork_runner(
         main: "scpm.testrunner.Main",
         jvm_options: &jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
-        cwd: Some(&module_dir),
+        cwd: Some(&test_cwd),
         log_file: None,
         initialize: false,
         own_process_group: true,
@@ -570,14 +570,14 @@ fn discover_tests_with_cancel(
     let mut classpath = runner_classpath(tc)?;
     // Unchecked: an output that doesn't exist yet only hides the classes it would hold.
     classpath.extend(runtime_classpath_unchecked(tc, v, true)?);
-    let module_dir = tc.ws.module(&v.module).map(|m| tc.ws.root.join(&m.dir)).unwrap_or_else(|| tc.ws.root.clone());
+    let test_cwd = tc.ws.test_working_dir(v);
     let spec = worker::Spawn {
         name: "the test runner",
         classpath: &classpath,
         main: "scpm.testrunner.Main",
         jvm_options: &v.jvm_options,
         env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
-        cwd: Some(&module_dir),
+        cwd: Some(&test_cwd),
         log_file: None,
         initialize: false,
         own_process_group: true,
@@ -646,6 +646,10 @@ struct CachedTestClasses {
 fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
     let mut h = Sha256::new();
     h.update(v.jvm_options.join("\0").as_bytes());
+    h.update(match v.test_working_dir {
+        crate::config::TestWorkingDir::Module => b"\0cwd:module\n".as_slice(),
+        crate::config::TestWorkingDir::Workspace => b"\0cwd:workspace\n".as_slice(),
+    });
     if let Some(vlock) = lock.variants.get(&v.id) {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
             match entry {

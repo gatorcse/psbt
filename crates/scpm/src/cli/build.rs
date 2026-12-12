@@ -594,7 +594,7 @@ fn print_test_command(
     cmd_args.push("-cp".into());
     cmd_args.push(joined.to_string_lossy().into_owned());
     cmd_args.push("scpm.testrunner.Main".into());
-    let module_dir = ws.module(&v.module).map(|m| ws.root.join(&m.dir)).unwrap_or_else(|| ws.root.clone());
+    let test_cwd = ws.test_working_dir(v);
     let params = crate::rpc::test_runner::RunParams {
         target: v.id.clone(),
         test_classes_dirs: vec![crate::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
@@ -609,7 +609,7 @@ fn print_test_command(
     }))
     .map_err(|e| Failure::Command(e.to_string()))?;
     let namespace = format!("{}:test", v.id);
-    render::print_launch_command(json, &namespace, "test", &module_dir, &java.path, &cmd_args, &v.env, Some(&req_line))
+    render::print_launch_command(json, &namespace, "test", &test_cwd, &java.path, &cmd_args, &v.env, Some(&req_line))
 }
 
 /// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the

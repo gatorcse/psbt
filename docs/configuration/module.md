@@ -50,6 +50,7 @@ variants:
 | `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
+| `testWorkingDir` | `module` \| `workspace` | — | Working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). |
 | `variants` | map&lt;string, #&gt; | — | Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`. |
 | `version` | string \| integer | — | — |
 | `versionScheme` | `early-semver` \| `semver-spec` \| `pvp` \| `strict` \| `always` | — | <Badge type="warning" text="Planned (Phase 3 / 4)" /> — |

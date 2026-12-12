@@ -11,7 +11,7 @@ One daemon is keyed by `(scpm binary stamp, JDK, worker classpath, JVM options, 
 ### Defaults & lifecycle
 
 - **Idle timeout**: exits automatically after `3600` seconds (`1` hour) of inactivity (`SCPM_DAEMON_IDLE_SECS`).
-- **Heap cap**: `-Xmx4g` with `-XX:+UseZGC` and `-XX:SoftMaxHeapSize=2g` (`SCPM_DAEMON_HEAP`, minimum `16m`) so idle heap memory is returned to the OS.
+- **Heap & stack**: `-Xmx4g` with `-XX:+UseZGC` and `-XX:SoftMaxHeapSize=2g` (`SCPM_DAEMON_HEAP`, minimum `16m`) so idle heap memory is returned to the OS, and `-Xss8m` thread stack (`SCPM_WORKER_STACK`, minimum `256k`) for both the daemon and foreground compile workers.
 - **Fallback**: if starting or connecting to the daemon fails, `scpm` falls back to a foreground worker (and writes a short `.failed` backoff marker for 5 minutes so repeated commands don't stall retrying).
 - **CI**: always disabled in `scpm ci` and whenever `CI=true` is set.
 

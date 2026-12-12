@@ -29,7 +29,7 @@ Changed variants compile via Zinc `2.1.0` inside `compile-worker` (running on th
 
 ## Testing (`scpm test`)
 
-`scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory:
+`scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory by default (set `testWorkingDir: workspace` in `scpm-workspace.yaml` or `scpm.yaml` to run in the workspace root, matching sbt's `Test / fork := false` default):
 
 ```bash
 scpm test                              # run all tests across the workspace

@@ -29,7 +29,7 @@ use deps::set_dep_version;
 use options::{merge_compile_test_list, merge_compile_test_map};
 use repos::{collect_overrides, collect_repositories};
 use snapshots::{NormalizedSnapshot, build_module_file, normalize_snapshots};
-use sources::{compute_modules_patterns, is_empty_aggregate, relative_dir};
+use sources::{compute_modules_patterns, is_empty_aggregate, is_empty_non_aggregate, relative_dir};
 
 #[derive(Debug, Clone)]
 pub struct WorkspacePlan {
@@ -201,16 +201,10 @@ fn classify_projects<'a>(
     let mut skipped_projects: HashMap<String, String> = HashMap::new();
     let export_root = if export.root_base.is_empty() { root.to_path_buf() } else { PathBuf::from(&export.root_base) };
 
-    let mut depended_on_ids: HashSet<&str> = HashSet::new();
-    for p in &export.projects {
-        for d in &p.dependencies {
-            depended_on_ids.insert(d.project.as_str());
-        }
-    }
-
-    let mut candidates: Vec<CandidateProject<'a>> = Vec::new();
-    let mut seen_bases: HashMap<String, String> = HashMap::new();
-
+    // First pass: filter out projects skipped independently of `depended_on_ids` (outside root,
+    // non-JVM platforms, unsupported Scala when not an empty aggregate).
+    let no_deps: HashSet<&str> = HashSet::new();
+    let mut active: Vec<CandidateProject<'a>> = Vec::new();
     for proj in &export.projects {
         for w in &proj.warnings {
             warnings.push(ImportWarning { scope: proj.id.clone(), message: w.clone(), help: None });
@@ -245,14 +239,13 @@ fn classify_projects<'a>(
             continue;
         }
 
-        if is_empty_aggregate(root, &rel_dir, proj, &depended_on_ids) {
-            skipped_aggregates.push(proj.id.clone());
-            skipped_projects.insert(proj.id.clone(), "empty aggregate project".to_string());
-            continue;
-        }
-
         let java_only = !proj.cross_paths && !proj.auto_scala_library;
         if !java_only && !has_any_supported_scala(proj) {
+            if is_empty_aggregate(root, &rel_dir, proj, &no_deps) {
+                skipped_aggregates.push(proj.id.clone());
+                skipped_projects.insert(proj.id.clone(), "empty aggregate project".to_string());
+                continue;
+            }
             let declared: Vec<String> = declared_scala_versions(proj);
             let found = if declared.is_empty() { "none".to_string() } else { declared.join(", ") };
             warnings.push(ImportWarning {
@@ -267,21 +260,76 @@ fn classify_projects<'a>(
             continue;
         }
 
-        if let Some(first_id) = seen_bases.get(&rel_dir) {
-            warnings.push(ImportWarning {
-                scope: proj.id.clone(),
-                message: format!(
-                    "skipped sbt project `{}` because it shares directory `{rel_dir}` with `{first_id}`",
-                    proj.id
-                ),
-                help: Some("scpm supports one `scpm.yaml` per directory; use `variants:` for cross-builds".into()),
-            });
-            skipped_projects.insert(proj.id.clone(), format!("shares directory `{rel_dir}` with `{first_id}`"));
+        active.push(CandidateProject { proj, rel_dir });
+    }
+
+    // Second pass: iteratively prune empty aggregates and empty non-aggregates (plus duplicate
+    // directory owners) using `depended_on_ids` built exclusively from surviving projects.
+    let mut seen_bases: HashMap<String, String> = HashMap::new();
+    let mut candidates: Vec<CandidateProject<'a>> = Vec::new();
+    loop {
+        let depended_on_ids: HashSet<&str> = active
+            .iter()
+            .flat_map(|c| c.proj.dependencies.iter())
+            .filter(|d| deps::has_classpath_project_dep(d.configuration.as_deref()))
+            .map(|d| d.project.as_str())
+            .collect();
+
+        let mut next_active = Vec::with_capacity(active.len());
+        let mut pruned_any = false;
+        for c in active {
+            if is_empty_aggregate(root, &c.rel_dir, c.proj, &depended_on_ids) {
+                skipped_aggregates.push(c.proj.id.clone());
+                skipped_projects.insert(c.proj.id.clone(), "empty aggregate project".to_string());
+                pruned_any = true;
+                continue;
+            }
+            if export.projects.len() > 1 && is_empty_non_aggregate(root, &c.rel_dir, c.proj, &depended_on_ids) {
+                warnings.push(ImportWarning {
+                    scope: c.proj.id.clone(),
+                    message: format!(
+                        "skipped empty sbt project `{}` (no sources, resources, `mainClass`, or dependencies)",
+                        c.proj.id
+                    ),
+                    help: None,
+                });
+                skipped_projects.insert(c.proj.id.clone(), "empty project".to_string());
+                pruned_any = true;
+                continue;
+            }
+            next_active.push(c);
+        }
+        if pruned_any {
+            active = next_active;
             continue;
         }
 
-        seen_bases.insert(rel_dir.clone(), proj.id.clone());
-        candidates.push(CandidateProject { proj, rel_dir });
+        // Enforce one `scpm.yaml` per directory among surviving non-empty projects.
+        seen_bases.clear();
+        candidates.clear();
+        let mut dropped_dup = false;
+        for c in next_active {
+            if let Some(first_id) = seen_bases.get(&c.rel_dir) {
+                warnings.push(ImportWarning {
+                    scope: c.proj.id.clone(),
+                    message: format!(
+                        "skipped sbt project `{}` because it shares directory `{}` with `{first_id}`",
+                        c.proj.id, c.rel_dir
+                    ),
+                    help: Some("scpm supports one `scpm.yaml` per directory; use `variants:` for cross-builds".into()),
+                });
+                skipped_projects
+                    .insert(c.proj.id.clone(), format!("shares directory `{}` with `{first_id}`", c.rel_dir));
+                dropped_dup = true;
+                continue;
+            }
+            seen_bases.insert(c.rel_dir.clone(), c.proj.id.clone());
+            candidates.push(c);
+        }
+        if !dropped_dup {
+            break;
+        }
+        active = std::mem::take(&mut candidates);
     }
 
     if candidates.is_empty() {
@@ -823,5 +871,219 @@ mod tests {
         let ws = plan.workspace.unwrap();
         assert!(!ws.overrides.contains_key("org.scala-lang::scala3-compiler"));
         assert_eq!(ws.overrides.get("org.scala-lang.modules::scala-xml").map(|v| v.as_str()), Some("2.4.0"));
+    }
+
+    #[test]
+    fn skips_non_classpath_project_deps_empty_root_and_empty_unidocs_module() {
+        use crate::import::sbt_export::SbtProjectDep;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("core/src/main/scala")).unwrap();
+        fs::write(root.join("core/src/main/scala/Core.scala"), "object Core\n").unwrap();
+        fs::create_dir_all(root.join("scalafix-internal/src/main/scala")).unwrap();
+        fs::write(root.join("scalafix-internal/src/main/scala/Rule.scala"), "object Rule\n").unwrap();
+        fs::create_dir_all(root.join("res-only/src/main/resources")).unwrap();
+        fs::write(root.join("res-only/src/main/resources/app.conf"), "k = 1\n").unwrap();
+
+        let export = SbtBuildExport {
+            sbt_version: "1.10.7".into(),
+            root_base: root.display().to_string(),
+            root_project_id: "root".into(),
+            projects: vec![
+                SbtProjectExport {
+                    id: "root".into(),
+                    name: "root".into(),
+                    base: root.display().to_string(),
+                    is_root: true,
+                    aggregate: vec!["core".into()],
+                    dependencies: vec![SbtProjectDep {
+                        project: "scalafixInternalRules".into(),
+                        configuration: Some("scalafix".into()),
+                    }],
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "unidocs".into(),
+                    name: "otel4s-docs".into(),
+                    base: root.join("docs").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot {
+                        scala_version: Some("2.13.18".into()),
+                        library_dependencies: vec![SbtModuleDep {
+                            organization: "org.typelevel".into(),
+                            name: "scalac-compat-annotation".into(),
+                            revision: "0.1.4".into(),
+                            cross_version: "binary".into(),
+                            configurations: Some("provided".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "core".into(),
+                    name: "core".into(),
+                    base: root.join("core").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    dependencies: vec![SbtProjectDep {
+                        project: "scalafixInternalRules".into(),
+                        configuration: Some("scalafix".into()),
+                    }],
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "scalafixInternalRules".into(),
+                    name: "scalafix-internal".into(),
+                    base: root.join("scalafix-internal").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "resOnly".into(),
+                    name: "res-only".into(),
+                    base: root.join("res-only").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("2.13.18".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("2.13.18".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let plan = plan_import(root, &export, &ImportOptions::default()).unwrap();
+        assert_eq!(plan.skipped_aggregates, vec!["root"]);
+        let names: Vec<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["core", "scalafix-internal", "res-only"]);
+        let core = plan.modules.iter().find(|m| m.name == "core").unwrap();
+        assert!(core.file.dependencies.is_empty(), "scalafix dep must not become compile dep: {:?}", core.file);
+        assert!(
+            plan.warnings.iter().any(|w| w.scope == "unidocs" && w.message.contains("skipped empty sbt project")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.scope == "core" && w.message.contains("unsupported sbt configuration `scalafix`")),
+            "{:?}",
+            plan.warnings
+        );
+    }
+
+    #[test]
+    fn retains_generator_or_unmanaged_modules_and_ignores_external_resources_and_skipped_dependents() {
+        use crate::import::sbt_export::SbtProjectDep;
+
+        let outer = tempfile::tempdir().unwrap();
+        let root = outer.path().join("ws");
+        let ext_res = outer.path().join("external-res");
+        fs::create_dir_all(root.join("core/src/main/scala")).unwrap();
+        fs::write(root.join("core/src/main/scala/Core.scala"), "object Core\n").unwrap();
+        fs::create_dir_all(&ext_res).unwrap();
+        fs::write(ext_res.join("shared.conf"), "x = 1\n").unwrap();
+
+        let export = SbtBuildExport {
+            sbt_version: "1.10.7".into(),
+            root_base: root.display().to_string(),
+            root_project_id: "core".into(),
+            projects: vec![
+                SbtProjectExport {
+                    id: "core".into(),
+                    name: "core".into(),
+                    base: root.join("core").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("3.9.0".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "jsCaller".into(),
+                    name: "js-caller".into(),
+                    base: root.join("js-caller").display().to_string(),
+                    auto_plugins: vec!["org.scalajs.sbtplugin.ScalaJSPlugin$".into()],
+                    dependencies: vec![SbtProjectDep { project: "onlyFromJs".into(), configuration: None }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "onlyFromJs".into(),
+                    name: "only-from-js".into(),
+                    base: root.join("only-from-js").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("3.9.0".into()),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "externalResOnly".into(),
+                    name: "external-res-only".into(),
+                    base: root.join("external-res-only").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("3.9.0".into()),
+                    snapshots: vec![SbtVariantSnapshot {
+                        scala_version: Some("3.9.0".into()),
+                        compile_resource_dirs: vec![ext_res.display().to_string()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "generatedOnly".into(),
+                    name: "generated-only".into(),
+                    base: root.join("generated-only").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("3.9.0".into()),
+                    has_source_generators: true,
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+                SbtProjectExport {
+                    id: "unmanagedOnly".into(),
+                    name: "unmanaged-only".into(),
+                    base: root.join("unmanaged-only").display().to_string(),
+                    cross_paths: true,
+                    auto_scala_library: true,
+                    scala_version: Some("3.9.0".into()),
+                    has_unmanaged_jars: true,
+                    unmanaged_base: root.join("unmanaged-only/lib").display().to_string(),
+                    snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let plan = plan_import(&root, &export, &ImportOptions::default()).unwrap();
+        let names: Vec<&str> = plan.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["core", "generated-only", "unmanaged-only"]);
+        assert!(
+            plan.warnings.iter().any(|w| w.scope == "generated-only" && w.message.contains("sourceGenerators")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            plan.warnings.iter().any(|w| w.scope == "unmanaged-only" && w.message.contains("unmanaged JARs")),
+            "{:?}",
+            plan.warnings
+        );
     }
 }

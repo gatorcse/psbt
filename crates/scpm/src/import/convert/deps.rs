@@ -52,12 +52,26 @@ pub(super) fn set_dep_version(spec: &mut DepSpec, v: Ver) {
     }
 }
 
+pub(super) fn has_classpath_project_dep(config: Option<&str>) -> bool {
+    !parse_project_dep_scopes_inner("", "", "", config, None).is_empty()
+}
+
 pub(super) fn parse_project_dep_scopes(
     from_id: &str,
     to_id: &str,
     to_mod: &str,
     config: Option<&str>,
     warnings: &mut Vec<ImportWarning>,
+) -> Vec<(Scope, bool)> {
+    parse_project_dep_scopes_inner(from_id, to_id, to_mod, config, Some(warnings))
+}
+
+fn parse_project_dep_scopes_inner(
+    from_id: &str,
+    to_id: &str,
+    to_mod: &str,
+    config: Option<&str>,
+    mut warnings: Option<&mut Vec<ImportWarning>>,
 ) -> Vec<(Scope, bool)> {
     let Some(raw) = config.map(str::trim).filter(|s| !s.is_empty()) else {
         return vec![(Scope::Compile, false)];
@@ -72,9 +86,18 @@ pub(super) fn parse_project_dep_scopes(
         let (lhs, rhs) = p.split_once("->").unwrap_or((&p, "compile"));
         let rhs_is_test = rhs.contains("test");
         match lhs.trim() {
-            "compile" | "" | "provided" | "compile-internal" | "runtime" => {
-                if rhs_is_test {
-                    warnings.push(ImportWarning {
+            "compile" | "" | "provided" | "compile-internal" | "optional" | "runtime" => {
+                if lhs.trim() == "optional"
+                    && let Some(w) = warnings.as_deref_mut()
+                {
+                    w.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!("mapped `Optional` project dependency on `{to_id}` to `providedDependencies`"),
+                        help: None,
+                    });
+                }
+                if rhs_is_test && let Some(w) = warnings.as_deref_mut() {
+                    w.push(ImportWarning {
                         scope: from_id.to_string(),
                         message: format!(
                             "`{from_id}` depends on `{to_id}` with `{p}`; scpm allows `workspace:test` only in `testDependencies`"
@@ -83,7 +106,7 @@ pub(super) fn parse_project_dep_scopes(
                     });
                 }
                 let sc = match lhs.trim() {
-                    "provided" | "compile-internal" => Scope::Provided,
+                    "provided" | "compile-internal" | "optional" => Scope::Provided,
                     "runtime" => Scope::Runtime,
                     _ => Scope::Compile,
                 };
@@ -100,26 +123,31 @@ pub(super) fn parse_project_dep_scopes(
                     has_test_to_test = true;
                 }
                 record(Scope::Test, rhs_is_test);
-                warnings.push(ImportWarning {
-                    scope: from_id.to_string(),
-                    message: format!("mapped `IntegrationTest` project dependency on `{to_id}` to `testDependencies`"),
-                    help: None,
-                });
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!(
+                            "mapped `IntegrationTest` project dependency on `{to_id}` to `testDependencies`"
+                        ),
+                        help: None,
+                    });
+                }
             }
             other => {
-                warnings.push(ImportWarning {
-                    scope: from_id.to_string(),
-                    message: format!(
-                        "mapped custom project dependency configuration `{other}` on `{to_id}` to `dependencies`"
-                    ),
-                    help: None,
-                });
-                record(Scope::Compile, false);
+                if let Some(w) = warnings.as_deref_mut() {
+                    w.push(ImportWarning {
+                        scope: from_id.to_string(),
+                        message: format!(
+                            "skipped project dependency on `{to_id}` with unsupported sbt configuration `{other}`"
+                        ),
+                        help: None,
+                    });
+                }
             }
         }
     }
-    if has_test_to_test {
-        warnings.push(ImportWarning {
+    if has_test_to_test && let Some(w) = warnings {
+        w.push(ImportWarning {
             scope: from_id.to_string(),
             message: format!("`{from_id}` depends on `{to_id}` with `test->test` (imported as `workspace:test`)"),
             help: Some(format!(
@@ -317,5 +345,26 @@ mod tests {
             parse_project_dep_scopes("app", "coreProj", "core", Some("compile-internal->compile"), &mut Vec::new()),
             vec![(Scope::Provided, false)]
         );
+    }
+
+    #[test]
+    fn skips_non_classpath_project_dep_configs() {
+        let mut warnings = Vec::new();
+        assert_eq!(
+            parse_project_dep_scopes(
+                "core",
+                "scalafixInternalRules",
+                "scalafix-internal",
+                Some("scalafix"),
+                &mut warnings
+            ),
+            Vec::<(Scope, bool)>::new()
+        );
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].message.contains("skipped project dependency"), "{warnings:?}");
+        assert!(warnings[0].message.contains("scalafix"), "{warnings:?}");
+        assert!(!has_classpath_project_dep(Some("scalafix")));
+        assert!(has_classpath_project_dep(Some("scalafix;compile->compile")));
+        assert!(has_classpath_project_dep(None));
     }
 }

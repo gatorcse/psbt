@@ -47,6 +47,7 @@ ide:
 | `repositories` | (`central` \| RepositoryDef)[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
 | `scpm` | string \| integer | — | <Badge type="warning" text="Planned (Phase 3)" /> Pinned scpm version. |
 | `tasks` | map&lt;string, TaskDef&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> Task defaults inherited by every module. |
+| `testWorkingDir` | `module` \| `workspace` | — | Default working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). Modules and variants may override. |
 | `toolchain` | Toolchain | `{}` | — |
 | `versioning` | Versioning | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 <!-- END:SCHEMA:workspace-top -->

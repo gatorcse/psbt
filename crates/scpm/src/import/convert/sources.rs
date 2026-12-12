@@ -11,22 +11,19 @@ use crate::workspace::source_suffixes;
 
 use super::super::ImportWarning;
 use super::super::sbt_export::SbtProjectExport;
-use super::deps::{is_aggregate_injected_config, is_auto_scala_dep, is_internal_sbt_config};
+use super::deps::{has_classpath_project_dep, is_aggregate_injected_config, is_auto_scala_dep, is_internal_sbt_config};
 
-pub(super) fn is_empty_aggregate(
-    root: &Path,
-    rel_dir: &str,
-    proj: &SbtProjectExport,
-    depended_on_ids: &HashSet<&str>,
-) -> bool {
-    if proj.aggregate.is_empty()
-        || proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty())
+fn has_project_content(root: &Path, rel_dir: &str, proj: &SbtProjectExport, depended_on_ids: &HashSet<&str>) -> bool {
+    if proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty())
         || depended_on_ids.contains(proj.id.as_str())
+        || proj.has_unmanaged_jars
+        || proj.has_source_generators
+        || proj.has_resource_generators
     {
-        return false;
+        return true;
     }
-    if !proj.dependencies.is_empty() {
-        return false;
+    if proj.dependencies.iter().any(|d| has_classpath_project_dep(d.configuration.as_deref())) {
+        return true;
     }
     let has_explicit_deps = proj.snapshots.iter().any(|s| {
         s.library_dependencies
@@ -34,36 +31,74 @@ pub(super) fn is_empty_aggregate(
             .any(|d| !is_auto_scala_dep(d) && !is_internal_sbt_config(d) && !is_aggregate_injected_config(d))
     });
     if has_explicit_deps {
-        return false;
+        return true;
     }
+    let root_norm = normalize_lexically(root);
     let mod_dir = if rel_dir == "." { root.to_path_buf() } else { root.join(rel_dir) };
-    // Check both reported source dirs and standard src/main + src/test under the project dir.
-    let mut dirs_to_check: Vec<PathBuf> = vec![
+    // Check both reported source/resource dirs (inside `root`, matching `compute_custom_dirs`)
+    // and standard src/main + src/test under the project dir.
+    let mut source_dirs: Vec<PathBuf> = vec![
         mod_dir.join("src/main/scala"),
         mod_dir.join("src/main/java"),
         mod_dir.join("src/test/scala"),
         mod_dir.join("src/test/java"),
     ];
+    let mut resource_dirs: Vec<PathBuf> = vec![mod_dir.join("src/main/resources"), mod_dir.join("src/test/resources")];
     for snap in &proj.snapshots {
         for d in snap.compile_source_dirs.iter().chain(&snap.test_source_dirs) {
-            dirs_to_check.push(PathBuf::from(d));
+            let abs = normalize_lexically(Path::new(d));
+            if abs.starts_with(&root_norm) {
+                source_dirs.push(abs);
+            }
+        }
+        for d in snap.compile_resource_dirs.iter().chain(&snap.test_resource_dirs) {
+            let abs = normalize_lexically(Path::new(d));
+            if abs.starts_with(&root_norm) {
+                resource_dirs.push(abs);
+            }
         }
     }
-    !dirs_to_check.into_iter().any(|d| dir_has_source_files(&d))
+    source_dirs.into_iter().any(|d| dir_has_source_files(&d))
+        || resource_dirs.into_iter().any(|d| dir_has_any_files(&d))
+}
+
+pub(super) fn is_empty_aggregate(
+    root: &Path,
+    rel_dir: &str,
+    proj: &SbtProjectExport,
+    depended_on_ids: &HashSet<&str>,
+) -> bool {
+    !proj.aggregate.is_empty() && !has_project_content(root, rel_dir, proj, depended_on_ids)
+}
+
+pub(super) fn is_empty_non_aggregate(
+    root: &Path,
+    rel_dir: &str,
+    proj: &SbtProjectExport,
+    depended_on_ids: &HashSet<&str>,
+) -> bool {
+    proj.aggregate.is_empty() && !has_project_content(root, rel_dir, proj, depended_on_ids)
 }
 
 fn dir_has_source_files(dir: &Path) -> bool {
+    dir_has_matching_file(dir, |path| {
+        path.extension().and_then(|e| e.to_str()).is_some_and(|ext| matches!(ext, "scala" | "java" | "sc"))
+    })
+}
+
+fn dir_has_any_files(dir: &Path) -> bool {
+    dir_has_matching_file(dir, |_| true)
+}
+
+fn dir_has_matching_file(dir: &Path, pred: impl Fn(&Path) -> bool + Copy) -> bool {
     let Ok(entries) = fs::read_dir(dir) else { return false };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            if dir_has_source_files(&path) {
+            if dir_has_matching_file(&path, pred) {
                 return true;
             }
-        } else if path.is_file()
-            && let Some(ext) = path.extension().and_then(|e| e.to_str())
-            && matches!(ext, "scala" | "java" | "sc")
-        {
+        } else if path.is_file() && pred(&path) {
             return true;
         }
     }

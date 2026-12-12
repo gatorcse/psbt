@@ -253,8 +253,9 @@ pub(crate) fn existing_resource_dirs(root: &Path, dirs: &[PathBuf]) -> Vec<PathB
     dirs.iter().map(|r| root.join(r)).filter(|p| p.is_dir()).collect()
 }
 
-/// Appends one locked [`ClasspathEntry`] (classes dir + existing upstream resources, or artifact
-/// path) to `cp` and records its required-to-exist path index in `required`.
+/// Appends one locked [`ClasspathEntry`] (classes dir + existing upstream resources when not yet
+/// synced into `classes`, or artifact path) to `cp` and records its required-to-exist path index
+/// in `required`.
 pub(crate) fn push_classpath_entry(
     tc: &Toolchain,
     entry: &ClasspathEntry,
@@ -264,8 +265,11 @@ pub(crate) fn push_classpath_entry(
     required.push(cp.len());
     match entry {
         ClasspathEntry::Module { module, test } => {
-            cp.push(VariantOut::new(&tc.ws.root, module).classes_for(*test));
-            if let Some(up) = tc.ws.variant(module) {
+            let out = VariantOut::new(&tc.ws.root, module);
+            cp.push(out.classes_for(*test));
+            if !out.resources_manifest_for(*test).is_file()
+                && let Some(up) = tc.ws.variant(module)
+            {
                 let res = if *test { &up.test_resources } else { &up.resources };
                 cp.extend(existing_resource_dirs(&tc.ws.root, res));
             }
@@ -310,11 +314,15 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
     if test {
         required.push(cp.len());
         cp.push(out.test_classes());
-        cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+        if !out.test_resources_manifest().is_file() {
+            cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+        }
     }
     required.push(cp.len());
     cp.push(out.classes());
-    cp.extend(existing_resource_dirs(&ws.root, &v.resources));
+    if !out.resources_manifest().is_file() {
+        cp.extend(existing_resource_dirs(&ws.root, &v.resources));
+    }
     let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {
         push_classpath_entry(tc, entry, &mut cp, &mut required);

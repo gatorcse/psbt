@@ -152,8 +152,30 @@ pub fn kill_process_group(pid: u32) {
         .status();
 }
 
+/// Default compile-worker thread stack size (`-Xss`). Override with `SCPM_WORKER_STACK`.
+pub(crate) const DEFAULT_WORKER_STACK: &str = "8m";
+
 /// `4g` → bytes. At least 16 MB.
 pub(crate) fn parse_size(s: &str) -> Option<u64> {
+    parse_size_min(s, 16 << 20)
+}
+
+/// `8m` → bytes. At least 256 KB.
+pub(crate) fn parse_stack_size(s: &str) -> Option<u64> {
+    parse_size_min(s, 256 << 10)
+}
+
+pub(crate) fn worker_stack_option_from(stack: Option<&str>) -> Result<String, WorkerError> {
+    let stack = stack.filter(|s| !s.is_empty()).unwrap_or(DEFAULT_WORKER_STACK);
+    if parse_stack_size(stack).is_none() {
+        return Err(WorkerError::Setup(format!(
+            "SCPM_WORKER_STACK={stack} is not a stack size such as 4m or 8m (minimum 256k)"
+        )));
+    }
+    Ok(format!("-Xss{stack}"))
+}
+
+fn parse_size_min(s: &str, min_bytes: u64) -> Option<u64> {
     let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
     let n: u64 = s[..digits].parse().ok()?;
     let unit = match s[digits..].to_ascii_lowercase().as_str() {
@@ -164,7 +186,7 @@ pub(crate) fn parse_size(s: &str) -> Option<u64> {
         "t" => 1 << 40,
         _ => return None,
     };
-    n.checked_mul(unit).filter(|b| *b >= 16 << 20)
+    n.checked_mul(unit).filter(|b| *b >= min_bytes)
 }
 
 /// JVM flags for helper processes: keep HotSpot's own output off stdout (the protocol
@@ -785,7 +807,7 @@ impl Drop for Worker {
 
 #[cfg(test)]
 mod worker_unit_tests {
-    use super::{absolute, parse_size};
+    use super::{absolute, parse_size, parse_stack_size};
 
     #[test]
     fn relative_classpath_entries_resolve_against_the_current_directory() {
@@ -796,12 +818,17 @@ mod worker_unit_tests {
     }
 
     #[test]
-    fn heap_sizes() {
+    fn heap_and_stack_sizes() {
         assert_eq!(parse_size("4g"), Some(4 << 30));
         assert_eq!(parse_size("2048M"), Some(2048 << 20));
         assert_eq!(parse_size("1k"), None, "too small");
         assert_eq!(parse_size("lots"), None);
         assert_eq!(parse_size("4gb"), None);
+
+        assert_eq!(parse_stack_size("8m"), Some(8 << 20));
+        assert_eq!(parse_stack_size("512k"), Some(512 << 10));
+        assert_eq!(parse_stack_size("64k"), None, "too small");
+        assert_eq!(parse_stack_size("lots"), None);
     }
 }
 

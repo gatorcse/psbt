@@ -113,20 +113,23 @@ impl Default for WorkerSlot {
     }
 }
 
-/// JVM options for a non-daemon compile worker (`SCPM_WORKER_HEAP`, if set and non-empty).
+/// JVM options for a non-daemon compile worker (`SCPM_WORKER_HEAP` and `SCPM_WORKER_STACK`).
 fn worker_jvm_options() -> Result<Vec<String>, WorkerError> {
     let heap = std::env::var("SCPM_WORKER_HEAP").ok();
-    worker_jvm_options_from(heap.as_deref())
+    let stack = std::env::var("SCPM_WORKER_STACK").ok();
+    worker_jvm_options_from(heap.as_deref(), stack.as_deref())
 }
 
-fn worker_jvm_options_from(heap: Option<&str>) -> Result<Vec<String>, WorkerError> {
-    let Some(heap) = heap.filter(|h| !h.is_empty()) else {
-        return Ok(Vec::new());
-    };
-    if crate::worker::parse_size(heap).is_none() {
-        return Err(WorkerError::Setup(format!("SCPM_WORKER_HEAP={heap} is not a heap size such as 4g or 2048m")));
+fn worker_jvm_options_from(heap: Option<&str>, stack: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let mut opts = Vec::new();
+    if let Some(heap) = heap.filter(|h| !h.is_empty()) {
+        if crate::worker::parse_size(heap).is_none() {
+            return Err(WorkerError::Setup(format!("SCPM_WORKER_HEAP={heap} is not a heap size such as 4g or 2048m")));
+        }
+        opts.push(format!("-Xmx{heap}"));
     }
-    Ok(vec![format!("-Xmx{heap}")])
+    opts.push(crate::worker::worker_stack_option_from(stack)?);
+    Ok(opts)
 }
 
 impl WorkerSlot {
@@ -392,15 +395,22 @@ mod tests {
     }
 
     #[test]
-    fn worker_heap_env_parses_or_rejects_sizes() {
-        assert_eq!(worker_jvm_options_from(None).unwrap(), Vec::<String>::new());
-        assert_eq!(worker_jvm_options_from(Some("")).unwrap(), Vec::<String>::new());
-        assert_eq!(worker_jvm_options_from(Some("768m")).unwrap(), vec!["-Xmx768m"]);
-        assert_eq!(worker_jvm_options_from(Some("1g")).unwrap(), vec!["-Xmx1g"]);
+    fn worker_heap_and_stack_env_parse_or_reject_sizes() {
+        assert_eq!(worker_jvm_options_from(None, None).unwrap(), vec!["-Xss8m"]);
+        assert_eq!(worker_jvm_options_from(Some(""), Some("")).unwrap(), vec!["-Xss8m"]);
+        assert_eq!(worker_jvm_options_from(Some("768m"), None).unwrap(), vec!["-Xmx768m", "-Xss8m"]);
+        assert_eq!(worker_jvm_options_from(Some("1g"), Some("4m")).unwrap(), vec!["-Xmx1g", "-Xss4m"]);
         for bad in ["1k", "lots", "4gb"] {
-            let err = worker_jvm_options_from(Some(bad)).unwrap_err();
+            let err = worker_jvm_options_from(Some(bad), None).unwrap_err();
             assert!(
                 matches!(err, WorkerError::Setup(ref msg) if msg.contains("SCPM_WORKER_HEAP") && msg.contains(bad)),
+                "unexpected error for {bad}: {err:?}"
+            );
+        }
+        for bad in ["16k", "lots", "8mb"] {
+            let err = worker_jvm_options_from(None, Some(bad)).unwrap_err();
+            assert!(
+                matches!(err, WorkerError::Setup(ref msg) if msg.contains("SCPM_WORKER_STACK") && msg.contains(bad)),
                 "unexpected error for {bad}: {err:?}"
             );
         }

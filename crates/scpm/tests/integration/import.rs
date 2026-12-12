@@ -758,3 +758,96 @@ fn skips_out_of_root_unsupported_scala_file_repos_and_encodes_cross_overrides() 
     let msg = fail_val["error"]["message"].as_str().unwrap();
     assert!(msg.contains("legacy: unsupported Scala version: 2.11.12"), "unexpected error: {msg}");
 }
+
+#[test]
+fn skips_non_classpath_project_deps_and_empty_unidocs_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    fs::create_dir_all(root.join("core/src/main/scala")).unwrap();
+    fs::write(root.join("core/src/main/scala/Core.scala"), "object Core\n").unwrap();
+    fs::create_dir_all(root.join("scalafix-internal/src/main/scala")).unwrap();
+    fs::write(root.join("scalafix-internal/src/main/scala/Rule.scala"), "object Rule\n").unwrap();
+
+    let export = SbtBuildExport {
+        sbt_version: "1.10.7".into(),
+        root_base: root.display().to_string(),
+        root_project_id: "root".into(),
+        projects: vec![
+            SbtProjectExport {
+                id: "root".into(),
+                name: "root".into(),
+                base: root.display().to_string(),
+                is_root: true,
+                aggregate: vec!["core".into()],
+                dependencies: vec![SbtProjectDep {
+                    project: "scalafixInternal".into(),
+                    configuration: Some("scalafix".into()),
+                }],
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                ..Default::default()
+            },
+            SbtProjectExport {
+                id: "unidocs".into(),
+                name: "otel4s-docs".into(),
+                base: root.join("docs").display().to_string(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                snapshots: vec![SbtVariantSnapshot {
+                    scala_version: Some("3.9.0".into()),
+                    library_dependencies: vec![SbtModuleDep {
+                        configurations: Some("provided".into()),
+                        ..base_dep("org.typelevel", "scalac-compat-annotation", "0.1.4", "binary")
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            SbtProjectExport {
+                id: "core".into(),
+                name: "core".into(),
+                base: root.join("core").display().to_string(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                dependencies: vec![SbtProjectDep {
+                    project: "scalafixInternal".into(),
+                    configuration: Some("scalafix".into()),
+                }],
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                ..Default::default()
+            },
+            SbtProjectExport {
+                id: "scalafixInternal".into(),
+                name: "scalafix-internal".into(),
+                base: root.join("scalafix-internal").display().to_string(),
+                cross_paths: true,
+                auto_scala_library: true,
+                scala_version: Some("3.9.0".into()),
+                snapshots: vec![SbtVariantSnapshot { scala_version: Some("3.9.0".into()), ..Default::default() }],
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+
+    let export_path = write_export(&root, &export);
+    let out = scpm(&root)
+        .args(["--json", "import", "sbt", "--from-export"])
+        .arg(&export_path)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let report: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(report["skippedAggregates"], serde_json::json!(["root"]));
+    let mods: Vec<&str> = report["modules"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(mods, vec!["core", "scalafix-internal"]);
+    assert!(!root.join("docs/scpm.yaml").exists());
+    let core_yaml = fs::read_to_string(root.join("core/scpm.yaml")).unwrap();
+    assert!(!core_yaml.contains("scalafix-internal"), "unexpected dep in core/scpm.yaml:\n{core_yaml}");
+}

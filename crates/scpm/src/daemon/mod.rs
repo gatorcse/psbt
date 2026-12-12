@@ -259,13 +259,20 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(bytes)
 }
 
-/// JVM options of the daemon's worker: a heap cap, and ZGC with a soft limit so an idle
-/// daemon returns memory.
+/// JVM options of the daemon's worker: a heap cap, thread stack size, and ZGC with a soft limit
+/// so an idle daemon returns memory.
 pub(super) fn jvm_options() -> Result<Vec<String>, WorkerError> {
-    let heap = std::env::var("SCPM_DAEMON_HEAP").ok().filter(|h| !h.is_empty()).unwrap_or_else(|| DEFAULT_HEAP.into());
-    let bytes = worker::parse_size(&heap)
+    let heap = std::env::var("SCPM_DAEMON_HEAP").ok();
+    let stack = std::env::var("SCPM_WORKER_STACK").ok();
+    jvm_options_from(heap.as_deref(), stack.as_deref())
+}
+
+fn jvm_options_from(heap: Option<&str>, stack: Option<&str>) -> Result<Vec<String>, WorkerError> {
+    let heap = heap.filter(|h| !h.is_empty()).unwrap_or(DEFAULT_HEAP);
+    let bytes = worker::parse_size(heap)
         .ok_or_else(|| WorkerError::Setup(format!("SCPM_DAEMON_HEAP={heap} is not a heap size such as 4g or 2048m")))?;
-    Ok(vec![format!("-Xmx{heap}"), "-XX:+UseZGC".into(), format!("-XX:SoftMaxHeapSize={}k", bytes / 2 / 1024)])
+    let xss = worker::worker_stack_option_from(stack)?;
+    Ok(vec![format!("-Xmx{heap}"), xss, "-XX:+UseZGC".into(), format!("-XX:SoftMaxHeapSize={}k", bytes / 2 / 1024)])
 }
 
 /// `path len mtime`, so a rebuilt file changes the key.
@@ -460,6 +467,20 @@ pub(super) fn peer_is_us(_: &std::os::unix::net::UnixStream) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_jvm_options_include_default_and_overridden_stack_size() {
+        assert_eq!(
+            super::jvm_options_from(None, None).unwrap(),
+            vec!["-Xmx4g", "-Xss8m", "-XX:+UseZGC", "-XX:SoftMaxHeapSize=2097152k"]
+        );
+        assert_eq!(
+            super::jvm_options_from(Some("2g"), Some("4m")).unwrap(),
+            vec!["-Xmx2g", "-Xss4m", "-XX:+UseZGC", "-XX:SoftMaxHeapSize=1048576k"]
+        );
+        let err = super::jvm_options_from(None, Some("tiny")).unwrap_err();
+        assert!(matches!(err, crate::worker::WorkerError::Setup(ref m) if m.contains("SCPM_WORKER_STACK")));
+    }
+
     #[cfg(unix)]
     #[test]
     fn decode_object_rejects_positional_arrays() {

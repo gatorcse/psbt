@@ -199,6 +199,17 @@
         "type": "string"
       }
     },
+    "testWorkingDir": {
+      "description": "Working directory for forked test JVMs: `module` (default) or `workspace` (workspace root).",
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TestWorkingDir"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
     "variants": {
       "description": "Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.",
       "type": "object",
@@ -380,6 +391,21 @@
         }
       },
       "additionalProperties": false
+    },
+    "TestWorkingDir": {
+      "description": "Working directory for forked test JVMs (`scpm test`, BSP, and IDE runners).",
+      "oneOf": [
+        {
+          "description": "Run tests with the module's directory as the working directory (default).",
+          "type": "string",
+          "const": "module"
+        },
+        {
+          "description": "Run tests with the workspace root as the working directory.",
+          "type": "string",
+          "const": "workspace"
+        }
+      ]
     },
     "Ver": {
       "description": "A version. Quote versions that contain a dot (`'2.10'`): YAML reads unquoted ones as floats.",
