@@ -8,7 +8,6 @@ mod render;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::OnceLock;
 
 use clap::Parser;
 
@@ -161,9 +160,7 @@ impl From<scpm_import::convert::ConvertError> for Failure {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
-    if cli.no_daemon {
-        scpm_jvm::daemon::disable();
-    }
+    let use_daemon = !cli.no_daemon && scpm_jvm::daemon::enabled();
     let cwd = std::env::current_dir().map_err(|e| Failure::Usage(e.to_string()))?;
     let start = match &cli.dir {
         Some(d) => cwd.join(d),
@@ -181,7 +178,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Ide { target } => build::ide(&start, cli.json, target),
         Command::Compile { targets, tests, frozen } => {
-            build::compile(&start, &cli.filter, cli.json, targets, tests, frozen)
+            build::compile(&start, &cli.filter, cli.json, targets, tests, frozen, use_daemon)
         }
         Command::Test {
             targets,
@@ -208,17 +205,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             print_command,
             frozen,
             framework_args,
+            use_daemon,
         ),
         Command::Ci { timeout } => build::ci(&start, &cli.filter, cli.json, timeout),
-        Command::Run { target, main, jvm_opts, debug, print_command, frozen, args } => {
-            build::run_main(&start, &cli.filter, cli.json, target, main, jvm_opts, debug, print_command, frozen, args)
-        }
+        Command::Run { target, main, jvm_opts, debug, print_command, frozen, args } => build::run_main(
+            &start,
+            &cli.filter,
+            cli.json,
+            target,
+            main,
+            jvm_opts,
+            debug,
+            print_command,
+            frozen,
+            args,
+            use_daemon,
+        ),
         Command::Console { target, tests, jvm_opts, debug, frozen, args } => {
-            build::console(&start, &cli.filter, target, tests, jvm_opts, debug, frozen, args)
+            build::console(&start, &cli.filter, target, tests, jvm_opts, debug, frozen, args, use_daemon)
         }
         Command::Daemon { action } => build::daemon(cli.json, action),
-        Command::Bsp => build::bsp(start),
-        Command::Mcp => build::mcp(start),
+        Command::Bsp => build::bsp(start, use_daemon),
+        Command::Mcp => build::mcp(start, use_daemon),
         Command::Why { artifact, system } => deps::why(&start, &cli.filter, cli.json, artifact, system),
         Command::Classpath { target, kind, frozen, system } => {
             deps::classpath(&start, &cli.filter, cli.json, target, kind, frozen, system)
@@ -375,13 +383,8 @@ pub(super) fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option
     }
 }
 
-/// A sortable, unique id for the current CLI process's run: `<unix millis>-<pid>`.
-/// Cached per process so `Reporter::new` and `Event::RunStart` share one id across a single command.
-pub(super) fn run_id() -> String {
-    static ID: OnceLock<String> = OnceLock::new();
-    ID.get_or_init(|| {
-        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        format!("{millis}-{}", std::process::id())
-    })
-    .clone()
+/// A sortable, unique id for a command run: `<unix millis>-<pid>`.
+pub(super) fn new_run_id() -> String {
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+    format!("{millis}-{}", std::process::id())
 }

@@ -11,9 +11,9 @@ use serde_json::Value;
 use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 fn prerequisites() -> bool {
-    use scpm::helpers::Helper;
-    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
-    let has_java = scpm::worker::java().is_ok();
+    use scpm_jvm::helpers::Helper;
+    let has_worker = scpm_jvm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_java = scpm_jvm::worker::java().is_ok();
     let has_git = StdCommand::new("git").arg("--version").output().is_ok_and(|o| o.status.success());
     if !(has_worker && has_java && has_git) {
         support::skip("needs git, a JDK and the worker jar (run `sbt package` in worker/)");
@@ -31,7 +31,7 @@ fn has_git() -> bool {
 }
 
 fn worker_jar() -> PathBuf {
-    scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).expect("checked by prerequisites()")
+    scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).expect("checked by prerequisites()")
 }
 
 /// Private daemon directory that stops any daemon started in it on drop.
@@ -407,7 +407,7 @@ fn worktree_prune_supports_dry_run_and_cleans_stale_metadata_and_daemon() {
         dry_doc["metadataRemoved"].as_array().unwrap().iter().any(|v| v.as_str() == Some(wt_b_canon.to_str().unwrap())),
         "expected wt_b in metadataRemoved: {dry_doc:#}"
     );
-    if scpm::daemon::SUPPORTED {
+    if scpm_jvm::daemon::SUPPORTED {
         assert!(
             dry_doc["daemonWorkspacesRemoved"]
                 .as_array()
@@ -432,7 +432,7 @@ fn worktree_prune_supports_dry_run_and_cleans_stale_metadata_and_daemon() {
             .any(|v| v.as_str() == Some(wt_b_canon.to_str().unwrap())),
         "{prune_doc:#}"
     );
-    if scpm::daemon::SUPPORTED {
+    if scpm_jvm::daemon::SUPPORTED {
         assert!(
             prune_doc["daemonWorkspacesRemoved"]
                 .as_array()
@@ -475,7 +475,7 @@ fn worktree_add_waits_for_source_workspace_lock_before_seeding() {
     fs::write(mod_out.join("before.class"), b"before").unwrap();
 
     // Hold the source workspace lock to simulate an in-flight build in `wt_main`.
-    let lock_guard = scpm::compile::workspace_lock(&wt_main).unwrap();
+    let lock_guard = scpm_build::compile::workspace_lock(&wt_main).unwrap();
 
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"))
         .arg("-C")

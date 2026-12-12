@@ -33,7 +33,26 @@ pub struct ResolveRequest {
     pub natives: Vec<scpm_model::natives::NativeSpec>,
 }
 
-pub type ResolveOutcome = (crate::install::Resolution, Vec<EvictionInfo>);
+/// One request's result for every system of the lock (design §5.2.1): a single merged list
+/// whose entries name the systems they are on when not on every one, or, when the per-system
+/// orders can't be merged, a list per system.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Resolution {
+    Merged(Vec<(ResolvedArtifact, Option<Vec<String>>)>),
+    BySystem(BTreeMap<String, Vec<ResolvedArtifact>>),
+}
+
+impl Resolution {
+    /// Every resolved file, on any system.
+    pub fn artifacts(&self) -> Vec<&ResolvedArtifact> {
+        match self {
+            Resolution::Merged(list) => list.iter().map(|(a, _)| a).collect(),
+            Resolution::BySystem(m) => m.values().flatten().collect(),
+        }
+    }
+}
+
+pub type ResolveOutcome = (Resolution, Vec<EvictionInfo>);
 
 /// A resolved artifact, in classpath order.
 #[derive(Debug, Clone, PartialEq)]
@@ -302,7 +321,7 @@ impl Resolver {
         jdk: &str,
         repos: &[Repo],
         cache: &Path,
-    ) -> Result<Vec<Result<crate::install::Resolution, String>>, ResolverError> {
+    ) -> Result<Vec<Result<Resolution, String>>, ResolverError> {
         let detailed = self.resolve_detailed(machine, requests, systems, jdk, repos, cache)?;
         Ok(detailed.into_iter().map(|r| r.map(|(res, _)| res)).collect())
     }

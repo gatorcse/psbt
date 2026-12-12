@@ -10,7 +10,7 @@ pub mod diag;
 pub mod filter;
 pub mod graph;
 pub mod lockfile;
-pub mod merge;
+pub(crate) mod merge;
 pub mod natives;
 pub mod out_layout;
 pub mod platform;

@@ -171,6 +171,7 @@ pub fn why(
     pattern: &str,
     selected: &[String],
     system: &str,
+    prior_notice: bool,
 ) -> Result<WhyReport, InstallError> {
     let (repos, machine) = scpm_resolve::install::repositories(ws)?;
     let cache = cache::cache_dir();
@@ -198,7 +199,9 @@ pub fn why(
         ran_resolver = true;
         let dependency_graph = scpm_resolve::resolver::Resolver::shared()
             .graph(machine, &req, system, &lock.jdk, &repos, &cache)
-            .map_err(|e| scpm_resolve::install::with_notice(e.into(), &repos, true))?;
+            .map_err(|e| {
+                if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), &repos, true) }
+            })?;
         for module in &modules {
             let result = dependency_graph.chains_to(module);
             if result.chains.is_empty() {
@@ -252,8 +255,8 @@ pub fn why(
         }
     }
     // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
-    if ran_resolver {
-        report.notices.extend(scpm_resolve::foreign::take_notice(&repos, true));
+    if ran_resolver && !prior_notice {
+        report.notices.extend(scpm_resolve::foreign::notice_for(&repos, true));
     }
     Ok(report)
 }

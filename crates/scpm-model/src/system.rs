@@ -15,7 +15,7 @@ pub struct KnownSystem {
 }
 
 /// Every system `lock.systems` may name, sorted by name.
-pub const KNOWN: &[KnownSystem] = &[
+pub(crate) const KNOWN: &[KnownSystem] = &[
     KnownSystem { name: "linux-aarch64", os_name: "Linux", os_arch: "aarch64", path_separator: ":" },
     KnownSystem { name: "linux-x86_64", os_name: "Linux", os_arch: "amd64", path_separator: ":" },
     KnownSystem { name: "macos-aarch64", os_name: "Mac OS X", os_arch: "aarch64", path_separator: ":" },
@@ -50,7 +50,7 @@ pub fn normalized(systems: impl IntoIterator<Item = impl Into<String>>) -> Vec<S
 
 /// The system of an OS and architecture as a JDK's `release` file (`OS_NAME`, `OS_ARCH`) or a
 /// Rust target (`std::env::consts`) names them: `Darwin`/`macos` and `aarch64` → `macos-aarch64`.
-pub fn from_os_arch(os: &str, arch: &str) -> Option<String> {
+pub(crate) fn from_os_arch(os: &str, arch: &str) -> Option<String> {
     let os = match os.trim().to_ascii_lowercase().as_str() {
         "linux" => "linux",
         "darwin" | "mac os x" | "macos" | "osx" => "macos",

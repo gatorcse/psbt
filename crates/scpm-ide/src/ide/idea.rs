@@ -123,7 +123,7 @@ pub fn esc(s: &str) -> String {
 /// IntelliJ's file name for a library (`scpm: org:a:1.0` → `scpm__org_a_1_0`): every character
 /// other than an ASCII letter or digit becomes `_`, so IntelliJ keeps the file name when it
 /// saves the library itself.
-pub fn library_file_name(name: &str) -> String {
+pub(crate) fn library_file_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
@@ -148,13 +148,13 @@ impl LibraryFiles {
 }
 
 /// `Scala_2_13`, `Scala_3_9`: intellij-scala's `ScalaLanguageLevel` for a full version.
-pub fn language_level(scala: &str) -> String {
+pub(crate) fn language_level(scala: &str) -> String {
     let parts: Vec<&str> = scala.split(['.', '-']).take(2).collect();
     format!("Scala_{}", parts.join("_"))
 }
 
 /// IntelliJ's `LanguageLevel` name for a Java release: `JDK_1_8`, `JDK_17`.
-pub fn java_language_level(release: &str) -> String {
+pub(crate) fn java_language_level(release: &str) -> String {
     match release.parse::<u32>() {
         Ok(n) if n <= 8 => format!("JDK_1_{n}"),
         _ => format!("JDK_{release}"),
@@ -182,7 +182,7 @@ fn additional_javac_options(opts: &CompilerOptions) -> &[String] {
 }
 
 /// Joins javac options in IntelliJ `ParametersListUtil.parse` compatible quoting style (for `.idea/compiler.xml`).
-pub fn join_javac_options(opts: &[String]) -> String {
+pub(crate) fn join_javac_options(opts: &[String]) -> String {
     opts.iter()
         .map(|opt| {
             let needs_quotes = opt.is_empty() || opt.chars().any(|c| c.is_whitespace() || c == '"');

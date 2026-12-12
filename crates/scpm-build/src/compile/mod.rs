@@ -20,24 +20,14 @@ use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_jvm::helpers::Helper;
 use scpm_jvm::rpc::compile::{CompileParams, CompileStatus, UpstreamAnalysis};
-use scpm_jvm::worker::{self, WorkerError};
+use scpm_jvm::worker;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
 use scpm_model::out_layout::{OutLayout, VariantOut};
-use scpm_resolve::install::{self, InstallError};
+use scpm_resolve::install;
 
-pub use crate::toolchain::{CompilerOptions, Toolchain, classes_dir, compiler_options};
+pub use crate::toolchain::{CompileError, CompilerOptions, Toolchain, classes_dir, compiler_options};
 pub use crate::worker_slot::{WorkerHandle, WorkerSlot};
-
-#[derive(Debug, thiserror::Error)]
-pub enum CompileError {
-    #[error(transparent)]
-    Install(#[from] InstallError),
-    #[error(transparent)]
-    Worker(#[from] WorkerError),
-    #[error("{0}")]
-    Setup(String),
-}
 
 /// Holds `.scpm/out/.lock` for the duration of a build so two scpm commands in one workspace
 /// don't compile into the same directories at once.
@@ -82,7 +72,7 @@ fn is_scala_library(key: &str) -> bool {
 /// Source files under the variant's source directories, sorted. A source directory that
 /// doesn't exist contributes nothing; any other error reading one fails the scan, so an
 /// unreadable directory is never mistaken for an empty one.
-pub fn source_files(root: &Path, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, CompileError> {
+pub(crate) fn source_files(root: &Path, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, CompileError> {
     let mut files = Vec::new();
     for dir in dirs {
         let dir = root.join(dir);

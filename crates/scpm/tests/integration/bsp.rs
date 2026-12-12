@@ -24,9 +24,9 @@ enum Daemon {
 }
 
 fn prerequisites() -> bool {
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
-        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
-    let has_java = scpm::worker::java().is_ok();
+    let has_worker = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).is_ok()
+        && scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner).is_ok();
+    let has_java = scpm_jvm::worker::java().is_ok();
     if !(has_worker && has_java) {
         support::skip("needs a JDK and the worker jars (run `sbt package` in worker/)");
         return false;
@@ -127,7 +127,7 @@ impl Client {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(fs::File::create(&stderr).unwrap());
-        if let Ok(jar) = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker) {
+        if let Ok(jar) = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker) {
             cmd.env("SCPM_WORKER_JAR", jar);
         }
         match daemons {
@@ -244,11 +244,11 @@ impl Client {
             Some(m) => self.root.join("modules").join(m),
             None => unreachable!(),
         };
-        json!({"uri": format!("{}?id={id}", scpm::ide::file_uri(&dir) + "/")})
+        json!({"uri": format!("{}?id={id}", scpm_ide::ide::file_uri(&dir) + "/")})
     }
 
     fn uri(&self, rel: &str) -> String {
-        scpm::ide::file_uri(&self.root.join(rel))
+        scpm_ide::ide::file_uri(&self.root.join(rel))
     }
 
     /// `build/shutdown` then `build/exit`; the server must exit 0.
@@ -437,7 +437,7 @@ fn targets_options_and_environments() {
     let cp = strings(&env["classpath"]);
     assert_eq!(cp[0], format!("{}/", c.uri(".scpm/out/app@jvm-3/classes")));
     assert!(cp.contains(&format!("{}/", c.uri(".scpm/out/javalib@jvm/classes"))), "{cp:?}");
-    assert_eq!(env["workingDirectory"], scpm::ide::file_uri(&c.root));
+    assert_eq!(env["workingDirectory"], scpm_ide::ide::file_uri(&c.root));
     assert_eq!(env["mainClasses"][0]["className"], "app.Main");
     let test_env = c.ok("buildTarget/jvmTestEnvironment", json!({"targets": [t_test]}));
     let env = &items(&test_env)[0];
@@ -992,7 +992,7 @@ fn semanticdb_for_metals() {
         .current_dir(ws.path())
         .env("COURSIER_CACHE", test_cache::coursier_cache())
         .env("SCPM_AOT_DIR", test_cache::aot_dir())
-        .env("SCPM_WORKER_JAR", scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).unwrap())
+        .env("SCPM_WORKER_JAR", scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).unwrap())
         .env("SCPM_NO_DAEMON", "1")
         .env("SCPM_WORKER_HEAP", shared_daemon::HEAP)
         .env_remove("CI")
@@ -1057,7 +1057,7 @@ fn new_modules_and_symlinked_sources_are_seen() {
     #[cfg(unix)]
     {
         // Editors report the file by its real path.
-        let file = scpm::ide::file_uri(&real.canonicalize().unwrap().join("app/Main.scala"));
+        let file = scpm_ide::ide::file_uri(&real.canonicalize().unwrap().join("app/Main.scala"));
         let inverse = c.ok("buildTarget/inverseSources", json!({"textDocument": {"uri": file}}));
         assert_eq!(inverse["targets"], json!([c.target("app@jvm-3")]), "{inverse}");
     }
@@ -1503,7 +1503,7 @@ fn debug_session_attach_remote() {
         .collect::<Vec<_>>()
         .join(sep);
 
-    let java = scpm::worker::java().unwrap();
+    let java = scpm_jvm::worker::java().unwrap();
     let mut jvm = ChildGuard(Some(
         StdCommand::new(&java.path)
             .args([
@@ -1573,7 +1573,7 @@ fn symlinked_root_uri_preserves_client_paths() {
     std::os::unix::fs::symlink(&canon, &link).unwrap();
 
     let link_str = link.display().to_string();
-    let link_prefix = scpm::ide::file_uri(&link);
+    let link_prefix = scpm_ide::ide::file_uri(&link);
     let canon_str = canon.display().to_string();
 
     let mut c = Client::start_with_root(&link, Daemon::Shared, "IntelliJ");

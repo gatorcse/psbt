@@ -7,11 +7,11 @@ mod outdated;
 mod remove;
 mod update;
 
-pub use add::{AddChange, AddOptions, AddReport, add};
-pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
-pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated};
-pub use remove::{RemoveChange, RemoveOptions, RemoveReport, remove};
-pub use update::{UpdateChange, UpdateOptions, UpdateReport, update};
+pub(crate) use add::{AddOptions, AddReport, add};
+pub(crate) use dedupe::{DedupeOptions, DedupeReport, dedupe};
+pub(crate) use outdated::{OutdatedOptions, OutdatedReport, outdated};
+pub(crate) use remove::{RemoveOptions, RemoveReport, remove};
+pub(crate) use update::{UpdateOptions, UpdateReport, update};
 
 pub use scpm_model::workspace::DepScope;
 

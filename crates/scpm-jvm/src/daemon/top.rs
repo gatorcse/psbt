@@ -79,7 +79,7 @@ fn format_heap(status: &DaemonStatus) -> String {
 }
 
 /// Renders a human-readable table for a [`TopSnapshot`].
-pub fn render_table(snapshot: &TopSnapshot) -> String {
+fn render_table(snapshot: &TopSnapshot) -> String {
     if snapshot.daemons.is_empty() {
         return "no running scpm daemons\n".to_string();
     }

@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 
@@ -263,16 +262,12 @@ pub fn applying(found: Vec<ForeignSetting>, repos: &[Repo]) -> Vec<(ForeignSetti
         .collect()
 }
 
-/// The one-line notice for foreign settings touching `repos`, at most once per process.
+/// The one-line notice for foreign settings touching `repos`.
+///
 /// `ran_resolver`: whether the command ran dependency resolution; settings only the resolver
 /// reads count only then.
-pub fn take_notice(repos: &[Repo], ran_resolver: bool) -> Option<String> {
-    static SHOWN: AtomicBool = AtomicBool::new(false);
-    if SHOWN.load(Ordering::Relaxed) {
-        return None;
-    }
-    let notice = notice(&applying(relevant(detect(&Locations::from_env()), ran_resolver), repos))?;
-    (!SHOWN.swap(true, Ordering::Relaxed)).then_some(notice)
+pub fn notice_for(repos: &[Repo], ran_resolver: bool) -> Option<String> {
+    notice(&applying(relevant(detect(&Locations::from_env()), ran_resolver), repos))
 }
 
 /// `found`, without the settings only the resolver reads unless it ran.

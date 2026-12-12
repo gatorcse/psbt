@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::{support, test_cache};
 
 fn java_available() -> bool {
-    let has_java = scpm::worker::java().is_ok();
+    let has_java = scpm_jvm::worker::java().is_ok();
     if !has_java {
         support::skip("needs a JDK");
         return false;
@@ -1971,7 +1971,7 @@ fn toolchain_jdk_enforcement_errors_in_ci_and_frozen_install() {
 #[cfg(unix)]
 #[test]
 fn doctor_reports_workspace_outside_and_warnings() {
-    if scpm::worker::java().is_err() {
+    if scpm_jvm::worker::java().is_err() {
         support::skip("needs a JDK");
         return;
     }

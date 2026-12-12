@@ -24,7 +24,7 @@ use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
 use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::Variant;
 
-pub use crate::toolchain::{runtime_classpath, runtime_classpath_unchecked, test_classes_dir};
+pub use crate::toolchain::{runtime_classpath, runtime_classpath_unchecked};
 
 /// Cancellation handle for a single test run: tracks the cancellation flag and the test JVMs
 /// spawned for that run so cancelling kills only that run's workers and prevents starting more.
@@ -74,7 +74,7 @@ pub const DEFAULT_TEST_TIMEOUT_SECS: u64 = 1800;
 /// How long a test JVM may take to exit after it reported its results.
 const EXIT_GRACE: Duration = Duration::from_secs(30);
 
-/// How long test discovery ([`discover_tests`]) may take.
+/// How long test discovery ([`discover_tests_cached`]) may take.
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Default)]
@@ -126,10 +126,19 @@ pub enum CompileAndTestOutcome {
     NoFilteredMatch,
 }
 
+/// Worker lifetime policy for [`compile_and_test`].
+#[derive(Clone, Copy)]
+pub enum CompileWorker<'a> {
+    /// Reuses an existing shared slot handle across calls (leaves it alive afterwards).
+    Shared(&'a WorkerHandle<'a>),
+    /// Creates a one-shot handle for this compile and shuts it down before running tests.
+    OneShot { use_daemon: bool },
+}
+
 /// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
 ///
 /// Clears stale JUnit reports for `selected` before compiling so any subsequent failure leaves
-/// no passing report from an earlier run. If `handle` is `None`, creates a one-shot
+/// no passing report from an earlier run. For [`CompileWorker::OneShot`], creates a temporary
 /// [`WorkerHandle`] and shuts it down before running tests; if `ws_lock` is provided and
 /// `opts.debug` is set, releases it before spawning suspended debug JVMs.
 #[allow(clippy::too_many_arguments)]
@@ -140,7 +149,7 @@ pub fn compile_and_test(
     opts: &TestOptions,
     reporter: &Arc<Reporter>,
     cancel: &CancelToken,
-    handle: Option<&WorkerHandle<'_>>,
+    worker: CompileWorker<'_>,
     ws_lock: Option<std::fs::File>,
     on_helper: Option<fn(scpm_jvm::helpers::Helper)>,
 ) -> Result<CompileAndTestOutcome, CompileError> {
@@ -159,10 +168,12 @@ pub fn compile_and_test(
     if let Some(notify) = on_helper {
         notify(scpm_jvm::helpers::Helper::CompileWorker);
     }
-    let compiled = match handle {
-        Some(h) => compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, h),
-        None => {
-            let own = WorkerHandle::new(tc, reporter.clone());
+    let compiled = match worker {
+        CompileWorker::Shared(h) => {
+            compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, h)
+        }
+        CompileWorker::OneShot { use_daemon } => {
+            let own = WorkerHandle::with_daemon(tc, reporter.clone(), use_daemon);
             let res = compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, &own);
             // The compile worker isn't needed while tests run.
             own.shutdown();
@@ -557,14 +568,10 @@ fn esc(s: &str) -> String {
     esc_text(s).replace('"', "&quot;").replace('\n', "&#10;").replace('\t', "&#9;")
 }
 
-/// Runs a main class on `v`'s runtime classpath with inherited stdio. On Unix the scpm process
-/// is replaced by the JVM, so signals and exit codes behave exactly as for `java` itself;
-/// elsewhere the exit code is passed back.
-pub fn exec_main(tc: &Toolchain, v: &Variant, main_class: Option<&str>, args: &[String]) -> Result<i32, CompileError> {
-    exec_main_with(tc, v, main_class, &[], args)
-}
-
-/// Like [`exec_main`], with extra JVM options prepended after `v.jvm_options`.
+/// Runs a main class on `v`'s runtime classpath with extra JVM options prepended after
+/// `v.jvm_options` and inherited stdio. On Unix the scpm process is replaced by the JVM, so
+/// signals and exit codes behave exactly as for `java` itself; elsewhere the exit code is passed
+/// back.
 pub fn exec_main_with(
     tc: &Toolchain,
     v: &Variant,
@@ -606,16 +613,6 @@ pub fn main_command(
     let mut cmd = Command::new(&java.path);
     cmd.args(&v.jvm_options).args(extra_jvm_options).arg("-cp").arg(joined).arg(main).args(args).envs(v.env.iter());
     Ok(cmd)
-}
-
-/// Test classes per framework, as `scpm test` would run them, found by the test runner's
-/// `discover` method (it loads the compiled test classes without running anything). Needs
-/// the variant's tests compiled.
-pub fn discover_tests(tc: &Toolchain, v: &Variant) -> Result<Vec<(String, Vec<String>)>, CompileError> {
-    match discover_tests_with_cancel(tc, v, None)? {
-        Some(suites) => Ok(suites),
-        None => unreachable!("discovery without cancel token never returns Cancelled"),
-    }
 }
 
 type DiscoveredSuites = Vec<(String, Vec<String>)>;

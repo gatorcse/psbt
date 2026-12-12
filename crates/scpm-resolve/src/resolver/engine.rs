@@ -17,7 +17,6 @@ use rustier::{
     Resolve, TlsConfig, Versions,
 };
 
-use crate::install;
 use crate::machine::{Machine, ProxyServer};
 use crate::repo::{self, Repo};
 
@@ -94,8 +93,8 @@ impl ErrorBody {
 }
 
 impl RequestResult {
-    pub fn into_resolution(self) -> Result<(install::Resolution, Vec<EvictionInfo>), String> {
-        use install::Resolution;
+    pub fn into_resolution(self) -> Result<(super::Resolution, Vec<EvictionInfo>), String> {
+        use super::Resolution;
         if let Some(e) = self.error {
             return Err(e.describe());
         }

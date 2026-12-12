@@ -144,7 +144,7 @@ pub struct SbtPluginHints {
 }
 
 /// Verifies `dir` looks like an sbt build directory.
-pub fn verify_sbt_project(dir: &Path) -> Result<(), ImportError> {
+pub(crate) fn verify_sbt_project(dir: &Path) -> Result<(), ImportError> {
     if !dir.is_dir() {
         return Err(ImportError::Usage(format!("{} is not a directory", dir.display())));
     }
@@ -170,7 +170,7 @@ fn has_ext_file(dir: &Path, ext: &str) -> bool {
 
 /// Parses `project/build.properties` for `sbt.version=<major>.<minor>...`, falling back to
 /// `sbt --script-version`.
-pub fn detect_sbt_major(dir: &Path, sbt_bin: &Path) -> Result<u32, ImportError> {
+pub(crate) fn detect_sbt_major(dir: &Path, sbt_bin: &Path) -> Result<u32, ImportError> {
     let props = dir.join("project").join("build.properties");
     if let Ok(content) = fs::read_to_string(&props) {
         for line in content.lines() {
@@ -203,7 +203,7 @@ fn parse_leading_major(ver: &str) -> Option<u32> {
 }
 
 /// Loads a pre-exported JSON snapshot (`--from-export`).
-pub fn load_export_file(path: &Path) -> Result<SbtBuildExport, ImportError> {
+pub(crate) fn load_export_file(path: &Path) -> Result<SbtBuildExport, ImportError> {
     let raw = fs::read_to_string(path).map_err(|e| ImportError::Io(format!("cannot read {}: {e}", path.display())))?;
     serde_json::from_str(&raw)
         .map_err(|e| ImportError::Usage(format!("invalid sbt export JSON in {}: {e}", path.display())))
@@ -226,7 +226,7 @@ fn resolve_executable(bin: Option<&Path>) -> Result<PathBuf, ImportError> {
 }
 
 /// Runs `sbt` once with our temporarily injected AutoPlugin to dump the evaluated build graph.
-pub fn run_sbt_export(dir: &Path, sbt_bin: Option<&Path>) -> Result<(SbtBuildExport, String), ImportError> {
+pub(crate) fn run_sbt_export(dir: &Path, sbt_bin: Option<&Path>) -> Result<(SbtBuildExport, String), ImportError> {
     verify_sbt_project(dir)?;
     let sbt = resolve_executable(sbt_bin)?;
     let major = detect_sbt_major(dir, &sbt)?;

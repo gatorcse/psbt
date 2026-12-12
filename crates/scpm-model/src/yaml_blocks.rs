@@ -138,7 +138,7 @@ pub fn subset(value: &Value, keep: impl Fn(&str) -> bool) -> Value {
 
 /// [`subset`], plus every entry whose key is not a string (`3:`, `true:`), so a parse of the
 /// result still reports them as unknown keys.
-pub fn subset_or_odd(value: &Value, keep: impl Fn(&str) -> bool) -> Value {
+pub(crate) fn subset_or_odd(value: &Value, keep: impl Fn(&str) -> bool) -> Value {
     subset_by(value, |k| k.as_str().is_none_or(&keep))
 }
 

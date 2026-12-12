@@ -25,6 +25,7 @@ pub(super) fn compile(
     targets: Vec<String>,
     tests: bool,
     frozen: bool,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
     if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
@@ -39,11 +40,12 @@ pub(super) fn compile(
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
     let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
     let started = std::time::Instant::now();
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &super::run_id()));
-    reporter.emit(Event::RunStart { run: super::run_id(), command: "compile".into() });
+    let run_id = super::new_run_id();
+    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
+    reporter.emit(Event::RunStart { run: run_id, command: "compile".into() });
     let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
         report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-        let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+        let handle = compile::WorkerHandle::with_daemon(&tc, reporter.clone(), use_daemon);
         let result = compile::compile(&tc, &graph, &selected, compile::Scope { tests, runtime: false }, &handle);
         handle.shutdown();
         result
@@ -78,6 +80,7 @@ pub(super) fn test(
     print_command: bool,
     frozen: bool,
     framework_args: Vec<String>,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
     if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
@@ -107,13 +110,15 @@ pub(super) fn test(
             debug.is_some(),
             extra_jvm_options,
             json,
+            use_daemon,
         );
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
     let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
     let started = std::time::Instant::now();
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &super::run_id()));
-    reporter.emit(Event::RunStart { run: super::run_id(), command: "test".into() });
+    let run_id = super::new_run_id();
+    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
+    reporter.emit(Event::RunStart { run: run_id, command: "test".into() });
     let opts = testing::TestOptions {
         filters: suites,
         test_names: tests,
@@ -124,7 +129,7 @@ pub(super) fn test(
         extra_jvm_options,
         debug: debug.is_some(),
     };
-    let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, Some(ws_lock));
+    let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, use_daemon, Some(ws_lock));
     reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_ref());
     if ok { Ok(()) } else { Err(Failure::Silent) }
 }
@@ -133,7 +138,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // A foreground worker, as design §3.2 has it for CI, whether or not the CI system sets
     // `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would idle on
     // after the build.
-    scpm_jvm::daemon::disable();
+    let use_daemon = false;
     let (ws, graph) = super::load(start)?;
     super::maybe_print_test_dep_notice(&ws, json);
     let selected = filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?;
@@ -165,12 +170,13 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // checkout never builds or writes `.scpm/runs` at the same time; a failed install's summary is
     // written under it too.
     let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &super::run_id()));
-    reporter.emit(Event::RunStart { run: super::run_id(), command: "ci".into() });
+    let run_id = super::new_run_id();
+    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
+    reporter.emit(Event::RunStart { run: run_id, command: "ci".into() });
     let opts =
         testing::TestOptions { timeout: (timeout > 0).then(|| Duration::from_secs(timeout)), ..Default::default() };
     let (ok, error) = match installed {
-        Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, None),
+        Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, use_daemon, None),
         Err(err) => {
             // As a run that gets as far as testing does: no report is left from before.
             testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
@@ -193,6 +199,7 @@ pub(super) fn run_main(
     print_command: bool,
     frozen: bool,
     args: Vec<String>,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
     if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
@@ -213,6 +220,7 @@ pub(super) fn run_main(
         compile::Scope { tests: false, runtime: true },
         "run",
         json && print_command,
+        use_daemon,
     )?;
     let mut extra_jvm_options = jvm_opts;
     if let Some(port) = debug {
@@ -246,6 +254,7 @@ pub(super) fn console(
     debug: Option<u16>,
     frozen: bool,
     args: Vec<String>,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
     if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
@@ -268,8 +277,9 @@ pub(super) fn console(
         let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
         // Build output goes to stderr only; stdout and stdin belong to the REPL.
         report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-        let reporter = Arc::new(Reporter::new(Mode::Text, &ws.root, &super::run_id()));
-        let handle = compile::WorkerHandle::new(&tc, reporter.clone());
+        let run_id = super::new_run_id();
+        let reporter = Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id));
+        let handle = compile::WorkerHandle::with_daemon(&tc, reporter.clone(), use_daemon);
         let target: BTreeSet<String> = [v.id.clone()].into();
         let compiled = compile::compile(&tc, &graph, &target, compile::Scope { tests, runtime: true }, &handle);
         // Stop the compile worker before the REPL starts.
@@ -457,20 +467,20 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
     }
 }
 
-pub(super) fn bsp(start: PathBuf) -> Result<(), Failure> {
+pub(super) fn bsp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    match scpm_ide::bsp::serve(start) {
+    match scpm_ide::bsp::serve(start, use_daemon) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
         Err(e) => Err(Failure::Command(e.to_string())),
     }
 }
 
-pub(super) fn mcp(start: PathBuf) -> Result<(), Failure> {
+pub(super) fn mcp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    crate::mcp::serve(start).map_err(|e| Failure::Command(e.to_string()))?;
+    crate::mcp::serve(start, use_daemon).map_err(|e| Failure::Command(e.to_string()))?;
     Ok(())
 }
 
@@ -528,6 +538,7 @@ fn test_timeout(explicit: Option<u64>, debug: bool) -> Option<Duration> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_variant_for_launch(
     tc: &compile::Toolchain,
     graph: &Graph,
@@ -535,15 +546,17 @@ fn compile_variant_for_launch(
     scope: compile::Scope,
     command: &str,
     json_on_error: bool,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let _guard = compile::workspace_lock(&tc.ws.root).map_err(|e| Failure::Command(e.to_string()))?;
     let started = std::time::Instant::now();
     // Build output goes to stderr only; stdout belongs to the launched program or `--print-command`.
-    let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, &super::run_id()));
+    let run_id = super::new_run_id();
+    let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, &run_id));
     if json_on_error {
-        reporter.emit(Event::RunStart { run: super::run_id(), command: command.into() });
+        reporter.emit(Event::RunStart { run: run_id, command: command.into() });
     }
-    let handle = compile::WorkerHandle::new(tc, reporter.clone());
+    let handle = compile::WorkerHandle::with_daemon(tc, reporter.clone(), use_daemon);
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     let target: BTreeSet<String> = [variant_id.to_string()].into();
     let compiled = compile::compile(tc, graph, &target, scope, &handle);
@@ -587,6 +600,7 @@ fn print_test_command(
     debug: bool,
     extra_jvm_options: Vec<String>,
     json: bool,
+    use_daemon: bool,
 ) -> Result<(), Failure> {
     let tc = compile::Toolchain::new(ws, lock).map_err(|e| Failure::Command(e.to_string()))?;
     let variants = testing::with_tests(&tc, selected).map_err(|e| Failure::Command(e.to_string()))?;
@@ -603,7 +617,15 @@ fn print_test_command(
     };
     let runner_cp = testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?;
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    compile_variant_for_launch(&tc, graph, &v.id, compile::Scope { tests: true, runtime: true }, "test", json)?;
+    compile_variant_for_launch(
+        &tc,
+        graph,
+        &v.id,
+        compile::Scope { tests: true, runtime: true },
+        "test",
+        json,
+        use_daemon,
+    )?;
     let mut classpath = runner_cp;
     classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
     let java = scpm_jvm::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
@@ -637,6 +659,7 @@ fn print_test_command(
 /// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the
 /// runtime classpath), then runs the tests of those that have any (JUnit reports included).
 /// Returns whether everything passed, and an error for the summary that isn't a task result.
+#[allow(clippy::too_many_arguments)]
 fn compile_and_test(
     ws: &Workspace,
     graph: &Graph,
@@ -644,6 +667,7 @@ fn compile_and_test(
     selected: &BTreeSet<String>,
     opts: &testing::TestOptions,
     reporter: &Arc<Reporter>,
+    use_daemon: bool,
     ws_lock: Option<std::fs::File>,
 ) -> (bool, Option<RunError>) {
     let tc = match compile::Toolchain::new(ws, lock) {
@@ -663,7 +687,7 @@ fn compile_and_test(
         opts,
         reporter,
         &cancel,
-        None,
+        testing::CompileWorker::OneShot { use_daemon },
         ws_lock,
         Some(report_helper_notice),
     ) {

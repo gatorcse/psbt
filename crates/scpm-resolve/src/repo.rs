@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub use scpm_model::config::CENTRAL_URL;
 use scpm_model::config::{Credentials, Repository};
 
-pub fn user_agent() -> String {
+pub(crate) fn user_agent() -> String {
     format!("scpm/{} (+https://github.com/gatorcse/scpm)", env!("CARGO_PKG_VERSION"))
 }
 
@@ -47,7 +47,7 @@ pub struct Repo {
 }
 
 /// The group id of a lock key or coordinate (`g:a:v…`).
-pub fn group_of(key: &str) -> &str {
+pub(crate) fn group_of(key: &str) -> &str {
     key.split(':').next().unwrap_or(key)
 }
 
@@ -62,7 +62,7 @@ fn covers_group(prefix: &str, group: &str) -> bool {
 /// unrestricted repository (neither `exclusiveGroups` nor `alsoServes`) plus any repository whose
 /// `alsoServes` covers `group`. Empty when every repository restricts its groups and none covers
 /// it.
-pub fn allowed_repos<'a>(repos: &'a [Repo], group: &str) -> Vec<&'a Repo> {
+pub(crate) fn allowed_repos<'a>(repos: &'a [Repo], group: &str) -> Vec<&'a Repo> {
     let longest_exclusive =
         |r: &Repo| r.exclusive_groups.iter().filter(|p| covers_group(p, group)).map(String::len).max();
     match repos.iter().filter_map(longest_exclusive).max() {
@@ -74,12 +74,12 @@ pub fn allowed_repos<'a>(repos: &'a [Repo], group: &str) -> Vec<&'a Repo> {
 }
 
 /// Whether some repository's `exclusiveGroups` covers `group`, restricting it to those repositories.
-pub fn group_is_restricted(repos: &[Repo], group: &str) -> bool {
+pub(crate) fn group_is_restricted(repos: &[Repo], group: &str) -> bool {
     repos.iter().any(|r| r.exclusive_groups.iter().any(|p| covers_group(p, group)))
 }
 
 /// Why `group` has no repository, for an error.
-pub fn no_repository_for(group: &str) -> String {
+pub(crate) fn no_repository_for(group: &str) -> String {
     format!(
         "no repository serves group `{group}`: every repository restricts its groups (`exclusiveGroups` or \
          `alsoServes`) and none covers it; add an unrestricted repository (such as `central`), or a prefix that \
@@ -388,7 +388,7 @@ pub fn is_plain_http(url: &str) -> bool {
 /// mirrored repository is reached at its mirror's origin, so that is the one opted in.
 /// The opt-in is per repository, but coursier scopes credentials by origin only, so an origin
 /// counts only when every repository reached there opts in ([`closed_http_peer`]).
-pub fn insecure_credential_origins(repos: &[Repo]) -> Vec<String> {
+pub(crate) fn insecure_credential_origins(repos: &[Repo]) -> Vec<String> {
     repos
         .iter()
         .filter(|r| r.opted_in() && is_plain_http(r.fetch_url()))
@@ -399,16 +399,34 @@ pub fn insecure_credential_origins(repos: &[Repo]) -> Vec<String> {
 
 /// A repository reached at `repo`'s plain-HTTP origin without `allowInsecureCredentials`: it
 /// would get any credentials coursier has for that origin.
-pub fn closed_http_peer<'a>(repo: &Repo, repos: &'a [Repo]) -> Option<&'a Repo> {
-    let origin = repo.origin().filter(|_| is_plain_http(repo.fetch_url())).map(crate::machine::comparable_url)?;
-    repos.iter().find(|r| !r.opted_in() && r.origin().map(crate::machine::comparable_url).as_ref() == Some(&origin))
+pub(crate) fn closed_http_peer<'a>(repo: &Repo, repos: &'a [Repo]) -> Option<&'a Repo> {
+    let origin = repo.origin().filter(|_| is_plain_http(repo.fetch_url())).map(comparable_url)?;
+    repos.iter().find(|r| !r.opted_in() && r.origin().map(comparable_url).as_ref() == Some(&origin))
+}
+
+/// `url` with its scheme and host lower-cased and without a default port (`:443` for `https`,
+/// `:80` for `http`), so `mirrorOf` URL prefixes match however the origin is written. The path
+/// keeps its case: `/Releases/` and `/releases/` may be different repositories.
+pub(crate) fn comparable_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let authority = authority.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    let authority = authority.strip_suffix(default).filter(|_| !default.is_empty()).unwrap_or(&authority);
+    format!("{scheme}://{authority}{tail}")
 }
 
 /// How to give `peer` an opt-in. Reached through a user config mirror, the mirror's own opt-in
 /// comes first (it is that machine's choice, and covers only the mirror's origin). Otherwise the
 /// repository's: a built-in name like `central` has no place for the key, so the help shows the
 /// full form, with the repository's own URL (not its mirror's).
-pub fn opt_in_help(peer: &Repo) -> String {
+pub(crate) fn opt_in_help(peer: &Repo) -> String {
     let own = format!(
         "`- {{id: {id}, url: '{url}', allowInsecureCredentials: true}}` in `repositories`",
         id = peer.id,
@@ -433,7 +451,7 @@ pub fn opt_in_help(peer: &Repo) -> String {
 ///
 /// Two repositories on one origin with different readable credentials can't be kept apart by
 /// coursier: that is an error naming both, never a guess about which to send.
-pub fn shared_credentials(
+pub(crate) fn shared_credentials(
     repos: &[Repo],
     lookup: &dyn Fn(&str) -> Option<String>,
     missing: &mut Vec<String>,
@@ -473,7 +491,7 @@ pub fn credential_sources(
             })
         })
         .collect();
-    let origin_of = |r: &Repo| r.origin().map(crate::machine::comparable_url);
+    let origin_of = |r: &Repo| r.origin().map(comparable_url);
     // Each origin with credentials, and the first repository that has them.
     let mut origins: Vec<(String, usize)> = Vec::new();
     let mut clashed: Vec<String> = Vec::new();
@@ -762,5 +780,12 @@ mod tests {
         let bearer = Auth::Bearer("tok3n".into());
         let shown = format!("{basic:?} {bearer:?}");
         assert!(shown.contains("alice") && !shown.contains("hunter2") && !shown.contains("tok3n"), "{shown}");
+    }
+
+    #[test]
+    fn comparable_url_normalizes_scheme_host_and_default_ports() {
+        assert_eq!(comparable_url("HTTPS://H.example:443"), "https://h.example");
+        assert_eq!(comparable_url("HTTPS://H.example:443/Releases/"), "https://h.example/Releases/");
+        assert_eq!(comparable_url("HTTP://H.example:80/m/"), "http://h.example/m/");
     }
 }

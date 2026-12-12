@@ -41,9 +41,9 @@ use scpm_model::out_layout::VariantOut;
 use scpm_resolve::install::InstallError;
 
 /// Where Metals v2 reads the build from, relative to the workspace root.
-pub const MBT_JSON: &str = ".metals/mbt.json";
+pub(crate) const MBT_JSON: &str = ".metals/mbt.json";
 /// Opt-in Metals v2 shell importer script name (`scpm ide metals-v2 --write-importer`).
-pub const IMPORTER_SCRIPT: &str = "scpm.mbt.sh";
+pub(crate) const IMPORTER_SCRIPT: &str = "scpm.mbt.sh";
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
@@ -73,7 +73,7 @@ pub fn owned(root: &Path) -> bool {
 
 /// A Metals v2 script importer at the workspace root (`*.mbt.sh`, `*.mbt.scala`, `*.mbt.java`,
 /// `*.mbt.bat`): Metals then merges its importers' output into `.metals/mbt.json` itself.
-pub fn importer_script(root: &Path) -> Option<String> {
+pub(crate) fn importer_script(root: &Path) -> Option<String> {
     let mut names: Vec<String> = std::fs::read_dir(root)
         .ok()?
         .flatten()
@@ -102,14 +102,14 @@ pub struct Summary {
 /// The whole file (`MbtBuild`).
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct MbtBuild {
+pub(crate) struct MbtBuild {
     pub dependency_modules: Vec<DependencyModule>,
     pub namespaces: BTreeMap<String, Namespace>,
 }
 
 /// `MbtDependencyModule`.
 #[derive(Debug, Serialize, PartialEq)]
-pub struct DependencyModule {
+pub(crate) struct DependencyModule {
     pub id: String,
     /// `file:` URI of the jar.
     pub jar: String,
@@ -120,7 +120,7 @@ pub struct DependencyModule {
 /// `MbtNamespace`. `sources`, `dependencyModules` and `dependsOn` are required by the schema.
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct Namespace {
+pub(crate) struct Namespace {
     /// Source directories relative to the workspace root, `/`-separated.
     pub sources: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -146,13 +146,13 @@ pub struct Namespace {
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct MainClass {
+pub(crate) struct MainClass {
     pub class_name: String,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
-pub struct TestClass {
+pub(crate) struct TestClass {
     pub framework: String,
     pub classes: Vec<String>,
 }
@@ -160,7 +160,7 @@ pub struct TestClass {
 /// The mbt.json id of a locked artifact: `org:name:version`, or `org:name:classifier:version`
 /// as in the schema's examples (`io.netty:netty-transport-native-epoll:linux-x86_64:4.1.130.Final`);
 /// a non-jar type keeps its `@type` suffix.
-pub fn module_id(key: &str) -> String {
+pub(crate) fn module_id(key: &str) -> String {
     let (coords, kind) = match key.split_once('@') {
         Some((c, t)) => (c, Some(t)),
         None => (key, None),
@@ -199,7 +199,7 @@ fn rel(root: &Path, path: &Path) -> String {
 }
 
 /// Builds the mbt.json model. `sources` maps [`sources_module`] ids to sources jars.
-pub fn build(
+pub(crate) fn build(
     tc: &Toolchain,
     sources: &BTreeMap<String, PathBuf>,
     java_home: Option<&Path>,
@@ -271,7 +271,7 @@ pub fn build(
 }
 
 /// Renders the file: pretty JSON with a trailing newline (stable for unchanged inputs).
-pub fn render(build: &MbtBuild) -> String {
+pub(crate) fn render(build: &MbtBuild) -> String {
     let mut text = serde_json::to_string_pretty(build).expect("mbt.json serializes");
     text.push('\n');
     text

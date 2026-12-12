@@ -26,7 +26,7 @@ pub const HEAP: &str = "768m";
 
 /// Whether tests use the shared daemon.
 pub fn enabled() -> bool {
-    scpm::daemon::SUPPORTED && std::env::var_os("SCPM_TEST_SHARED_DAEMON").is_none_or(|v| v != "0")
+    scpm_jvm::daemon::SUPPORTED && std::env::var_os("SCPM_TEST_SHARED_DAEMON").is_none_or(|v| v != "0")
 }
 
 /// The shared daemon directory: short enough for socket paths wherever the checkout is, and
@@ -58,7 +58,7 @@ pub fn env() -> Vec<(&'static str, OsString)> {
     // The worker jar's path is part of the daemon key (and of compile fingerprints): spell it
     // the same way in every test (an `scpm` that looks for the jar itself may spell it
     // differently and get a second daemon). Not canonicalized: sbt links it into its cache.
-    if let Ok(jar) = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker) {
+    if let Ok(jar) = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker) {
         env.push(("SCPM_WORKER_JAR", jar.into_os_string()));
     }
     env

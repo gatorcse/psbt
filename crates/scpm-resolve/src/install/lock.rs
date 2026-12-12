@@ -3,13 +3,13 @@ use std::path::Path;
 
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
-use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
+use crate::resolver::{EvictionInfo, Resolution, ResolveRequest, ResolvedArtifact};
 use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_model::lockfile::{ArtifactLock, Lockfile};
 
 use super::fetch::repos_for_url;
-use super::{InstallError, LockContext, Resolution};
+use super::{InstallError, LockContext};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct NativeFindings {

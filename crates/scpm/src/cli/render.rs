@@ -313,11 +313,8 @@ pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Re
     for f in &report.updated {
         writeln!(out, "  ~ {f}")?;
     }
-    let non_builtin_plugins: Vec<_> = report
-        .plugin_mappings
-        .iter()
-        .filter(|p| !scpm_import::import::plugins::is_builtin_sbt_plugin(&p.plugin))
-        .collect();
+    let non_builtin_plugins: Vec<_> =
+        report.plugin_mappings.iter().filter(|p| !scpm_import::import::is_builtin_sbt_plugin(&p.plugin)).collect();
     if !non_builtin_plugins.is_empty() {
         writeln!(out, "\nPlugin mappings:")?;
         for p in non_builtin_plugins {

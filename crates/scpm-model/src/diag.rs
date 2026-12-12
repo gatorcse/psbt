@@ -98,11 +98,11 @@ pub fn ser_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Err
     s.serialize_str(&slash_path(path))
 }
 
-pub fn ser_paths<S: serde::Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn ser_paths<S: serde::Serializer>(paths: &[PathBuf], s: S) -> Result<S::Ok, S::Error> {
     s.collect_seq(paths.iter().map(|p| slash_path(p)))
 }
 
-pub fn ser_opt_path<S: serde::Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+pub(crate) fn ser_opt_path<S: serde::Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
     match path {
         Some(p) => ser_path(p, s),
         None => s.serialize_none(),
@@ -141,7 +141,7 @@ fn suggest(mut diag: Diagnostic) -> Diagnostic {
 }
 
 /// The candidate most similar to `word`, if any is close enough to be a likely typo.
-pub fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn closest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
     let max_edits = (word.chars().count() / 3).max(1);
     candidates
         .into_iter()
