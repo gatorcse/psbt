@@ -15,7 +15,7 @@ use crate::repo::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret, 
 use scpm_model::diag::{Diagnostic, Diagnostics};
 
 /// Names the user config file, replacing the default location.
-pub const USER_CONFIG_ENV: &str = "SCPM_CONFIG";
+pub(crate) const USER_CONFIG_ENV: &str = "SCPM_CONFIG";
 
 /// The user config file as written.
 #[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
@@ -418,7 +418,7 @@ pub struct ProxySettings {
 
 /// The proxy `cs` gets for a scheme whose environment proxy is unusable: `.invalid` never
 /// resolves (RFC 6761), so every request through it fails.
-pub const UNUSABLE_PROXY_HOST: &str = "unusable-proxy.scpm.invalid";
+pub(crate) const UNUSABLE_PROXY_HOST: &str = "unusable-proxy.scpm.invalid";
 
 /// Loopback never goes through a proxy (Java's default `http.nonProxyHosts`, made explicit so
 /// both paths agree).
@@ -572,7 +572,7 @@ fn proxy_from_env(env: &dyn Fn(&str) -> Option<String>) -> ProxyChoice {
 }
 
 /// The user config path: `SCPM_CONFIG`, else `<config dir>/scpm/config.yaml`.
-pub fn user_config_path() -> Option<PathBuf> {
+pub(crate) fn user_config_path() -> Option<PathBuf> {
     named_config_path().or_else(|| dirs::config_dir().map(|d| d.join("scpm").join("config.yaml")))
 }
 

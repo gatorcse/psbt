@@ -72,7 +72,7 @@ fn is_scala_library(key: &str) -> bool {
 /// Source files under the variant's source directories, sorted. A source directory that
 /// doesn't exist contributes nothing; any other error reading one fails the scan, so an
 /// unreadable directory is never mistaken for an empty one.
-pub fn source_files(root: &Path, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, CompileError> {
+pub(crate) fn source_files(root: &Path, dirs: &[PathBuf]) -> Result<Vec<PathBuf>, CompileError> {
     let mut files = Vec::new();
     for dir in dirs {
         let dir = root.join(dir);

@@ -13,7 +13,7 @@ use crate::error::WorkerError;
 pub const MIN_JAVA: u32 = 17;
 
 /// Name of the `java` executable on the current platform (`java.exe` on Windows, `java` elsewhere).
-pub const JAVA_EXE: &str = if cfg!(windows) { "java.exe" } else { "java" };
+pub(crate) const JAVA_EXE: &str = if cfg!(windows) { "java.exe" } else { "java" };
 
 /// JVM classpath separator on the current platform (`;` on Windows, `:` elsewhere).
 pub const CLASSPATH_SEP: &str = if cfg!(windows) { ";" } else { ":" };
@@ -49,7 +49,7 @@ pub fn kill_process_group(pid: u32) {
 
 /// Parsed JDK `<home>/release` metadata (`KEY="value"` / `KEY=value` lines).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReleaseFile {
+pub(crate) struct ReleaseFile {
     entries: BTreeMap<String, String>,
 }
 
@@ -132,7 +132,7 @@ pub struct Java {
 
 /// The first executable file named `name` in the directories of `path` (a `PATH` value),
 /// skipping non-executable entries the way process spawning does.
-pub fn find_in_path(path: &std::ffi::OsStr, name: &Path) -> Option<PathBuf> {
+pub(crate) fn find_in_path(path: &std::ffi::OsStr, name: &Path) -> Option<PathBuf> {
     // Absolute (symlinks kept): a relative `PATH` entry must name the same file after a child
     // is started in another directory (test JVMs run in their module directory).
     env::split_paths(path)
@@ -194,33 +194,6 @@ fn detect_java() -> Result<Java, WorkerError> {
         )));
     }
     Ok(Java { path, source, version, major })
-}
-
-/// The `java` binary of the JDK at `home` itself (`<home>/bin/java`), never a shim or wrapper
-/// on PATH, which may behave differently in another environment (a sealed one, say). Its version
-/// comes from `<home>/release`, else from running that binary; JDK [`MIN_JAVA`] or newer.
-/// `source` says where `home` came from, for messages.
-pub fn java_in_home(home: &Path, source: &str) -> Result<Java, WorkerError> {
-    let path = home.join("bin").join(JAVA_EXE);
-    if !is_executable(&path) {
-        return Err(WorkerError::Setup(format!(
-            "{} (from {source}) is not a JDK: it has no executable bin/{JAVA_EXE}\n  help: point SCPM_JAVA_HOME at a JDK {MIN_JAVA}+",
-            home.display()
-        )));
-    }
-    let version = match ReleaseFile::read(home).and_then(|r| r.runtime_java_version()) {
-        Some(v) => v,
-        None => java_version(&path, source)?,
-    };
-    let major = major_version(&version);
-    if major < MIN_JAVA {
-        return Err(WorkerError::Setup(format!(
-            "{} (from {source}) is Java {}; scpm needs JDK {MIN_JAVA} or newer (set SCPM_JAVA_HOME)",
-            path.display(),
-            if version.is_empty() { "of unknown version".to_string() } else { version }
-        )));
-    }
-    Ok(Java { path, source: source.to_string(), version, major })
 }
 
 /// The version `java -version` reports for `java`, read from its JDK's `release` file when it
@@ -294,7 +267,7 @@ pub fn java_home() -> Option<PathBuf> {
 
 /// The home of exactly the JDK `detect_java` runs: like [`java_home`], except that when
 /// `SCPM_JAVA` is set and no home can be derived from it, `None` rather than another JDK's.
-pub fn detected_java_home() -> Option<PathBuf> {
+pub(crate) fn detected_java_home() -> Option<PathBuf> {
     detected_java_home_from(
         env::var_os("SCPM_JAVA"),
         &[env::var_os("SCPM_JAVA_HOME"), env::var_os("JAVA_HOME")],
@@ -397,7 +370,7 @@ pub fn project_jdk() -> Option<PathBuf> {
 }
 
 /// The JDK the compile worker runs on: the one `detect_java` finds.
-pub fn worker_jdk() -> Option<PathBuf> {
+pub(crate) fn worker_jdk() -> Option<PathBuf> {
     detected_java_home()
 }
 

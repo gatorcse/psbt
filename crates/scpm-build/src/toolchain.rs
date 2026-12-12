@@ -84,11 +84,6 @@ pub fn classes_dir(root: &Path, id: &str) -> PathBuf {
     VariantOut::new(root, id).classes()
 }
 
-/// Compatibility wrapper for [`VariantOut::test_classes`] (`.scpm/out/<id>/test-classes`).
-pub fn test_classes_dir(root: &Path, id: &str) -> PathBuf {
-    VariantOut::new(root, id).test_classes()
-}
-
 pub struct Toolchain<'a> {
     pub ws: &'a Workspace,
     pub lock: &'a Lockfile,

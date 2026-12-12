@@ -112,7 +112,7 @@ pub fn atomic_write_with(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) ->
 
 /// Atomically writes `bytes` to `path` unless `path` already has identical contents. Returns
 /// whether the file was written.
-pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<bool> {
+pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<bool> {
     if fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(false);
     }

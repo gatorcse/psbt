@@ -28,8 +28,7 @@ mod plan;
 pub use fetch::{classpath_files, fetch_items};
 pub use plan::classpath_request;
 pub use plan::{
-    JAVA_ONLY_SCALA, bridge_boot, compiler_scala, repl_boot, scala3_uses_repl_artifact, semanticdb_boot,
-    semanticdb_enabled, semanticdb_version,
+    bridge_boot, compiler_scala, repl_boot, scala3_uses_repl_artifact, semanticdb_boot, semanticdb_enabled,
 };
 pub use scpm_model::lockfile::helper_boot_name;
 
@@ -41,7 +40,7 @@ use plan::{
 };
 
 /// Zinc version whose binary compiler bridges are used for Scala 2 (Scala 3 ships its own).
-pub const ZINC_VERSION: &str = "2.1.0";
+pub(crate) const ZINC_VERSION: &str = "2.1.0";
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
@@ -904,7 +903,7 @@ fn write_and_restore(
     };
     let contacted = resolved_any || fetch.downloaded > 0;
     let notices: Vec<String> =
-        if contacted { crate::foreign::take_notice(env.repos, resolved_any).into_iter().collect() } else { Vec::new() };
+        if contacted { crate::foreign::notice_for(env.repos, resolved_any).into_iter().collect() } else { Vec::new() };
     msgs.warnings.extend(fetch.warnings.iter().cloned());
     if fetch.repaired > 0 {
         msgs.warnings.push(format!(
@@ -989,7 +988,7 @@ pub fn with_notice(e: InstallError, repos: &[Repo], ran_resolver: bool) -> Insta
     if matches!(e, InstallError::Repo(repo::RepoError::CredentialClash(_))) {
         return e;
     }
-    match crate::foreign::take_notice(repos, ran_resolver) {
+    match crate::foreign::notice_for(repos, ran_resolver) {
         Some(notice) => InstallError::WithNotice { error: Box::new(e), notice },
         None => e,
     }

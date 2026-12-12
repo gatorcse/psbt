@@ -17,16 +17,16 @@ use serde_json::Value;
 
 pub use crate::error::WorkerError;
 pub use crate::jdk::{
-    CLASSPATH_SEP, JAVA_EXE, Java, MIN_JAVA, detected_java_home, find_in_path, find_on_path, host, java, java_home,
-    java_identity, java_in_home, join_classpath, kill_process_group,
+    CLASSPATH_SEP, Java, MIN_JAVA, find_on_path, host, java, java_home, java_identity, join_classpath,
+    kill_process_group,
 };
 use crate::rpc;
 
-pub const PROTOCOL_VERSION: u64 = 1;
+pub(crate) const PROTOCOL_VERSION: u64 = 1;
 
 /// The worker's third-party dependencies, pinned in the lock's boot section.
-pub const COMPILE_WORKER_DEPS: &str = include_str!("../../../worker/deps/compile-worker.txt");
-pub const TEST_RUNNER_DEPS: &str = include_str!("../../../worker/deps/test-runner.txt");
+pub(crate) const COMPILE_WORKER_DEPS: &str = include_str!("../../../worker/deps/compile-worker.txt");
+pub(crate) const TEST_RUNNER_DEPS: &str = include_str!("../../../worker/deps/test-runner.txt");
 
 /// The compile worker's boot entry name.
 pub fn worker_boot() -> String {
@@ -82,7 +82,7 @@ pub fn java_path(path: &Path) -> String {
 }
 
 /// Opens a log for appending, refusing a symlink planted at its path.
-pub fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -165,7 +165,7 @@ pub struct Spawn<'a> {
     pub own_process_group: bool,
     /// Start from an empty environment: the child gets only `env`.
     pub clear_env: bool,
-    /// The JDK to run instead of the one [`java`] detects (see [`java_in_home`]).
+    /// The JDK to run instead of the one [`java`] detects.
     pub java: Option<Java>,
     /// Helper kind eligible for Project Leyden AOT caching (`CompileWorker`), or `None`.
     pub aot: Option<crate::helpers::Helper>,

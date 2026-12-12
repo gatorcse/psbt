@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// Overrides the root directory for `scpm`'s own caches (`helpers/`, `aot/`, `daemons/`).
-pub const SCPM_CACHE_DIR_ENV: &str = "SCPM_CACHE_DIR";
+pub(crate) const SCPM_CACHE_DIR_ENV: &str = "SCPM_CACHE_DIR";
 
 /// `scpm`'s own cache root: `SCPM_CACHE_DIR` if non-empty (made absolute), else `<cache>/scpm`.
 pub fn scpm_cache_dir() -> Option<PathBuf> {

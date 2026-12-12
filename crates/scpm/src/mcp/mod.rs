@@ -84,20 +84,20 @@ pub(super) fn tool_error(message: impl Into<String>) -> ToolError {
 /// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
 /// stray writes cannot corrupt the JSON-RPC stream; it is intended for one-shot CLI entry.
 /// Embedders that reuse the process should construct [`Server::with_output`] directly.
-pub fn serve(start: PathBuf) -> io::Result<()> {
-    Server::with_output(start, scpm_fs::protocol_stdout()).serve()
+pub fn serve(start: PathBuf, use_daemon: bool) -> io::Result<()> {
+    Server::with_output(start, scpm_fs::protocol_stdout(), use_daemon).serve()
 }
 
 impl Server {
     #[cfg(test)]
     fn new(start: PathBuf) -> Server {
-        Self::with_output(start, Box::new(io::stdout()))
+        Self::with_output(start, Box::new(io::stdout()), scpm_jvm::daemon::enabled())
     }
 
-    pub fn with_output(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
+    pub fn with_output(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
         Server {
             start,
-            slot: Arc::new(WorkerSlot::default()),
+            slot: Arc::new(WorkerSlot::new(use_daemon)),
             out: Arc::new(Mutex::new(out)),
             build_lock: Mutex::new(()),
             current: Mutex::new(None),
@@ -243,7 +243,7 @@ mod tests {
             }
         }
         let sink = Sink::default();
-        let server = Server::with_output(PathBuf::from("."), Box::new(sink.clone()));
+        let server = Server::with_output(PathBuf::from("."), Box::new(sink.clone()), false);
         server.send(&json!({"jsonrpc": "2.0", "id": 1, "result": {"items": ["a", "b", "c"]}}));
         let line = String::from_utf8(lock(&sink.buf).clone()).unwrap();
         assert_eq!(line, "{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{\"items\":[\"a\",\"b\",\"c\"]}}\n");

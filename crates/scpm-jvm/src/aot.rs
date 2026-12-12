@@ -21,9 +21,9 @@ use scpm_fs::fs_util;
 /// Project Leyden AOT ergonomics (`-XX:AOTCacheOutput` / `-XX:AOTCache`) arrived in JDK 25 (JEP 514).
 pub const MIN_JAVA: u32 = 25;
 /// Disables Leyden AOT caching when set to anything other than empty or `"0"`.
-pub const NO_AOT_ENV: &str = "SCPM_NO_AOT";
+pub(crate) const NO_AOT_ENV: &str = "SCPM_NO_AOT";
 /// Overrides the AOT cache directory (`<cache>/scpm/aot` by default).
-pub const AOT_DIR_ENV: &str = "SCPM_AOT_DIR";
+pub(crate) const AOT_DIR_ENV: &str = "SCPM_AOT_DIR";
 
 const CACHE_VERSION: &str = "v1";
 const KEY_LEN: usize = 16;
@@ -37,6 +37,7 @@ const DEFAULT_MAX_PER_HELPER: usize = 8;
 const STALE_LEFTOVER_AGE: Duration = Duration::from_secs(60);
 const AMBIENT_JAVA_ENVS: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
 
+// Process-scoped scratch-file counter and in-process training lock map (synchronization only, not config state).
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static IN_PROCESS_TRAINING: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 
@@ -82,7 +83,7 @@ fn enabled_from(no_aot: Option<&OsStr>) -> bool {
 }
 
 /// Only long-startup scpm-owned helpers use AOT; `test-runner` loads arbitrary per-project classes.
-pub fn eligible_helper(helper: Helper) -> bool {
+pub(crate) fn eligible_helper(helper: Helper) -> bool {
     matches!(helper, Helper::CompileWorker)
 }
 
@@ -204,7 +205,7 @@ fn java_fingerprint(java: &Java) -> String {
 }
 
 /// Inputs that determine a unique Leyden AOT cache key.
-pub struct CacheKeyInput<'a> {
+pub(crate) struct CacheKeyInput<'a> {
     pub helper: Helper,
     pub java: &'a Java,
     pub java_flags: &'a [&'a str],
@@ -216,7 +217,7 @@ pub struct CacheKeyInput<'a> {
 
 /// Strict 16-hex-char key covering cache format, platform, helper, JDK identity, flags,
 /// normalized JVM options, ambient JVM options (when inherited), main class, and ordered classpath.
-pub fn cache_key(input: &CacheKeyInput<'_>) -> String {
+fn cache_key(input: &CacheKeyInput<'_>) -> String {
     let mut h = Sha256::new();
     h.update(format!(
         "{CACHE_VERSION}\nos={}\narch={}\nhelper={}\nmain={}\n",
@@ -251,7 +252,7 @@ pub fn cache_path(dir: &Path, helper: Helper, key: &str) -> PathBuf {
 
 /// JVM flags appended to use a prepared AOT cache (`-XX:AOTMode=on` ensures invalid/stale caches
 /// fail fast so `scpm` can delete and recover cleanly instead of printing noisy warnings).
-pub fn aot_jvm_args(cache: &Path) -> [String; 2] {
+pub(crate) fn aot_jvm_args(cache: &Path) -> [String; 2] {
     ["-XX:AOTMode=on".to_string(), format!("-XX:AOTCache={}", cache.display())]
 }
 

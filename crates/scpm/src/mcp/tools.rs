@@ -205,8 +205,18 @@ impl Server {
             ..Default::default()
         };
         self.build(args, "test", progress, |tc, graph, selected, handle, reporter| {
-            match testing::compile_and_test(tc, graph, selected, &opts, reporter, cancel, Some(handle), None, None)
-                .map_err(|e| e.to_string())?
+            match testing::compile_and_test(
+                tc,
+                graph,
+                selected,
+                &opts,
+                reporter,
+                cancel,
+                testing::CompileWorker::Shared(handle),
+                None,
+                None,
+            )
+            .map_err(|e| e.to_string())?
             {
                 testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
                 testing::CompileAndTestOutcome::Failed => Ok(false),
@@ -262,7 +272,7 @@ impl Server {
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
         let (lock, _, _) = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
         let host = &scpm_jvm::jdk::host().system;
-        let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
+        let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host, false)?;
         report.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(report)?)
     }

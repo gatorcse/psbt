@@ -148,11 +148,15 @@ pub struct Server {
 
 impl Server {
     pub fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
+        Self::with_daemon(start, out, scpm_jvm::daemon::enabled())
+    }
+
+    pub fn with_daemon(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
         Server {
             start: Mutex::new(start),
             client_root: Mutex::new(None),
             out: Arc::new(Mutex::new(out)),
-            slot: Arc::new(WorkerSlot::default()),
+            slot: Arc::new(WorkerSlot::new(use_daemon)),
             model: Mutex::new(None),
             stamp_cache: Mutex::new(None),
             #[cfg(test)]
@@ -461,9 +465,9 @@ impl Drop for Server {
 ///
 /// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
 /// stray writes cannot corrupt the BSP stream; it is intended for one-shot CLI entry.
-pub fn serve(start: PathBuf) -> io::Result<i32> {
+pub fn serve(start: PathBuf, use_daemon: bool) -> io::Result<i32> {
     let out = scpm_fs::protocol_stdout();
-    Server::new(start, out).serve(io::stdin())
+    Server::with_daemon(start, out, use_daemon).serve(io::stdin())
 }
 
 #[cfg(test)]
