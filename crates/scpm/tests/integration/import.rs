@@ -7,7 +7,7 @@ use std::process::Command as StdCommand;
 use assert_cmd::Command;
 use serde_json::Value;
 
-use scpm::import::sbt_export::{
+use scpm_import::import::sbt_export::{
     SbtArtifact, SbtBuildExport, SbtCustomSetting, SbtExclusion, SbtModuleDep, SbtPluginHints, SbtProjectDep,
     SbtProjectExport, SbtResolver, SbtVariantSnapshot,
 };
@@ -520,7 +520,7 @@ fn cli_ergonomics_dry_run_force_no_catalog_and_errors() {
 #[test]
 fn live_sbt_e2e_import() {
     let sbt_ok = StdCommand::new("sbt").arg("--script-version").output().is_ok_and(|o| o.status.success());
-    let java_ok = scpm::worker::java().is_ok();
+    let java_ok = scpm_jvm::worker::java().is_ok();
     if !(sbt_ok && java_ok) {
         support::skip("needs `sbt` on PATH and a JDK for live sbt E2E test");
         return;

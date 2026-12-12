@@ -10,10 +10,10 @@ use serde_json::Value;
 use crate::{shared_daemon, support, test_cache};
 
 fn prerequisites() -> bool {
-    use scpm::helpers::Helper;
-    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
-    let has_runner = scpm::worker::helper_jar(Helper::TestRunner).is_ok();
-    let has_java = scpm::worker::java().is_ok();
+    use scpm_jvm::helpers::Helper;
+    let has_worker = scpm_jvm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_runner = scpm_jvm::worker::helper_jar(Helper::TestRunner).is_ok();
+    let has_java = scpm_jvm::worker::java().is_ok();
     if !(has_worker && has_runner && has_java) {
         support::skip(
             "needs a JDK, worker jar, and test-runner jar (run `scripts/ensure-helpers.sh` or `sbt package` in worker/)",
@@ -32,7 +32,7 @@ fn scpm(dir: &Path) -> Command {
         .env_remove("GITHUB_ACTIONS")
         .envs(shared_daemon::env())
         .timeout(std::time::Duration::from_secs(300));
-    if let Ok(jar) = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker) {
+    if let Ok(jar) = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker) {
         cmd.env("SCPM_WORKER_JAR", jar);
     }
     cmd

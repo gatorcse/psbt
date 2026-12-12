@@ -126,7 +126,11 @@ fn a_mapped_native_jar_the_repository_lacks() {
     let server = fixture_with(&["linux-x86_64"]);
     let ws = tempfile::tempdir().unwrap();
     // The host's own system too, so the restore after the re-lock has its projection.
-    workspace(ws.path(), &server, &format!("  systems: [linux-aarch64, linux-x86_64, {}]\n", scpm::system::own()));
+    workspace(
+        ws.path(),
+        &server,
+        &format!("  systems: [linux-aarch64, linux-x86_64, {}]\n", scpm_model::system::own()),
+    );
     let cache = tempfile::tempdir().unwrap();
     let summary = json_install(ws.path(), cache.path());
     let warnings = summary["warnings"].to_string();
@@ -278,7 +282,11 @@ fn one_lock_holds_every_systems_classpath() {
 fn mapping_table_changes_relock_only_affected_variants() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
+    workspace(
+        ws.path(),
+        &server,
+        &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm_model::system::own()),
+    );
     let cache = tempfile::tempdir().unwrap();
     json_install(ws.path(), cache.path());
     let path = ws.path().join("scpm-lock.yaml");
@@ -403,7 +411,7 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
             l["systems"].as_array().unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
         (systems, l["defaultSystems"].as_u64())
     };
-    let standard: Vec<String> = scpm::system::DEFAULT_SYSTEMS.iter().map(|s| s.to_string()).collect();
+    let standard: Vec<String> = scpm_model::system::DEFAULT_SYSTEMS.iter().map(|s| s.to_string()).collect();
     let install = |args: &[&str]| -> Value {
         let out = default().args(["--json", "install"]).args(args).assert().success().get_output().stdout.clone();
         serde_json::from_slice(&out).unwrap()
@@ -441,7 +449,11 @@ fn the_standard_set_is_the_default_and_an_explicit_install_moves_old_locks() {
 fn a_hostile_environment_does_not_reach_the_resolver() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();
-    workspace(ws.path(), &server, &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm::system::own()));
+    workspace(
+        ws.path(),
+        &server,
+        &format!("  systems: [linux-x86_64, macos-aarch64, {}]\n", scpm_model::system::own()),
+    );
     let cache = tempfile::tempdir().unwrap();
     let mirrors = ws.path().join("mirrors.properties");
     fs::write(&mirrors, format!("m.from={}\nm.to=https://127.0.0.1:1/nowhere\n", server.url("/maven"))).unwrap();
@@ -758,10 +770,10 @@ fn groups_rename_error_and_also_serves_routing() {
     assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "restore leaked org.fix: {vendor_reqs:?}");
 }
 
-fn resolution_keys(res: &scpm::install::Resolution) -> Vec<String> {
+fn resolution_keys(res: &scpm_resolve::install::Resolution) -> Vec<String> {
     match res {
-        scpm::install::Resolution::Merged(list) => list.iter().map(|(a, _)| a.key.clone()).collect(),
-        scpm::install::Resolution::BySystem(m) => m.values().flatten().map(|a| a.key.clone()).collect(),
+        scpm_resolve::install::Resolution::Merged(list) => list.iter().map(|(a, _)| a.key.clone()).collect(),
+        scpm_resolve::install::Resolution::BySystem(m) => m.values().flatten().map(|a| a.key.clone()).collect(),
     }
 }
 
@@ -769,10 +781,10 @@ fn resolution_keys(res: &scpm::install::Resolution) -> Vec<String> {
 /// while 401 fails clearly.
 #[test]
 fn mapped_native_jar_403_omits_while_401_fails() {
-    use scpm::machine::Machine;
-    use scpm::natives::NativeSpec;
-    use scpm::repo::Repo as ScpmRepo;
-    use scpm::resolver::{ResolveRequest, Resolver};
+    use scpm_model::natives::NativeSpec;
+    use scpm_resolve::machine::Machine;
+    use scpm_resolve::repo::Repo as ScpmRepo;
+    use scpm_resolve::resolver::{ResolveRequest, Resolver};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -826,10 +838,10 @@ fn mapped_native_jar_403_omits_while_401_fails() {
 /// version interval matches the resolved version.
 #[test]
 fn multiple_native_rows_pick_first_matching_interval() {
-    use scpm::machine::Machine;
-    use scpm::natives::NativeSpec;
-    use scpm::repo::Repo as ScpmRepo;
-    use scpm::resolver::{ResolveRequest, Resolver};
+    use scpm_model::natives::NativeSpec;
+    use scpm_resolve::machine::Machine;
+    use scpm_resolve::repo::Repo as ScpmRepo;
+    use scpm_resolve::resolver::{ResolveRequest, Resolver};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -866,9 +878,9 @@ fn multiple_native_rows_pick_first_matching_interval() {
 /// changed metadata with `refresh = true`, and routes `exclusiveGroups` both ways.
 #[test]
 fn list_versions_handles_404_401_403_refresh_and_group_routing() {
-    use scpm::machine::Machine;
-    use scpm::repo::Repo as ScpmRepo;
-    use scpm::resolver::Resolver;
+    use scpm_resolve::machine::Machine;
+    use scpm_resolve::repo::Repo as ScpmRepo;
+    use scpm_resolve::resolver::Resolver;
     use std::sync::{Arc, Mutex};
 
     let meta_xml = |versions: &[&str]| -> Vec<u8> {
@@ -938,10 +950,10 @@ fn list_versions_handles_404_401_403_refresh_and_group_routing() {
 /// Ported from `ServiceSuite`: concurrent requests in one batch resolve identically to isolated calls.
 #[test]
 fn concurrent_requests_match_isolated_results() {
-    use scpm::machine::Machine;
-    use scpm::natives::NativeSpec;
-    use scpm::repo::Repo as ScpmRepo;
-    use scpm::resolver::{ResolveRequest, Resolver};
+    use scpm_model::natives::NativeSpec;
+    use scpm_resolve::machine::Machine;
+    use scpm_resolve::repo::Repo as ScpmRepo;
+    use scpm_resolve::resolver::{ResolveRequest, Resolver};
     use std::collections::BTreeMap;
 
     let server = fixture();

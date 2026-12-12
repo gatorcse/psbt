@@ -4,10 +4,10 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use scpm::fetch::{FetchItem, FetchOptions, fetch_all, sha256_file};
-use scpm::install::fetch_items;
-use scpm::lockfile::{ArtifactLock, Classpath, ClasspathEntry, Lockfile};
-use scpm::repo::{Auth, Repo};
+use scpm_model::lockfile::{ArtifactLock, Classpath, ClasspathEntry, Lockfile};
+use scpm_resolve::fetch::{FetchItem, FetchOptions, fetch_all, sha256_file};
+use scpm_resolve::install::fetch_items;
+use scpm_resolve::repo::{Auth, Repo};
 
 use crate::support::{HELLO_JAR_PATH, Reply, Server, hello_repo_files};
 

@@ -13,14 +13,14 @@ use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// Prerequisites of the daemon tests: also a platform the daemon runs on.
 fn daemon_prerequisites() -> bool {
-    scpm::daemon::SUPPORTED && prerequisites()
+    scpm_jvm::daemon::SUPPORTED && prerequisites()
 }
 
 /// The compile worker and a JDK (no `cs` needed).
 fn prerequisites() -> bool {
-    use scpm::helpers::Helper;
-    let has_worker = scpm::worker::helper_jar(Helper::CompileWorker).is_ok();
-    let has_java = scpm::worker::java().is_ok();
+    use scpm_jvm::helpers::Helper;
+    let has_worker = scpm_jvm::worker::helper_jar(Helper::CompileWorker).is_ok();
+    let has_java = scpm_jvm::worker::java().is_ok();
     if !(has_worker && has_java) {
         support::skip("needs a JDK and the worker jar (run `sbt package` in worker/)");
         return false;
@@ -60,7 +60,7 @@ fn copy_dir(from: &Path, to: &Path) {
 }
 
 fn worker_jar() -> PathBuf {
-    scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).expect("checked by prerequisites()")
+    scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).expect("checked by prerequisites()")
 }
 
 fn scpm(dir: &Path) -> Command {
@@ -1289,7 +1289,7 @@ fn a_worker_slower_to_start_than_the_rpc_timeout_still_gets_the_daemon() {
         return;
     }
     // A JDK whose `java` takes 7 s to start the worker (but answers `-version` at once).
-    let real = scpm::worker::java().unwrap().path;
+    let real = scpm_jvm::worker::java().unwrap().path;
     let real = if real.components().count() > 1 {
         real
     } else {
@@ -1331,7 +1331,7 @@ fn a_java_symlinked_to_a_differently_named_launcher_gets_the_daemon() {
         return;
     }
     // `<home>/bin/java` -> `<custom>/bin/java.real`: there is no `<custom>/bin/java`.
-    let real = scpm::worker::java().unwrap().path;
+    let real = scpm_jvm::worker::java().unwrap().path;
     let real = if real.components().count() > 1 {
         real
     } else {
@@ -1370,8 +1370,8 @@ fn a_non_executable_java_earlier_on_path_is_skipped() {
         return;
     }
     // `java` found on PATH (no JAVA_HOME), behind a non-executable file of that name.
-    let real = scpm::worker::java().unwrap().path;
-    let real = scpm::worker::find_on_path(&real).unwrap_or(real).canonicalize().unwrap();
+    let real = scpm_jvm::worker::java().unwrap().path;
+    let real = scpm_jvm::worker::find_on_path(&real).unwrap_or(real).canonicalize().unwrap();
     let decoy = tempfile::tempdir().unwrap();
     fs::write(decoy.path().join("java"), "not a program").unwrap();
     let mut dirs = vec![decoy.path().to_path_buf(), real.parent().unwrap().to_path_buf()];
@@ -1486,7 +1486,7 @@ fn switching_scpm_java_invalidates_the_fingerprint() {
     if !prerequisites() {
         return;
     }
-    let real = scpm::worker::java().unwrap().path;
+    let real = scpm_jvm::worker::java().unwrap().path;
     let real = if real.components().count() > 1 {
         real
     } else {
@@ -1620,8 +1620,8 @@ fn dev_build_discovers_local_worker_and_test_runner_jars() {
     if !prerequisites() {
         return;
     }
-    if scpm::helpers::checkout_build(scpm::helpers::Helper::CompileWorker).is_none()
-        || scpm::helpers::checkout_build(scpm::helpers::Helper::TestRunner).is_none()
+    if scpm_jvm::helpers::checkout_build(scpm_jvm::helpers::Helper::CompileWorker).is_none()
+        || scpm_jvm::helpers::checkout_build(scpm_jvm::helpers::Helper::TestRunner).is_none()
     {
         support::skip("needs both compile-worker and test-runner jars built in worker/ (run `sbt package` in worker/)");
         return;
@@ -1658,12 +1658,12 @@ fn compile_worker_leyden_aot_trains_reuses_and_recovers_from_corrupt_cache() {
     if !prerequisites() {
         return;
     }
-    let Ok(java) = scpm::worker::java() else {
+    let Ok(java) = scpm_jvm::worker::java() else {
         support::skip("no JDK available");
         return;
     };
-    if java.major < scpm::aot::MIN_JAVA {
-        support::skip(&format!("JDK {} < {}", java.major, scpm::aot::MIN_JAVA));
+    if java.major < scpm_jvm::aot::MIN_JAVA {
+        support::skip(&format!("JDK {} < {}", java.major, scpm_jvm::aot::MIN_JAVA));
         return;
     }
 
