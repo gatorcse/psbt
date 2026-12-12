@@ -13,7 +13,7 @@ use crate::{fixture_lock, shared_daemon, support, test_cache};
 
 /// A JDK for running compile/test/run fixture checks.
 fn java_available() -> bool {
-    if scpm::worker::java().is_err() {
+    if scpm_jvm::worker::java().is_err() {
         support::skip("needs a JDK");
         return false;
     }
@@ -640,8 +640,8 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
     if !java_available() {
         return;
     }
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
-        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
+    let has_worker = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).is_ok()
+        && scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner).is_ok();
     if !has_worker {
         support::skip("needs worker jars (run `sbt package` in worker/)");
         return;
@@ -661,13 +661,13 @@ fn metals_v2_discovered_classes_opt_in_importer_and_launch() {
 
     // Compile and cache test discovery, then regenerate mbt.json to pick up mainClasses & testClasses.
     scpm_cached(dir).args(["compile", "--tests"]).assert().success();
-    let loaded_ws = scpm::workspace::load(dir).unwrap();
-    let lock = scpm::lockfile::Lockfile::read(dir).unwrap().unwrap();
-    let (lock, _) = scpm::install::host_projection(&lock, &scpm::worker::host().system).unwrap();
-    let tc = scpm::compile::Toolchain::with_cache(&loaded_ws, &lock, &shared_cache()).unwrap();
+    let loaded_ws = scpm_model::workspace::load(dir).unwrap();
+    let lock = scpm_model::lockfile::Lockfile::read(dir).unwrap().unwrap();
+    let (lock, _) = scpm_resolve::install::host_projection(&lock, &scpm_jvm::worker::host().system).unwrap();
+    let tc = scpm_build::compile::Toolchain::with_cache(&loaded_ws, &lock, &shared_cache()).unwrap();
     for v in loaded_ws.variants() {
         if !v.test_sources.is_empty() {
-            let _ = scpm::testing::discover_tests_cached(&tc, v, None).unwrap();
+            let _ = scpm_build::testing::discover_tests_cached(&tc, v, None).unwrap();
         }
     }
     scpm_cached(dir).args(["ide", "metals-v2", "--no-sources"]).assert().success();
@@ -843,8 +843,8 @@ fn multi_variant_test_debug_streams_jdwp_port_and_honors_explicit_timeout() {
     if !java_available() {
         return;
     }
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
-        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
+    let has_worker = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).is_ok()
+        && scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner).is_ok();
     if !has_worker {
         support::skip("needs worker jars (run `sbt package` in worker/)");
         return;
@@ -877,8 +877,8 @@ fn print_command_skips_ide_refresh_handles_multi_variant_and_json_errors() {
     if !java_available() {
         return;
     }
-    let has_worker = scpm::worker::helper_jar(scpm::helpers::Helper::CompileWorker).is_ok()
-        && scpm::worker::helper_jar(scpm::helpers::Helper::TestRunner).is_ok();
+    let has_worker = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::CompileWorker).is_ok()
+        && scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner).is_ok();
     if !has_worker {
         support::skip("needs worker jars (run `sbt package` in worker/)");
         return;

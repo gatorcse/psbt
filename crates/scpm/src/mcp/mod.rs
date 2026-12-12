@@ -89,7 +89,8 @@ pub fn serve(start: PathBuf) -> io::Result<()> {
 }
 
 impl Server {
-    pub fn new(start: PathBuf) -> Server {
+    #[cfg(test)]
+    fn new(start: PathBuf) -> Server {
         Self::with_output(start, Box::new(io::stdout()))
     }
 

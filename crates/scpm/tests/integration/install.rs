@@ -1216,7 +1216,7 @@ fn verify_repairs_corrupted_cached_jars() {
     let summary = json_install_no_boot(ws.path(), cache.path(), &["--frozen", "--verify"]);
     assert_eq!(summary["fetch"]["repaired"], 1, "{summary}");
     let sha = lock(ws.path())["artifacts"]["org.slf4j:slf4j-api:2.0.17"]["sha256"].as_str().unwrap().to_string();
-    assert_eq!(scpm::fetch::sha256_file(&jar).unwrap(), sha);
+    assert_eq!(scpm_resolve::fetch::sha256_file(&jar).unwrap(), sha);
 }
 
 #[test]
@@ -1276,7 +1276,7 @@ fn cs_and_scpm_share_an_empty_cache_concurrently() {
         ("com.google.guava:guava:33.4.0-jre", "guava-33.4.0-jre.jar"),
     ] {
         let file = files.iter().find(|f| f.ends_with(name)).unwrap();
-        assert_eq!(scpm::fetch::sha256_file(file).unwrap(), l["artifacts"][key]["sha256"].as_str().unwrap());
+        assert_eq!(scpm_resolve::fetch::sha256_file(file).unwrap(), l["artifacts"][key]["sha256"].as_str().unwrap());
     }
     assert!(!files.iter().any(|f| f.to_string_lossy().ends_with(".part")), "{files:?}");
 }
