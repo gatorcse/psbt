@@ -295,6 +295,10 @@ pub mod test_runner {
         pub filters: Vec<String>,
         #[serde(default)]
         pub test_names: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pub framework_args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub parallelism: Option<u32>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -605,6 +609,8 @@ mod tests {
             frameworks: vec![],
             filters: vec!["*Suite".into()],
             test_names: vec!["adds numbers".into()],
+            framework_args: vec![],
+            parallelism: None,
         };
         let wire = serde_json::to_value(&params).unwrap();
         assert_eq!(
@@ -617,6 +623,29 @@ mod tests {
             })
         );
         assert_eq!(serde_json::from_value::<test_runner::RunParams>(wire).unwrap(), params);
+
+        let parallel_params = test_runner::RunParams {
+            target: "app#test".into(),
+            test_classes_dirs: vec![PathBuf::from("/ws/.scpm/out/app/test-classes")],
+            frameworks: vec![],
+            filters: vec![],
+            test_names: vec![],
+            framework_args: vec!["-o".into(), "*fast*".into()],
+            parallelism: Some(4),
+        };
+        let parallel_wire = serde_json::to_value(&parallel_params).unwrap();
+        assert_eq!(
+            parallel_wire,
+            json!({
+                "target": "app#test",
+                "testClassesDirs": ["/ws/.scpm/out/app/test-classes"],
+                "filters": [],
+                "testNames": [],
+                "frameworkArgs": ["-o", "*fast*"],
+                "parallelism": 4,
+            })
+        );
+        assert_eq!(serde_json::from_value::<test_runner::RunParams>(parallel_wire).unwrap(), parallel_params);
 
         let run_result: test_runner::RunResult =
             serde_json::from_str(r#"{"status":"failed","passed":2,"failed":1,"skipped":0,"durationMs":88}"#).unwrap();

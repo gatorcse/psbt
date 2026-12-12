@@ -79,6 +79,18 @@ final class Discovery {
     return load(superclassName).map(sup -> sup != cls && sup.isAssignableFrom(cls)).orElse(false);
   }
 
+  boolean isWeaverGlobalResource(Fingerprint fp) {
+    if (!(fp instanceof SubclassFingerprint sub)) return false;
+    String sup = sub.superclassName();
+    return isSubtypeOf(sup, "weaver.GlobalResourceF") || isSubtypeOf(sup, "weaver.GlobalResourceBase");
+  }
+
+  boolean isSubtypeOf(String className, String ancestorName) {
+    Optional<Class<?>> cls = load(className);
+    Optional<Class<?>> ancestor = load(ancestorName);
+    return cls.isPresent() && ancestor.isPresent() && ancestor.get().isAssignableFrom(cls.get());
+  }
+
   private boolean isAnnotated(Class<?> cls, String annotationName) {
     Optional<Class<?>> annotation = load(annotationName).filter(Class::isAnnotation);
     if (annotation.isEmpty()) return false;

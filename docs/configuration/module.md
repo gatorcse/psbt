@@ -48,6 +48,7 @@ variants:
 | `sources` | string[] | — | Source directories relative to the module. Default `src/main/scala`, `src/main/java` plus version- and platform-specific `src/main/scala-<x>` directories that exist. |
 | `tasks` | map&lt;string, TaskDef&gt; | — | <Badge type="danger" text="Superseded (#51)" /> — |
 | `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
+| `testParallelism` | integer | — | Maximum number of test suites to run concurrently inside the forked test JVM (default `1`, sequential). |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
 | `testWorkingDir` | `module` \| `workspace` | — | Working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). |

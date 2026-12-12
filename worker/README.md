@@ -160,7 +160,15 @@ Scala 3 versions before 3.8 (`LazyVals`).
 - **Events.** Each suite task gets `test.suite.start`/`test.suite.end`, and each framework event
   becomes a `test.case`. JUnit-style frameworks (munit, junit-interface) report
   `Suite.testName`, which is split back into suite and test name. A failure's `file`/`line` come
-  from the innermost stack frame in the suite's own class.
+  from the innermost stack frame in the suite's own class, falling back to Weaver's macro
+  `SourceLocation` on `ExpectationsFailed`.
+- **Concurrency & filtering.** `parallelism` (`>= 1`, default `1`) controls how many suite tasks
+  run concurrently inside the runner JVM (buffering framework `Logger` output and task-thread
+  `System.out`/`System.err` per suite when `> 1`, while keeping per-thread line buffers so
+  background framework threads do not merge partial lines). `frameworkArgs` are passed through to
+  `framework.runner(args, ...)` for each matched framework (warning if multiple frameworks match),
+  and for Weaver, `GlobalResource` objects are automatically included whenever `filters` match at
+  least one Weaver suite.
 - **Output.** `System.out` and `System.err` become `log` events (levels `info` and `error`), line
   by line. Framework loggers map to `debug`/`info`/`warn`/`error`. The process exits 0 once the
   response is written, even if a framework left non-daemon threads behind, and exits 2 on a
@@ -215,9 +223,7 @@ own fingerprint check.
   worker's JDK.
 - Class directories of upstream modules without an analysis are walked (one stat per file) on
   every compile of their dependents.
-- Test runner: no forking or parallelism of its own (frameworks may run tests in parallel
-  internally). No framework arguments (for example munit's `-n` to turn off colours, so munit's log
-  lines contain ANSI codes). Test cases are not attributed to nested suites beyond what the
+- Test runner: test cases are not attributed to nested suites beyond what the
   framework reports. Timeouts are the CLI's job (it kills the runner's process group).
 - A failure's `file` is the source path relative to its source root (`a/b/FooSuite.scala`),
   because class files record only a file name. The CLI resolves it against the target's sources.

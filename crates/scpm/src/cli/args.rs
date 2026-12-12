@@ -112,6 +112,10 @@ pub(super) enum Command {
         /// Only test cases with this name (repeatable).
         #[arg(short = 't', long = "test", value_name = "NAME")]
         tests: Vec<String>,
+        /// Maximum number of test suites to run concurrently inside each test JVM
+        /// (overrides `testParallelism` in `scpm.yaml`; default 1, forced to 1 under `--debug`).
+        #[arg(long = "suite-parallelism", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=(i32::MAX as i64)))]
+        suite_parallelism: Option<u32>,
         /// Kill a variant's test JVM after this many seconds (0: never; default 1800, or disabled under --debug).
         #[arg(long, value_name = "SECS")]
         timeout: Option<u64>,
@@ -125,8 +129,12 @@ pub(super) enum Command {
         /// (`--timeout` is accepted and ignored since no test JVM is spawned).
         #[arg(long)]
         print_command: bool,
+        /// Fail if the lockfile is out of date instead of updating it (default when CI=true).
         #[arg(long)]
         frozen: bool,
+        /// Extra arguments passed through to the test framework (after `--`, e.g. `-- -o '*pattern*'`).
+        #[arg(last = true, value_name = "ARG")]
+        framework_args: Vec<String>,
     },
     /// What CI runs: a frozen install (a missing or stale lock is an error), then compile every
     /// selected variant with its test sources and run its tests. Covers the whole workspace
@@ -612,4 +620,48 @@ pub(super) enum SchemaFile {
     SingleModule,
     /// The user config with machine-local settings (design §5.9).
     UserConfig,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_command_parses_targets_suite_parallelism_and_framework_args() {
+        let cli = Cli::try_parse_from(["scpm", "test", "app", "--", "-o", "*foo*"]).unwrap();
+        match cli.command {
+            Command::Test { targets, framework_args, .. } => {
+                assert_eq!(targets, vec!["app"]);
+                assert_eq!(framework_args, vec!["-o", "*foo*"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["scpm", "test", "--", "-o", "*foo*"]).unwrap();
+        match cli.command {
+            Command::Test { targets, framework_args, .. } => {
+                assert!(targets.is_empty());
+                assert_eq!(framework_args, vec!["-o", "*foo*"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["scpm", "test", "app", "util"]).unwrap();
+        match cli.command {
+            Command::Test { targets, framework_args, .. } => {
+                assert_eq!(targets, vec!["app", "util"]);
+                assert!(framework_args.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["scpm", "test", "--suite-parallelism", "4"]).unwrap();
+        match cli.command {
+            Command::Test { suite_parallelism, .. } => assert_eq!(suite_parallelism, Some(4)),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["scpm", "test", "--suite-parallelism", "0"]).is_err());
+        assert!(Cli::try_parse_from(["scpm", "test", "--suite-parallelism", "2147483648"]).is_err());
+    }
 }

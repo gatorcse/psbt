@@ -567,6 +567,7 @@ fn build_variant(
         main_class: cfg.main_class.clone(),
         jvm_options: cfg.jvm_options.clone(),
         env: cfg.env.clone(),
+        test_parallelism: cfg.test_parallelism,
         sources,
         resources,
         test_sources,

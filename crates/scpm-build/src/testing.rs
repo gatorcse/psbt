@@ -83,6 +83,10 @@ pub struct TestOptions {
     pub filters: Vec<String>,
     /// Only these test cases.
     pub test_names: Vec<String>,
+    /// Extra arguments passed through to the test framework (`scpm test -- <args>`).
+    pub framework_args: Vec<String>,
+    /// Maximum number of suites to run concurrently inside each test JVM (overrides `testParallelism`).
+    pub suite_parallelism: Option<u32>,
     /// Per-variant timeout for the forked test JVM (`None`: no limit).
     pub timeout: Option<Duration>,
     /// The JUnit report's file name in `test-reports/` (`None`: `junit.xml`). Several runs of
@@ -98,6 +102,15 @@ pub struct TestOptions {
 /// JVM agentlib flag that suspends the JVM and opens a JDWP debug listener on `127.0.0.1:<port>`.
 pub fn jdwp_option(port: u16) -> String {
     format!("-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=127.0.0.1:{port}")
+}
+
+/// Effective suite-level parallelism for `v` (`None` when sequential, matching the runner default `1`).
+pub fn effective_suite_parallelism(v: &Variant, opts: &TestOptions) -> Option<u32> {
+    if opts.debug {
+        return None;
+    }
+    let n = opts.suite_parallelism.or(v.test_parallelism).unwrap_or(1);
+    (n > 1).then_some(n)
 }
 
 /// Outcome of [`compile_and_test`].
@@ -248,21 +261,50 @@ pub fn run_tests(
     all_ok.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Resolves a runner-reported failure file (relative to its source root) to a
-/// workspace-relative path: by relative path first, then by file name (a file's package need
-/// not match its directory in Scala).
+/// Resolves a runner-reported failure file (relative to its source root, or an absolute source
+/// path such as Weaver's macro-captured `SourceLocation`) to a workspace-relative path:
+/// direct match first, then canonicalized workspace prefix, then source-root suffix, then file name.
 fn resolve_failure_file(root: &Path, roots: &[PathBuf], rel: &str) -> Option<String> {
-    let found = roots.iter().map(|d| d.join(rel)).find(|p| root.join(p).is_file()).or_else(|| {
-        let name = Path::new(rel).file_name()?;
-        roots.iter().find_map(|d| {
-            ignore::WalkBuilder::new(root.join(d))
-                .standard_filters(false)
-                .build()
-                .flatten()
-                .find(|e| e.file_name() == name && e.path().is_file())
-                .and_then(|e| e.path().strip_prefix(root).ok().map(Path::to_path_buf))
-        })
-    })?;
+    let raw = Path::new(rel);
+    if raw.is_absolute() {
+        if let Ok(stripped) = raw.strip_prefix(root)
+            && root.join(stripped).is_file()
+        {
+            return Some(stripped.to_string_lossy().replace('\\', "/"));
+        }
+        if let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), raw.canonicalize())
+            && let Ok(stripped) = canon_file.strip_prefix(&canon_root)
+            && canon_file.is_file()
+        {
+            return Some(stripped.to_string_lossy().replace('\\', "/"));
+        }
+        let rel_slash = rel.replace('\\', "/");
+        for d in roots {
+            let d_slash = d.to_string_lossy().replace('\\', "/");
+            let needle = format!("/{}/", d_slash.trim_matches('/'));
+            if let Some(pos) = rel_slash.rfind(&needle) {
+                let tail = &rel_slash[pos + needle.len()..];
+                let candidate = d.join(tail);
+                if root.join(&candidate).is_file() {
+                    return Some(candidate.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+    let found = (!raw.is_absolute())
+        .then(|| roots.iter().map(|d| d.join(rel)).find(|p| root.join(p).is_file()))
+        .flatten()
+        .or_else(|| {
+            let name = raw.file_name()?;
+            roots.iter().find_map(|d| {
+                ignore::WalkBuilder::new(root.join(d))
+                    .standard_filters(false)
+                    .build()
+                    .flatten()
+                    .find(|e| e.file_name() == name && e.path().is_file())
+                    .and_then(|e| e.path().strip_prefix(root).ok().map(Path::to_path_buf))
+            })
+        })?;
     Some(found.to_string_lossy().replace('\\', "/"))
 }
 
@@ -365,12 +407,24 @@ fn fork_runner(
     let started = Instant::now();
 
     // The watchdog stops waiting as soon as the run finishes (no thread sleeps out the full
-    // timeout), and on timeout kills the runner's whole process group.
+    // timeout). On timeout it closes stdin first so `test-runner` can flush buffered suite logs
+    // via its stdin-EOF shutdown hook, then kills the process group after a brief grace window.
     let (done_tx, done_rx) = mpsc::channel::<()>();
+    let timed_out = Arc::new(AtomicBool::new(false));
+    let timeout_secs = opts.timeout.map(|t| t.as_secs());
     let watchdog = opts.timeout.map(|limit| {
         let runner = runner.clone();
+        let timed_out = timed_out.clone();
         std::thread::spawn(move || {
             if let Err(mpsc::RecvTimeoutError::Timeout) = done_rx.recv_timeout(limit) {
+                timed_out.store(true, Ordering::SeqCst);
+                runner.close_stdin();
+                let grace_end = Instant::now() + Duration::from_millis(500);
+                while Instant::now() < grace_end {
+                    if !runner.is_alive() || done_rx.recv_timeout(Duration::from_millis(25)).is_ok() {
+                        break;
+                    }
+                }
                 runner.kill(&format!("timed out after {}s", limit.as_secs()));
             }
         })
@@ -381,6 +435,8 @@ fn fork_runner(
         frameworks: Vec::new(),
         filters: opts.filters.clone(),
         test_names: opts.test_names.clone(),
+        framework_args: opts.framework_args.clone(),
+        parallelism: effective_suite_parallelism(v, opts),
     };
     let result: Result<RunResult, _> = runner.request_typed("run", &params);
     let _ = done_tx.send(());
@@ -389,6 +445,11 @@ fn fork_runner(
     }
     let remaining = opts.timeout.map(|t| t.saturating_sub(started.elapsed()).min(EXIT_GRACE)).unwrap_or(EXIT_GRACE);
     let exit = Arc::try_unwrap(runner).ok().and_then(|r| r.wait_timeout(Some(remaining)));
+    if timed_out.load(Ordering::SeqCst)
+        && let Some(secs) = timeout_secs
+    {
+        return Ok((TaskStatus::Crashed, Some(format!("timed out after {secs}s"))));
+    }
     Ok(match result {
         Ok(r) if r.status == RunStatus::Ok && exit.is_none() => (
             TaskStatus::Crashed,
@@ -766,6 +827,31 @@ mod tests {
             Some("m/src/test/scala/other/Weird.scala")
         );
         assert_eq!(resolve_failure_file(ws.path(), &roots, "Nope.scala"), None);
+
+        // Absolute paths (e.g. Weaver SourceLocation.filePath) normalize to workspace-relative,
+        // including canonicalized paths (macOS /var -> /private/var) and foreign-worktree paths.
+        let abs = ws.path().join("m/src/test/scala/other/Weird.scala");
+        assert_eq!(
+            resolve_failure_file(ws.path(), &roots, &abs.to_string_lossy()).as_deref(),
+            Some("m/src/test/scala/other/Weird.scala")
+        );
+        let canon_abs = abs.canonicalize().unwrap();
+        assert_eq!(
+            resolve_failure_file(ws.path(), &roots, &canon_abs.to_string_lossy()).as_deref(),
+            Some("m/src/test/scala/other/Weird.scala")
+        );
+        assert_eq!(
+            resolve_failure_file(ws.path(), &roots, "/other-worktree/m/src/test/scala/other/Weird.scala").as_deref(),
+            Some("m/src/test/scala/other/Weird.scala")
+        );
+        let other_wt = tempfile::tempdir().unwrap();
+        let other_file = other_wt.path().join("elsewhere/Weird.scala");
+        fs::create_dir_all(other_file.parent().unwrap()).unwrap();
+        fs::write(&other_file, "").unwrap();
+        assert_eq!(
+            resolve_failure_file(ws.path(), &roots, &other_file.to_string_lossy()).as_deref(),
+            Some("m/src/test/scala/other/Weird.scala")
+        );
     }
 
     #[test]

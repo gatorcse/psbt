@@ -99,6 +99,8 @@ pub struct Variant {
     pub jvm_options: Vec<String>,
     #[serde(skip_serializing_if = "IndexMap::is_empty")]
     pub env: IndexMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_parallelism: Option<u32>,
     /// Paths relative to the workspace root.
     #[serde(serialize_with = "ser_paths")]
     pub sources: Vec<PathBuf>,

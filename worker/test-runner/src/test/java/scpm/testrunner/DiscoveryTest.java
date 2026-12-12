@@ -88,4 +88,12 @@ public class DiscoveryTest {
     assertEquals("a.Foo", Discovery.testName("a.Foo$"));
     assertEquals("a.Foo", Discovery.testName("a.Foo"));
   }
+
+  @Test
+  public void checksSubtypesInclusively() {
+    assertTrue(discovery.isSubtypeOf(P + "BaseSuite", P + "BaseSuite"));
+    assertTrue(discovery.isSubtypeOf(P + "ConcreteSuite", P + "BaseSuite"));
+    assertTrue(!discovery.isSubtypeOf(P + "BaseSuite", P + "ConcreteSuite"));
+    assertTrue(!discovery.isSubtypeOf("no.SuchClass", P + "BaseSuite"));
+  }
 }

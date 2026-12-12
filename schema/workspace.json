@@ -461,6 +461,16 @@
             "$ref": "#/$defs/DepSpec"
           }
         },
+        "testParallelism": {
+          "description": "Maximum number of test suites to run concurrently inside the forked test JVM (default `1`, sequential).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 2147483647,
+          "minimum": 1
+        },
         "testResources": {
           "type": [
             "array",

@@ -14,6 +14,7 @@ SCALA213=2.13.18
 MUNIT=1.3.6
 CATS=2.13.0
 UTEST=0.9.5
+WEAVER=0.13.0
 JUNIT_INTERFACE=0.13.3
 ZINC="$(sed -n 's/^org.scala-sbt:zinc_3:\(.*\)$/\1/p' "$WORKER_DIR/deps/compile-worker.txt")"
 
@@ -80,9 +81,10 @@ toolchain() {
 CATS_CP="$(dep_part "$(fetch "org.typelevel:cats-core_3:$CATS")")"
 MUNIT_RUNTIME_CP="$(fetch "org.scalameta:munit_3:$MUNIT" "org.scala-lang:scala3-library_3:$SCALA3_LTS")"
 UTEST_RUNTIME_CP="$(fetch "com.lihaoyi:utest_3:$UTEST" "org.scala-lang:scala3-library_3:$SCALA3")"
+WEAVER_RUNTIME_CP="$(fetch "org.typelevel:weaver-cats_3:$WEAVER" "org.scala-lang:scala3-library_3:$SCALA3")"
 JUNIT_RUNTIME_CP="$(fetch "com.github.sbt:junit-interface:$JUNIT_INTERFACE")"
 JAVA_HOME_NOW="$(java -XshowSettings:properties -version 2>&1 | sed -n 's/^ *java.home = //p')"
-echo "  Scala $SCALA3, $SCALA3_LTS, $SCALA213; zinc $ZINC; munit $MUNIT; cats $CATS; utest $UTEST"
+echo "  Scala $SCALA3, $SCALA3_LTS, $SCALA213; zinc $ZINC; munit $MUNIT; cats $CATS; utest $UTEST; weaver $WEAVER"
 
 rm -rf "$WORK"
 mkdir -p "$WORK"
@@ -600,6 +602,36 @@ run_tests utest "$UTEST_RUNTIME_CP:$SU/out/classes" "$(jq -nc --arg dir "$SU/out
 expect "utest object suites are discovered by module fingerprint and run" "$(jq -sc . <<<"$RUN_RESULT $RUN_EVENTS")" \
   '.[0].result.status == "ok" and .[0].result.passed == 1 and
     any(.[1][]; .t == "test.suite.start" and .suite == "sums.SumTests")'
+
+section "test runner: weaver $WEAVER (GlobalResource, parallel suites, frameworkArgs)"
+SW="$WORK/weaver"
+compile weaver@jvm-3 "$SCALA3" "$SW" "$(dep_part "$WEAVER_RUNTIME_CP")"
+expect "weaver fixture compiles" "$R" '.result.status == "ok"'
+WEAVER_CP="$WEAVER_RUNTIME_CP:$SW/out/classes"
+weaver_params() { jq -nc --arg dir "$SW/out/classes" "{target: \"weaver@jvm-3\", testClassesDirs: [\$dir]} + $1"; }
+
+run_tests weaver-parallel "$WEAVER_CP" "$(weaver_params '{parallelism: 2}')"
+expect "weaver parallel suites share GlobalResource and synchronize across suites" "$RUN_RESULT" \
+  '.result.status == "failed" and .result.passed == 4 and .result.failed == 1'
+expect "weaver expectation failure extracts SourceLocation file and line" "$RUN_EVENTS" \
+  'any(.[]; .t == "test.case" and .suite == "weaverdemo.FirstSuite" and .name == "fails with source location" and
+    .status == "failed" and (.failure.file | endswith("FirstSuite.scala")) and .failure.line == 20)'
+
+run_tests weaver-filtered-args "$WEAVER_CP" \
+  "$(weaver_params '{filters: ["*.SecondSuite"], frameworkArgs: ["-o", "*independently*"]}')"
+expect "weaver GlobalResource is preserved when filtering suites and frameworkArgs filter tests" "$RUN_RESULT" \
+  '.result.status == "ok" and .result.passed == 1 and .result.failed == 0'
+
+run_tests weaver-test-name "$WEAVER_CP" \
+  "$(weaver_params '{filters: ["*.SecondSuite"], testNames: ["uses shared resource independently"]}')"
+expect "weaver single testNames translates to -o filter" "$RUN_RESULT" \
+  '.result.status == "ok" and .result.passed == 1 and .result.failed == 0'
+
+run_tests weaver-none "$WEAVER_CP" "$(weaver_params '{filters: ["*.NoSuchSuite"]}')"
+expect "weaver unmatched suite filter does not initialize GlobalResource" "$(jq -sc . <<<"$RUN_RESULT $RUN_EVENTS")" \
+  '.[0].result.status == "ok" and .[0].result.passed == 0 and
+    any(.[1][]; .t == "log" and .level == "warn" and (.message | contains("*.NoSuchSuite"))) and
+    all(.[1][]; .t != "log" or (.message | contains("global resource released") | not))'
 
 # --- Shutdown -----------------------------------------------------------------------------
 

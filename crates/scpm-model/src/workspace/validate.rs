@@ -302,6 +302,13 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
     if !m.generated_sources.is_empty() {
         out.push(not_supported(at("generatedSources"), "`generatedSources`", 3));
     }
+    if m.test_parallelism.is_some_and(|n| n == 0 || n > i32::MAX as u32) {
+        out.push(
+            Diagnostic::new(format!("`testParallelism` must be between 1 and {}", i32::MAX))
+                .at_key(at("testParallelism"))
+                .with_help("use `1` for sequential suites or a higher integer for concurrent suites"),
+        );
+    }
     for key in m.boms.keys() {
         if let Err(e) = Coord::parse(key) {
             out.push(Diagnostic::new(e.to_string()).at_key(at(&format!("boms.{key}"))));

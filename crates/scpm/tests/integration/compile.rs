@@ -2152,6 +2152,150 @@ fn test_working_dir_defaults_to_module_and_supports_workspace_root() {
         .success();
 }
 
+#[test]
+fn weaver_global_resources_parallel_suites_and_framework_args() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = tempfile::tempdir().unwrap();
+    fs::create_dir_all(ws.path().join("src/test/scala/demo")).unwrap();
+    fs::write(
+        ws.path().join("scpm.yaml"),
+        concat!(
+            "name: weaver-demo\n",
+            "scala: '3.9.0'\n",
+            "testParallelism: 2\n",
+            "testDependencies:\n",
+            "  org.typelevel::weaver-cats: 0.13.0\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/test/scala/demo/SharedResources.scala"),
+        concat!(
+            "package demo\n\n",
+            "import cats.effect.{IO, Resource}\n",
+            "import cats.effect.std.CountDownLatch\n",
+            "import weaver.{GlobalResource, GlobalWrite}\n\n",
+            "final case class SharedState(tag: String, latch: CountDownLatch[IO])\n\n",
+            "object SharedResources extends GlobalResource:\n",
+            "  override def sharedResources(global: GlobalWrite): Resource[IO, Unit] =\n",
+            "    for\n",
+            "      latch <- Resource.eval(CountDownLatch[IO](2))\n",
+            "      _ <- global.putR(SharedState(\"shared-ready\", latch))\n",
+            "    yield ()\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/test/scala/demo/FirstSuite.scala"),
+        concat!(
+            "package demo\n\n",
+            "import cats.effect.IO\n",
+            "import scala.concurrent.duration.*\n",
+            "import weaver.{GlobalRead, IOSuite}\n\n",
+            "class FirstSuite(global: GlobalRead) extends IOSuite:\n",
+            "  override type Res = SharedState\n",
+            "  override def sharedResource = global.getOrFailR[SharedState]()\n\n",
+            "  test(\"passes with shared resource\") { state =>\n",
+            "    IO.pure(expect.eql(state.tag, \"shared-ready\"))\n",
+            "  }\n\n",
+            "  test(\"runs concurrently across suites\") { state =>\n",
+            "    (state.latch.release *> state.latch.await).timeout(5.seconds).as(success)\n",
+            "  }\n\n",
+            "  test(\"fails with source location\") { _ =>\n",
+            "    IO.pure(expect.eql(1 + 1, 3))\n",
+            "  }\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("src/test/scala/demo/SecondSuite.scala"),
+        concat!(
+            "package demo\n\n",
+            "import cats.effect.IO\n",
+            "import scala.concurrent.duration.*\n",
+            "import weaver.{GlobalRead, IOSuite}\n\n",
+            "class SecondSuite(global: GlobalRead) extends IOSuite:\n",
+            "  override type Res = SharedState\n",
+            "  override def sharedResource = global.getOrFailR[SharedState]()\n\n",
+            "  test(\"uses shared resource\") { state =>\n",
+            "    IO.pure(expect.eql(state.tag, \"shared-ready\"))\n",
+            "  }\n\n",
+            "  test(\"coordinates with first suite\") { state =>\n",
+            "    (state.latch.release *> state.latch.await).timeout(5.seconds).as(success)\n",
+            "  }\n",
+        ),
+    )
+    .unwrap();
+
+    // 1. `testParallelism: 2` runs FirstSuite and SecondSuite concurrently so their shared
+    //    CountDownLatch(2) succeeds, and Weaver's macro SourceLocation normalizes to workspace-relative.
+    let out = scpm(ws.path()).args(["--json", "test"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tests"]["passed"], 4, "{doc:#}");
+    assert_eq!(doc["tests"]["failed"], 1, "{doc:#}");
+    let f = &doc["tests"]["failures"][0];
+    assert_eq!(f["suite"], "demo.FirstSuite");
+    assert_eq!(f["name"], "fails with source location");
+    assert_eq!(f["failure"]["file"], "src/test/scala/demo/FirstSuite.scala");
+    assert_eq!(f["failure"]["line"], 20);
+    let junit = fs::read_to_string(ws.path().join(".scpm/out/weaver-demo@jvm-3/test-reports/junit.xml")).unwrap();
+    assert!(junit.contains(r#"<testsuite name="demo.FirstSuite" tests="3" failures="1""#), "{junit}");
+    assert!(junit.contains(r#"<testsuite name="demo.SecondSuite" tests="2" failures="0""#), "{junit}");
+
+    // 2. `--suite` preserves `GlobalResource`, and `-t` translates to Weaver's `-o`.
+    let out = scpm(ws.path())
+        .args(["--json", "test", "--suite", "*.SecondSuite", "-t", "uses shared resource"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tests"]["passed"], 1, "{doc:#}");
+    assert_eq!(doc["tests"]["failed"], 0, "{doc:#}");
+
+    // 3. `-- <frameworkArgs>` and `--suite-parallelism` pass through cleanly.
+    let out = scpm(ws.path())
+        .args(["--json", "test", "--suite-parallelism", "1", "--suite", "*.SecondSuite", "--", "-o", "*uses shared*"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["tests"]["passed"], 1, "{doc:#}");
+}
+
+#[test]
+fn parallel_hung_suite_flushes_buffered_logs_on_timeout() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let tests = ws.path().join("modules/app/src/test/scala/app");
+    fs::write(
+        tests.join("HungBufferedSuite.scala"),
+        concat!(
+            "package app\n\n",
+            "class HungBufferedSuite extends munit.FunSuite:\n",
+            "  override def munitTimeout = scala.concurrent.duration.Duration.Inf\n",
+            "  test(\"logs before hanging\") {\n",
+            "    println(\"buffered-hung-marker\")\n",
+            "    Thread.sleep(60000)\n",
+            "  }\n",
+        ),
+    )
+    .unwrap();
+
+    let out =
+        scpm(ws.path()).args(["--json", "test", "app", "--suite-parallelism", "2", "--timeout", "8"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let task = doc["tasks"].as_array().unwrap().iter().find(|t| t["task"] == "app@jvm-3#test").unwrap().clone();
+    assert!(task["message"].as_str().unwrap_or_default().contains("timed out after 8s"), "{doc:#}");
+    let run_log = fs::read_to_string(ws.path().join(".scpm/runs/latest.ndjson")).unwrap();
+    assert!(run_log.contains("buffered-hung-marker"), "expected buffered log flushed on timeout:\n{run_log}");
+}
+
 fn walk_files(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {

@@ -11,7 +11,9 @@ record RunParams(
     List<String> frameworks,
     List<String> filters,
     List<Pattern> filterPatterns,
-    List<String> testNames) {
+    List<String> testNames,
+    List<String> frameworkArgs,
+    int parallelism) {
 
   static RunParams fromJson(Map<String, Object> params) {
     List<String> filters = strings(params, "filters", false);
@@ -21,7 +23,9 @@ record RunParams(
         strings(params, "frameworks", false),
         filters,
         filters.stream().map(RunParams::glob).toList(),
-        strings(params, "testNames", false));
+        strings(params, "testNames", false),
+        strings(params, "frameworkArgs", false),
+        positiveInt(params, "parallelism", 1));
   }
 
   boolean selects(String className) {
@@ -62,5 +66,14 @@ record RunParams(
       return list.stream().map(String.class::cast).toList();
     }
     throw new IllegalArgumentException("'" + key + "' must be an array of strings");
+  }
+
+  private static int positiveInt(Map<String, Object> params, String key, int defaultValue) {
+    Object value = params.get(key);
+    if (value == null) return defaultValue;
+    if (value instanceof Long n && n >= 1) {
+      return (int) Math.min(n, Integer.MAX_VALUE);
+    }
+    throw new IllegalArgumentException("'" + key + "' must be a positive integer");
   }
 }

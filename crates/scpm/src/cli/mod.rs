@@ -183,18 +183,31 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Compile { targets, tests, frozen } => {
             build::compile(&start, &cli.filter, cli.json, targets, tests, frozen)
         }
-        Command::Test { targets, suites, tests, timeout, jvm_opts, debug, print_command, frozen } => build::test(
+        Command::Test {
+            targets,
+            suites,
+            tests,
+            suite_parallelism,
+            timeout,
+            jvm_opts,
+            debug,
+            print_command,
+            frozen,
+            framework_args,
+        } => build::test(
             &start,
             &cli.filter,
             cli.json,
             targets,
             suites,
             tests,
+            suite_parallelism,
             timeout,
             jvm_opts,
             debug,
             print_command,
             frozen,
+            framework_args,
         ),
         Command::Ci { timeout } => build::ci(&start, &cli.filter, cli.json, timeout),
         Command::Run { target, main, jvm_opts, debug, print_command, frozen, args } => {
