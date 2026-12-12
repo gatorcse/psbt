@@ -6,12 +6,21 @@ import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 import sbt.testing.Event;
 import sbt.testing.Framework;
 import sbt.testing.Logger;
@@ -46,9 +55,9 @@ final class TestRun {
   private int passed;
   private int failed;
   private int skipped;
-  private boolean crashed;
-  private volatile String runningSuite;
-  private volatile long runningSuiteStart;
+  private final AtomicBoolean crashed = new AtomicBoolean();
+  private final Map<String, Long> runningSuites = new ConcurrentHashMap<>();
+  private final Set<Output.LogBuffer> activeBuffers = ConcurrentHashMap.newKeySet();
 
   TestRun(RunParams params, List<Framework> frameworks, Output out, ClassLoader loader) {
     this.params = params;
@@ -108,25 +117,45 @@ final class TestRun {
   }
 
   /** The suites of each framework, in framework priority order; a class goes to the first. */
-  private List<Map.Entry<Framework, List<TaskDef>>> suites() {
+  private List<Map.Entry<Framework, List<TaskDef>>> suites(boolean includeDeferredGlobals) {
     Discovery discovery = new Discovery(loader);
     List<String> classNames = Discovery.classNames(params.testClassesDirs());
     Set<String> claimed = new HashSet<>();
     List<Map.Entry<Framework, List<TaskDef>>> suites = new ArrayList<>();
     for (Framework framework : frameworks) {
       List<TaskDef> taskDefs = new ArrayList<>();
+      List<TaskDef> deferredGlobals = new ArrayList<>();
+      List<String> deferredGlobalClasses = new ArrayList<>();
+      boolean weaver = includeDeferredGlobals && isWeaver(framework);
       for (String className : classNames) {
+        if (claimed.contains(className)) continue;
         String testName = Discovery.testName(className);
-        if (claimed.contains(className) || !params.selects(testName)) continue;
-        discovery
-            .match(className, framework.fingerprints())
-            .ifPresent(
-                fp -> {
-                  claimed.add(className);
-                  taskDefs.add(new TaskDef(testName, fp, params.names(testName), selectors()));
-                });
+        if (params.selects(testName)) {
+          discovery
+              .match(className, framework.fingerprints())
+              .ifPresent(
+                  fp -> {
+                    claimed.add(className);
+                    taskDefs.add(new TaskDef(testName, fp, params.names(testName), selectors()));
+                  });
+        } else if (weaver) {
+          discovery
+              .match(className, framework.fingerprints())
+              .filter(discovery::isWeaverGlobalResource)
+              .ifPresent(
+                  fp -> {
+                    deferredGlobalClasses.add(className);
+                    deferredGlobals.add(new TaskDef(testName, fp, false, selectors()));
+                  });
+        }
       }
-      if (!taskDefs.isEmpty()) suites.add(Map.entry(framework, taskDefs));
+      if (!taskDefs.isEmpty()) {
+        if (!deferredGlobals.isEmpty()) {
+          taskDefs.addAll(0, deferredGlobals);
+          claimed.addAll(deferredGlobalClasses);
+        }
+        suites.add(Map.entry(framework, taskDefs));
+      }
     }
     return suites;
   }
@@ -137,7 +166,7 @@ final class TestRun {
    */
   Map<String, Object> discover() {
     List<Object> suites = new ArrayList<>();
-    for (Map.Entry<Framework, List<TaskDef>> e : suites()) {
+    for (Map.Entry<Framework, List<TaskDef>> e : suites(false)) {
       Map<String, Object> item = new LinkedHashMap<>();
       item.put("framework", e.getKey().name());
       item.put("classes", e.getValue().stream().map(TaskDef::fullyQualifiedName).toList());
@@ -150,7 +179,17 @@ final class TestRun {
   }
 
   Map<String, Object> run() {
-    List<Map.Entry<Framework, List<TaskDef>>> suites = suites();
+    List<Map.Entry<Framework, List<TaskDef>>> suites = suites(true);
+    if (suites.size() > 1 && !params.frameworkArgs().isEmpty()) {
+      String names = suites.stream().map(e -> e.getKey().name()).collect(Collectors.joining(", "));
+      out.log(
+          "warn",
+          "passing frameworkArgs to "
+              + suites.size()
+              + " test frameworks ("
+              + names
+              + "); use --suite to target a single framework if arguments are framework-specific");
+    }
     for (Map.Entry<Framework, List<TaskDef>> e : suites) runFramework(e.getKey(), e.getValue());
     if (frameworks.isEmpty()) {
       out.log("warn", "no test framework found on the classpath");
@@ -162,7 +201,7 @@ final class TestRun {
           "no test suites found in " + String.join(", ", params.testClassesDirs())
               + " (is each directory on the runner's classpath?)");
     }
-    return result(crashed ? "crashed" : failed > 0 ? "failed" : "ok");
+    return result(crashed.get() ? "crashed" : failed > 0 ? "failed" : "ok");
   }
 
   /** The {@code run} result with the counts so far, keys in protocol order. */
@@ -178,16 +217,22 @@ final class TestRun {
 
   /**
    * Ends a run that the JVM is abandoning (a test called {@code System.exit}, or the CLI went
-   * away): closes the running suite and returns a {@code crashed} result whose {@code message} is
-   * {@code reason}. Called from a shutdown hook.
+   * away): flushes any buffered suite logs, closes running suites, and returns a {@code crashed}
+   * result whose {@code message} is {@code reason}. Called from a shutdown hook.
    */
   Map<String, Object> abort(String reason) {
-    String suite = runningSuite;
-    if (suite == null) {
+    for (Output.LogBuffer buf : activeBuffers) {
+      out.flushLogs(buf);
+    }
+    List<Map.Entry<String, Long>> active = new ArrayList<>(runningSuites.entrySet());
+    active.sort(Comparator.comparing(Map.Entry::getKey));
+    if (active.isEmpty()) {
       out.log("error", reason);
     } else {
-      out.log("error", reason + " while suite " + suite + " was running");
-      endSuite(suite, runningSuiteStart);
+      for (Map.Entry<String, Long> entry : active) {
+        out.log("error", reason + " while suite " + entry.getKey() + " was running");
+        endSuite(entry.getKey(), entry.getValue());
+      }
     }
     Map<String, Object> result = result("crashed");
     result.put("message", reason);
@@ -199,30 +244,143 @@ final class TestRun {
     return params.testNames().stream().map(TestSelector::new).toArray(Selector[]::new);
   }
 
-  private void runFramework(Framework framework, List<TaskDef> taskDefs) {
-    Runner runner = framework.runner(new String[0], new String[0], loader);
-    Deque<Task> queue = new ArrayDeque<>(Arrays.asList(runner.tasks(taskDefs.toArray(TaskDef[]::new))));
-    Logger[] loggers = {new EventLogger()};
-    while (!queue.isEmpty()) {
-      Task task = queue.poll();
-      String suite = task.taskDef().fullyQualifiedName();
-      Map<String, Object> startEvent = out.newEvent("test.suite.start");
-      startEvent.put("suite", suite);
-      out.event(startEvent);
-      long start = System.nanoTime();
-      runningSuiteStart = start;
-      runningSuite = suite;
-      try {
-        queue.addAll(Arrays.asList(task.execute(event -> report(event, suite), loggers)));
-      } catch (Throwable t) {
-        crashed = true;
-        out.log("error", "suite " + suite + " crashed:\n" + stackTrace(t));
+  private static boolean isWeaver(Framework framework) {
+    return framework.getClass().getName().startsWith("weaver.");
+  }
+
+  private String[] frameworkArgs(Framework framework) {
+    List<String> args = new ArrayList<>(params.frameworkArgs());
+    if (isWeaver(framework)
+        && !params.testNames().isEmpty()
+        && !args.contains("-o")
+        && !args.contains("--only")) {
+      String first = params.testNames().get(0);
+      args.add("-o");
+      args.add("*." + first);
+      if (params.testNames().size() > 1) {
+        out.log(
+            "warn",
+            "weaver-test supports only one -t/--test filter at a time; applying '"
+                + first
+                + "' (use -- -o '<glob>' to match multiple tests)");
       }
-      runningSuite = null;
+    }
+    return args.toArray(String[]::new);
+  }
+
+  void runFramework(Framework framework, List<TaskDef> taskDefs) {
+    Runner runner = framework.runner(frameworkArgs(framework), new String[0], loader);
+    try {
+      Task[] rawTasks = runner.tasks(taskDefs.toArray(TaskDef[]::new));
+      List<Task> initialTasks = new ArrayList<>(rawTasks.length);
+      for (Task task : rawTasks) {
+        if (task != null) initialTasks.add(task);
+      }
+      if (initialTasks.isEmpty()) return;
+      if (params.parallelism() <= 1 || initialTasks.size() == 1) {
+        Deque<Task> queue = new ArrayDeque<>(initialTasks);
+        while (!queue.isEmpty()) {
+          Task[] children = executeTask(queue.poll(), false);
+          if (children != null) {
+            for (Task child : children) {
+              if (child != null) queue.add(child);
+            }
+          }
+        }
+      } else {
+        runTasksParallel(initialTasks);
+      }
+    } finally {
+      String summary = runner.done();
+      if (summary != null && !summary.isBlank()) out.log("info", summary);
+    }
+  }
+
+  private void runTasksParallel(List<Task> initialTasks) {
+    AtomicInteger workerSeq = new AtomicInteger(1);
+    ExecutorService pool =
+        Executors.newFixedThreadPool(
+            params.parallelism(),
+            r -> {
+              Thread t = new Thread(r, "scpm-test-worker-" + workerSeq.getAndIncrement());
+              t.setDaemon(true);
+              return t;
+            });
+    AtomicInteger pending = new AtomicInteger(initialTasks.size());
+    CountDownLatch done = new CountDownLatch(1);
+    try {
+      for (Task task : initialTasks) {
+        submitTask(pool, task, pending, done);
+      }
+      done.await();
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private void submitTask(
+      ExecutorService pool, Task task, AtomicInteger pending, CountDownLatch done) {
+    try {
+      pool.execute(
+          () -> {
+            try {
+              Task[] children = executeTask(task, true);
+              if (children != null && children.length > 0) {
+                List<Task> valid = new ArrayList<>(children.length);
+                for (Task child : children) {
+                  if (child != null) valid.add(child);
+                }
+                if (!valid.isEmpty()) {
+                  pending.addAndGet(valid.size());
+                  for (Task child : valid) {
+                    submitTask(pool, child, pending, done);
+                  }
+                }
+              }
+            } finally {
+              if (pending.decrementAndGet() == 0) done.countDown();
+            }
+          });
+    } catch (RejectedExecutionException e) {
+      if (pending.decrementAndGet() == 0) done.countDown();
+    }
+  }
+
+  private Task[] executeTask(Task task, boolean bufferLogs) {
+    String suite = task.taskDef().fullyQualifiedName();
+    Map<String, Object> startEvent = out.newEvent("test.suite.start");
+    startEvent.put("suite", suite);
+    out.event(startEvent);
+    long start = System.nanoTime();
+    runningSuites.put(suite, start);
+    Output.LogBuffer buf = bufferLogs ? new Output.LogBuffer() : null;
+    if (buf != null) {
+      activeBuffers.add(buf);
+      out.bindThreadBuffer(buf);
+    }
+    Logger[] loggers = {buf != null ? new BufferingEventLogger(buf) : new EventLogger()};
+    try {
+      return task.execute(event -> report(event, suite), loggers);
+    } catch (Throwable t) {
+      crashed.set(true);
+      String msg = "suite " + suite + " crashed:\n" + stackTrace(t);
+      if (buf != null) buf.add("error", msg);
+      else out.log("error", msg);
+      return new Task[0];
+    } finally {
+      System.out.flush();
+      System.err.flush();
+      out.flushCurrentThreadLines();
+      if (buf != null) {
+        out.unbindThreadBuffer();
+        activeBuffers.remove(buf);
+        out.flushLogs(buf);
+      }
+      runningSuites.remove(suite);
       endSuite(suite, start);
     }
-    String summary = runner.done();
-    if (summary != null && !summary.isBlank()) out.log("info", summary);
   }
 
   private void endSuite(String suite, long startNanos) {
@@ -274,15 +432,49 @@ final class TestRun {
     return suite;
   }
 
+  private record SourceLoc(String file, int line) {}
+
   private static Map<String, Object> failure(Event event, String suite) {
     Map<String, Object> f = new LinkedHashMap<>();
     Throwable t = event.throwable().isDefined() ? event.throwable().get() : null;
     f.put("message", t == null ? null : String.valueOf(t.getMessage()));
     f.put("stackTrace", t == null ? null : stackTrace(t));
     StackTraceElement frame = t == null ? null : suiteFrame(t, suite);
-    f.put("file", frame == null ? null : sourcePath(frame));
-    f.put("line", frame == null ? null : frame.getLineNumber());
+    if (frame != null) {
+      f.put("file", sourcePath(frame));
+      f.put("line", frame.getLineNumber());
+    } else if (t != null) {
+      SourceLoc loc = weaverLocation(t);
+      f.put("file", loc == null ? null : loc.file());
+      f.put("line", loc == null ? null : loc.line());
+    } else {
+      f.put("file", null);
+      f.put("line", null);
+    }
     return f;
+  }
+
+  /**
+   * Extracts macro-captured {@code SourceLocation} from {@code weaver.ExpectationsFailed}, since
+   * Weaver's functional assertions carry locations in data rather than exception stack frames.
+   */
+  private static SourceLoc weaverLocation(Throwable t) {
+    if (!"weaver.ExpectationsFailed".equals(t.getClass().getName())) return null;
+    try {
+      Object failures = t.getClass().getMethod("failures").invoke(t);
+      Object firstFailure = failures.getClass().getMethod("head").invoke(failures);
+      Object locations = firstFailure.getClass().getMethod("locations").invoke(firstFailure);
+      Object firstLoc = locations.getClass().getMethod("head").invoke(locations);
+      String filePath = (String) firstLoc.getClass().getMethod("filePath").invoke(firstLoc);
+      if (filePath == null || filePath.isEmpty()) {
+        filePath = (String) firstLoc.getClass().getMethod("fileRelativePath").invoke(firstLoc);
+      }
+      int line = (Integer) firstLoc.getClass().getMethod("line").invoke(firstLoc);
+      if (filePath == null || filePath.isEmpty() || line <= 0) return null;
+      return new SourceLoc(filePath, line);
+    } catch (ReflectiveOperationException | RuntimeException e) {
+      return null;
+    }
   }
 
   /** The innermost frame in the suite's own code: where the failing assertion is. */
@@ -342,6 +534,45 @@ final class TestRun {
     @Override
     public void trace(Throwable t) {
       out.log("error", stackTrace(t));
+    }
+  }
+
+  /** Buffers framework log output for one suite until the suite finishes. */
+  private static final class BufferingEventLogger implements Logger {
+    private final Output.LogBuffer buf;
+
+    BufferingEventLogger(Output.LogBuffer buf) {
+      this.buf = buf;
+    }
+
+    @Override
+    public boolean ansiCodesSupported() {
+      return false;
+    }
+
+    @Override
+    public void error(String msg) {
+      buf.add("error", msg);
+    }
+
+    @Override
+    public void warn(String msg) {
+      buf.add("warn", msg);
+    }
+
+    @Override
+    public void info(String msg) {
+      buf.add("info", msg);
+    }
+
+    @Override
+    public void debug(String msg) {
+      buf.add("debug", msg);
+    }
+
+    @Override
+    public void trace(Throwable t) {
+      buf.add("error", stackTrace(t));
     }
   }
 }

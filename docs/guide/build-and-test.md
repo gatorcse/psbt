@@ -35,8 +35,20 @@ Changed variants compile via Zinc `2.1.0` inside `compile-worker` (running on th
 scpm test                              # run all tests across the workspace
 scpm test core -t "parses semver"      # run tests with a specific test name
 scpm test --suite "*LockfileSuite"     # filter suites by glob (repeatable)
+scpm test --suite-parallelism 4        # run up to 4 suites concurrently inside each test JVM
+scpm test -- -o "*integration*"        # pass arguments through to the test framework
 scpm test --timeout 120                # kill a variant's test JVM after 120s (default: 1800s; 0 disables)
 ```
+
+### Suite parallelism and framework arguments
+
+By default, suites inside a variant's test JVM run sequentially (`testParallelism: 1`). To run suites concurrently inside one JVM (for example, Weaver integration suites sharing a `GlobalResource`), set `testParallelism` in `scpm.yaml` (or override it per run with `--suite-parallelism <N>`, forced to `1` under `--debug`):
+
+```yaml
+testParallelism: 4
+```
+
+When multiple suites run concurrently in one JVM, `scpm` buffers each suite's framework logs and task-thread `System.out`/`System.err` output until the suite finishes (or times out) so concurrent output does not interleave; output from framework-owned background threads streams line-by-line without merging partial lines across threads. Extra arguments after `--` are passed to each matched `sbt.testing.Framework` runner (e.g. Weaver's `-o` filter or custom `weaver.Arguments` flags; use `--suite` to target a single framework if a module mixes frameworks).
 
 ### Supported test frameworks
 
@@ -44,7 +56,7 @@ The plain-Java `test-runner` discovers and runs any `sbt.testing.Framework` on t
 
 - MUnit (`munit.Framework`)
 - ScalaTest (`org.scalatest.tools.Framework`)
-- Weaver (`weaver.framework.CatsEffect`)
+- Weaver (`weaver.framework.CatsEffect`) — preserves `GlobalResource` objects when `--suite` selects at least one Weaver suite, translates `-t/--test` to `-o *.<name>` when `-o`/`--only` is not passed, and extracts `SourceLocation` from failed expectations
 - ZIO Test (`zio.test.sbt.ZTestFramework`)
 - uTest (`utest.runner.Framework`)
 - Specs2 (`org.specs2.runner.Specs2Framework`)

@@ -484,6 +484,13 @@ impl Server {
             }
             _ => {}
         }
+        let framework_args: Vec<String> = params["arguments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
         if only_listed && selection.is_empty() {
             return Err((
                 INVALID_PARAMS,
@@ -524,6 +531,7 @@ impl Server {
                     let opts = testing::TestOptions {
                         filters: run.suites,
                         test_names: run.tests,
+                        framework_args: framework_args.clone(),
                         timeout: Some(std::time::Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS)),
                         // Each run keeps its own report: an earlier failure must not be overwritten.
                         report_name: (i > 0).then(|| format!("junit-{}.xml", i + 1)),

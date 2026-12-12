@@ -185,9 +185,19 @@ impl Server {
     fn test(&self, args: &Value, progress: Progress, cancel: &CancelToken) -> Result<Value, ToolError> {
         let suites = string_array(args, "suites");
         let tests = string_array(args, "tests");
+        let suite_parallelism = match args.get("suiteParallelism").and_then(Value::as_u64) {
+            Some(0) => return Err(tool_error("`suiteParallelism` must be at least 1")),
+            Some(n) if n > i32::MAX as u64 => {
+                return Err(tool_error(format!("`suiteParallelism` must be at most {}", i32::MAX)));
+            }
+            Some(n) => Some(n as u32),
+            None => None,
+        };
         let opts = testing::TestOptions {
             filters: suites,
             test_names: tests,
+            framework_args: string_array(args, "frameworkArgs"),
+            suite_parallelism,
             timeout: Some(std::time::Duration::from_secs(
                 args["timeoutSeconds"].as_u64().unwrap_or(testing::DEFAULT_TEST_TIMEOUT_SECS),
             ))

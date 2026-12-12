@@ -677,6 +677,12 @@ impl Worker {
         }
     }
 
+    /// Closes the child process's stdin pipe without sending SIGKILL so a helper watching
+    /// stdin EOF (such as `test-runner`) can flush buffered logs and exit cleanly.
+    pub fn close_stdin(&self) {
+        scpm_fs::lock(&self.writer).take();
+    }
+
     /// Closes a daemon connection in both directions, so the reading thread ends and the
     /// daemon sees the client go away (and cancels what it still runs for it). For a child
     /// process, closes its stdin.

@@ -71,11 +71,13 @@ pub(super) fn test(
     targets: Vec<String>,
     suites: Vec<String>,
     tests: Vec<String>,
+    suite_parallelism: Option<u32>,
     timeout: Option<u64>,
     jvm_opts: Vec<String>,
     debug: Option<u16>,
     print_command: bool,
     frozen: bool,
+    framework_args: Vec<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
     if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
@@ -93,7 +95,19 @@ pub(super) fn test(
     }
     if print_command {
         let lock = super::install_quietly(&ws, &graph, frozen)?;
-        return print_test_command(&ws, &graph, &lock, &selected, suites, tests, extra_jvm_options, json);
+        return print_test_command(
+            &ws,
+            &graph,
+            &lock,
+            &selected,
+            suites,
+            tests,
+            framework_args,
+            suite_parallelism,
+            debug.is_some(),
+            extra_jvm_options,
+            json,
+        );
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
     let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
@@ -103,6 +117,8 @@ pub(super) fn test(
     let opts = testing::TestOptions {
         filters: suites,
         test_names: tests,
+        framework_args,
+        suite_parallelism,
         timeout: test_timeout(timeout, debug.is_some()),
         report_name: None,
         extra_jvm_options,
@@ -566,6 +582,9 @@ fn print_test_command(
     selected: &BTreeSet<String>,
     suites: Vec<String>,
     tests: Vec<String>,
+    framework_args: Vec<String>,
+    suite_parallelism: Option<u32>,
+    debug: bool,
     extra_jvm_options: Vec<String>,
     json: bool,
 ) -> Result<(), Failure> {
@@ -595,12 +614,15 @@ fn print_test_command(
     cmd_args.push(joined.to_string_lossy().into_owned());
     cmd_args.push("scpm.testrunner.Main".into());
     let test_cwd = ws.test_working_dir(v);
+    let opts = testing::TestOptions { suite_parallelism, debug, ..Default::default() };
     let params = scpm_jvm::rpc::test_runner::RunParams {
         target: v.id.clone(),
         test_classes_dirs: vec![scpm_model::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
         frameworks: Vec::new(),
         filters: suites,
         test_names: tests,
+        framework_args,
+        parallelism: testing::effective_suite_parallelism(v, &opts),
     };
     let req_line = serde_json::to_string(&serde_json::json!({
         "id": 1,

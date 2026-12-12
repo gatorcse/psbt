@@ -438,6 +438,10 @@ pub struct ModuleFile {
     /// Environment variables for forked `run` and `test` JVMs.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pub env: IndexMap<String, String>,
+    /// Maximum number of test suites to run concurrently inside the forked test JVM (default `1`, sequential).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2_147_483_647))]
+    pub test_parallelism: Option<u32>,
     /// Source directories relative to the module. Default `src/main/scala`, `src/main/java`
     /// plus version- and platform-specific `src/main/scala-<x>` directories that exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]

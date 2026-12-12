@@ -19,7 +19,9 @@ pub(super) fn validate(schema: &Value, args: &Value) -> Result<(), String> {
                 value.as_str().is_some_and(|s| prop["enum"].as_array().is_none_or(|e| e.iter().any(|v| v == s)))
             }
             Some("boolean") => value.is_boolean(),
-            Some("integer") => value.as_u64().is_some(),
+            Some("integer") => value.as_u64().is_some_and(|n| {
+                prop["minimum"].as_u64().is_none_or(|m| n >= m) && prop["maximum"].as_u64().is_none_or(|m| n <= m)
+            }),
             Some("array") => value.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
             _ => true,
         };
@@ -27,6 +29,12 @@ pub(super) fn validate(schema: &Value, args: &Value) -> Result<(), String> {
             let expected = match prop["type"].as_str() {
                 Some("array") => "an array of strings".to_string(),
                 Some("string") if prop["enum"].is_array() => format!("one of {}", prop["enum"]),
+                Some("integer") => match (prop["minimum"].as_u64(), prop["maximum"].as_u64()) {
+                    (Some(min), Some(max)) => format!("an integer between {min} and {max}"),
+                    (Some(min), None) => format!("an integer >= {min}"),
+                    (None, Some(max)) => format!("an integer <= {max}"),
+                    (None, None) => "an integer".to_string(),
+                },
                 Some(t) => format!("a {t}"),
                 None => "a value".into(),
             };
@@ -58,7 +66,7 @@ pub(super) fn tools() -> Value {
          "inputSchema": schema(json!({"targets": targets, "tests": {"type": "boolean", "description": "Also compile test sources"}, "maxItems": max}), json!([])),
          "annotations": build},
         {"name": "test", "description": "Compile and run tests. Returns counts and failures with file:line.",
-         "inputSchema": schema(json!({"targets": targets, "suites": {"type": "array", "items": {"type": "string"}, "description": "Suite name globs"}, "tests": {"type": "array", "items": {"type": "string"}, "description": "Test case names"}, "timeoutSeconds": {"type": "integer", "description": "Per-module test timeout; 0 = none (default 1800)"}, "maxItems": max}), json!([])),
+         "inputSchema": schema(json!({"targets": targets, "suites": {"type": "array", "items": {"type": "string"}, "description": "Suite name globs"}, "tests": {"type": "array", "items": {"type": "string"}, "description": "Test case names"}, "frameworkArgs": {"type": "array", "items": {"type": "string"}, "description": "Extra arguments passed to the test framework (e.g. [\"-o\", \"*pattern*\"])"}, "suiteParallelism": {"type": "integer", "minimum": 1, "maximum": 2147483647, "description": "Max concurrent suites inside each test JVM (overrides testParallelism)"}, "timeoutSeconds": {"type": "integer", "description": "Per-module test timeout; 0 = none (default 1800)"}, "maxItems": max}), json!([])),
          "annotations": build},
         {"name": "diagnostics", "description": "Current compiler diagnostics of every compiled module, errors first, without rebuilding.",
          "inputSchema": schema(json!({"file": {"type": "string", "description": "Only this file (path or trailing path segments)"}, "offset": {"type": "integer", "description": "Skip this many (paging)"}, "withActions": {"type": "boolean", "description": "Include compiler quick-fix edits"}, "maxItems": max}), json!([])),
@@ -118,4 +126,23 @@ pub(super) fn tools() -> Value {
          }), json!([])),
          "annotations": read_only},
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_tool_schema_bounds_suite_parallelism() {
+        let all = tools();
+        let test_schema = &all.as_array().unwrap().iter().find(|t| t["name"] == "test").unwrap()["inputSchema"];
+        assert!(validate(test_schema, &json!({"suiteParallelism": 1})).is_ok());
+        assert!(validate(test_schema, &json!({"suiteParallelism": 2_147_483_647})).is_ok());
+
+        let zero_err = validate(test_schema, &json!({"suiteParallelism": 0})).unwrap_err();
+        assert!(zero_err.contains("between 1 and 2147483647"), "{zero_err}");
+
+        let high_err = validate(test_schema, &json!({"suiteParallelism": 2_147_483_648_u64})).unwrap_err();
+        assert!(high_err.contains("between 1 and 2147483647"), "{high_err}");
+    }
 }

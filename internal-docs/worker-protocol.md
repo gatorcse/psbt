@@ -151,8 +151,10 @@ an empty stdin.
 | `target` | string | e.g. `core@jvm-3` |
 | `testClassesDirs` | string[] | Directories to scan for test classes. |
 | `frameworks` | string[]? | Fully qualified `sbt.testing.Framework` class names. Default: auto-detect the common ones (munit, ScalaTest, weaver, ZIO Test, utest, specs2, ScalaCheck, JUnit via junit-interface). |
-| `filters` | string[]? | Glob patterns on fully qualified test class names. A filter without wildcards names its suite explicitly, so frameworks run it even if it opts out of discovery (ScalaTest's `@DoNotDiscover`). |
-| `testNames` | string[]? | Run only these test cases (framework support permitting). |
+| `filters` | string[]? | Glob patterns on fully qualified test class names. A filter without wildcards names its suite explicitly, so frameworks run it even if it opts out of discovery (ScalaTest's `@DoNotDiscover`). For Weaver, matched `GlobalResource` objects are kept automatically whenever at least one Weaver suite matches `filters` (never initialized if zero suites match). |
+| `testNames` | string[]? | Run only these test cases (framework support permitting). For Weaver, when `frameworkArgs` does not already contain `-o` or `--only`, the first entry is translated to `-o *.<name>`. |
+| `frameworkArgs` | string[]? | Extra arguments passed to `framework.runner(args, ...)` for each framework with matched suites (e.g. `["-o", "*fast*"]` for Weaver; warns when multiple frameworks match). |
+| `parallelism` | int? | Positive integer (`>= 1`, default `1`): maximum number of suites (`sbt.testing.Task`s) executed concurrently inside the runner JVM. When `> 1` and multiple tasks exist, framework `Logger` output and `System.out`/`System.err` written on each suite's task thread are buffered per suite until each suite finishes (or aborts) so they do not interleave; output from framework-owned background threads streams line-by-line without merging partial lines across threads. |
 
 `result`: `{"status": "ok" | "failed" | "crashed", "passed": 10, "failed": 1, "skipped": 0, "durationMs": 845}`,
 plus a `message` string when the run was abandoned (`crashed`).
@@ -220,10 +222,12 @@ Notes:
 - A range's `end` is exclusive. When the compiler reports only a caret (javac), the range covers
   that one character; when it reports only a line, the range is the start of that line. An
   action edit at a caret is a zero-width range instead: it inserts there.
-- A test failure's `file` is the source path relative to its source root (package directory plus
-  the file name recorded in the class file) because bytecode does not record absolute paths. It
-  is `null` when no stack frame points into the suite. The CLI resolves it against the target's
-  sources.
+- A test failure's `file` is either the source path relative to its source root (package
+  directory plus the file name recorded in the class file, because bytecode does not record
+  absolute paths), or the `filePath` (falling back to `fileRelativePath`) extracted from
+  Weaver's macro-captured `SourceLocation` on `ExpectationsFailed`. It is `null` when no stack
+  frame or Weaver source location is available. The CLI normalizes and resolves it against the
+  target's sources.
 - Log `level` is one of `debug`, `info`, `warn`, `error`. In the test runner, captured stdout is
   `info` and stderr is `error`. The compile worker sends Zinc's own messages; anything else the
   compiler prints goes to stderr.

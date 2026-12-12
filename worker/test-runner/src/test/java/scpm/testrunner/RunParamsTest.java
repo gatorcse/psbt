@@ -23,7 +23,53 @@ public class RunParamsTest {
     RunParams params = RunParams.fromJson(Map.of("target", "t", "testClassesDirs", List.of("/c")));
     assertEquals(List.of("/c"), params.testClassesDirs());
     assertEquals(List.of(), params.frameworks());
+    assertEquals(List.of(), params.frameworkArgs());
+    assertEquals(1, params.parallelism());
     assertTrue(params.selects("anything.AtAll"));
+  }
+
+  @Test
+  public void parsesFrameworkArgsAndParallelism() {
+    RunParams params =
+        RunParams.fromJson(
+            Map.of(
+                "target",
+                "t",
+                "testClassesDirs",
+                List.of("/c"),
+                "frameworkArgs",
+                List.of("-o", "*fast*"),
+                "parallelism",
+                4L));
+    assertEquals(List.of("-o", "*fast*"), params.frameworkArgs());
+    assertEquals(4, params.parallelism());
+  }
+
+  @Test
+  public void clampsOversizedParallelismToIntMax() {
+    RunParams params =
+        RunParams.fromJson(
+            Map.of("target", "t", "testClassesDirs", List.of("/c"), "parallelism", 3_000_000_000L));
+    assertEquals(Integer.MAX_VALUE, params.parallelism());
+  }
+
+  @Test
+  public void rejectsInvalidParallelism() {
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            RunParams.fromJson(
+                Map.of("target", "t", "testClassesDirs", List.of("/c"), "parallelism", 0L)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            RunParams.fromJson(
+                Map.of("target", "t", "testClassesDirs", List.of("/c"), "parallelism", -2L)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () ->
+            RunParams.fromJson(
+                Map.of("target", "t", "testClassesDirs", List.of("/c"), "parallelism", "2")));
   }
 
   @Test
