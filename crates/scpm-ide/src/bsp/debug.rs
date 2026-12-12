@@ -9,19 +9,19 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::compile;
-use crate::helpers::Helper;
-use crate::install;
-use crate::lock;
-use crate::lockfile::{ClasspathEntry, ClasspathKind};
-use crate::out_layout::VariantOut;
-use crate::repo::{self, Repo};
-use crate::resolver::ResolveRequest;
-use crate::sources::{self, SourcesOptions};
-use crate::testing;
-use crate::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
-use crate::uri::uri_or_path;
-use crate::worker::{self, java_path};
+use scpm_build::compile;
+use scpm_build::sources::{self, SourcesOptions};
+use scpm_build::testing;
+use scpm_build::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
+use scpm_fs::lock;
+use scpm_fs::uri::uri_or_path;
+use scpm_jvm::helpers::Helper;
+use scpm_jvm::worker::{self, java_path};
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
+use scpm_model::out_layout::VariantOut;
+use scpm_resolve::install;
+use scpm_resolve::repo::{self, Repo};
+use scpm_resolve::resolver::ResolveRequest;
 
 use super::exec::{TestRun, add_suites};
 use super::model::{Model, TargetRef};
@@ -337,7 +337,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         }
     };
 
-    let mut push_module = |m: &crate::workspace::Variant, test: bool| -> Rpc<()> {
+    let mut push_module = |m: &scpm_model::workspace::Variant, test: bool| -> Rpc<()> {
         let opts = compiler_options(tc, m, test).map_err(internal)?;
         let out_dir = VariantOut::new(&model.ws.root, &m.id).classes_for(test);
         let (res, src_dirs, name) = if test {
@@ -489,9 +489,9 @@ impl Server {
             }]));
         }
         let req = ResolveRequest { dependencies: deps.to_vec(), ..Default::default() };
-        let host = crate::jdk::host().system.clone();
-        let cache_dir = crate::cache::cache_dir();
-        let results = crate::resolver::Resolver::shared()
+        let host = scpm_jvm::jdk::host().system.clone();
+        let cache_dir = scpm_fs::cache::cache_dir();
+        let results = scpm_resolve::resolver::Resolver::shared()
             .resolve(machine, &[&req], std::slice::from_ref(&host), &model.lock.jdk, &repos, &cache_dir)
             .map_err(|e| e.to_string())?;
         let resolution = results.into_iter().next().ok_or("resolver returned no result")??;
@@ -553,7 +553,7 @@ impl Server {
             return Err((REQUEST_CANCELLED, "request cancelled".into()));
         }
 
-        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(crate::jdk::CLASSPATH_SEP);
+        let cp_str = adapter_cp.iter().map(|p| java_path(p)).collect::<Vec<_>>().join(scpm_jvm::jdk::CLASSPATH_SEP);
         let java = worker::java().map_err(internal)?;
         let mut cmd = StdCommand::new(&java.path);
         cmd.arg("-Djava.net.preferIPv4Stack=true")

@@ -18,15 +18,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::compile::CompileError;
-use crate::install::InstallError;
-use crate::lockfile::Lockfile;
-use crate::toolchain::Toolchain;
-use crate::workspace::Workspace;
+use scpm_build::compile::CompileError;
+use scpm_build::toolchain::Toolchain;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::workspace::Workspace;
+use scpm_resolve::install::InstallError;
 
-pub use crate::fs_util::sha256_hex;
-pub use crate::sources::SourcesOptions;
-pub use crate::uri::file_uri;
+pub use scpm_build::sources::SourcesOptions;
+pub use scpm_fs::fs_util::sha256_hex;
+pub use scpm_fs::uri::file_uri;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IdeError {
@@ -45,7 +45,7 @@ pub enum IdeError {
 /// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
 /// `0600`). Returns whether the file was written.
 pub fn write_if_changed(path: &Path, content: &str) -> Result<bool, IdeError> {
-    crate::fs_util::write_if_changed(path, content)
+    scpm_fs::fs_util::write_if_changed(path, content)
         .map_err(|source| IdeError::Write { path: path.to_path_buf(), source })
 }
 
@@ -74,9 +74,9 @@ pub fn refresh(ws: &Workspace, lock: &Lockfile) -> Refreshed {
 
 /// Refreshes IDE files after a dependency command and appends any warnings to `install` and
 /// `warnings`.
-pub(crate) fn refresh_for_report(
+pub fn refresh_for_report(
     target: Option<(Workspace, Lockfile)>,
-    install: Option<&mut crate::install::InstallSummary>,
+    install: Option<&mut scpm_resolve::install::InstallSummary>,
     warnings: &mut Vec<String>,
 ) {
     let Some((ws, lock)) = target else { return };

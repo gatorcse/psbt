@@ -12,6 +12,7 @@ rust-version = "1.100"
 [workspace.dependencies]
 scpm-build = { path = "crates/scpm-build" }
 scpm-fs = { path = "crates/scpm-fs" }
+scpm-ide = { path = "crates/scpm-ide" }
 scpm-import = { path = "crates/scpm-import" }
 scpm-jvm = { path = "crates/scpm-jvm" }
 scpm-model = { path = "crates/scpm-model" }

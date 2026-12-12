@@ -6,15 +6,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::fs_util::sha256_hex;
-use crate::graph::Graph;
 use crate::ide;
-use crate::install;
-use crate::lock;
-use crate::lockfile::{ClasspathKind, LOCK_FILE, Lockfile};
-use crate::toolchain::{Toolchain, compiler_options};
-use crate::uri::{dir_uri, file_uri};
-use crate::workspace::{self, Variant, Workspace};
+use scpm_build::toolchain::{Toolchain, compiler_options};
+use scpm_fs::fs_util::sha256_hex;
+use scpm_fs::lock;
+use scpm_fs::uri::{dir_uri, file_uri};
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{ClasspathKind, LOCK_FILE, Lockfile};
+use scpm_model::workspace::{self, Variant, Workspace};
+use scpm_resolve::install;
 
 use super::protocol::{internal, query_escape};
 use super::{MSG_ERROR, MSG_INFO, MSG_WARNING, Rpc, Server, Stamp};
@@ -293,28 +293,28 @@ fn load_model(
     client_root: Option<&Path>,
     warn: &dyn Fn(String),
 ) -> Result<(Model, StampCache), LoadError> {
-    let config = |d: crate::diag::Diagnostics| LoadError { message: d.to_string(), transient: false };
+    let config = |d: scpm_model::diag::Diagnostics| LoadError { message: d.to_string(), transient: false };
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
     let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
     let graph = Graph::build(&ws).map_err(config)?;
-    let (lock, summary) = crate::toolchain::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
+    let (lock, summary) = scpm_build::toolchain::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
     // The lock revision this model is built from (`ensure` may just have written it).
     let lock_seen =
         std::fs::metadata(ws.root.join(LOCK_FILE)).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));
     summary.warnings.iter().for_each(|w| warn(w.clone()));
-    if !crate::fs_util::in_ci() {
+    if !scpm_fs::fs_util::in_ci() {
         // Not the native IntelliJ files: rewriting them while IntelliJ imports over BSP fights it.
         let what = ide::RefreshOptions { idea: false };
         ide::refresh_with(&ws, &lock, what).warnings.into_iter().for_each(warn);
     }
     let tc = Toolchain::new(&ws, &lock).map_err(|e| transient(e.to_string()))?;
-    let java_home = crate::jdk::java_home();
+    let java_home = scpm_jvm::jdk::java_home();
     let jvm = json!({
         "javaHome": java_home.as_deref().map(dir_uri),
-        "javaVersion": java_home.as_deref().and_then(crate::jdk::java_version_of_home),
+        "javaVersion": java_home.as_deref().and_then(scpm_jvm::jdk::java_version_of_home),
     });
     let (mut targets, mut by_uri, mut uris, mut signatures) =
         (Vec::new(), HashMap::new(), HashMap::new(), BTreeMap::new());
@@ -583,7 +583,7 @@ pub(super) fn test_model(start: &Path) -> (Model, StampCache) {
     for m in &ws.modules {
         let base = ws.root.join(&m.dir);
         for v in &m.variants {
-            lock.variants.insert(v.id.clone(), crate::lockfile::VariantLock::default());
+            lock.variants.insert(v.id.clone(), scpm_model::lockfile::VariantLock::default());
             for test in [false, true] {
                 if test && !has_test_target(&ws, v, &mut observed) {
                     continue;

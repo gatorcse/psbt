@@ -30,15 +30,15 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{IdeError, sha256_hex, write_if_changed};
-use crate::classfile::scan_main_classes;
-use crate::diag::slash_path;
-use crate::install::InstallError;
-use crate::lockfile::{ClasspathEntry, ClasspathKind};
-use crate::out_layout::VariantOut;
-use crate::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
-use crate::testing::read_cached_discovered_tests;
-use crate::toolchain::{Toolchain, compiler_options};
-use crate::uri::file_uri;
+use scpm_build::sources::{SourcesOptions, SourcesReport, is_jar, sources_jars, sources_module};
+use scpm_build::testing::read_cached_discovered_tests;
+use scpm_build::toolchain::{Toolchain, compiler_options};
+use scpm_fs::uri::file_uri;
+use scpm_jvm::classfile::scan_main_classes;
+use scpm_model::diag::slash_path;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
+use scpm_model::out_layout::VariantOut;
+use scpm_resolve::install::InstallError;
 
 /// Where Metals v2 reads the build from, relative to the workspace root.
 pub const MBT_JSON: &str = ".metals/mbt.json";
@@ -294,7 +294,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         })
         .collect();
     let (sources, report) = sources_jars(tc, &keys, opts.sources, &mut warnings);
-    let java_home = crate::worker::java_home();
+    let java_home = scpm_jvm::worker::java_home();
     if java_home.is_none() {
         warnings.push("no JDK found (set JAVA_HOME); mbt.json has no javaHome".into());
     }

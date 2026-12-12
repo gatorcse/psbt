@@ -3,9 +3,9 @@
 //! The subset is what IntelliJ's BSP client (intellij-scala `bsp-builtin`) and Metals v1
 //! (`BuildServerConnection`, `ImportedBuild`) actually use. Every answer comes from the same
 //! code paths as the CLI: targets and options from the workspace, the lock and
-//! [`crate::compile::compiler_options`]; builds through [`crate::compile::compile`] on a shared
-//! worker slot (the daemon when available), tests through [`crate::testing::run_tests`], programs
-//! through [`crate::testing::main_command`].
+//! [`scpm_build::toolchain::compiler_options`]; builds through [`scpm_build::compile::compile`] on a shared
+//! worker slot (the daemon when available), tests through [`scpm_build::testing::run_tests`], programs
+//! through [`scpm_build::testing::main_command`].
 //!
 //! - **Framing:** LSP-style `Content-Length` headers. Only protocol messages go to stdout: on
 //!   Unix the real stdout is moved to a private descriptor and descriptor 1 points at stderr,
@@ -28,13 +28,13 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use crate::lock;
-use crate::out_layout::VariantOut;
-use crate::rpc::error_reply;
-use crate::testing::CancelToken;
-use crate::uri::{dir_uri, uri_to_path};
-use crate::worker_slot::WorkerSlot;
-use crate::workspace;
+use scpm_build::testing::CancelToken;
+use scpm_build::worker_slot::WorkerSlot;
+use scpm_fs::lock;
+use scpm_fs::uri::{dir_uri, uri_to_path};
+use scpm_jvm::rpc::error_reply;
+use scpm_model::out_layout::VariantOut;
+use scpm_model::workspace;
 
 mod debug;
 mod exec;
@@ -362,7 +362,7 @@ impl Server {
             self.slot.cancel("was stopped (request cancelled)");
             tests.cancel("was stopped (request cancelled)");
             if let Some(pid) = *lock(&self.program) {
-                crate::worker::kill_process_group(pid);
+                scpm_jvm::worker::kill_process_group(pid);
             }
         }
         drop(current);
@@ -453,7 +453,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.stop_debug_sessions();
         if let Some(pid) = *lock(&self.program) {
-            crate::worker::kill_process_group(pid);
+            scpm_jvm::worker::kill_process_group(pid);
         }
     }
 }
@@ -463,7 +463,7 @@ impl Drop for Server {
 /// On Unix, this redirects process file descriptor 1 to stderr for the lifetime of the process so
 /// stray writes cannot corrupt the BSP stream; it is intended for one-shot CLI entry.
 pub fn serve(start: PathBuf) -> io::Result<i32> {
-    let out = crate::protocol_stdout();
+    let out = scpm_fs::protocol_stdout();
     Server::new(start, out).serve(io::stdin())
 }
 
@@ -476,8 +476,8 @@ mod tests {
     use super::model::mark_unseen;
     use super::protocol::{bsp_diagnostic, query_escape};
     use super::*;
-    use crate::report::{Diagnostic, Severity};
-    use crate::uri::file_uri;
+    use scpm_build::report::{Diagnostic, Severity};
+    use scpm_fs::uri::file_uri;
 
     #[test]
     fn test_selections_keep_cases_per_suite() {
@@ -553,9 +553,9 @@ mod tests {
             task: "a#compile".into(),
             severity: Severity::Error,
             file: Some("A.scala".into()),
-            range: Some(crate::report::Range {
-                start: crate::report::Position { line: 3, col: 19 },
-                end: crate::report::Position { line: 3, col: 25 },
+            range: Some(scpm_build::report::Range {
+                start: scpm_build::report::Position { line: 3, col: 19 },
+                end: scpm_build::report::Position { line: 3, col: 25 },
             }),
             code: Some("E007".into()),
             message: "Found: String".into(),

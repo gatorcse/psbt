@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::lock;
-use crate::report::{Diagnostic, Severity};
+use scpm_build::report::{Diagnostic, Position, Range, Severity};
+use scpm_fs::lock;
 
 use super::{INTERNAL_ERROR, Server};
 
@@ -31,9 +31,8 @@ pub(super) fn now_millis() -> u64 {
 }
 
 pub(super) fn bsp_diagnostic(d: &Diagnostic) -> Value {
-    let pos =
-        |p: &crate::report::Position| json!({"line": p.line.saturating_sub(1), "character": p.col.saturating_sub(1)});
-    let range = |r: Option<&crate::report::Range>| match r {
+    let pos = |p: &Position| json!({"line": p.line.saturating_sub(1), "character": p.col.saturating_sub(1)});
+    let range = |r: Option<&Range>| match r {
         Some(r) => json!({"start": pos(&r.start), "end": pos(&r.end)}),
         None => json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 0}}),
     };
@@ -59,7 +58,7 @@ pub(super) fn bsp_diagnostic(d: &Diagnostic) -> Value {
             let changes: Vec<Value> = edits
                 .iter()
                 .map(|e| {
-                    let r = serde_json::from_value::<crate::report::Range>(e["range"].clone()).ok();
+                    let r = serde_json::from_value::<Range>(e["range"].clone()).ok();
                     json!({"range": range(r.as_ref()), "newText": e["newText"]})
                 })
                 .collect();

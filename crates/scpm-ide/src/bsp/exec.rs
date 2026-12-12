@@ -6,15 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::compile;
-use crate::lock;
-use crate::out_layout::{CleanOutcome, VariantOut};
-use crate::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
-use crate::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
-use crate::toolchain::Toolchain;
-use crate::uri::{file_uri, uri_or_path};
-use crate::worker_slot::WorkerHandle;
-use crate::workspace::Variant;
+use scpm_build::compile;
+use scpm_build::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
+use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
+use scpm_build::toolchain::Toolchain;
+use scpm_build::worker_slot::WorkerHandle;
+use scpm_fs::lock;
+use scpm_fs::uri::{file_uri, uri_or_path};
+use scpm_model::out_layout::{CleanOutcome, VariantOut};
+use scpm_model::workspace::Variant;
 
 use super::model::{Model, TargetRef};
 use super::protocol::{internal, now_millis};
@@ -123,7 +123,7 @@ impl Tasks {
                     _ => MSG_LOG,
                 };
                 let mut params =
-                    json!({"type": kind, "originId": self.origin, "message": crate::report::plain_text(message)});
+                    json!({"type": kind, "originId": self.origin, "message": scpm_build::report::plain_text(message)});
                 if let Some(id) = id {
                     params["task"] = json!({"id": id});
                 }
@@ -388,7 +388,7 @@ impl Server {
                 Ok(ok) => (*ok, None),
                 Err(e) => (false, Some(e.as_str())),
             };
-            let run_error = error.map(crate::report::RunError::new);
+            let run_error = error.map(scpm_build::report::RunError::new);
             reporter.finish(title, ok, started.elapsed().as_millis() as u64, run_error.as_ref());
             if let Some(e) = error.filter(|_| !cancelled) {
                 self.log_message(MSG_ERROR, e.to_string(), Some(origin));
@@ -601,7 +601,7 @@ impl Server {
         *lock(&self.program) = Some(child.id());
         // A cancel that came before the program was registered.
         if b.flag.load(Ordering::SeqCst) {
-            crate::worker::kill_process_group(child.id());
+            scpm_jvm::worker::kill_process_group(child.id());
         }
         let pipes: Vec<(Box<dyn Read + Send>, &str)> = vec![
             (Box::new(child.stdout.take().expect("piped")), "info"),
@@ -630,7 +630,7 @@ impl Server {
             (0..2).all(|_| done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok())
         };
         if !drained(OUTPUT_GRACE) {
-            crate::worker::kill_process_group(child.id());
+            scpm_jvm::worker::kill_process_group(child.id());
             b.server.log_message(
                 MSG_WARNING,
                 format!("{} exited, but a process it started kept its output open; stopped it", spec.main),

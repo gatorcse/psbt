@@ -5,16 +5,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use crate::classfile::scan_main_classes;
-use crate::install;
-use crate::lock;
-use crate::lockfile::{ClasspathEntry, ClasspathKind};
-use crate::out_layout::VariantOut;
-use crate::report::{Diagnostic, Severity};
-use crate::sources::{self, SourcesOptions};
-use crate::testing::{self, DiscoveryOutcome};
-use crate::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
-use crate::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
+use scpm_build::report::{Diagnostic, Severity};
+use scpm_build::sources::{self, SourcesOptions};
+use scpm_build::testing::{self, DiscoveryOutcome};
+use scpm_build::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
+use scpm_fs::lock;
+use scpm_fs::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
+use scpm_jvm::classfile::scan_main_classes;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
+use scpm_model::out_layout::VariantOut;
+use scpm_resolve::install;
 
 use super::model::{Model, TargetRef};
 use super::protocol::{bsp_diagnostic, internal};
