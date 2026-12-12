@@ -7,9 +7,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::compile::CompileError;
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity};
-use crate::toolchain::Toolchain;
+use crate::toolchain::{CompileError, Toolchain};
 use scpm_jvm::helpers::Helper;
 use scpm_jvm::rpc::compile::{Action, CompileEvent, CompileParams, CompileResult, Pos, Range as RpcRange};
 use scpm_jvm::worker::{self, Worker, WorkerError};

@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
-use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
+use crate::resolver::{EvictionInfo, Resolution, ResolveRequest};
 use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_model::graph::Graph;
@@ -823,12 +823,15 @@ fn resolve_and_build_lock(
     collect_native_findings(env.ws, &plan.stale, &requests, &results, &env.ctx.systems, msgs)?;
 
     for (name, req) in &boot_requests {
-        lock.boot.insert(name.clone(), results[req].0.classpath(Vec::new()));
+        lock.boot.insert(name.clone(), resolution_classpath(&results[req].0, Vec::new()));
     }
     for v in env.ws.variants() {
         let entry = if plan.stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
-                results[&requests[&(v.id.clone(), kind)]].0.classpath(upstream_targets(env.graph, &v.id, kind))
+                resolution_classpath(
+                    &results[&requests[&(v.id.clone(), kind)]].0,
+                    upstream_targets(env.graph, &v.id, kind),
+                )
             };
             VariantLock {
                 inputs_hash: plan.hashes[&v.id].clone(),
@@ -838,7 +841,7 @@ fn resolve_and_build_lock(
                 test_runtime_classpath: classpath(ClasspathKind::TestRuntime),
                 compiler_plugins: plugin_requests
                     .get(&v.id)
-                    .map(|r| results[r].0.classpath(Vec::new()))
+                    .map(|r| resolution_classpath(&results[r].0, Vec::new()))
                     .unwrap_or_default(),
             }
         } else {
@@ -992,49 +995,27 @@ pub fn with_notice(e: InstallError, repos: &[Repo], ran_resolver: bool) -> Insta
     }
 }
 
-/// One request's result for every system of the lock (design §5.2.1): a single merged list
-/// whose entries name the systems they are on when not on every one, or, when the per-system
-/// orders can't be merged, a list per system.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Resolution {
-    Merged(Vec<(ResolvedArtifact, Option<Vec<String>>)>),
-    BySystem(BTreeMap<String, Vec<ResolvedArtifact>>),
-}
-
-impl Resolution {
-    /// Every resolved file, on any system.
-    pub fn artifacts(&self) -> Vec<&ResolvedArtifact> {
-        match self {
-            Resolution::Merged(list) => list.iter().map(|(a, _)| a).collect(),
-            Resolution::BySystem(m) => m.values().flatten().collect(),
-        }
-    }
-
-    /// The locked classpath: `modules` (upstream workspace variants, on every system) first.
-    fn classpath(&self, modules: Vec<UpstreamTarget>) -> Classpath {
-        let module_entries =
-            || modules.iter().map(|m| ClasspathEntry::Module { module: m.variant.clone(), test: m.test });
-        match self {
-            Resolution::Merged(list) => {
-                Classpath::List(
-                    module_entries()
-                        .map(LockEntry::plain)
-                        .chain(list.iter().map(|(a, systems)| {
-                            LockEntry::new(ClasspathEntry::Artifact(a.key.clone()), systems.clone())
-                        }))
-                        .collect(),
+/// The locked classpath: `modules` (upstream workspace variants, on every system) first.
+pub(crate) fn resolution_classpath(res: &Resolution, modules: Vec<UpstreamTarget>) -> Classpath {
+    let module_entries = || modules.iter().map(|m| ClasspathEntry::Module { module: m.variant.clone(), test: m.test });
+    match res {
+        Resolution::Merged(list) => Classpath::List(
+            module_entries()
+                .map(LockEntry::plain)
+                .chain(
+                    list.iter()
+                        .map(|(a, systems)| LockEntry::new(ClasspathEntry::Artifact(a.key.clone()), systems.clone())),
                 )
-            }
-            Resolution::BySystem(m) => Classpath::BySystem(
-                m.iter()
-                    .map(|(system, list)| {
-                        let entries =
-                            module_entries().chain(list.iter().map(|a| ClasspathEntry::Artifact(a.key.clone())));
-                        (system.clone(), entries.collect())
-                    })
-                    .collect(),
-            ),
-        }
+                .collect(),
+        ),
+        Resolution::BySystem(m) => Classpath::BySystem(
+            m.iter()
+                .map(|(system, list)| {
+                    let entries = module_entries().chain(list.iter().map(|a| ClasspathEntry::Artifact(a.key.clone())));
+                    (system.clone(), entries.collect())
+                })
+                .collect(),
+        ),
     }
 }
 

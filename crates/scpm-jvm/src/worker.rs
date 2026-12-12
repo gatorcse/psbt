@@ -15,9 +15,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
+pub use crate::error::WorkerError;
 pub use crate::jdk::{
     CLASSPATH_SEP, JAVA_EXE, Java, MIN_JAVA, detected_java_home, find_in_path, find_on_path, host, java, java_home,
-    java_identity, java_in_home, join_classpath,
+    java_identity, java_in_home, join_classpath, kill_process_group,
 };
 use crate::rpc;
 
@@ -58,22 +59,6 @@ pub fn boot_specs() -> Vec<scpm_model::lockfile::BootSpec> {
     ]
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
-pub enum WorkerError {
-    #[error("{0}")]
-    Setup(String),
-    #[error("cannot start {java}: {message}")]
-    Spawn { java: String, message: String },
-    /// The process ended before answering; the message names it and includes context.
-    #[error("{0}")]
-    Exited(String),
-    /// No answer in time.
-    #[error("{0}")]
-    Timeout(String),
-    #[error("compile worker error ({code}): {message}")]
-    Remote { code: String, message: String },
-}
-
 /// The compile worker's or the test runner's own jar ([`helper_jars`]).
 pub fn helper_jar(helper: crate::helpers::Helper) -> Result<PathBuf, WorkerError> {
     helper_jars(helper)?
@@ -86,30 +71,6 @@ pub fn helper_jar(helper: crate::helpers::Helper) -> Result<PathBuf, WorkerError
 /// [`crate::helpers::jars`], returning the jar paths and any override notice.
 pub fn helper_jars(helper: crate::helpers::Helper) -> Result<crate::helpers::Jars, WorkerError> {
     crate::helpers::jars(helper).map_err(|e| WorkerError::Setup(e.to_string()))
-}
-
-/// The directories above the scpm binary where a source checkout's `worker/` build output is
-/// looked for: those above its resolved path first, so a symlink to it (`~/.local/bin/scpm` →
-/// `<checkout>/target/release/scpm`) finds the checkout (macOS and Windows report the path the
-/// binary was started through), then those above the path as started, so a checkout whose
-/// `target/` is a symlink to another disk still finds itself.
-pub fn checkout_ancestors(exe: &Path) -> Vec<PathBuf> {
-    let resolved = exe.canonicalize().map(without_verbatim_prefix).ok();
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    for path in resolved.iter().map(PathBuf::as_path).chain([exe]) {
-        for dir in path.ancestors().skip(1) {
-            if !dirs.iter().any(|d| d == dir) {
-                dirs.push(dir.to_path_buf());
-            }
-        }
-    }
-    dirs
-}
-
-/// `<dir>/worker/target/out/jvm`, joined one component at a time: Windows doesn't read `/` as
-/// a separator in a `\\?\` path.
-pub fn worker_out(dir: &Path) -> PathBuf {
-    ["worker", "target", "out", "jvm"].iter().fold(dir.to_path_buf(), |p, c| p.join(c))
 }
 
 use scpm_fs::fs_util::without_verbatim_prefix;
@@ -130,26 +91,6 @@ pub fn open_log(path: &Path) -> std::io::Result<std::fs::File> {
         opts.custom_flags(libc::O_NOFOLLOW);
     }
     opts.open(path)
-}
-
-/// Kills the process group (on Unix) or process tree (on Windows) rooted at `pid`.
-pub fn kill_process_group(pid: u32) {
-    #[cfg(unix)]
-    if let Ok(pgid) = i32::try_from(pid)
-        && pgid > 0
-    {
-        // SAFETY: plain syscall on a process group we started; a negative pid targets its group.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-    // No process groups: kill the process tree.
-    #[cfg(not(unix))]
-    let _ = Command::new("taskkill")
-        .args(["/T", "/F", "/PID", &pid.to_string()])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// Default compile-worker thread stack size (`-Xss`). Override with `SCPM_WORKER_STACK`.
@@ -319,7 +260,22 @@ impl Worker {
         let abs_cp: Vec<PathBuf> = spec.classpath.iter().map(|p| absolute(p)).collect();
         let cp = join_classpath(&abs_cp);
         let flags = helper_jvm_flags(&java);
-        let aot_cache = if allow_aot { crate::aot::prepare_cache(spec, &java, &flags, &abs_cp) } else { None };
+        let aot_cache = if allow_aot {
+            spec.aot.and_then(|helper| {
+                let train = crate::aot::TrainSpec {
+                    helper,
+                    main: spec.main,
+                    jvm_options: spec.jvm_options,
+                    env: &spec.env,
+                    cwd: spec.cwd,
+                    clear_env: spec.clear_env,
+                    cancel: spec.cancel,
+                };
+                crate::aot::prepare_cache(&train, &java, &flags, &abs_cp)
+            })
+        } else {
+            None
+        };
         let mut cmd = Command::new(&java.path);
         if spec.clear_env {
             cmd.env_clear();
@@ -835,63 +791,6 @@ mod worker_unit_tests {
         assert_eq!(parse_stack_size("512k"), Some(512 << 10));
         assert_eq!(parse_stack_size("64k"), None, "too small");
         assert_eq!(parse_stack_size("lots"), None);
-    }
-}
-
-#[cfg(all(test, unix))]
-mod checkout_symlink_tests {
-    use super::{checkout_ancestors, worker_out};
-    use crate::helpers::find_jar;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::{Path, PathBuf};
-
-    /// A checkout with a built compile worker jar.
-    fn checkout(dir: &Path) {
-        let jars = worker_out(dir).join("scala-3.9.0/scpm-compile-worker");
-        fs::create_dir_all(&jars).unwrap();
-        fs::write(jars.join("scpm-compile-worker_3-0.1.0.jar"), b"").unwrap();
-    }
-
-    fn binary(path: &Path) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, b"").unwrap();
-    }
-
-    fn find(exe: &Path) -> Option<PathBuf> {
-        checkout_ancestors(exe).into_iter().find_map(|d| find_jar(&worker_out(&d), "scpm-compile-worker"))
-    }
-
-    #[test]
-    fn a_symlinked_binary_finds_its_checkout() {
-        let tmp = tempfile::tempdir().unwrap();
-        let co = tmp.path().join("checkout");
-        checkout(&co);
-        let exe = co.join("target/release/scpm");
-        binary(&exe);
-        let link = tmp.path().join("home/.local/bin/scpm");
-        fs::create_dir_all(link.parent().unwrap()).unwrap();
-        symlink(&exe, &link).unwrap();
-
-        let found = find(&link).expect("found through the symlink");
-        assert_eq!(found.file_name().unwrap(), "scpm-compile-worker_3-0.1.0.jar");
-        assert!(found.starts_with(co.canonicalize().unwrap()), "{}", found.display());
-        assert_eq!(find(&exe), Some(found), "and from the binary itself");
-        assert_eq!(find(&tmp.path().join("home/.local/bin/missing")), None);
-    }
-
-    #[test]
-    fn a_checkout_whose_target_dir_is_a_symlink_still_finds_itself() {
-        // `<checkout>/target` → another disk: only the path as started leads back to the checkout.
-        let tmp = tempfile::tempdir().unwrap();
-        let co = tmp.path().join("checkout");
-        checkout(&co);
-        let fast = tmp.path().join("fast/target");
-        binary(&fast.join("release/scpm"));
-        symlink(&fast, co.join("target")).unwrap();
-
-        let found = find(&co.join("target/release/scpm")).expect("found above the path as started");
-        assert!(found.starts_with(&co), "{}", found.display());
     }
 }
 

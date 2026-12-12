@@ -156,11 +156,35 @@ pub fn checkout_build(helper: Helper) -> Option<Vec<PathBuf>> {
     local_build(helper)
 }
 
+/// The directories above the scpm binary where a source checkout's `worker/` build output is
+/// looked for: those above its resolved path first, so a symlink to it (`~/.local/bin/scpm` →
+/// `<checkout>/target/release/scpm`) finds the checkout (macOS and Windows report the path the
+/// binary was started through), then those above the path as started, so a checkout whose
+/// `target/` is a symlink to another disk still finds itself.
+pub(crate) fn checkout_ancestors(exe: &Path) -> Vec<PathBuf> {
+    let resolved = exe.canonicalize().map(fs_util::without_verbatim_prefix).ok();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for path in resolved.iter().map(PathBuf::as_path).chain([exe]) {
+        for dir in path.ancestors().skip(1) {
+            if !dirs.iter().any(|d| d == dir) {
+                dirs.push(dir.to_path_buf());
+            }
+        }
+    }
+    dirs
+}
+
+/// `<dir>/worker/target/out/jvm`, joined one component at a time: Windows doesn't read `/` as
+/// a separator in a `\\?\` path.
+pub(crate) fn worker_out(dir: &Path) -> PathBuf {
+    ["worker", "target", "out", "jvm"].iter().fold(dir.to_path_buf(), |p, c| p.join(c))
+}
+
 /// A source checkout's own build of `helper`, above the running binary.
 fn local_build(helper: Helper) -> Option<Vec<PathBuf>> {
     let exe = std::env::current_exe().ok()?;
-    crate::worker::checkout_ancestors(&exe).into_iter().find_map(|dir| {
-        let out = crate::worker::worker_out(&dir);
+    checkout_ancestors(&exe).into_iter().find_map(|dir| {
+        let out = worker_out(&dir);
         find_jar(&out, helper.project()).map(|j| vec![j])
     })
 }
@@ -376,5 +400,61 @@ mod tests {
         assert_eq!(verify_cached_in(None).unwrap(), VerifyReport::default());
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(verify_cached_in(Some(&dir.path().join("missing"))).unwrap(), VerifyReport::default());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod checkout_symlink_tests {
+    use super::{checkout_ancestors, find_jar, worker_out};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+
+    /// A checkout with a built compile worker jar.
+    fn checkout(dir: &Path) {
+        let jars = worker_out(dir).join("scala-3.9.0/scpm-compile-worker");
+        fs::create_dir_all(&jars).unwrap();
+        fs::write(jars.join("scpm-compile-worker_3-0.1.0.jar"), b"").unwrap();
+    }
+
+    fn binary(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, b"").unwrap();
+    }
+
+    fn find(exe: &Path) -> Option<PathBuf> {
+        checkout_ancestors(exe).into_iter().find_map(|d| find_jar(&worker_out(&d), "scpm-compile-worker"))
+    }
+
+    #[test]
+    fn a_symlinked_binary_finds_its_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let co = tmp.path().join("checkout");
+        checkout(&co);
+        let exe = co.join("target/release/scpm");
+        binary(&exe);
+        let link = tmp.path().join("home/.local/bin/scpm");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(&exe, &link).unwrap();
+
+        let found = find(&link).expect("found through the symlink");
+        assert_eq!(found.file_name().unwrap(), "scpm-compile-worker_3-0.1.0.jar");
+        assert!(found.starts_with(co.canonicalize().unwrap()), "{}", found.display());
+        assert_eq!(find(&exe), Some(found), "and from the binary itself");
+        assert_eq!(find(&tmp.path().join("home/.local/bin/missing")), None);
+    }
+
+    #[test]
+    fn a_checkout_whose_target_dir_is_a_symlink_still_finds_itself() {
+        // `<checkout>/target` → another disk: only the path as started leads back to the checkout.
+        let tmp = tempfile::tempdir().unwrap();
+        let co = tmp.path().join("checkout");
+        checkout(&co);
+        let fast = tmp.path().join("fast/target");
+        binary(&fast.join("release/scpm"));
+        symlink(&fast, co.join("target")).unwrap();
+
+        let found = find(&co.join("target/release/scpm")).expect("found above the path as started");
+        assert!(found.starts_with(&co), "{}", found.display());
     }
 }

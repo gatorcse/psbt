@@ -20,24 +20,14 @@ use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_jvm::helpers::Helper;
 use scpm_jvm::rpc::compile::{CompileParams, CompileStatus, UpstreamAnalysis};
-use scpm_jvm::worker::{self, WorkerError};
+use scpm_jvm::worker;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
 use scpm_model::out_layout::{OutLayout, VariantOut};
-use scpm_resolve::install::{self, InstallError};
+use scpm_resolve::install;
 
-pub use crate::toolchain::{CompilerOptions, Toolchain, classes_dir, compiler_options};
+pub use crate::toolchain::{CompileError, CompilerOptions, Toolchain, classes_dir, compiler_options};
 pub use crate::worker_slot::{WorkerHandle, WorkerSlot};
-
-#[derive(Debug, thiserror::Error)]
-pub enum CompileError {
-    #[error(transparent)]
-    Install(#[from] InstallError),
-    #[error(transparent)]
-    Worker(#[from] WorkerError),
-    #[error("{0}")]
-    Setup(String),
-}
 
 /// Holds `.scpm/out/.lock` for the duration of a build so two scpm commands in one workspace
 /// don't compile into the same directories at once.

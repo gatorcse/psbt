@@ -46,8 +46,7 @@ use model::{LoadFailure, Model};
 use protocol::read_message;
 use targets::main_classes;
 
-/// The BSP version scpm implements (a narrow subset of it; design §10.3).
-pub const BSP_VERSION: &str = "2.1.0";
+pub use crate::BSP_VERSION;
 
 pub(super) const PARSE_ERROR: i64 = -32700;
 pub(super) const INVALID_REQUEST: i64 = -32600;

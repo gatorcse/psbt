@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-use crate::worker::WorkerError;
+use crate::error::WorkerError;
 
 /// The oldest JDK scpm supports for helper JVMs and compilation (worker bytecode targets 17).
 pub const MIN_JAVA: u32 = 17;
@@ -25,6 +25,26 @@ where
     P: AsRef<Path>,
 {
     paths.into_iter().map(|p| p.as_ref().display().to_string()).collect::<Vec<_>>().join(CLASSPATH_SEP)
+}
+
+/// Kills the process group (on Unix) or process tree (on Windows) rooted at `pid`.
+pub fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pgid) = i32::try_from(pid)
+        && pgid > 0
+    {
+        // SAFETY: plain syscall on a process group we started; a negative pid targets its group.
+        unsafe {
+            libc::kill(-pgid, libc::SIGKILL);
+        }
+    }
+    // No process groups: kill the process tree.
+    #[cfg(not(unix))]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
 }
 
 /// Parsed JDK `<home>/release` metadata (`KEY="value"` / `KEY=value` lines).

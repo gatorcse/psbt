@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::{IdeError, sha256_hex, write_if_changed};
-use crate::bsp::BSP_VERSION;
+use crate::BSP_VERSION;
 
 /// The connection file, relative to the workspace root.
 pub const CONNECTION_FILE: &str = ".bsp/scpm.json";
