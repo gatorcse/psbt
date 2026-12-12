@@ -1,0 +1,52 @@
+crates/scpm-build/src/compile/mod.rs
+  h_1f1269b1d0739b 23,27,29
+crates/scpm-build/src/toolchain.rs
+  h_1f1269b1d0739b 9,16-25
+crates/scpm-build/src/worker_slot.rs
+  h_1f1269b1d0739b 11
+crates/scpm-ide/src/bsp/mod.rs
+  h_1f1269b1d0739b 49
+crates/scpm-ide/src/ide/bsp.rs
+  h_1f1269b1d0739b 17
+crates/scpm-ide/src/lib.rs
+  h_1f1269b1d0739b 7-9
+crates/scpm-jvm/src/aot.rs
+  h_1f1269b1d0739b 6,11,18,538-548,551-556,563,574,579,625,637,1021-1022,1025
+crates/scpm-jvm/src/error.rs
+  h_1f1269b1d0739b 1-17
+crates/scpm-jvm/src/helpers.rs
+  h_1f1269b1d0739b 159-182,186-187,405-460
+crates/scpm-jvm/src/jdk.rs
+  h_1f1269b1d0739b 10,30-49
+crates/scpm-jvm/src/lib.rs
+  h_1f1269b1d0739b 7
+crates/scpm-jvm/src/worker.rs
+  h_1f1269b1d0739b 18,21,263-278
+crates/scpm-resolve/src/install/lock.rs
+  h_1f1269b1d0739b 6,12
+crates/scpm-resolve/src/install/mod.rs
+  h_1f1269b1d0739b 13,826,831-834,844,998-1007,1009-1018
+crates/scpm-resolve/src/install/tests.rs
+  h_1f1269b1d0739b 9,350,357
+crates/scpm-resolve/src/machine.rs
+  h_1f1269b1d0739b 14
+crates/scpm-resolve/src/repo.rs
+  h_1f1269b1d0739b 403-422,494,784-790
+crates/scpm-resolve/src/resolver/engine.rs
+  h_1f1269b1d0739b 96-97
+crates/scpm-resolve/src/resolver/mod.rs
+  h_1f1269b1d0739b 36-55,324
+crates/scpm/tests/integration/resolver.rs
+  h_1f1269b1d0739b 773,775-776
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "252c72ad9c3df05d78b9d3a009bef58edec864cb",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
