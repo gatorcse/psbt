@@ -1,0 +1,50 @@
+.github/workflows/ci.yml
+  h_1f1269b1d0739b 113
+.github/workflows/docs.yml
+  h_1f1269b1d0739b 9,19
+Cargo.lock
+  h_1f1269b1d0739b 1603,1677-1698
+Cargo.toml
+  h_1f1269b1d0739b 17
+crates/scpm-resolve/Cargo.toml
+  h_1f1269b1d0739b 1-33
+crates/scpm-resolve/src/fetch.rs
+  h_1f1269b1d0739b 25,27,396,429
+crates/scpm-resolve/src/install/fetch.rs
+  h_1f1269b1d0739b 6-9,230,234,282
+crates/scpm-resolve/src/install/lock.rs
+  h_1f1269b1d0739b 7-9,57,103,333
+crates/scpm-resolve/src/install/mod.rs
+  h_1f1269b1d0739b 14-22,29,34,38,133,137,156,159,243,274,281,283,287,290,447,465,468,474,587,603,655,677,706,715,721,750,867,882,888,932,984,1006
+crates/scpm-resolve/src/install/plan.rs
+  h_1f1269b1d0739b 8-13,37,258,275,320,354-355,373,395,414-419,442,449
+crates/scpm-resolve/src/install/tests.rs
+  h_1f1269b1d0739b 9-10,14-15,34,70,97,119,129,141-144,174,182,197,278,295,302,332,336-340,449,488,945,1020,1037,1082,1117,1139
+crates/scpm-resolve/src/lib.rs
+  h_1f1269b1d0739b 1-12
+crates/scpm-resolve/src/machine.rs
+  h_1f1269b1d0739b 15
+crates/scpm-resolve/src/repo.rs
+  h_1f1269b1d0739b 9-10,23,115,275,382,457,487,512,547,574,706,719
+crates/scpm-resolve/src/resolver/engine.rs
+  h_1f1269b1d0739b 43,127,209,216,829,899
+crates/scpm-resolve/src/resolver/mod.rs
+  h_1f1269b1d0739b 33
+crates/scpm/Cargo.toml
+  h_1f1269b1d0739b 19
+crates/scpm/src/lib.rs
+  h_1f1269b1d0739b 34-35
+crates/scpm/tests/integration/fixture_lock.rs
+  h_1f1269b1d0739b 143-145,148-152
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "44a8ee9527311f6d98fa5b0cae87ceb07905de09",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
