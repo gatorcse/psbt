@@ -6,13 +6,13 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::aot::{self, AotAvailability};
 use crate::explain::{self, SecretInfo};
-use crate::fs_util;
-use crate::jdk;
-use crate::lockfile::Lockfile;
-use crate::worker;
-use crate::workspace;
+use scpm_fs::fs_util;
+use scpm_jvm::aot::{self, AotAvailability};
+use scpm_jvm::jdk;
+use scpm_jvm::worker;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::workspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -206,8 +206,8 @@ fn check_jdks_and_aot(checks: &mut Vec<Check>) {
 }
 
 fn check_caches(checks: &mut Vec<Check>) {
-    checks.push(check_coursier_cache_dir(&crate::cache::cache_dir()));
-    match crate::helpers::cache_dir() {
+    checks.push(check_coursier_cache_dir(&scpm_fs::cache::cache_dir()));
+    match scpm_jvm::helpers::cache_dir() {
         Ok(dir) => checks.push(check_helpers_dir(&dir)),
         Err(e) => checks.push(Check::warn("cache.helpers", "cache", format!("helper JAR cache unavailable: {e}"))),
     }
@@ -357,7 +357,7 @@ fn check_aot_cache_dir(dir: &Path) -> Check {
 }
 
 fn check_daemons(checks: &mut Vec<Check>) {
-    if !crate::daemon::SUPPORTED {
+    if !scpm_jvm::daemon::SUPPORTED {
         checks.push(Check::ok(
             "daemons",
             "daemon",
@@ -365,12 +365,12 @@ fn check_daemons(checks: &mut Vec<Check>) {
         ));
         return;
     }
-    if crate::daemon::existing_dir().is_none() {
+    if scpm_jvm::daemon::existing_dir().is_none() {
         checks.push(Check::ok("daemons", "daemon", "no compile daemons running"));
         return;
     }
-    let daemons = crate::daemon::list_read_only();
-    let failures = crate::daemon::recent_failures();
+    let daemons = scpm_jvm::daemon::list_read_only();
+    let failures = scpm_jvm::daemon::recent_failures();
     let unhealthy: Vec<String> = daemons
         .iter()
         .filter(|d| d.state != "running")

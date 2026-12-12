@@ -8,8 +8,8 @@ use indexmap::IndexMap;
 use serde::Serialize;
 
 use super::Failure;
-use crate::ide;
-use crate::install::InstallSummary;
+use scpm_ide::ide;
+use scpm_resolve::install::InstallSummary;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -172,7 +172,7 @@ pub(super) fn print_install_summary(s: &InstallSummary) -> io::Result<()> {
 
 /// What `scpm init` wrote, and what to run next (with `-C` when the root isn't the current
 /// directory).
-pub(super) fn print_init(report: &crate::init::InitReport) -> io::Result<()> {
+pub(super) fn print_init(report: &scpm_import::init::InitReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -213,7 +213,7 @@ fn shell_word(s: &str) -> String {
     if s.chars().all(plain) && !s.is_empty() { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
 
-pub(super) fn print_convert(report: &crate::convert::ConvertReport) -> io::Result<()> {
+pub(super) fn print_convert(report: &scpm_import::convert::ConvertReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -235,7 +235,7 @@ pub(super) fn print_convert(report: &crate::convert::ConvertReport) -> io::Resul
         writeln!(out, "  - {f}")?;
     }
     if !report.workspace_keys.is_empty() {
-        writeln!(out, "Moved to {}: {}", crate::config::WORKSPACE_FILE, report.workspace_keys.join(", "))?;
+        writeln!(out, "Moved to {}: {}", scpm_model::config::WORKSPACE_FILE, report.workspace_keys.join(", "))?;
     }
     let c = dir_flag(&report.root);
     let scala = report.new_module_scala.as_ref().map(|v| format!(" --scala {v}")).unwrap_or_default();
@@ -245,14 +245,14 @@ pub(super) fn print_convert(report: &crate::convert::ConvertReport) -> io::Resul
         None => writeln!(
             out,
             "Next: to add modules, widen `modules:` in {} (it lists only {}), then run `scpm {c}init <dir>{scala}`",
-            crate::config::WORKSPACE_FILE,
+            scpm_model::config::WORKSPACE_FILE,
             report.module_dir
         )?,
     }
     Ok(())
 }
 
-pub(super) fn print_extract_testkit(report: &crate::testkit::ExtractTestkitReport) -> io::Result<()> {
+pub(super) fn print_extract_testkit(report: &scpm_import::testkit::ExtractTestkitReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -282,7 +282,7 @@ pub(super) fn print_extract_testkit(report: &crate::testkit::ExtractTestkitRepor
     out.flush()
 }
 
-pub(super) fn print_import(report: &crate::import::ImportReport) -> io::Result<()> {
+pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning [{}]: {}", w.scope, w.message);
         if let Some(help) = &w.help {
@@ -313,8 +313,11 @@ pub(super) fn print_import(report: &crate::import::ImportReport) -> io::Result<(
     for f in &report.updated {
         writeln!(out, "  ~ {f}")?;
     }
-    let non_builtin_plugins: Vec<_> =
-        report.plugin_mappings.iter().filter(|p| !crate::import::plugins::is_builtin_sbt_plugin(&p.plugin)).collect();
+    let non_builtin_plugins: Vec<_> = report
+        .plugin_mappings
+        .iter()
+        .filter(|p| !scpm_import::import::plugins::is_builtin_sbt_plugin(&p.plugin))
+        .collect();
     if !non_builtin_plugins.is_empty() {
         writeln!(out, "\nPlugin mappings:")?;
         for p in non_builtin_plugins {
@@ -378,7 +381,7 @@ pub(super) fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()>
             c.to,
             c.file,
             c.source,
-            crate::version_scheme::scheme_name(c.version_scheme)
+            scpm_model::version_scheme::scheme_name(c.version_scheme)
         )?;
     }
     if let Some(s) = &report.install {
@@ -414,7 +417,7 @@ pub(super) fn print_outdated(report: &crate::deps::OutdatedReport) -> io::Result
             e.current,
             e.compatible.as_deref().unwrap_or("-"),
             e.latest.as_deref().unwrap_or("-"),
-            crate::version_scheme::scheme_name(e.version_scheme),
+            scpm_model::version_scheme::scheme_name(e.version_scheme),
             e.source,
             e.scope
         )?;

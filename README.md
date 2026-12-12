@@ -137,7 +137,7 @@ cargo run -- -C crates/scpm/tests/fixtures/basic ls
 ```
 
 JSON Schemas for the config files live in `schema/`. Regenerate them after changing
-`crates/scpm/src/config.rs`:
+`crates/scpm-model/src/config.rs`:
 
 ```bash
 cargo run -q -- schema workspace > schema/workspace.json

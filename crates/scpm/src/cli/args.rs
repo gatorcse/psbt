@@ -134,7 +134,7 @@ pub(super) enum Command {
     /// a worker of its own, never the shared daemon, so nothing outlives the build.
     Ci {
         /// Kill a variant's test JVM after this many seconds (0: never).
-        #[arg(long, default_value_t = crate::testing::DEFAULT_TEST_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = scpm_build::testing::DEFAULT_TEST_TIMEOUT_SECS)]
         timeout: u64,
     },
     /// Compile a module and run its main class with the remaining arguments. The program runs
@@ -369,7 +369,7 @@ pub(super) enum VersionSchemeArg {
     Always,
 }
 
-impl From<VersionSchemeArg> for crate::config::VersionScheme {
+impl From<VersionSchemeArg> for scpm_model::config::VersionScheme {
     fn from(v: VersionSchemeArg) -> Self {
         match v {
             VersionSchemeArg::EarlySemver => Self::EarlySemver,
@@ -516,8 +516,8 @@ pub(super) struct SourcesArgs {
 }
 
 impl SourcesArgs {
-    pub(super) fn options(self) -> crate::sources::SourcesOptions {
-        crate::sources::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
+    pub(super) fn options(self) -> scpm_build::sources::SourcesOptions {
+        scpm_build::sources::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
     }
 }
 
@@ -593,7 +593,7 @@ pub(crate) enum ClasspathKindArg {
     TestRuntime,
 }
 
-impl From<ClasspathKindArg> for crate::lockfile::ClasspathKind {
+impl From<ClasspathKindArg> for scpm_model::lockfile::ClasspathKind {
     fn from(k: ClasspathKindArg) -> Self {
         match k {
             ClasspathKindArg::Compile => Self::Compile,

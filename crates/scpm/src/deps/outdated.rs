@@ -5,13 +5,13 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::config::VersionScheme;
-use crate::filter;
-use crate::graph::Graph;
-use crate::install;
-use crate::version_scheme;
-use crate::workspace;
+use scpm_fs::cache;
+use scpm_model::config::VersionScheme;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::version_scheme;
+use scpm_model::workspace;
+use scpm_resolve::install;
 
 use super::{DepsError, ResolverCtx, collect_dep_groups, collect_variant_metadata, fetch_common_versions};
 

@@ -13,7 +13,7 @@ pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated};
 pub use remove::{RemoveChange, RemoveOptions, RemoveReport, remove};
 pub use update::{UpdateChange, UpdateOptions, UpdateReport, update};
 
-pub use crate::workspace::DepScope;
+pub use scpm_model::workspace::DepScope;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
@@ -22,22 +22,22 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_yaml_ng::Value;
 
-use crate::config::{MODULE_FILE, ModuleFile, VersionScheme};
-use crate::coord::{Coord, CrossKind};
-use crate::diag::Diagnostics;
-use crate::filter;
-use crate::graph::Graph;
-use crate::install::{self, InstallError, InstallSummary, classpath_request};
-use crate::journal::Writer;
-use crate::lockfile::{ClasspathKind, Lockfile};
-use crate::machine::Machine;
-use crate::platform::Platform;
-use crate::repo::Repo;
-use crate::resolver::Resolver;
-use crate::version::VersionSpec;
-use crate::version_scheme;
-use crate::workspace::{self, Module, Variant, VersionSource, Workspace};
-use crate::yaml_edit;
+use scpm_fs::journal::Writer;
+use scpm_model::config::{MODULE_FILE, ModuleFile, VersionScheme};
+use scpm_model::coord::{Coord, CrossKind};
+use scpm_model::diag::Diagnostics;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{ClasspathKind, Lockfile};
+use scpm_model::platform::Platform;
+use scpm_model::version::VersionSpec;
+use scpm_model::version_scheme;
+use scpm_model::workspace::{self, Module, Variant, VersionSource, Workspace};
+use scpm_model::yaml_edit;
+use scpm_resolve::install::{self, InstallError, InstallSummary, classpath_request};
+use scpm_resolve::machine::Machine;
+use scpm_resolve::repo::Repo;
+use scpm_resolve::resolver::Resolver;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DepsError {
@@ -63,8 +63,8 @@ impl From<yaml_edit::EditError> for DepsError {
     }
 }
 
-impl From<crate::journal::WriteError> for DepsError {
-    fn from(e: crate::journal::WriteError) -> Self {
+impl From<scpm_fs::journal::WriteError> for DepsError {
+    fn from(e: scpm_fs::journal::WriteError) -> Self {
         DepsError::Command(e.0)
     }
 }
@@ -249,7 +249,7 @@ pub(super) fn commit_edits(
     cancel: Option<&AtomicBool>,
 ) -> Result<CommitResult, DepsError> {
     check_cancelled(cancel)?;
-    let prev_lock = (!no_install).then(|| fs::read(ws_root.join(crate::lockfile::LOCK_FILE)).ok()).flatten();
+    let prev_lock = (!no_install).then(|| fs::read(ws_root.join(scpm_model::lockfile::LOCK_FILE)).ok()).flatten();
     let mut writer = Writer::default();
     for (path, content) in edits {
         if let Err(e) = writer.write_or_replace(path, content) {
@@ -276,8 +276,8 @@ pub(super) fn commit_edits(
         writer.undo();
         return Err(e);
     }
-    let opts = crate::toolchain::install_options();
-    let (res, written_lock) = crate::toolchain::install_tracking_lock(&new_ws, &new_graph, opts);
+    let opts = scpm_build::toolchain::install_options();
+    let (res, written_lock) = scpm_build::toolchain::install_tracking_lock(&new_ws, &new_graph, opts);
     let mut summary = match res {
         Ok(s) => s,
         Err(e) => {
@@ -296,7 +296,7 @@ pub(super) fn commit_edits(
     let refresh = Lockfile::read(&new_ws.root)
         .ok()
         .flatten()
-        .and_then(|lock| crate::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
+        .and_then(|lock| scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
     Ok(CommitResult { install: Some(summary), warnings, refresh })
 }
 
@@ -352,7 +352,7 @@ pub(super) fn module_extends_chain(ws: &Workspace, extends: &[String]) -> Vec<St
 }
 
 pub(super) fn selector_matches_variant(sel: &str, v: &Variant) -> bool {
-    crate::selector::VariantSelector::parse(sel).is_ok_and(|parsed| parsed.matches(v.platform, v.scala.as_ref()))
+    scpm_model::selector::VariantSelector::parse(sel).is_ok_and(|parsed| parsed.matches(v.platform, v.scala.as_ref()))
 }
 
 fn variant_declares_bom_locally(
@@ -470,16 +470,16 @@ pub(super) fn collect_variant_metadata(
 ) -> Result<VariantMetadata, DepsError> {
     let mut resolved_versions: HashMap<String, Vec<String>> = HashMap::new();
     let mut pom_schemes: HashMap<String, VersionScheme> = HashMap::new();
-    let host = crate::jdk::host().system.clone();
+    let host = scpm_jvm::jdk::host().system.clone();
     let jdk = ws
         .config
         .lock
         .jdk
         .as_ref()
         .map(|v| v.0.clone())
-        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
+        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(scpm_model::version::jdk_major))
         .unwrap_or_else(|| "25".to_string());
-    let mut ingest = |dg: crate::resolver::DependencyGraph| {
+    let mut ingest = |dg: scpm_resolve::resolver::DependencyGraph| {
         for node in dg.nodes {
             resolved_versions.entry(node.module.clone()).or_default().push(node.version);
             if let Some(raw) = &node.version_scheme
@@ -545,7 +545,7 @@ pub(super) fn fetch_common_versions<'a>(
 }
 
 pub(super) fn scope_map_has_coord_version(m: &ModuleFile, scope_key: &str, coord: &str, expected: &str) -> bool {
-    let matches_inline = |v: Option<&crate::version::Ver>| {
+    let matches_inline = |v: Option<&scpm_model::version::Ver>| {
         v.is_some_and(
             |s| matches!(VersionSpec::parse(s.as_str()), Ok(VersionSpec::Exact { ref version }) if version == expected),
         )
@@ -568,7 +568,7 @@ pub(super) fn parse_module_file(ws: &Workspace, text: &str) -> ModuleFile {
     if ws.workspace_file.is_none()
         && let Some(map) = val.as_mapping_mut()
     {
-        for key in crate::config::WORKSPACE_ONLY_KEYS {
+        for key in scpm_model::config::WORKSPACE_ONLY_KEYS {
             map.remove(Value::String((*key).to_string()));
         }
         map.remove(Value::String("ide".to_string()));

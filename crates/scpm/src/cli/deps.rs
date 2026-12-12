@@ -9,12 +9,12 @@ use super::args::{
     ClasspathKindArg, ConfigCommand, ConvertTarget, GraphFormat, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg,
 };
 use super::{Failure, render};
-use crate::config::{ModuleFile, WorkspaceFile};
-use crate::filter;
-use crate::ide;
-use crate::install;
-use crate::lockfile::Lockfile;
-use crate::workspace;
+use scpm_ide::ide;
+use scpm_model::config::{ModuleFile, WorkspaceFile};
+use scpm_model::filter;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::workspace;
+use scpm_resolve::install;
 
 #[derive(Serialize)]
 struct LsRow {
@@ -26,9 +26,9 @@ struct LsRow {
 #[derive(Serialize)]
 struct TestkitJsonReport<'a> {
     #[serde(flatten)]
-    report: &'a crate::testkit::ExtractTestkitReport,
+    report: &'a scpm_import::testkit::ExtractTestkitReport,
     #[serde(skip_serializing_if = "Option::is_none")]
-    install: Option<crate::install::InstallSummary>,
+    install: Option<install::InstallSummary>,
 }
 
 pub(super) fn init(
@@ -40,17 +40,17 @@ pub(super) fn init(
     workspace: bool,
 ) -> Result<(), Failure> {
     let target = start.join(&path);
-    let opts = crate::init::InitOptions { name, scala, workspace };
-    let report = crate::init::init(&target, &opts).map_err(|e| {
+    let opts = scpm_import::init::InitOptions { name, scala, workspace };
+    let report = scpm_import::init::init(&target, &opts).map_err(|e| {
         let message = e.to_string();
         match e {
             // Said first, then the diagnostics that explain it.
-            crate::init::InitError::Invalid(d) | crate::init::InitError::Workspace(d) => {
+            scpm_import::init::InitError::Invalid(d) | scpm_import::init::InitError::Workspace(d) => {
                 eprintln!("error: {message}");
                 Failure::Config(d)
             }
-            crate::init::InitError::Io(_) => Failure::Command(message),
-            crate::init::InitError::Usage(_) => Failure::Usage(message),
+            scpm_import::init::InitError::Io(_) => Failure::Command(message),
+            scpm_import::init::InitError::Usage(_) => Failure::Usage(message),
         }
     })?;
     if json {
@@ -64,8 +64,8 @@ pub(super) fn init(
 pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTarget) -> Result<(), Failure> {
     match to {
         ConvertTarget::Workspace { module_dir } => {
-            let opts = crate::convert::ConvertOptions { module_dir };
-            let report = crate::convert::to_workspace(start, &opts).map_err(Failure::from)?;
+            let opts = scpm_import::convert::ConvertOptions { module_dir };
+            let report = scpm_import::convert::to_workspace(start, &opts).map_err(Failure::from)?;
             if json {
                 render::print_json(&report)?;
             } else {
@@ -75,13 +75,15 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
         }
         ConvertTarget::Testkit { module, name, module_dir, files, all, dry_run, no_install } => {
             super::reject_filter(filter, "convert testkit")?;
-            let opts = crate::testkit::ExtractTestkitOptions { module, name, dir: module_dir, files, all, dry_run };
-            let mut staged = crate::testkit::extract_testkit_staged(start, &opts).map_err(Failure::from)?;
+            let opts =
+                scpm_import::testkit::ExtractTestkitOptions { module, name, dir: module_dir, files, all, dry_run };
+            let mut staged = scpm_import::testkit::extract_testkit_staged(start, &opts).map_err(Failure::from)?;
             let mut install_summary = None;
             if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
-                let prev_lock = std::fs::read(loaded.root.join(crate::lockfile::LOCK_FILE)).ok();
-                let install_opts = crate::toolchain::install_options();
-                let (res, written_lock) = crate::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts);
+                let prev_lock = std::fs::read(loaded.root.join(scpm_model::lockfile::LOCK_FILE)).ok();
+                let install_opts = scpm_build::toolchain::install_options();
+                let (res, written_lock) =
+                    scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts);
                 let mut summary = match res {
                     Ok(s) => s,
                     Err(e) => {
@@ -92,10 +94,9 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
                     }
                 };
                 staged.report.warnings.extend(summary.warnings.iter().cloned());
-                let refresh_target = Lockfile::read(&loaded.root)
-                    .ok()
-                    .flatten()
-                    .and_then(|lock| crate::toolchain::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj)));
+                let refresh_target = Lockfile::read(&loaded.root).ok().flatten().and_then(|lock| {
+                    scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj))
+                });
                 ide::refresh_for_report(refresh_target, Some(&mut summary), &mut staged.report.warnings);
                 install_summary = Some(summary);
             }
@@ -114,16 +115,19 @@ pub(super) fn import(start: &Path, filter: &[String], json: bool, from: ImportSo
     match from {
         ImportSource::Sbt { force, dry_run, no_catalog, sbt, from_export, write_export } => {
             super::reject_filter(filter, "import")?;
-            let opts = crate::import::ImportOptions { force, dry_run, no_catalog, sbt, from_export, write_export };
-            let report = crate::import::import_sbt(start, &opts).map_err(|e| {
+            let opts =
+                scpm_import::import::ImportOptions { force, dry_run, no_catalog, sbt, from_export, write_export };
+            let report = scpm_import::import::import_sbt(start, &opts).map_err(|e| {
                 let message = e.to_string();
                 match e {
-                    crate::import::ImportError::Invalid(d) => {
+                    scpm_import::import::ImportError::Invalid(d) => {
                         eprintln!("error: {message}");
                         Failure::Config(d)
                     }
-                    crate::import::ImportError::Io(_) | crate::import::ImportError::Sbt(_) => Failure::Command(message),
-                    crate::import::ImportError::Usage(_) => Failure::Usage(message),
+                    scpm_import::import::ImportError::Io(_) | scpm_import::import::ImportError::Sbt(_) => {
+                        Failure::Command(message)
+                    }
+                    scpm_import::import::ImportError::Usage(_) => Failure::Usage(message),
                 }
             })?;
             if json {
@@ -140,8 +144,8 @@ pub(super) fn schema(file: SchemaFile) -> Result<(), Failure> {
     let schema = match file {
         SchemaFile::Workspace => schemars::schema_for!(WorkspaceFile),
         SchemaFile::Module => schemars::schema_for!(ModuleFile),
-        SchemaFile::SingleModule => crate::config::single_module_schema(),
-        SchemaFile::UserConfig => schemars::schema_for!(crate::machine::UserConfigFile),
+        SchemaFile::SingleModule => scpm_model::config::single_module_schema(),
+        SchemaFile::UserConfig => schemars::schema_for!(scpm_resolve::machine::UserConfigFile),
     };
     Ok(render::print_json(&schema)?)
 }
@@ -217,7 +221,7 @@ pub(super) fn install_cmd(
     reset_systems: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load_quiet(start)?;
-    let frozen = frozen || crate::fs_util::in_ci();
+    let frozen = frozen || scpm_fs::fs_util::in_ci();
     let toolchain_jdk_warning = super::check_toolchain_jdk(&ws, frozen)?;
     for s in &systems {
         super::check_system_name(s)?;
@@ -231,7 +235,7 @@ pub(super) fn install_cmd(
     };
     let mut helper_warnings = Vec::new();
     if verify {
-        let helper_report = crate::helpers::verify_cached().map_err(|e| Failure::Command(e.to_string()))?;
+        let helper_report = scpm_jvm::helpers::verify_cached().map_err(|e| Failure::Command(e.to_string()))?;
         if helper_report.repaired > 0 {
             helper_warnings.push(format!(
                 "{} cached helper jar{} did not match the built-in list and {} downloaded again",
@@ -241,13 +245,13 @@ pub(super) fn install_cmd(
             ));
         }
     }
-    let mut opts = crate::toolchain::install_options();
+    let mut opts = scpm_build::toolchain::install_options();
     opts.frozen = frozen;
     opts.verify = verify;
     opts.restore = restore;
     opts.reset_systems = reset_systems;
     opts.upgrade_systems = true;
-    let mut summary = crate::toolchain::install(&ws, &graph, opts)?;
+    let mut summary = scpm_build::toolchain::install(&ws, &graph, opts)?;
     summary.warnings.extend(helper_warnings);
     summary.warnings.splice(0..0, ws.warnings.iter().cloned());
     if let Some(warning) = toolchain_jdk_warning {
@@ -262,7 +266,7 @@ pub(super) fn install_cmd(
         render::print_install_summary(&summary)?;
     }
     if !frozen && let Some(lock) = Lockfile::read(&ws.root).map_err(|e| Failure::Command(e.to_string()))? {
-        let (lock, _) = crate::toolchain::host_projection(&lock)?;
+        let (lock, _) = scpm_build::toolchain::host_projection(&lock)?;
         render::report_refresh(&ide::refresh(&ws, &lock));
     }
     Ok(())
@@ -276,14 +280,15 @@ pub(super) fn why(
     system: Option<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    let host = crate::jdk::host().system.clone();
+    let host = scpm_jvm::jdk::host().system.clone();
     if let Some(s) = &system {
         super::check_system_name(s)?;
     }
     let target = system.unwrap_or_else(|| host.clone());
     // Query-only install: re-locks if stale, restores no JARs (graph needs POMs only,
     // so `why --system S` works offline without cached JARs).
-    let (lock, summary, outside_note) = crate::toolchain::ensure_without_restore(&ws, &graph, false, Some(&target))?;
+    let (lock, summary, outside_note) =
+        scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, Some(&target))?;
     render::report_ensure(&summary);
     let install_notices = summary.notices;
     let selected: Vec<String> =
@@ -339,7 +344,7 @@ pub(super) fn classpath(
     let id = super::select_single_variant(&ws, &graph, Some(target), filter, start, "print the classpath of")?;
     let lock = match &system {
         Some(s) => {
-            let (lock, summary) = crate::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
+            let (lock, summary) = scpm_build::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
             render::report_ensure(&summary);
             lock
         }
@@ -350,7 +355,7 @@ pub(super) fn classpath(
         render::print_json(&files)?;
     } else {
         let mut out = io::stdout().lock();
-        writeln!(out, "{}", crate::jdk::join_classpath(&files))?;
+        writeln!(out, "{}", scpm_jvm::jdk::join_classpath(&files))?;
         out.flush()?;
     }
     Ok(())

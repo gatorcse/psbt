@@ -6,15 +6,15 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
-use crate::config::ModuleFile;
-use crate::coord::Coord;
-use crate::diag::rel_slash_path;
-use crate::graph::Graph;
-use crate::install::InstallSummary;
-use crate::lockfile::Lockfile;
-use crate::version::VersionSpec;
-use crate::workspace::{self, Workspace};
-use crate::yaml_edit;
+use scpm_model::config::ModuleFile;
+use scpm_model::coord::Coord;
+use scpm_model::diag::rel_slash_path;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::version::VersionSpec;
+use scpm_model::workspace::{self, Workspace};
+use scpm_model::yaml_edit;
+use scpm_resolve::install::InstallSummary;
 
 use super::{
     DepScope, DepsError, commit_edits, module_edit_path, parse_module_file, read_or_cached, select_target_modules,

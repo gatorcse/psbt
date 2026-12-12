@@ -5,17 +5,17 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::coord::{Coord, CrossKind};
-use crate::diag::rel_slash_path;
-use crate::graph::Graph;
-use crate::install::{self, InstallSummary};
-use crate::lockfile::Lockfile;
-use crate::semver::MavenVersion;
-use crate::version::VersionSpec;
-use crate::version_scheme;
-use crate::workspace::{self, Module, Workspace};
-use crate::yaml_edit;
+use scpm_fs::cache;
+use scpm_model::coord::{Coord, CrossKind};
+use scpm_model::diag::rel_slash_path;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::semver::MavenVersion;
+use scpm_model::version::VersionSpec;
+use scpm_model::version_scheme;
+use scpm_model::workspace::{self, Module, Workspace};
+use scpm_model::yaml_edit;
+use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
     DepScope, DepsError, ParsedDepArg, ResolverCtx, commit_edits, fetch_common_versions, module_edit_path,
@@ -70,7 +70,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scope = opts.scope.unwrap_or(DepScope::Compile);
     if let Some(sel) = &opts.variant {
-        crate::selector::VariantSelector::parse(sel)
+        scpm_model::selector::VariantSelector::parse(sel)
             .map_err(|e| DepsError::Usage(format!("invalid variant selector `{sel}`: {e}")))?;
     }
 

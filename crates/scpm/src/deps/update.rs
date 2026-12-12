@@ -5,17 +5,17 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::config::VersionScheme;
-use crate::diag::rel_slash_path;
-use crate::filter;
-use crate::graph::Graph;
-use crate::install::{self, InstallSummary};
-use crate::lockfile::Lockfile;
-use crate::version::VersionSpec;
-use crate::version_scheme;
-use crate::workspace::{self, Variant, Workspace};
-use crate::yaml_edit;
+use scpm_fs::cache;
+use scpm_model::config::VersionScheme;
+use scpm_model::diag::rel_slash_path;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::version::VersionSpec;
+use scpm_model::version_scheme;
+use scpm_model::workspace::{self, Variant, Workspace};
+use scpm_model::yaml_edit;
+use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
     DeclTarget, DepGroup, DepsError, ParsedDepArg, ResolverCtx, collect_dep_groups, collect_variant_metadata,

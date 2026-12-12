@@ -8,15 +8,15 @@ use std::time::Duration;
 
 use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
-use crate::compile;
-use crate::filter;
-use crate::graph::Graph;
-use crate::ide;
-use crate::install;
-use crate::lockfile::Lockfile;
-use crate::report::{Event, Mode, Reporter, RunError};
-use crate::testing;
-use crate::workspace::{self, Workspace};
+use scpm_build::compile;
+use scpm_build::report::{Event, Mode, Reporter, RunError};
+use scpm_build::testing;
+use scpm_ide::ide;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::workspace::{self, Workspace};
+use scpm_resolve::install;
 
 pub(super) fn compile(
     start: &Path,
@@ -27,7 +27,7 @@ pub(super) fn compile(
     frozen: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     if tests {
@@ -42,7 +42,7 @@ pub(super) fn compile(
     let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &super::run_id()));
     reporter.emit(Event::RunStart { run: super::run_id(), command: "compile".into() });
     let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
-        report_helper_notice(crate::helpers::Helper::CompileWorker);
+        report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let result = compile::compile(&tc, &graph, &selected, compile::Scope { tests, runtime: false }, &handle);
         handle.shutdown();
@@ -78,7 +78,7 @@ pub(super) fn test(
     frozen: bool,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     if !print_command {
@@ -117,7 +117,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // A foreground worker, as design §3.2 has it for CI, whether or not the CI system sets
     // `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would idle on
     // after the build.
-    crate::daemon::disable();
+    scpm_jvm::daemon::disable();
     let (ws, graph) = super::load(start)?;
     super::maybe_print_test_dep_notice(&ws, json);
     let selected = filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?;
@@ -125,11 +125,11 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock this only
     // restores from the lock, so it never runs the resolver. Frozen also leaves IDE files alone.
     let installed = if let Some(msg) =
-        crate::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
+        scpm_jvm::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
     {
         Err(RunError::new(msg).in_file(ws.settings_file()))
     } else {
-        match crate::toolchain::ensure(&ws, &graph, true) {
+        match scpm_build::toolchain::ensure(&ws, &graph, true) {
             Ok((lock, summary)) => {
                 render::report_ensure(&summary);
                 Ok(lock)
@@ -179,7 +179,7 @@ pub(super) fn run_main(
     args: Vec<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     let id = super::select_single_variant(&ws, &graph, target, filter, start, "run")?;
@@ -232,12 +232,12 @@ pub(super) fn console(
     args: Vec<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || crate::fs_util::in_ci())? {
+    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
         eprintln!("warning: {warning}");
     }
     let id = super::select_single_variant(&ws, &graph, target, filter, start, "start a console for")?;
     let v = ws.variant(&id).expect("selected ids exist");
-    if v.platform != crate::platform::Platform::Jvm {
+    if v.platform != scpm_model::platform::Platform::Jvm {
         return Err(Failure::Usage(format!(
             "`{}` targets {} (`scpm console` only supports JVM variants)",
             v.id, v.platform
@@ -251,7 +251,7 @@ pub(super) fn console(
     {
         let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
         // Build output goes to stderr only; stdout and stdin belong to the REPL.
-        report_helper_notice(crate::helpers::Helper::CompileWorker);
+        report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
         let reporter = Arc::new(Reporter::new(Mode::Text, &ws.root, &super::run_id()));
         let handle = compile::WorkerHandle::new(&tc, reporter.clone());
         let target: BTreeSet<String> = [v.id.clone()].into();
@@ -266,8 +266,8 @@ pub(super) fn console(
     if let Some(port) = debug {
         extra_jvm_options.push(testing::jdwp_option(port));
     }
-    let opts = crate::console::ConsoleOptions { tests, extra_jvm_options: &extra_jvm_options, args: &args };
-    match crate::console::exec_console(&tc, v, &opts) {
+    let opts = scpm_build::console::ConsoleOptions { tests, extra_jvm_options: &extra_jvm_options, args: &args };
+    match scpm_build::console::exec_console(&tc, v, &opts) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
         Err(e) => Err(Failure::Command(e.to_string())),
@@ -365,7 +365,7 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
 pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
     match action {
         DaemonAction::Ls => {
-            let daemons = crate::daemon::list();
+            let daemons = scpm_jvm::daemon::list();
             if json {
                 render::print_json(&daemons)?;
             } else if daemons.is_empty() {
@@ -395,7 +395,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
             Ok(())
         }
         DaemonAction::Stop { force } => {
-            let (n, failed) = crate::daemon::stop_all(force, |msg| eprintln!("{msg}"));
+            let (n, failed) = scpm_jvm::daemon::stop_all(force, |msg| eprintln!("{msg}"));
             if json {
                 render::print_json(&serde_json::json!({"stopped": n, "failed": failed}))?;
             } else {
@@ -404,7 +404,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
             if failed.is_empty() { Ok(()) } else { Err(Failure::Silent) }
         }
         DaemonAction::Logs { tail } => {
-            let Some(log) = crate::daemon::logs().into_iter().next() else {
+            let Some(log) = scpm_jvm::daemon::logs().into_iter().next() else {
                 return Err(Failure::Command("no daemon logs".into()));
             };
             let text =
@@ -428,23 +428,23 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
                 return Err(Failure::Usage("--interval must be a positive finite number".into()));
             }
             if json {
-                render::print_json(&crate::daemon::top::collect_snapshot())?;
+                render::print_json(&scpm_jvm::daemon::top::collect_snapshot())?;
                 Ok(())
             } else {
-                crate::daemon::top::run(interval, once).map_err(Failure::Output)
+                scpm_jvm::daemon::top::run(interval, once).map_err(Failure::Output)
             }
         }
         DaemonAction::Serve { key, classpath, jvm_options } => {
-            crate::daemon::serve(crate::daemon::ServeArgs { key, classpath, jvm_options })
+            scpm_jvm::daemon::serve(scpm_jvm::daemon::ServeArgs { key, classpath, jvm_options })
                 .map_err(|e| Failure::Command(e.to_string()))
         }
     }
 }
 
 pub(super) fn bsp(start: PathBuf) -> Result<(), Failure> {
-    report_helper_notice(crate::helpers::Helper::CompileWorker);
-    report_helper_notice(crate::helpers::Helper::TestRunner);
-    match crate::bsp::serve(start) {
+    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
+    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
+    match scpm_ide::bsp::serve(start) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
         Err(e) => Err(Failure::Command(e.to_string())),
@@ -452,8 +452,8 @@ pub(super) fn bsp(start: PathBuf) -> Result<(), Failure> {
 }
 
 pub(super) fn mcp(start: PathBuf) -> Result<(), Failure> {
-    report_helper_notice(crate::helpers::Helper::CompileWorker);
-    report_helper_notice(crate::helpers::Helper::TestRunner);
+    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
+    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
     crate::mcp::serve(start).map_err(|e| Failure::Command(e.to_string()))?;
     Ok(())
 }
@@ -473,21 +473,21 @@ pub(super) fn doctor(start: &Path, json: bool) -> Result<(), Failure> {
 pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Result<(), Failure> {
     match action {
         WorktreeAction::Add { path, branch, new_branch, force_branch, detach, no_seed, from } => {
-            let report = crate::worktree::add(
+            let report = scpm_build::worktree::add(
                 start,
-                &crate::worktree::AddOptions { path, branch, new_branch, force_branch, detach, no_seed, from },
+                &scpm_build::worktree::AddOptions { path, branch, new_branch, force_branch, detach, no_seed, from },
             )?;
             if json {
                 render::print_json(&report)?;
             } else {
                 let mut out = std::io::stdout().lock();
-                out.write_all(crate::worktree::render_add(&report).as_bytes())?;
+                out.write_all(scpm_build::worktree::render_add(&report).as_bytes())?;
                 out.flush()?;
             }
             Ok(())
         }
         WorktreeAction::Prune { dry_run } => {
-            let report = crate::worktree::prune(start, crate::worktree::PruneOptions { dry_run })?;
+            let report = scpm_build::worktree::prune(start, scpm_build::worktree::PruneOptions { dry_run })?;
             for w in &report.warnings {
                 eprintln!("warning: {w}");
             }
@@ -495,7 +495,7 @@ pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Resu
                 render::print_json(&report)?;
             } else {
                 let mut out = std::io::stdout().lock();
-                out.write_all(crate::worktree::render_prune(&report).as_bytes())?;
+                out.write_all(scpm_build::worktree::render_prune(&report).as_bytes())?;
                 out.flush()?;
             }
             Ok(())
@@ -528,7 +528,7 @@ fn compile_variant_for_launch(
         reporter.emit(Event::RunStart { run: super::run_id(), command: command.into() });
     }
     let handle = compile::WorkerHandle::new(tc, reporter.clone());
-    report_helper_notice(crate::helpers::Helper::CompileWorker);
+    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     let target: BTreeSet<String> = [variant_id.to_string()].into();
     let compiled = compile::compile(tc, graph, &target, scope, &handle);
     // Stop the compile worker handle before launching or printing the command.
@@ -583,11 +583,11 @@ fn print_test_command(
         )));
     };
     let runner_cp = testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?;
-    report_helper_notice(crate::helpers::Helper::TestRunner);
+    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
     compile_variant_for_launch(&tc, graph, &v.id, compile::Scope { tests: true, runtime: true }, "test", json)?;
     let mut classpath = runner_cp;
     classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
-    let java = crate::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
+    let java = scpm_jvm::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
     let joined = std::env::join_paths(&classpath).map_err(|e| Failure::Command(e.to_string()))?;
     let mut cmd_args = v.jvm_options.clone();
     cmd_args.extend(extra_jvm_options);
@@ -595,9 +595,9 @@ fn print_test_command(
     cmd_args.push(joined.to_string_lossy().into_owned());
     cmd_args.push("scpm.testrunner.Main".into());
     let test_cwd = ws.test_working_dir(v);
-    let params = crate::rpc::test_runner::RunParams {
+    let params = scpm_jvm::rpc::test_runner::RunParams {
         target: v.id.clone(),
-        test_classes_dirs: vec![crate::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
+        test_classes_dirs: vec![scpm_model::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
         frameworks: Vec::new(),
         filters: suites,
         test_names: tests,
@@ -658,8 +658,8 @@ fn compile_and_test(
     }
 }
 
-fn report_helper_notice(helper: crate::helpers::Helper) {
-    if let Ok(jars) = crate::worker::helper_jars(helper)
+fn report_helper_notice(helper: scpm_jvm::helpers::Helper) {
+    if let Ok(jars) = scpm_jvm::worker::helper_jars(helper)
         && let Some(n) = jars.notice
     {
         eprintln!("note: {n}");
@@ -672,7 +672,7 @@ fn install_error_is_lockfile(e: &install::InstallError) -> bool {
             true
         }
         install::InstallError::Systems(msg) | install::InstallError::Resolve(msg) => {
-            msg.starts_with(crate::lockfile::LOCK_FILE)
+            msg.starts_with(scpm_model::lockfile::LOCK_FILE)
         }
         install::InstallError::WithNotice { error, .. } => install_error_is_lockfile(error),
         _ => false,
@@ -681,7 +681,7 @@ fn install_error_is_lockfile(e: &install::InstallError) -> bool {
 
 fn run_error_from_install(e: &install::InstallError) -> RunError {
     let err = RunError::new(e.to_string());
-    if install_error_is_lockfile(e) { err.in_file(crate::lockfile::LOCK_FILE) } else { err }
+    if install_error_is_lockfile(e) { err.in_file(scpm_model::lockfile::LOCK_FILE) } else { err }
 }
 
 fn run_error_from_compile(e: &compile::CompileError) -> RunError {

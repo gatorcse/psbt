@@ -6,11 +6,11 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::foreign::{self, Locations};
-use crate::install::{self, InstallError};
-use crate::machine::{Machine, ProxySettings};
-use crate::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
-use crate::workspace::Workspace;
+use scpm_model::workspace::Workspace;
+use scpm_resolve::foreign::{self, Locations};
+use scpm_resolve::install::{self, InstallError};
+use scpm_resolve::machine::{Machine, ProxySettings};
+use scpm_resolve::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,13 +122,13 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     );
     // A single-module project keeps its repositories in scpm.yaml.
     let file = ws.settings_file();
-    if file != crate::config::WORKSPACE_FILE {
+    if file != scpm_model::config::WORKSPACE_FILE {
         for repo in &mut e.repositories {
-            if let Some(c) = repo.credentials.as_mut().filter(|c| c.source == crate::config::WORKSPACE_FILE) {
+            if let Some(c) = repo.credentials.as_mut().filter(|c| c.source == scpm_model::config::WORKSPACE_FILE) {
                 c.source = file.to_string();
             }
             for note in &mut repo.notes {
-                *note = note.replace(crate::config::WORKSPACE_FILE, file);
+                *note = note.replace(scpm_model::config::WORKSPACE_FILE, file);
             }
         }
     }
@@ -182,7 +182,7 @@ fn build(
             {
                 notes.push(format!(
                     "the credentials in {} are not sent to the mirror, which is another host",
-                    crate::config::WORKSPACE_FILE
+                    scpm_model::config::WORKSPACE_FILE
                 ));
             }
             if let Some(note) = machine.skipped_credential(repo, repos) {
@@ -224,7 +224,7 @@ fn build(
             .warnings
             .iter()
             .cloned()
-            .chain(clashes.iter().map(crate::diag::Diagnostic::with_help_inline))
+            .chain(clashes.iter().map(scpm_model::diag::Diagnostic::with_help_inline))
             .collect(),
     }
 }
