@@ -770,10 +770,10 @@ fn groups_rename_error_and_also_serves_routing() {
     assert!(!vendor_reqs.iter().any(|p| p.contains("org/fix")), "restore leaked org.fix: {vendor_reqs:?}");
 }
 
-fn resolution_keys(res: &scpm_resolve::install::Resolution) -> Vec<String> {
+fn resolution_keys(res: &scpm_resolve::resolver::Resolution) -> Vec<String> {
     match res {
-        scpm_resolve::install::Resolution::Merged(list) => list.iter().map(|(a, _)| a.key.clone()).collect(),
-        scpm_resolve::install::Resolution::BySystem(m) => m.values().flatten().map(|a| a.key.clone()).collect(),
+        scpm_resolve::resolver::Resolution::Merged(list) => list.iter().map(|(a, _)| a.key.clone()).collect(),
+        scpm_resolve::resolver::Resolution::BySystem(m) => m.values().flatten().map(|a| a.key.clone()).collect(),
     }
 }
 

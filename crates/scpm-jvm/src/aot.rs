@@ -3,19 +3,19 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
 use crate::helpers::Helper;
-use crate::worker::{Java, Spawn};
+use crate::jdk::{Java, kill_process_group};
 use scpm_fs::fs_util;
 
 /// Project Leyden AOT ergonomics (`-XX:AOTCacheOutput` / `-XX:AOTCache`) arrived in JDK 25 (JEP 514).
@@ -535,16 +535,32 @@ fn ambient_java_options(clear_env: bool) -> Vec<(&'static str, String)> {
         .collect()
 }
 
+/// Borrowed launch inputs needed to key and train an AOT archive without coupling to `worker::Spawn`.
+pub(crate) struct TrainSpec<'a> {
+    pub helper: Helper,
+    pub main: &'a str,
+    pub jvm_options: &'a [String],
+    pub env: &'a [(OsString, OsString)],
+    pub cwd: Option<&'a Path>,
+    pub clear_env: bool,
+    pub cancel: Option<&'a AtomicBool>,
+}
+
 /// Returns an existing or freshly trained AOT archive for `spec`, or `None` when AOT is
 /// ineligible, disabled, cancelled, currently being trained by another worker, or training failed.
-pub fn prepare_cache(spec: &Spawn<'_>, java: &Java, java_flags: &[&str], classpath: &[PathBuf]) -> Option<AotArchive> {
+pub(crate) fn prepare_cache(
+    spec: &TrainSpec<'_>,
+    java: &Java,
+    java_flags: &[&str],
+    classpath: &[PathBuf],
+) -> Option<AotArchive> {
     let dir = cache_dir()?;
     prepare_cache_in(&dir, spec, java, java_flags, classpath)
 }
 
 fn prepare_cache_in(
     dir: &Path,
-    spec: &Spawn<'_>,
+    spec: &TrainSpec<'_>,
     java: &Java,
     java_flags: &[&str],
     classpath: &[PathBuf],
@@ -555,12 +571,12 @@ fn prepare_cache_in(
 fn prepare_cache_in_with(
     enabled: bool,
     dir: &Path,
-    spec: &Spawn<'_>,
+    spec: &TrainSpec<'_>,
     java: &Java,
     java_flags: &[&str],
     classpath: &[PathBuf],
 ) -> Option<AotArchive> {
-    let helper = spec.aot?;
+    let helper = spec.helper;
     if spec.cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return None;
     }
@@ -606,7 +622,7 @@ fn prepare_cache_in_with(
 }
 
 fn kill_process_tree(child: &mut Child) {
-    crate::worker::kill_process_group(child.id());
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -618,7 +634,7 @@ fn train_cache(
     lock_path: &Path,
     helper: Helper,
     key: &str,
-    spec: &Spawn<'_>,
+    spec: &TrainSpec<'_>,
     java: &Java,
     java_flags: &[&str],
     classpath: &[PathBuf],
@@ -1002,19 +1018,13 @@ mod tests {
         let jar = dummy_jar(tmp.path(), "app.jar", b"jar-bytes");
         let cp = vec![jar];
         let jvm_opts: Vec<String> = Vec::new();
-        let spec = Spawn {
-            name: "compile-worker",
-            classpath: &cp,
+        let spec = TrainSpec {
+            helper: Helper::CompileWorker,
             main: "scpm.worker.Main",
             jvm_options: &jvm_opts,
-            env: Vec::new(),
+            env: &[],
             cwd: None,
-            log_file: None,
-            initialize: true,
-            own_process_group: false,
             clear_env: true,
-            java: Some(j25.clone()),
-            aot: Some(Helper::CompileWorker),
             cancel: None,
         };
         let key = cache_key(&CacheKeyInput {

@@ -3,16 +3,25 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::compile::CompileError;
 use scpm_fs::cache;
 use scpm_jvm::helpers::Helper;
 use scpm_jvm::jdk;
-use scpm_jvm::worker;
+use scpm_jvm::worker::{self, WorkerError};
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::{Variant, Workspace};
 use scpm_resolve::install::{self, InstallError, InstallOptions, InstallSummary};
+
+#[derive(Debug, thiserror::Error)]
+pub enum CompileError {
+    #[error(transparent)]
+    Install(#[from] InstallError),
+    #[error(transparent)]
+    Worker(#[from] WorkerError),
+    #[error("{0}")]
+    Setup(String),
+}
 
 /// Default [`InstallOptions`] pre-populated with the JVM helper boot closures.
 pub fn install_options() -> InstallOptions {

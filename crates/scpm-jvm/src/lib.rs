@@ -4,6 +4,7 @@
 pub mod aot;
 pub mod classfile;
 pub mod daemon;
+pub mod error;
 pub mod helpers;
 pub mod jdk;
 pub mod rpc;

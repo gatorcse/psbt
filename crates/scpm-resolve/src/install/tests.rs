@@ -6,6 +6,7 @@ use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
 use super::*;
 use crate::fetch::{self as net_fetch};
 use crate::repo::Auth;
+use crate::resolver::{Resolution, ResolvedArtifact};
 use scpm_fs::fs_util;
 use scpm_model::lockfile::{ArtifactLock, ClasspathKind};
 
@@ -346,14 +347,14 @@ fn resolutions_become_locked_classpaths() {
     let merged =
         Resolution::Merged(vec![(art("g:a:1"), None), (art("g:n:1:linux-x86_64"), Some(vec!["linux-x86_64".into()]))]);
     let u = |id: &str| UpstreamTarget { variant: id.into(), test: false };
-    let cp = merged.classpath(vec![u("util@jvm-3")]);
+    let cp = resolution_classpath(&merged, vec![u("util@jvm-3")]);
     assert_eq!(cp.project("linux-x86_64").len(), 3);
     assert_eq!(cp.project("linux-aarch64").len(), 2);
     assert_eq!(cp.common().len(), 2, "the module and g:a:1");
     let by = Resolution::BySystem(
         [("linux-x86_64".to_string(), vec![art("g:a:1")]), ("macos-aarch64".to_string(), vec![])].into(),
     );
-    let cp = by.classpath(vec![u("util@jvm-3")]);
+    let cp = resolution_classpath(&by, vec![u("util@jvm-3")]);
     assert_eq!(cp.project("macos-aarch64"), [ClasspathEntry::Module { module: "util@jvm-3".into(), test: false }]);
     assert_eq!(by.artifacts().len(), 1);
 }

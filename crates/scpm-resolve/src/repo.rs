@@ -400,8 +400,26 @@ pub fn insecure_credential_origins(repos: &[Repo]) -> Vec<String> {
 /// A repository reached at `repo`'s plain-HTTP origin without `allowInsecureCredentials`: it
 /// would get any credentials coursier has for that origin.
 pub fn closed_http_peer<'a>(repo: &Repo, repos: &'a [Repo]) -> Option<&'a Repo> {
-    let origin = repo.origin().filter(|_| is_plain_http(repo.fetch_url())).map(crate::machine::comparable_url)?;
-    repos.iter().find(|r| !r.opted_in() && r.origin().map(crate::machine::comparable_url).as_ref() == Some(&origin))
+    let origin = repo.origin().filter(|_| is_plain_http(repo.fetch_url())).map(comparable_url)?;
+    repos.iter().find(|r| !r.opted_in() && r.origin().map(comparable_url).as_ref() == Some(&origin))
+}
+
+/// `url` with its scheme and host lower-cased and without a default port (`:443` for `https`,
+/// `:80` for `http`), so `mirrorOf` URL prefixes match however the origin is written. The path
+/// keeps its case: `/Releases/` and `/releases/` may be different repositories.
+pub(crate) fn comparable_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
+    let scheme = scheme.to_ascii_lowercase();
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let authority = authority.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "https" => ":443",
+        "http" => ":80",
+        _ => "",
+    };
+    let authority = authority.strip_suffix(default).filter(|_| !default.is_empty()).unwrap_or(&authority);
+    format!("{scheme}://{authority}{tail}")
 }
 
 /// How to give `peer` an opt-in. Reached through a user config mirror, the mirror's own opt-in
@@ -473,7 +491,7 @@ pub fn credential_sources(
             })
         })
         .collect();
-    let origin_of = |r: &Repo| r.origin().map(crate::machine::comparable_url);
+    let origin_of = |r: &Repo| r.origin().map(comparable_url);
     // Each origin with credentials, and the first repository that has them.
     let mut origins: Vec<(String, usize)> = Vec::new();
     let mut clashed: Vec<String> = Vec::new();
@@ -762,5 +780,12 @@ mod tests {
         let bearer = Auth::Bearer("tok3n".into());
         let shown = format!("{basic:?} {bearer:?}");
         assert!(shown.contains("alice") && !shown.contains("hunter2") && !shown.contains("tok3n"), "{shown}");
+    }
+
+    #[test]
+    fn comparable_url_normalizes_scheme_host_and_default_ports() {
+        assert_eq!(comparable_url("HTTPS://H.example:443"), "https://h.example");
+        assert_eq!(comparable_url("HTTPS://H.example:443/Releases/"), "https://h.example/Releases/");
+        assert_eq!(comparable_url("HTTP://H.example:80/m/"), "http://h.example/m/");
     }
 }

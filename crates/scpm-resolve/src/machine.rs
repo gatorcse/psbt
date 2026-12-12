@@ -11,7 +11,7 @@ use std::sync::OnceLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::repo::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret};
+use crate::repo::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret, comparable_url};
 use scpm_model::diag::{Diagnostic, Diagnostics};
 
 /// Names the user config file, replacing the default location.
@@ -701,24 +701,6 @@ fn ambiguous_path(path: &str) -> bool {
             let s = s.to_ascii_lowercase().replace("%2e", ".");
             s == "." || s == ".."
         })
-}
-
-/// `url` with its scheme and host lower-cased and without a default port (`:443` for `https`,
-/// `:80` for `http`), so `mirrorOf` URL prefixes match however the origin is written. The path
-/// keeps its case: `/Releases/` and `/releases/` may be different repositories.
-pub(crate) fn comparable_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else { return url.to_string() };
-    let scheme = scheme.to_ascii_lowercase();
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, tail) = rest.split_at(end);
-    let authority = authority.to_ascii_lowercase();
-    let default = match scheme.as_str() {
-        "https" => ":443",
-        "http" => ":80",
-        _ => "",
-    };
-    let authority = authority.strip_suffix(default).filter(|_| !default.is_empty()).unwrap_or(&authority);
-    format!("{scheme}://{authority}{tail}")
 }
 
 /// An `http(s)://host[:port][/path]` URL without credentials in it. No error repeats the URL:
