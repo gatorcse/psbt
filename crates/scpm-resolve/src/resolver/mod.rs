@@ -30,7 +30,7 @@ pub struct ResolveRequest {
     pub forced: Vec<String>,
     pub jdk_version: Option<String>,
     /// Native mappings (design §5.4).
-    pub natives: Vec<crate::natives::NativeSpec>,
+    pub natives: Vec<scpm_model::natives::NativeSpec>,
 }
 
 pub type ResolveOutcome = (crate::install::Resolution, Vec<EvictionInfo>);

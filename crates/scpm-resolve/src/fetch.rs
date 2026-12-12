@@ -20,11 +20,11 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::fs_util::{self, FileLockError, FileStamp};
 use crate::machine::{ProxyChoice, ProxySettings};
 use crate::repo::{Auth, user_agent};
+use scpm_fs::fs_util::{self, FileLockError, FileStamp};
 
-pub use crate::fs_util::sha256_file;
+pub use scpm_fs::fs_util::sha256_file;
 
 /// One file to make present in the cache.
 #[derive(Debug, Clone)]
@@ -393,7 +393,7 @@ async fn download_all(
     for t in tasks {
         out.push(t.await.expect("download task panicked"));
     }
-    let attempted = crate::lock(&attempted).clone();
+    let attempted = scpm_fs::lock(&attempted).clone();
     (out, attempted)
 }
 
@@ -426,7 +426,7 @@ async fn fetch_with_fallbacks(
         format!("{} was not asked: {why}", source.url)
     };
     let count = |source: &FetchItem| {
-        *crate::lock(attempted).entry(host_of(&source.url)).or_default() += 1;
+        *scpm_fs::lock(attempted).entry(host_of(&source.url)).or_default() += 1;
     };
     let not_found = |r: &Result<Fetched, FetchError>| matches!(r, Err(FetchError::Http { status: 404 | 410, .. }));
     let mut skipped: Vec<String> = Vec::new();

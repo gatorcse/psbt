@@ -6,7 +6,7 @@ on:
       - schema/**
       - crates/scpm/src/cli/**
       - crates/scpm-model/src/config.rs
-      - crates/scpm/src/machine.rs
+      - crates/scpm-resolve/src/machine.rs
       - mise.toml
       - .github/workflows/docs.yml
   push:
@@ -16,7 +16,7 @@ on:
       - schema/**
       - crates/scpm/src/cli/**
       - crates/scpm-model/src/config.rs
-      - crates/scpm/src/machine.rs
+      - crates/scpm-resolve/src/machine.rs
       - mise.toml
       - .github/workflows/docs.yml
   workflow_dispatch:

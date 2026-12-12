@@ -11,8 +11,8 @@ use std::sync::OnceLock;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::diag::{Diagnostic, Diagnostics};
 use crate::repo::{self, CredentialsFrom, Mirror, Repo, RepoCredentials, Secret};
+use scpm_model::diag::{Diagnostic, Diagnostics};
 
 /// Names the user config file, replacing the default location.
 pub const USER_CONFIG_ENV: &str = "SCPM_CONFIG";

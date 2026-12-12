@@ -555,7 +555,7 @@ The POMs Rust skipped are not missing from anything that needs them. Coursier fe
 
 #### 5.2.1 The resolver sidecar
 
-> Status: **Superseded by `rustier` in-process resolution**: the JVM `worker/resolver` sidecar and `worker/helpers.txt` have been replaced by the pure-Rust `rustier` library in `crates/scpm/src/resolver/`, keeping the same resolution, universal locking, routing, native mapping, credentials, proxy, TLS, and eviction semantics without a JVM process. Historical Phase 1–3 rationale below is preserved for context.
+> Status: **Superseded by `rustier` in-process resolution**: the JVM `worker/resolver` sidecar and `worker/helpers.txt` have been replaced by the pure-Rust `rustier` library in `crates/scpm-resolve/src/resolver/`, keeping the same resolution, universal locking, routing, native mapping, credentials, proxy, TLS, and eviction semantics without a JVM process. Historical Phase 1–3 rationale below is preserved for context.
 
 The sidecar replaces `cs` for everything that resolves: re-locks, boot entries, `why`, and version listing. The Rust fetcher keeps restoring from the lock (§5.2), and no frozen CI run starts the sidecar.
 

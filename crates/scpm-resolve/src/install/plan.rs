@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::coord::Coord;
-use crate::fs_util;
-use crate::graph::Graph;
-use crate::lockfile::{BootSpec, ClasspathEntry, ClasspathKind, Lockfile};
-use crate::platform::Platform;
 use crate::repo::Repo;
 use crate::resolver::ResolveRequest;
-use crate::workspace::{Dependency, Scope, Variant, Workspace};
+use scpm_fs::fs_util;
+use scpm_model::coord::Coord;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{BootSpec, ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::platform::Platform;
+use scpm_model::workspace::{Dependency, Scope, Variant, Workspace};
 
 use super::lock::interval_contains;
 use super::{InstallError, LockContext, ZINC_VERSION, collapsed_upstream_variants, upstream_by_distance};
@@ -34,7 +34,7 @@ pub fn compiler_scala(ws: &Workspace, v: &Variant) -> String {
 /// Boot entry name of the compiler bridge for a Scala version. The Scala 2 bridge comes from
 /// Zinc, so its name carries the Zinc version and a Zinc upgrade re-resolves it.
 pub fn bridge_boot(scala: &str) -> String {
-    if crate::coord::scala_binary_version(scala) == "3" {
+    if scpm_model::coord::scala_binary_version(scala) == "3" {
         format!("compiler-bridge@{scala}")
     } else {
         format!("compiler-bridge@{scala}+zinc-{ZINC_VERSION}")
@@ -255,7 +255,7 @@ fn workspace_forced_overrides(ws: &Workspace, v: &Variant) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveRequest {
+pub fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveRequest {
     let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
     for p in &v.compiler_plugins {
         add_dependency(&mut req, v, p);
@@ -272,13 +272,7 @@ pub(crate) fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveR
 
 /// The joint coursier request for one classpath of a variant: its own dependencies in the
 /// classpath's scopes plus what its upstream variants contribute (design §5.4).
-pub(crate) fn classpath_request(
-    ws: &Workspace,
-    graph: &Graph,
-    v: &Variant,
-    kind: ClasspathKind,
-    jdk: &str,
-) -> ResolveRequest {
+pub fn classpath_request(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind, jdk: &str) -> ResolveRequest {
     let mut req = ResolveRequest { jdk_version: Some(jdk.to_string()), ..Default::default() };
     for dep in v.dependencies.iter().filter(|d| kind.own_scopes().contains(&d.scope)) {
         add_dependency(&mut req, v, dep);
@@ -323,7 +317,7 @@ pub(super) fn host_native_warnings(
     graph: &Graph,
     lock: &Lockfile,
     host: &str,
-    table: &crate::natives::Table,
+    table: &scpm_model::natives::Table,
 ) -> Vec<String> {
     if lock.native_mappings != Some(table.version) || !lock.systems.iter().any(|s| s == host) {
         return Vec::new();
@@ -357,8 +351,8 @@ pub(super) fn host_native_warnings(
                         "{key} has no native jar for {host} (`{c}`) in {}: the repository didn't serve it when \
                          {id} was locked, so {id} runs without it here\n  help: once the repository (or the mirror \
                          you reach it through) serves it, remove {id} from {} and run `scpm install`",
-                        crate::lockfile::LOCK_FILE,
-                        crate::lockfile::LOCK_FILE,
+                        scpm_model::lockfile::LOCK_FILE,
+                        scpm_model::lockfile::LOCK_FILE,
                     );
                     if !out.contains(&w) {
                         out.push(w);
@@ -376,7 +370,7 @@ pub(super) fn host_native_warnings(
 pub(super) fn hand_declared_native_notes(
     ws: &Workspace,
     stale: &[String],
-    table: &crate::natives::Table,
+    table: &scpm_model::natives::Table,
 ) -> Vec<String> {
     let ws_overridden: BTreeSet<&str> =
         ws.config.lock.native_classifiers.iter().flatten().map(|n| n.module.as_str()).collect();
@@ -398,7 +392,7 @@ pub(super) fn hand_declared_native_notes(
             if ws_overridden.contains(module.as_str()) || variant_overridden.contains(&module) {
                 continue;
             }
-            if let Some(mapping) = crate::natives::covered_by(table, &module, &dep.version, classifier) {
+            if let Some(mapping) = scpm_model::natives::covered_by(table, &module, &dep.version, classifier) {
                 let covered = mapping.iter().map(|(s, c)| format!("{s}: {c}")).collect::<Vec<_>>().join(", ");
                 let note = format!(
                     "{id}: `{module}` declares `classifier: {classifier}`, which scpm's built-in native mapping for \
@@ -417,7 +411,12 @@ pub(super) fn hand_declared_native_notes(
 /// The native mappings for one classpath of a JVM variant (design §5.4): its dependencies'
 /// `natives:` (the variant's own, then upstream ones), then `lock.nativeClassifiers`, each
 /// replacing the built-in mapping for its module.
-fn native_specs(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind) -> Vec<crate::natives::NativeSpec> {
+fn native_specs(
+    ws: &Workspace,
+    graph: &Graph,
+    v: &Variant,
+    kind: ClasspathKind,
+) -> Vec<scpm_model::natives::NativeSpec> {
     if v.platform != Platform::Jvm {
         return Vec::new();
     }
@@ -440,14 +439,14 @@ fn native_specs(ws: &Workspace, graph: &Graph, v: &Variant, kind: ClasspathKind)
     for n in ws.config.lock.native_classifiers.iter().flatten() {
         overrides.push((n.module.clone(), n.natives.clone()));
     }
-    crate::natives::specs(&crate::natives::BUILT_IN, &overrides)
+    scpm_model::natives::specs(&scpm_model::natives::BUILT_IN, &overrides)
 }
 
 /// Boot closures (compiler, bridge, and for Scala 3.8+, the separate REPL) for a Scala version.
 /// The Scala 2 bridge comes from Zinc, so its name carries the Zinc version and a Zinc upgrade
 /// re-resolves it.
 pub(super) fn boot_roots(full: &str) -> Vec<BootSpec> {
-    let binary = crate::coord::scala_binary_version(full);
+    let binary = scpm_model::coord::scala_binary_version(full);
     let root = |name: String, root: String, transitive: bool| BootSpec {
         name,
         roots: vec![root],

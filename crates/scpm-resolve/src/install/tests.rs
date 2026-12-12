@@ -5,14 +5,14 @@ use super::lock::NativeFindings;
 use super::plan::{JAVA_ONLY_SCALA, boot_roots, semanticdb_version};
 use super::*;
 use crate::fetch::{self as net_fetch};
-use crate::fs_util;
-use crate::lockfile::{ArtifactLock, ClasspathKind};
 use crate::repo::Auth;
+use scpm_fs::fs_util;
+use scpm_model::lockfile::{ArtifactLock, ClasspathKind};
 
 #[test]
 fn upstreams_by_distance_not_global_order() {
-    use crate::graph::{Edge, Graph};
-    use crate::workspace::Scope;
+    use scpm_model::graph::{Edge, Graph};
+    use scpm_model::workspace::Scope;
     let e = |from: &str, to: &str| Edge { from: from.into(), to: to.into(), scope: Scope::Compile, target_test: false };
     // R depends on A and B; B depends on C. A is nearer than C whatever the global order.
     let graph = Graph {
@@ -31,7 +31,7 @@ fn boot_list(keys: &[&str]) -> Classpath {
 }
 
 fn test_host() -> Host {
-    Host { system: crate::system::own(), jdk: None, note: None }
+    Host { system: scpm_model::system::own(), jdk: None, note: None }
 }
 
 fn header(systems: &[&str], default_systems: Option<u32>) -> Lockfile {
@@ -67,7 +67,7 @@ fn the_system_set_comes_from_config_then_the_header_then_the_default() {
         let chosen = lock_context(&ws, prev, reset, explicit);
         (chosen.ctx, chosen.note)
     };
-    let standard = crate::system::DEFAULT_SYSTEMS;
+    let standard = scpm_model::system::DEFAULT_SYSTEMS;
     // A new lock: the standard set (default set 1).
     let (c, note) = ctx(&Lockfile::default(), false, false);
     assert_eq!((c.default_systems, note), (Some(1), None));
@@ -94,7 +94,7 @@ fn the_system_set_comes_from_config_then_the_header_then_the_default() {
         "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\nlock:\n  systems: [macos-aarch64, linux-aarch64, macos-aarch64]\n  jdk: 21\n",
     )
     .unwrap();
-    let ws = crate::workspace::load(dir.path()).unwrap();
+    let ws = scpm_model::workspace::load(dir.path()).unwrap();
     let ChosenSystems { ctx, note, .. } = lock_context(&ws, &newer, false, true);
     assert_eq!(note, None);
     assert_eq!(
@@ -116,7 +116,7 @@ fn native_classifiers_must_be_plain_names() {
             format!("dependencies:\n  g:x: {{version: '1', natives: {{linux-x86_64: {bad}}}}}\n"),
         )
         .unwrap();
-        let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
+        let err = scpm_model::workspace::load(dir.path()).unwrap_err().to_string();
         assert!(err.contains("natives: invalid classifier"), "{bad}: {err}");
         std::fs::write(dir.path().join("modules/a/scpm.yaml"), "{}\n").unwrap();
         std::fs::write(
@@ -126,7 +126,7 @@ fn native_classifiers_must_be_plain_names() {
             ),
         )
         .unwrap();
-        let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
+        let err = scpm_model::workspace::load(dir.path()).unwrap_err().to_string();
         assert!(err.contains("lock.nativeClassifiers[0].natives") && err.contains("invalid classifier"), "{err}");
     }
 }
@@ -138,7 +138,10 @@ fn missing_native_jars_are_noted() {
     let art = |k: &str| ResolvedArtifact { key: k.into(), file: PathBuf::from(k), url: String::new() };
     let systems: Vec<String> = ["linux-aarch64", "linux-x86_64", "macos-aarch64"].map(String::from).to_vec();
     let epoll = "io.netty:netty-transport-native-epoll";
-    let req = ResolveRequest { natives: crate::natives::specs(&crate::natives::BUILT_IN, &[]), ..Default::default() };
+    let req = ResolveRequest {
+        natives: scpm_model::natives::specs(&scpm_model::natives::BUILT_IN, &[]),
+        ..Default::default()
+    };
     // 4.1.30: no aarch64 jar exists, and macOS has no epoll at all.
     let old = Resolution::Merged(vec![
         (art(&format!("{epoll}:4.1.30.Final")), None),
@@ -168,7 +171,7 @@ fn missing_native_jars_are_noted() {
     // The same for a mapping the user wrote: an error.
     let mine = BTreeMap::from([("linux-aarch64".to_string(), "linux-aarch_64".to_string())]);
     let written = ResolveRequest {
-        natives: crate::natives::specs(&crate::natives::BUILT_IN, &[(epoll.into(), mine)]),
+        natives: scpm_model::natives::specs(&scpm_model::natives::BUILT_IN, &[(epoll.into(), mine)]),
         ..Default::default()
     };
     let found = native_notes(&written, &new, &systems[..2]);
@@ -176,7 +179,7 @@ fn missing_native_jars_are_noted() {
     assert!(found.errors[0].contains("natives:"), "{found:?}");
     // `natives: {}` turns mapping off: nothing to say.
     let off = ResolveRequest {
-        natives: crate::natives::specs(&crate::natives::BUILT_IN, &[(epoll.into(), BTreeMap::new())]),
+        natives: scpm_model::natives::specs(&scpm_model::natives::BUILT_IN, &[(epoll.into(), BTreeMap::new())]),
         ..Default::default()
     };
     assert_eq!(native_notes(&off, &old, &systems), NativeFindings::default());
@@ -191,7 +194,7 @@ fn unknown_systems_are_config_errors() {
         "modules: ['modules/*']\ntoolchain:\n  scala: 3.9.0\nlock:\n  systems: [linux-amd64]\n  jdk: temurin\n",
     )
     .unwrap();
-    let err = crate::workspace::load(dir.path()).unwrap_err().to_string();
+    let err = scpm_model::workspace::load(dir.path()).unwrap_err().to_string();
     assert!(err.contains("unknown system `linux-amd64`") && err.contains("linux-x86_64"), "{err}");
     assert!(err.contains("`temurin` is not a JDK major version"), "{err}");
 }
@@ -272,7 +275,7 @@ fn an_up_to_date_lock_with_several_systems_only_restores() {
         "modules: ['modules/*']\nlock:\n  systems: [linux-x86_64, macos-aarch64]\n",
     )
     .unwrap();
-    let ws = crate::workspace::load(dir.path()).unwrap();
+    let ws = scpm_model::workspace::load(dir.path()).unwrap();
     let graph = Graph::build(&ws).unwrap();
     let (repos, _) = repositories(&ws).unwrap();
     let ctx = lock_context(&ws, &Lockfile::default(), false, false).ctx;
@@ -289,14 +292,14 @@ fn an_up_to_date_lock_with_several_systems_only_restores() {
         VariantLock { inputs_hash: inputs_hash(&ws, &graph, v, &repos, &ctx), ..Default::default() },
     );
     lock.write(dir.path()).unwrap();
-    let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
+    let before = std::fs::read_to_string(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap();
     let host = test_host();
     for frozen in [true, false] {
         let summary = install(&ws, &graph, &host, InstallOptions { frozen, ..Default::default() }).unwrap();
         assert!(summary.relocked.is_empty() && summary.boot_relocked.is_empty(), "{summary:?}");
         assert_eq!(summary.fetch.downloaded, 0);
     }
-    assert_eq!(std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap(), before);
+    assert_eq!(std::fs::read_to_string(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap(), before);
 }
 
 /// A refused restore leaves the lock as it was: the checks run before it is written.
@@ -326,11 +329,15 @@ fn a_refused_restore_writes_no_lock() {
         VariantLock { inputs_hash: inputs_hash(&ws2, &graph, v, &repos, &ctx), ..Default::default() },
     );
     lock.write(dir.path()).unwrap();
-    let before = std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap();
+    let before = std::fs::read_to_string(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap();
     let opts = InstallOptions { restore: RestoreSystems::Also(vec!["windows-aarch64".into()]), ..Default::default() };
     let err = install(&ws2, &graph, &test_host(), opts).unwrap_err().to_string();
     assert!(err.contains("is not one of the lock's systems"), "{err}");
-    assert_eq!(std::fs::read_to_string(dir.path().join(crate::lockfile::LOCK_FILE)).unwrap(), before, "not rewritten");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap(),
+        before,
+        "not rewritten"
+    );
 }
 
 #[test]
@@ -439,7 +446,7 @@ fn workspace(modules: &[(&str, &str)]) -> (tempfile::TempDir, Workspace, Graph) 
         std::fs::create_dir_all(&module).unwrap();
         std::fs::write(module.join("scpm.yaml"), manifest).unwrap();
     }
-    let ws = crate::workspace::load(dir.path()).unwrap();
+    let ws = scpm_model::workspace::load(dir.path()).unwrap();
     let graph = Graph::build(&ws).unwrap();
     (dir, ws, graph)
 }
@@ -478,7 +485,7 @@ fn moving_an_exact_version_to_a_catalog_keeps_inputs_hash() {
     .unwrap();
     let hash = |manifest: &str| {
         std::fs::write(dir.path().join("modules/a/scpm.yaml"), manifest).unwrap();
-        let ws = crate::workspace::load(dir.path()).unwrap();
+        let ws = scpm_model::workspace::load(dir.path()).unwrap();
         let graph = Graph::build(&ws).unwrap();
         inputs_hash(
             &ws,
@@ -935,7 +942,7 @@ fn inputs_hashes_are_deterministic_and_sensitive_to_context() {
         "dependencies:\n  org.typelevel::cats-core: 2.13.0\n  g:x: '1.0'\n",
     )
     .unwrap();
-    let ws = crate::workspace::load(dir.path()).unwrap();
+    let ws = scpm_model::workspace::load(dir.path()).unwrap();
     let graph = Graph::build(&ws).unwrap();
     let repos = vec![Repo { id: "central".into(), url: repo::CENTRAL_URL.into(), ..Default::default() }];
     let ctx = LockContext { systems: vec!["linux-x86_64".into()], default_systems: Some(1), jdk: "21".into() };
@@ -1010,7 +1017,7 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     let ctx = lock_context(&ws_old, &Lockfile::default(), false, false).ctx;
     let sys: Vec<&str> = ctx.systems.iter().map(String::as_str).collect();
     let mut lock = header(&sys, ctx.default_systems);
-    lock.native_mappings = Some(crate::natives::BUILT_IN.version);
+    lock.native_mappings = Some(scpm_model::natives::BUILT_IN.version);
     lock.boot_inputs = Some(boot_inputs_hash(&repos, &ctx));
     for b in boot_roots(JAVA_ONLY_SCALA) {
         lock.boot.insert(b.name, Classpath::default());
@@ -1027,7 +1034,7 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     // Install A loaded `(ws_old, graph_old)` before a manifest edit, then waited for `.scpm/install.lock`.
     let guard = acquire_install_lock(dir.path()).unwrap();
     std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n").unwrap();
-    let ws_new = crate::workspace::load(dir.path()).unwrap();
+    let ws_new = scpm_model::workspace::load(dir.path()).unwrap();
     let graph_new = Graph::build(&ws_new).unwrap();
     let b_new = ws_new.variant("b@jvm").unwrap();
     let new_hash = inputs_hash(&ws_new, &graph_new, b_new, &repos, &ctx);
@@ -1072,7 +1079,7 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
 #[test]
 fn rollback_lockfile_restores_only_when_unmodified_by_concurrent_install() {
     let dir = tempfile::tempdir().unwrap();
-    let lock_path = dir.path().join(crate::lockfile::LOCK_FILE);
+    let lock_path = dir.path().join(scpm_model::lockfile::LOCK_FILE);
     let prev = b"lockfileVersion: 1\n# previous\n";
     let ours = b"lockfileVersion: 1\n# ours\n";
     let newer = b"lockfileVersion: 1\n# newer\n";
@@ -1107,7 +1114,7 @@ fn upstream_targets_and_inputs_hash_follow_workspace_test_transitively() {
         std::fs::create_dir_all(&p).unwrap();
         std::fs::write(p.join("scpm.yaml"), body).unwrap();
     }
-    let ws = crate::workspace::load(root).unwrap();
+    let ws = scpm_model::workspace::load(root).unwrap();
     let graph = Graph::build(&ws).unwrap();
 
     let ups_c = upstream_targets(&graph, "c@jvm-3", ClasspathKind::TestCompile);
@@ -1129,7 +1136,7 @@ fn upstream_targets_and_inputs_hash_follow_workspace_test_transitively() {
 
     // Changing `a`'s testDependencies must invalidate `c` (via `workspace:test`), NOT `d` (`workspace:*`).
     std::fs::write(root.join("modules/a/scpm.yaml"), "testDependencies:\n  org.scalameta::munit: 1.2.2\n").unwrap();
-    let ws2 = crate::workspace::load(root).unwrap();
+    let ws2 = scpm_model::workspace::load(root).unwrap();
     let graph2 = Graph::build(&ws2).unwrap();
     let c_after = inputs_hash(&ws2, &graph2, ws2.variant("c@jvm-3").unwrap(), &[], &ctx);
     let d_after = inputs_hash(&ws2, &graph2, ws2.variant("d@jvm-3").unwrap(), &[], &ctx);

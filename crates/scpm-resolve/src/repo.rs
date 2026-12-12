@@ -6,8 +6,8 @@ use std::fmt;
 use std::fs;
 use std::path::PathBuf;
 
-pub use crate::config::CENTRAL_URL;
-use crate::config::{Credentials, Repository};
+pub use scpm_model::config::CENTRAL_URL;
+use scpm_model::config::{Credentials, Repository};
 
 pub fn user_agent() -> String {
     format!("scpm/{} (+https://github.com/gatorcse/scpm)", env!("CARGO_PKG_VERSION"))
@@ -20,7 +20,7 @@ pub enum RepoError {
     /// Repositories on one origin with different credentials, which coursier can't keep apart
     /// (design §5.9). A configuration error (exit code 2).
     #[error("{0}")]
-    CredentialClash(crate::diag::Diagnostic),
+    CredentialClash(scpm_model::diag::Diagnostic),
 }
 
 /// A configured repository. Credentials stay references (environment variable or file names)
@@ -112,7 +112,7 @@ pub enum CredentialsFrom {
 impl CredentialsFrom {
     pub fn describe(&self) -> &'static str {
         match self {
-            CredentialsFrom::Workspace => crate::config::WORKSPACE_FILE,
+            CredentialsFrom::Workspace => scpm_model::config::WORKSPACE_FILE,
             CredentialsFrom::UserConfig { .. } => "user config",
         }
     }
@@ -272,7 +272,7 @@ impl Repo {
     }
 
     /// [`Self::auth`] with the variables read through `lookup`.
-    pub(crate) fn auth_with(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Option<Auth>, RepoError> {
+    pub fn auth_with(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Result<Option<Auth>, RepoError> {
         Ok(match &self.credentials {
             None => None,
             Some(RepoCredentials::Bearer { token }) => Some(Auth::Bearer(token.read(self, "token", lookup)?)),
@@ -379,7 +379,7 @@ pub fn repositories(config: &[Repository]) -> Result<Vec<Repo>, RepoError> {
         .collect()
 }
 
-pub(crate) fn is_plain_http(url: &str) -> bool {
+pub fn is_plain_http(url: &str) -> bool {
     url.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("http://"))
 }
 
@@ -454,7 +454,7 @@ pub struct CredentialSources {
     pub sources: Vec<Option<(usize, Auth)>>,
     /// One per origin whose repositories have different readable credentials, naming two of
     /// them. Coursier can't keep those apart; the Rust fetcher sends each repository its own.
-    pub clashes: Vec<crate::diag::Diagnostic>,
+    pub clashes: Vec<scpm_model::diag::Diagnostic>,
 }
 
 /// [`shared_credentials`], each with the index of the first repository on the origin whose
@@ -484,7 +484,7 @@ pub fn credential_sources(
             Some((_, first)) if own[*first].as_ref() != Some(auth) && !clashed.contains(&origin) => {
                 let other = &repos[*first];
                 clashes.push(
-                    crate::diag::Diagnostic::new(format!(
+                    scpm_model::diag::Diagnostic::new(format!(
                         "repositories `{}` ({}) and `{}` ({}) have different credentials but share the origin {origin}; \
                          coursier scopes credentials by scheme, host and port only, so scpm won't guess which to send",
                         other.id,
@@ -509,7 +509,7 @@ pub fn credential_sources(
         }
         let repo = &repos[*first];
         clashes.push(
-            crate::diag::Diagnostic::new(format!(
+            scpm_model::diag::Diagnostic::new(format!(
                 "repository `{}` ({}) sends credentials over plain HTTP to {origin}, and `{}` ({}) there doesn't set \
                  `allowInsecureCredentials`; coursier scopes credentials by scheme, host and port only, so `{}` would get them too",
                 repo.id,
@@ -544,7 +544,7 @@ mod tests {
     #[test]
     fn exclusive_groups_and_also_serves_are_group_id_prefixes() {
         let def = |exclusive_groups: Option<Vec<&str>>, also_serves: Option<Vec<&str>>| {
-            repositories(&[Repository::Full(crate::config::RepositoryDef {
+            repositories(&[Repository::Full(scpm_model::config::RepositoryDef {
                 id: "acme".into(),
                 url: "https://acme.example/maven".into(),
                 credentials: None,
@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn repository_urls_must_not_carry_credentials() {
         let repo = |url: &str| {
-            repositories(&[Repository::Full(crate::config::RepositoryDef {
+            repositories(&[Repository::Full(scpm_model::config::RepositoryDef {
                 id: "acme".into(),
                 url: url.into(),
                 credentials: None,
@@ -703,7 +703,7 @@ mod tests {
     }
 
     fn repo_with(credentials: Credentials) -> Result<Vec<Repo>, RepoError> {
-        repositories(&[Repository::Full(crate::config::RepositoryDef {
+        repositories(&[Repository::Full(scpm_model::config::RepositoryDef {
             id: "acme".into(),
             url: "https://acme.example/maven".into(),
             credentials: Some(credentials),
@@ -716,7 +716,7 @@ mod tests {
     #[test]
     fn plain_http_credentials_need_an_opt_in() {
         let def = |url: &str, allow: bool| {
-            repositories(&[Repository::Full(crate::config::RepositoryDef {
+            repositories(&[Repository::Full(scpm_model::config::RepositoryDef {
                 id: "nexus".into(),
                 url: url.into(),
                 credentials: Some(Credentials::Bearer("env:NEXUS_TOKEN".into())),

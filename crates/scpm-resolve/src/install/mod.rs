@@ -7,35 +7,35 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-use crate::cache;
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
-use crate::fs_util;
-use crate::graph::Graph;
-use crate::lockfile::{
-    BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
-};
 use crate::machine::Machine;
-use crate::platform::Platform;
 use crate::repo::{self, Repo};
 use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
-use crate::system::Host;
-use crate::workspace::Workspace;
+use scpm_fs::cache;
+use scpm_fs::fs_util;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{
+    BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
+};
+use scpm_model::platform::Platform;
+use scpm_model::system::Host;
+use scpm_model::workspace::Workspace;
 
 pub(crate) mod fetch;
 mod lock;
 mod plan;
 
-pub use crate::lockfile::helper_boot_name;
 pub use fetch::{classpath_files, fetch_items};
-pub(crate) use plan::classpath_request;
+pub use plan::classpath_request;
 pub use plan::{
     JAVA_ONLY_SCALA, bridge_boot, compiler_scala, repl_boot, scala3_uses_repl_artifact, semanticdb_boot,
     semanticdb_enabled, semanticdb_version,
 };
+pub use scpm_model::lockfile::helper_boot_name;
 
 use fetch::{fetch_items_of, restore_keys};
 use lock::{native_notes, record_artifacts, resolve_requests};
-pub(crate) use plan::plugin_request;
+pub use plan::plugin_request;
 use plan::{
     boot_inputs_hash, boot_roots, hand_declared_native_notes, host_native_warnings, inputs_hash, semanticdb_roots,
 };
@@ -130,11 +130,11 @@ pub struct InstallSummary {
 pub enum InstallError {
     #[error("{0}")]
     Unsupported(String),
-    #[error("{} is out of date for: {}\n  help: run `scpm install` and commit the result", crate::lockfile::LOCK_FILE, .0.join(", "))]
+    #[error("{} is out of date for: {}\n  help: run `scpm install` and commit the result", scpm_model::lockfile::LOCK_FILE, .0.join(", "))]
     Stale(Vec<String>),
     #[error(
         "{0}\n  help: resolve the merge conflict, or re-create {lock} locally with `scpm install` (not frozen, outside CI) and commit it",
-        lock = crate::lockfile::LOCK_FILE
+        lock = scpm_model::lockfile::LOCK_FILE
     )]
     CorruptLock(LockError),
     #[error(transparent)]
@@ -153,10 +153,10 @@ pub enum InstallError {
     Fetch(net_fetch::FetchFailure),
     /// The user config is invalid (design §5.9).
     #[error("{0}")]
-    MachineConfig(crate::diag::Diagnostics),
+    MachineConfig(scpm_model::diag::Diagnostics),
     /// Reloading the workspace or module graph under the install lock failed.
     #[error("{0}")]
-    Workspace(crate::diag::Diagnostics),
+    Workspace(scpm_model::diag::Diagnostics),
     /// An error from contacting the repositories, with the notice about ignored settings of
     /// other tools that may be why (design §5.9).
     #[error("{error}\n  note: {notice}")]
@@ -240,7 +240,7 @@ pub fn upstream_targets(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<Ups
 
 /// Upstream workspace variants collapsed to one entry `(variant, include_test)` per variant in
 /// `graph.order`.
-pub(crate) fn collapsed_upstream_variants(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<(String, bool)> {
+pub fn collapsed_upstream_variants(graph: &Graph, id: &str, kind: ClasspathKind) -> Vec<(String, bool)> {
     let mut by_variant: BTreeMap<String, bool> = BTreeMap::new();
     for u in upstream_targets(graph, id, kind) {
         by_variant.entry(u.variant).and_modify(|prev| *prev |= u.test).or_insert(u.test);
@@ -271,23 +271,23 @@ pub struct LockContext {
 /// when `may_upgrade` is true (an explicit `scpm install`). The note says what was chosen when
 /// it isn't what the user may expect; it is worth printing only on a re-lock.
 pub fn lock_context(ws: &Workspace, previous: &Lockfile, reset_systems: bool, may_upgrade: bool) -> ChosenSystems {
-    use crate::system::{DEFAULT_SYSTEMS, DEFAULT_SYSTEMS_VERSION};
+    use scpm_model::system::{DEFAULT_SYSTEMS, DEFAULT_SYSTEMS_VERSION};
     let jdk = ws
         .config
         .lock
         .jdk
         .as_ref()
         .map(|v| v.0.clone())
-        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major))
+        .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(scpm_model::version::jdk_major))
         .unwrap_or_else(|| "25".to_string());
-    let current_set = || crate::system::normalized(DEFAULT_SYSTEMS.iter().copied());
+    let current_set = || scpm_model::system::normalized(DEFAULT_SYSTEMS.iter().copied());
     let mut note = None;
     let mut moved = false;
     let (systems, default_systems) = match &ws.config.lock.systems {
-        Some(list) => (crate::system::normalized(list.iter().cloned()), None),
+        Some(list) => (scpm_model::system::normalized(list.iter().cloned()), None),
         None => match previous.default_systems {
             Some(version) if !reset_systems && !previous.systems.is_empty() => {
-                let recorded = crate::system::normalized(previous.systems.iter().cloned());
+                let recorded = scpm_model::system::normalized(previous.systems.iter().cloned());
                 if may_upgrade && version < DEFAULT_SYSTEMS_VERSION {
                     note = Some(format!(
                         "moved the lock from default system set {version} ({}) to set {DEFAULT_SYSTEMS_VERSION} ({}): \
@@ -444,7 +444,7 @@ pub fn install(
     install_tracking_lock(ws, graph, host, opts).0
 }
 
-pub(crate) fn install_tracking_lock(
+pub fn install_tracking_lock(
     ws: &Workspace,
     graph: &Graph,
     host: &Host,
@@ -462,16 +462,16 @@ pub(crate) fn install_tracking_lock(
 /// Restores `scpm-lock.yaml` to `prev_lock` under `.scpm/install.lock`, only if the lockfile on
 /// disk still matches what our run wrote (`written_lock`), so a concurrent install's newer lock is
 /// never clobbered.
-pub(crate) fn rollback_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>, written_lock: Option<&[u8]>) {
+pub fn rollback_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>, written_lock: Option<&[u8]>) {
     let Some(expected) = written_lock else { return };
     let Ok(_guard) = acquire_install_lock(ws_root) else { return };
-    let lock_path = ws_root.join(crate::lockfile::LOCK_FILE);
+    let lock_path = ws_root.join(scpm_model::lockfile::LOCK_FILE);
     if std::fs::read(&lock_path).ok().as_deref() != Some(expected) {
         return;
     }
     match prev_lock {
         Some(bytes) => {
-            let _ = crate::lockfile::write_lock_bytes(ws_root, bytes);
+            let _ = scpm_model::lockfile::write_lock_bytes(ws_root, bytes);
         }
         None => {
             let _ = std::fs::remove_file(&lock_path);
@@ -584,7 +584,7 @@ fn find_stale(
     moved: bool,
     msgs: &mut InstallMessages,
 ) -> Result<StalePlan, InstallError> {
-    let table = &crate::natives::BUILT_IN;
+    let table = &scpm_model::natives::BUILT_IN;
     let hashes: BTreeMap<String, String> =
         env.ws.variants().map(|v| (v.id.clone(), inputs_hash(env.ws, env.graph, v, env.repos, env.ctx))).collect();
     let mut stale: Vec<String> = hashes
@@ -600,7 +600,7 @@ fn find_stale(
                 n < table.version
                     && l.classpaths()
                         .iter()
-                        .any(|c| c.artifact_keys().any(|k| crate::natives::touched(table, n, table.version, k)))
+                        .any(|c| c.artifact_keys().any(|k| scpm_model::natives::touched(table, n, table.version, k)))
             });
             if hashes.contains_key(id) && !stale.contains(id) && mapping_changed {
                 stale.push(id.clone());
@@ -652,7 +652,7 @@ fn find_stale(
         return Err(InstallError::Systems(format!(
             "{} uses native mapping table {n}, and this scpm has {}; re-locking with it would drop newer \
              mappings\n  help: upgrade scpm",
-            crate::lockfile::LOCK_FILE,
+            scpm_model::lockfile::LOCK_FILE,
             table.version
         )));
     }
@@ -674,7 +674,7 @@ fn check_version_conflicts(
     warnings: &mut Vec<String>,
 ) -> Result<(), InstallError> {
     let conflict_policy = ws.config.policy.version_conflicts.unwrap_or_default();
-    if conflict_policy == crate::config::VersionConflictPolicy::Off {
+    if conflict_policy == scpm_model::config::VersionConflictPolicy::Off {
         return Ok(());
     }
     let mut conflicts = Vec::new();
@@ -703,7 +703,7 @@ fn check_version_conflicts(
         return Ok(());
     }
     match conflict_policy {
-        crate::config::VersionConflictPolicy::Error => {
+        scpm_model::config::VersionConflictPolicy::Error => {
             let lines: Vec<String> = conflicts.iter().map(|(_, _, m)| m.clone()).collect();
             let (sample_mod, sample_ver, _) = &conflicts[0];
             Err(InstallError::Resolve(format!(
@@ -712,13 +712,13 @@ fn check_version_conflicts(
                 ws.settings_file()
             )))
         }
-        crate::config::VersionConflictPolicy::Warn => {
+        scpm_model::config::VersionConflictPolicy::Warn => {
             for (_, _, m) in conflicts {
                 push_unique(warnings, m);
             }
             Ok(())
         }
-        crate::config::VersionConflictPolicy::Off => Ok(()),
+        scpm_model::config::VersionConflictPolicy::Off => Ok(()),
     }
 }
 
@@ -747,7 +747,7 @@ fn collect_native_findings(
     if !errors.is_empty() {
         return Err(InstallError::Resolve(errors.join("\n")));
     }
-    for note in hand_declared_native_notes(ws, stale, &crate::natives::BUILT_IN) {
+    for note in hand_declared_native_notes(ws, stale, &scpm_model::natives::BUILT_IN) {
         push_unique(&mut msgs.notes, note);
     }
     Ok(())
@@ -864,7 +864,7 @@ fn write_and_restore(
     // Restores download only the host system's files (and those of systems asked for).
     msgs.notes.extend(env.host.note.clone());
     let keys = restore_keys(&lock, &env.host.system, &env.opts.restore, &mut msgs.notes)?;
-    let table = &crate::natives::BUILT_IN;
+    let table = &scpm_model::natives::BUILT_IN;
     // Every install, frozen included: a mapped module on the host's classpaths without its
     // native jar (the repository had none when it was locked) is said each time, not only on
     // the run that re-locked it (design §5.4, "Mapped modules contribute a jar").
@@ -879,13 +879,13 @@ fn write_and_restore(
     if !env.opts.frozen
         && env.previous.native_mappings.is_none_or(|n| n <= table.version)
         && (plan.relocks
-            || std::fs::read_to_string(env.ws.root.join(crate::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
+            || std::fs::read_to_string(env.ws.root.join(scpm_model::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
     {
         lock.native_mappings = Some(table.version);
     }
     let lockfile_written = if env.opts.frozen { false } else { lock.write(&env.ws.root)? };
     if lockfile_written && let Some(slot) = written_lock {
-        *slot = std::fs::read(env.ws.root.join(crate::lockfile::LOCK_FILE)).ok();
+        *slot = std::fs::read(env.ws.root.join(scpm_model::lockfile::LOCK_FILE)).ok();
     }
     drop(install_lock);
 
@@ -929,7 +929,7 @@ fn install_moving(
     // never marks the newer entry stale and overwrites it.
     let (reloaded_ws, reloaded_graph);
     let (ws, graph) = if install_lock.is_some() {
-        reloaded_ws = crate::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
+        reloaded_ws = scpm_model::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
         reloaded_graph = Graph::build(&reloaded_ws).map_err(InstallError::Workspace)?;
         (&reloaded_ws, &reloaded_graph)
     } else {
@@ -981,7 +981,7 @@ fn install_moving(
 /// Adds the notice about ignored settings of other tools to an error from contacting the
 /// repositories: one of them may be why it failed (design §5.9). `ran_resolver`: whether the
 /// command ran dependency resolution.
-pub(super) fn with_notice(e: InstallError, repos: &[Repo], ran_resolver: bool) -> InstallError {
+pub fn with_notice(e: InstallError, repos: &[Repo], ran_resolver: bool) -> InstallError {
     // A configuration error was found before any repository was contacted.
     if matches!(e, InstallError::Repo(repo::RepoError::CredentialClash(_))) {
         return e;
@@ -1003,7 +1003,7 @@ pub enum Resolution {
 
 impl Resolution {
     /// Every resolved file, on any system.
-    pub(crate) fn artifacts(&self) -> Vec<&ResolvedArtifact> {
+    pub fn artifacts(&self) -> Vec<&ResolvedArtifact> {
         match self {
             Resolution::Merged(list) => list.iter().map(|(a, _)| a).collect(),
             Resolution::BySystem(m) => m.values().flatten().collect(),

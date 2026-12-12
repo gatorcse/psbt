@@ -1,12 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use crate::cache;
-use crate::fs_util;
-use crate::lockfile::{ArtifactLock, Lockfile};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
 use crate::resolver::{EvictionInfo, ResolveRequest, ResolvedArtifact};
+use scpm_fs::cache;
+use scpm_fs::fs_util;
+use scpm_model::lockfile::{ArtifactLock, Lockfile};
 
 use super::fetch::repos_for_url;
 use super::{InstallError, LockContext, Resolution};
@@ -54,7 +54,7 @@ pub(super) fn native_notes(req: &ResolveRequest, res: &Resolution, systems: &[St
         let mut parts = key.split(':');
         let (Some(g), Some(a), Some(v)) = (parts.next(), parts.next(), parts.next()) else { continue };
         let module = format!("{g}:{a}");
-        let rows: Vec<&crate::natives::NativeSpec> = req.natives.iter().filter(|n| n.module == module).collect();
+        let rows: Vec<&scpm_model::natives::NativeSpec> = req.natives.iter().filter(|n| n.module == module).collect();
         if rows.iter().all(|r| r.natives.is_empty()) {
             continue;
         }
@@ -100,7 +100,7 @@ pub(super) fn native_notes(req: &ResolveRequest, res: &Resolution, systems: &[St
 
 /// Whether a Maven interval (`[a,b)`, `[a,)`, …) contains `version`.
 pub(super) fn interval_contains(interval: &str, version: &str) -> bool {
-    use crate::semver::MavenVersion;
+    use scpm_model::semver::MavenVersion;
     let t = interval.trim();
     let (Some(open), Some(close)) = (t.chars().next(), t.chars().last()) else { return false };
     let Some((lo, hi)) = t.get(1..t.len() - 1).and_then(|inner| inner.split_once(',')) else { return false };
@@ -330,7 +330,7 @@ pub(super) fn record_artifacts<'a>(
                         new = repo.id,
                         old = existing.repo,
                         locked = existing.sha256,
-                        lock_file = crate::lockfile::LOCK_FILE,
+                        lock_file = scpm_model::lockfile::LOCK_FILE,
                         file = a.file.display(),
                     )));
                 }

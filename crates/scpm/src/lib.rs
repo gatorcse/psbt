@@ -12,15 +12,9 @@ pub mod console;
 pub mod deps;
 pub(crate) mod doctor;
 pub(crate) mod explain;
-pub mod fetch;
-pub(crate) mod foreign;
 pub mod ide;
-pub mod install;
-pub mod machine;
 pub mod mcp;
-pub mod repo;
 pub(crate) mod report;
-pub mod resolver;
 pub(crate) mod sources;
 pub mod testing;
 pub(crate) mod toolchain;
@@ -37,3 +31,5 @@ pub(crate) use scpm_model::{
     config, diag, filter, graph, out_layout, platform, selector, version, version_scheme, yaml_edit,
 };
 pub use scpm_model::{coord, lockfile, natives, semver, system, workspace};
+pub(crate) use scpm_resolve::foreign;
+pub use scpm_resolve::{fetch, install, machine, repo, resolver};

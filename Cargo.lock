@@ -1590,19 +1590,17 @@ dependencies = [
  "assert_cmd",
  "clap",
  "dirs",
- "futures-util",
  "ignore",
  "indexmap",
  "insta",
  "libc",
  "predicates",
- "reqwest",
- "rustier",
  "schemars",
  "scpm-fs",
  "scpm-import",
  "scpm-jvm",
  "scpm-model",
+ "scpm-resolve",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1610,7 +1608,6 @@ dependencies = [
  "sha2",
  "tempfile",
  "thiserror",
- "tokio",
 ]
 
 [[package]]
@@ -1675,6 +1672,28 @@ dependencies = [
  "strsim",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "scpm-resolve"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "futures-util",
+ "indexmap",
+ "reqwest",
+ "rustier",
+ "schemars",
+ "scpm-fs",
+ "scpm-model",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

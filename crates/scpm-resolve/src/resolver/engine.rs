@@ -40,7 +40,7 @@ struct RequestSpec {
     label: String,
     systems: Vec<String>,
     jdk: String,
-    natives: Vec<crate::natives::NativeSpec>,
+    natives: Vec<scpm_model::natives::NativeSpec>,
     roots: Vec<RootSpec>,
     boms: Vec<String>,
     forced: Vec<String>,
@@ -124,7 +124,7 @@ fn to_resolved_artifact(e: &Entry) -> Result<super::ResolvedArtifact, String> {
         Some(c) => format!("{}:{}:jar:{c}:{}", e.group, e.artifact, e.version),
         None => format!("{}:{}:{}", e.group, e.artifact, e.version),
     };
-    let key = crate::cache::artifact_key(&coord, &e.file).ok_or_else(|| format!("invalid coordinate {coord}"))?;
+    let key = scpm_fs::cache::artifact_key(&coord, &e.file).ok_or_else(|| format!("invalid coordinate {coord}"))?;
     Ok(super::ResolvedArtifact { key, file: e.file.clone(), url: e.url.clone() })
 }
 
@@ -206,14 +206,14 @@ impl Recording {
     }
 
     fn entries(&self) -> Vec<(String, Result<(), String>)> {
-        crate::lock(&self.log).clone()
+        scpm_fs::lock(&self.log).clone()
     }
 
     fn record_result(&self, url: &str, res: &Result<String, String>) {
         let omit = matches!(res, Err(e) if local_miss(e, &self.cache_roots));
         if !omit {
             let outcome = res.as_ref().map(|_| ()).map_err(Clone::clone);
-            crate::lock(&self.log).push((url.to_string(), outcome));
+            scpm_fs::lock(&self.log).push((url.to_string(), outcome));
         }
     }
 }
@@ -826,7 +826,7 @@ async fn resolve_system(
             if let Some(classifier) = matched {
                 let stem = art.url.strip_suffix(".jar").expect("ends with .jar");
                 let native_url = format!("{stem}-{classifier}.jar");
-                crate::lock(&native_of_hook).insert(native_url.clone(), (art.url.clone(), classifier.to_string()));
+                scpm_fs::lock(&native_of_hook).insert(native_url.clone(), (art.url.clone(), classifier.to_string()));
                 let checksum_urls: BTreeMap<String, String> = art
                     .checksum_urls
                     .iter()
@@ -896,7 +896,7 @@ async fn resolve_system(
         }
     }
 
-    let native_map = crate::lock(&native_of).clone();
+    let native_map = scpm_fs::lock(&native_of).clone();
     let mut extras: Vec<(String, PathBuf)> = fetch_result
         .full_extra_artifacts()
         .iter()

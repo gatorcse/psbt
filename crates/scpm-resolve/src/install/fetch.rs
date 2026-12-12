@@ -1,12 +1,12 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::cache;
 use crate::fetch::FetchItem;
-use crate::fs_util;
-use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
 use crate::repo::{self, Auth, Repo};
-use crate::workspace::Workspace;
+use scpm_fs::cache;
+use scpm_fs::fs_util;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::workspace::Workspace;
 
 use super::{InstallError, RestoreSystems, projection_with_host, repositories};
 
@@ -227,11 +227,11 @@ pub(super) fn fetch_items_with_hasher(
         let art = lock.artifacts.get(key).ok_or_else(|| {
             InstallError::Resolve(format!(
                 "{} references {key}, which has no artifacts entry",
-                crate::lockfile::LOCK_FILE
+                scpm_model::lockfile::LOCK_FILE
             ))
         })?;
         let path = cache::maven_path(key).ok_or_else(|| {
-            InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", crate::lockfile::LOCK_FILE))
+            InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", scpm_model::lockfile::LOCK_FILE))
         })?;
         // The recorded repository is a hint (design §5.4): asked first if the artifact's group may
         // come from it, then the others allowed for the group, in declared order; the sha256
@@ -279,7 +279,7 @@ pub fn classpath_files(
         .into_iter()
         .map(|e| match e {
             ClasspathEntry::Module { module, test } => {
-                crate::out_layout::VariantOut::new(&ws.root, module).classes_for(*test)
+                scpm_model::out_layout::VariantOut::new(&ws.root, module).classes_for(*test)
             }
             ClasspathEntry::Artifact(key) => by_key[key].dest.clone(),
         })
