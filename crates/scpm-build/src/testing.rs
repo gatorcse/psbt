@@ -14,15 +14,15 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::compile::{self, CompileError};
-use crate::graph::Graph;
-use crate::lockfile::{ClasspathEntry, ClasspathKind};
-use crate::out_layout::VariantOut;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
-use crate::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
 use crate::toolchain::Toolchain;
-use crate::worker::{self, Worker};
 use crate::worker_slot::WorkerHandle;
-use crate::workspace::Variant;
+use scpm_jvm::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
+use scpm_jvm::worker::{self, Worker};
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
+use scpm_model::out_layout::VariantOut;
+use scpm_model::workspace::Variant;
 
 pub use crate::toolchain::{runtime_classpath, runtime_classpath_unchecked, test_classes_dir};
 
@@ -46,7 +46,7 @@ impl CancelToken {
     /// Marks this run cancelled and kills every live test JVM registered with it.
     pub fn cancel(&self, reason: &str) {
         self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
-        let mut running = crate::lock(&self.running);
+        let mut running = scpm_fs::lock(&self.running);
         running.retain(|w| w.strong_count() > 0);
         for w in running.iter().filter_map(std::sync::Weak::upgrade) {
             w.kill(reason);
@@ -56,7 +56,7 @@ impl CancelToken {
     /// Registers a live runner and immediately kills it if cancellation already fired.
     fn register(&self, runner: &Arc<Worker>) {
         {
-            let mut running = crate::lock(&self.running);
+            let mut running = scpm_fs::lock(&self.running);
             running.retain(|w| w.strong_count() > 0);
             running.push(Arc::downgrade(runner));
         }
@@ -129,7 +129,7 @@ pub fn compile_and_test(
     cancel: &CancelToken,
     handle: Option<&WorkerHandle<'_>>,
     ws_lock: Option<std::fs::File>,
-    on_helper: Option<fn(crate::helpers::Helper)>,
+    on_helper: Option<fn(scpm_jvm::helpers::Helper)>,
 ) -> Result<CompileAndTestOutcome, CompileError> {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
     clear_reports_of(&tc.ws.root, selected.iter().map(String::as_str));
@@ -139,12 +139,12 @@ pub fn compile_and_test(
         Vec::new()
     } else {
         if let Some(notify) = on_helper {
-            notify(crate::helpers::Helper::TestRunner);
+            notify(scpm_jvm::helpers::Helper::TestRunner);
         }
         runner_classpath(tc)?
     };
     if let Some(notify) = on_helper {
-        notify(crate::helpers::Helper::CompileWorker);
+        notify(scpm_jvm::helpers::Helper::CompileWorker);
     }
     let compiled = match handle {
         Some(h) => compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, h),
@@ -176,7 +176,7 @@ pub fn compile_and_test(
 
 /// The test runner's classpath, checked before anything is compiled.
 pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
-    let mut cp = vec![worker::helper_jar(crate::helpers::Helper::TestRunner)?];
+    let mut cp = vec![worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner)?];
     cp.extend(tc.boot(&worker::test_runner_boot())?);
     Ok(cp)
 }
@@ -232,14 +232,14 @@ pub fn run_tests(
             s.spawn(|| {
                 loop {
                     // Pop in its own statement: the guard must not live through the run.
-                    let next = crate::lock(&queue).pop();
+                    let next = scpm_fs::lock(&queue).pop();
                     let Some(v) = next else { break };
                     if cancel.is_cancelled() {
-                        *crate::lock(&all_ok) = false;
+                        *scpm_fs::lock(&all_ok) = false;
                         break;
                     }
                     if !run_variant_tests(tc, v, runner_cp, opts, reporter, cancel) {
-                        *crate::lock(&all_ok) = false;
+                        *scpm_fs::lock(&all_ok) = false;
                     }
                 }
             });
@@ -282,7 +282,7 @@ fn run_variant_tests(
         Ok(outcome) => outcome,
         Err(e) => (TaskStatus::Crashed, Some(e.to_string())),
     };
-    let cases = crate::lock(&cases).clone();
+    let cases = scpm_fs::lock(&cases).clone();
     let report = opts.report_name.as_deref().unwrap_or("junit.xml");
     if let Err(e) = write_junit(&tc.ws.root, v, report, &cases, status, message.as_deref()) {
         reporter.emit(Event::Log { task: task.clone(), level: "warn".into(), message: format!("JUnit report: {e}") });
@@ -352,7 +352,7 @@ fn fork_runner(
                         duration_ms: duration_ms.unwrap_or(0),
                         failure,
                     };
-                    crate::lock(&cases).push(case.clone());
+                    scpm_fs::lock(&cases).push(case.clone());
                     reporter.emit(Event::TestCase(case));
                 }
                 TestEvent::Log { level, message } => reporter.emit(Event::Log { task: task.clone(), level, message }),
@@ -643,12 +643,12 @@ struct CachedTestClasses {
     suites: Vec<(String, Vec<String>)>,
 }
 
-fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant) -> String {
+fn test_runtime_hash(root: &Path, lock: &scpm_model::lockfile::Lockfile, v: &Variant) -> String {
     let mut h = Sha256::new();
     h.update(v.jvm_options.join("\0").as_bytes());
     h.update(match v.test_working_dir {
-        crate::config::TestWorkingDir::Module => b"\0cwd:module\n".as_slice(),
-        crate::config::TestWorkingDir::Workspace => b"\0cwd:workspace\n".as_slice(),
+        scpm_model::config::TestWorkingDir::Module => b"\0cwd:module\n".as_slice(),
+        scpm_model::config::TestWorkingDir::Workspace => b"\0cwd:workspace\n".as_slice(),
     });
     if let Some(vlock) = lock.variants.get(&v.id) {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
@@ -671,7 +671,7 @@ fn test_runtime_hash(root: &Path, lock: &crate::lockfile::Lockfile, v: &Variant)
             }
         }
     }
-    crate::fs_util::hex(&h.finalize())
+    scpm_fs::fs_util::hex(&h.finalize())
 }
 
 /// Result of [`discover_tests_cached`].
@@ -715,7 +715,7 @@ pub fn discover_tests_cached(
     };
     let cached = CachedTestClasses { fingerprint: fingerprint.clone(), runtime_hash, suites: suites.clone() };
     if let Ok(bytes) = serde_json::to_vec(&cached) {
-        let _ = crate::fs_util::atomic_write(&cache_path, &bytes);
+        let _ = scpm_fs::fs_util::atomic_write(&cache_path, &bytes);
     }
     Ok(DiscoveryOutcome::Suites(fingerprint, suites))
 }
@@ -724,7 +724,7 @@ pub fn discover_tests_cached(
 /// the current `.scpm/out/<id>/test-fingerprint` and test runtime classpath. Never spawns a JVM.
 pub fn read_cached_discovered_tests(
     root: &Path,
-    lock: &crate::lockfile::Lockfile,
+    lock: &scpm_model::lockfile::Lockfile,
     v: &Variant,
 ) -> Vec<(String, Vec<String>)> {
     let out = VariantOut::new(root, &v.id);
@@ -800,13 +800,13 @@ mod tests {
             fs::create_dir_all(p.join("src/main/java")).unwrap();
             fs::write(p.join("scpm.yaml"), body).unwrap();
         }
-        let ws = crate::workspace::load(root).unwrap();
+        let ws = scpm_model::workspace::load(root).unwrap();
         let v = ws.variant("app@jvm").unwrap();
-        let mut lock = crate::lockfile::Lockfile::default();
+        let mut lock = scpm_model::lockfile::Lockfile::default();
         lock.variants.insert(
             v.id.clone(),
-            crate::lockfile::VariantLock {
-                test_runtime_classpath: crate::lockfile::Classpath::plain([ClasspathEntry::Module {
+            scpm_model::lockfile::VariantLock {
+                test_runtime_classpath: scpm_model::lockfile::Classpath::plain([ClasspathEntry::Module {
                     module: "rtlib@jvm".into(),
                     test: false,
                 }]),

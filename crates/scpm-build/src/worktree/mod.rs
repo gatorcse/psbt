@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::fs_util;
+use scpm_fs::fs_util;
 
 pub use cow::seed_out_dir;
 use cow::should_skip_entry;
@@ -266,7 +266,7 @@ pub fn prune(start: &Path, opts: PruneOptions) -> Result<PruneReport, WorktreeEr
     let live_set: BTreeSet<PathBuf> = live_worktrees.iter().cloned().collect();
 
     let metadata_removed = prune_metadata(&common_dir, &live_set, opts.dry_run);
-    let daemon_prune = crate::daemon::prune_workspaces(opts.dry_run);
+    let daemon_prune = scpm_jvm::daemon::prune_workspaces(opts.dry_run);
 
     Ok(PruneReport {
         dry_run: opts.dry_run,
@@ -344,8 +344,8 @@ pub fn render_prune(report: &PruneReport) -> String {
 // Seed source selection
 
 fn workspace_subpath(start: &Path, git_root: &Path) -> PathBuf {
-    if let Ok((ws_root, _)) = crate::workspace::find_root(start) {
-        let ws_clean = crate::fs_util::without_verbatim_prefix(ws_root);
+    if let Ok((ws_root, _)) = scpm_model::workspace::find_root(start) {
+        let ws_clean = scpm_fs::fs_util::without_verbatim_prefix(ws_root);
         if let Ok(rel) = ws_clean.strip_prefix(git_root) {
             return rel.to_path_buf();
         }
@@ -355,7 +355,7 @@ fn workspace_subpath(start: &Path, git_root: &Path) -> PathBuf {
 
 fn out_dir_for(wt_root: &Path, rel_ws: &Path) -> PathBuf {
     let base = if rel_ws.as_os_str().is_empty() { wt_root.to_path_buf() } else { wt_root.join(rel_ws) };
-    crate::out_layout::OutLayout::root(&base)
+    scpm_model::out_layout::OutLayout::root(&base)
 }
 
 /// Picks `(source_worktree_root, source_out_dir)` to seed from.
@@ -372,7 +372,7 @@ fn choose_seed_source(
         if has_seedable_outputs(&out_with_rel) {
             return Some((from.to_path_buf(), out_with_rel));
         }
-        let direct_out = crate::out_layout::OutLayout::root(from);
+        let direct_out = scpm_model::out_layout::OutLayout::root(from);
         if has_seedable_outputs(&direct_out) {
             return Some((from.to_path_buf(), direct_out));
         }
@@ -486,7 +486,7 @@ fn prune_metadata(common_dir: &Path, live_set: &BTreeSet<PathBuf>, dry_run: bool
 /// for both git and the JVM.
 pub(super) fn canonical_clean(path: &Path) -> io::Result<PathBuf> {
     let p = path.canonicalize()?;
-    Ok(crate::fs_util::without_verbatim_prefix(p))
+    Ok(scpm_fs::fs_util::without_verbatim_prefix(p))
 }
 
 #[cfg(test)]

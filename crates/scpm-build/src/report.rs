@@ -231,23 +231,23 @@ impl Reporter {
 
     /// Calls `f` for every event emitted from now on.
     pub fn set_listener(&self, f: impl Fn(&Event) + Send + Sync + 'static) {
-        *crate::lock(&self.listener) = Some(Box::new(f));
+        *scpm_fs::lock(&self.listener) = Some(Box::new(f));
     }
 
     /// Diagnostics reported so far for `task`.
     pub fn diagnostics_for(&self, task: &str) -> Vec<Diagnostic> {
-        crate::lock(&self.state).diagnostics.iter().filter(|d| d.task == task).cloned().collect()
+        scpm_fs::lock(&self.state).diagnostics.iter().filter(|d| d.task == task).cloned().collect()
     }
 
     pub fn emit(&self, event: Event) {
-        if let Some(f) = crate::lock(&self.listener).as_ref() {
+        if let Some(f) = scpm_fs::lock(&self.listener).as_ref() {
             f(&event);
         }
-        if let Some(log) = crate::lock(&self.log).as_mut() {
+        if let Some(log) = scpm_fs::lock(&self.log).as_mut() {
             let _ = serde_json::to_writer(&mut *log, &event);
             let _ = log.write_all(b"\n");
         }
-        let mut state = crate::lock(&self.state);
+        let mut state = scpm_fs::lock(&self.state);
         match &event {
             Event::Diagnostic(d) => {
                 if self.prints_text() {
@@ -313,12 +313,12 @@ impl Reporter {
 
     /// How many test cases were recorded.
     pub fn test_count(&self) -> usize {
-        crate::lock(&self.state).tests.len()
+        scpm_fs::lock(&self.state).tests.len()
     }
 
     /// Test cases that actually ran (passed or failed), excluding skipped/ignored ones.
     pub fn tests_run(&self) -> usize {
-        crate::lock(&self.state).tests.iter().filter(|t| !t.is_skipped()).count()
+        scpm_fs::lock(&self.state).tests.iter().filter(|t| !t.is_skipped()).count()
     }
 
     /// Print task output as it arrives instead of buffering it per task (when only one task
@@ -329,7 +329,7 @@ impl Reporter {
 
     /// Whether every recorded test passed (or was skipped).
     pub fn tests_ok(&self) -> bool {
-        !crate::lock(&self.state).tests.iter().any(TestCase::is_failure)
+        !scpm_fs::lock(&self.state).tests.iter().any(TestCase::is_failure)
     }
 
     fn render_text(&self, d: &Diagnostic) -> String {
@@ -357,11 +357,11 @@ impl Reporter {
     /// a single document.
     pub fn finish(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&RunError>) -> serde_json::Value {
         self.emit(Event::RunEnd { ok, duration_ms });
-        drop(crate::lock(&self.log).take());
+        drop(scpm_fs::lock(&self.log).take());
         if let Some(path) = &self.log_path {
             let _ = fs::copy(path, path.with_file_name("latest.ndjson"));
         }
-        let state = crate::lock(&self.state);
+        let state = scpm_fs::lock(&self.state);
         let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         let tests = TestCounts::of(&state.tests);
@@ -660,9 +660,9 @@ pub mod github {
         }
     }
 
-    /// Converts configuration diagnostics (`crate::diag::Diagnostics`) into GitHub-ready diagnostics.
+    /// Converts configuration diagnostics (`scpm_model::diag::Diagnostics`) into GitHub-ready diagnostics.
     pub fn from_config_diagnostics(
-        diags: &crate::diag::Diagnostics,
+        diags: &scpm_model::diag::Diagnostics,
         command: &str,
         repo_prefix: &str,
     ) -> Vec<Diagnostic> {
@@ -672,7 +672,7 @@ pub mod github {
             .iter()
             .map(|d| {
                 let file = d.file.as_ref().map(|p| {
-                    let s = crate::diag::slash_path(p);
+                    let s = scpm_model::diag::slash_path(p);
                     if Path::new(&s).is_absolute() { s } else { format!("{repo_prefix}{s}") }
                 });
                 let range = d.line.map(|l| {
@@ -906,9 +906,10 @@ mod tests {
 
     #[test]
     fn config_diagnostics_convert_to_file_anchored_annotations() {
-        let mut diags = crate::diag::Diagnostics::default();
-        let mut d =
-            crate::diag::Diagnostic::new("unknown key `scal`").in_file("scpm.yaml").with_help("did you mean `scala`?");
+        let mut diags = scpm_model::diag::Diagnostics::default();
+        let mut d = scpm_model::diag::Diagnostic::new("unknown key `scal`")
+            .in_file("scpm.yaml")
+            .with_help("did you mean `scala`?");
         d.line = Some(3);
         d.column = Some(1);
         diags.push(d);

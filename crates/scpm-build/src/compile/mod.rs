@@ -15,16 +15,16 @@ use sha2::{Digest, Sha256};
 
 use portable::{hash_workspace_option_paths, portable_javac_options, portable_path, portable_scalac_options};
 
-use crate::cache;
-use crate::fs_util;
-use crate::graph::Graph;
-use crate::helpers::Helper;
-use crate::install::{self, InstallError};
-use crate::lockfile::ClasspathKind;
-use crate::out_layout::{OutLayout, VariantOut};
 use crate::report::{Diagnostic, Event, TaskStatus};
-use crate::rpc::compile::{CompileParams, CompileStatus, UpstreamAnalysis};
-use crate::worker::{self, WorkerError};
+use scpm_fs::cache;
+use scpm_fs::fs_util;
+use scpm_jvm::helpers::Helper;
+use scpm_jvm::rpc::compile::{CompileParams, CompileStatus, UpstreamAnalysis};
+use scpm_jvm::worker::{self, WorkerError};
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::ClasspathKind;
+use scpm_model::out_layout::{OutLayout, VariantOut};
+use scpm_resolve::install::{self, InstallError};
 
 pub use crate::toolchain::{CompilerOptions, Toolchain, classes_dir, compiler_options};
 pub use crate::worker_slot::{WorkerHandle, WorkerSlot};
@@ -366,22 +366,22 @@ pub fn compile(
                 loop {
                     // Take a queued node whose dependencies have all finished.
                     let node = {
-                        let mut q = crate::lock(&queue);
+                        let mut q = scpm_fs::lock(&queue);
                         loop {
                             if q.is_empty() {
                                 return;
                             }
-                            let d = crate::lock(&done);
+                            let d = scpm_fs::lock(&done);
                             if let Some(pos) = q.iter().rposition(|n| deps[n].iter().all(|u| d.contains_key(u))) {
                                 break q.remove(pos);
                             }
                             drop(q);
                             drop(changed.wait(d).unwrap_or_else(std::sync::PoisonError::into_inner));
-                            q = crate::lock(&queue);
+                            q = scpm_fs::lock(&queue);
                         }
                     };
                     let upstream: Option<Vec<String>> = {
-                        let d = crate::lock(&done);
+                        let d = scpm_fs::lock(&done);
                         deps[&node].iter().map(|u| d[u].clone()).collect()
                     };
                     // A panic must not leave the other threads waiting forever.
@@ -401,18 +401,18 @@ pub fn compile(
                     let result = match outcome {
                         Ok(Ok(fp)) => fp,
                         Ok(Err(e)) => {
-                            crate::lock(&first_error).get_or_insert(e);
+                            scpm_fs::lock(&first_error).get_or_insert(e);
                             None
                         }
                         Err(_) => {
-                            crate::lock(&first_error).get_or_insert(CompileError::Setup(format!(
+                            scpm_fs::lock(&first_error).get_or_insert(CompileError::Setup(format!(
                                 "internal error while building {}",
                                 node.task()
                             )));
                             None
                         }
                     };
-                    crate::lock(&done).insert(node, result);
+                    scpm_fs::lock(&done).insert(node, result);
                     changed.notify_all();
                 }
             });
@@ -471,7 +471,7 @@ fn sync_resources(
                 continue;
             }
             let Ok(rel) = path.strip_prefix(&abs_dir) else { continue };
-            let key = crate::diag::slash_path(rel);
+            let key = scpm_model::diag::slash_path(rel);
             if !key.is_empty() {
                 desired.entry(key).or_insert_with(|| path.to_path_buf());
             }
@@ -586,7 +586,7 @@ fn sync_resources(
 
     if !next.is_empty() {
         let bytes = serde_json::to_vec(&next).map_err(|e| CompileError::Setup(e.to_string()))?;
-        crate::fs_util::atomic_write(manifest_path, &bytes)
+        scpm_fs::fs_util::atomic_write(manifest_path, &bytes)
             .map_err(|e| CompileError::Setup(format!("writing {}: {e}", manifest_path.display())))?;
     }
     Ok(())
@@ -653,7 +653,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     // Without the ANSI rendering (agents read these), written atomically.
     let diagnostics: Vec<Diagnostic> =
         worker.reporter.diagnostics_for(&task).into_iter().map(|d| Diagnostic { rendered: None, ..d }).collect();
-    let _ = crate::fs_util::atomic_write(&diagnostics_file, &serde_json::to_vec(&diagnostics).unwrap_or_default());
+    let _ = scpm_fs::fs_util::atomic_write(&diagnostics_file, &serde_json::to_vec(&diagnostics).unwrap_or_default());
     let compiled_sources = (status == TaskStatus::Ok).then_some(result.compiled_sources);
     end(status, elapsed, result.message, compiled_sources);
     Ok((status == TaskStatus::Ok).then(|| plan.fingerprint.clone()))

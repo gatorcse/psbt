@@ -7,20 +7,15 @@
 
 pub(crate) mod bsp;
 pub mod cli;
-pub mod compile;
-pub mod console;
 pub mod deps;
 pub(crate) mod doctor;
 pub(crate) mod explain;
 pub mod ide;
 pub mod mcp;
-pub(crate) mod report;
-pub(crate) mod sources;
-pub mod testing;
-pub(crate) mod toolchain;
 pub(crate) mod why;
-pub(crate) mod worker_slot;
-pub(crate) mod worktree;
+
+pub use scpm_build::{compile, console, testing};
+pub(crate) use scpm_build::{report, sources, toolchain, worker_slot, worktree};
 
 pub(crate) use scpm_fs::{cache, fs_util, journal, lock, protocol_stdout, uri};
 pub use scpm_import::import;

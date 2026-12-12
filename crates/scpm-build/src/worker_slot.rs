@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::compile::CompileError;
-use crate::helpers::Helper;
 use crate::report::{Diagnostic, Event, Position, Range, Reporter, Severity};
-use crate::rpc::compile::{Action, CompileEvent, CompileParams, CompileResult, Pos, Range as RpcRange};
 use crate::toolchain::Toolchain;
-use crate::worker::{self, Worker, WorkerError};
+use scpm_jvm::helpers::Helper;
+use scpm_jvm::rpc::compile::{Action, CompileEvent, CompileParams, CompileResult, Pos, Range as RpcRange};
+use scpm_jvm::worker::{self, Worker, WorkerError};
 
 /// Makes the edit paths of a quick-fix action workspace-relative.
 fn relative_edits(root: &Path, mut action: Action) -> Value {
@@ -105,7 +105,7 @@ impl Default for WorkerSlot {
             live: Mutex::new(None),
             route: Arc::new(Mutex::new(Route::default())),
             generations: AtomicU64::new(0),
-            use_daemon: crate::daemon::enabled(),
+            use_daemon: scpm_jvm::daemon::enabled(),
             daemon_retry_at: Mutex::new(None),
             retry_daemon: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
@@ -123,24 +123,24 @@ fn worker_jvm_options() -> Result<Vec<String>, WorkerError> {
 fn worker_jvm_options_from(heap: Option<&str>, stack: Option<&str>) -> Result<Vec<String>, WorkerError> {
     let mut opts = Vec::new();
     if let Some(heap) = heap.filter(|h| !h.is_empty()) {
-        if crate::worker::parse_size(heap).is_none() {
+        if scpm_jvm::worker::parse_size(heap).is_none() {
             return Err(WorkerError::Setup(format!("SCPM_WORKER_HEAP={heap} is not a heap size such as 4g or 2048m")));
         }
         opts.push(format!("-Xmx{heap}"));
     }
-    opts.push(crate::worker::worker_stack_option_from(stack)?);
+    opts.push(scpm_jvm::worker::worker_stack_option_from(stack)?);
     Ok(opts)
 }
 
 impl WorkerSlot {
     fn daemon_due(&self) -> bool {
-        self.use_daemon && crate::lock(&self.daemon_retry_at).is_none_or(|t| Instant::now() >= t)
+        self.use_daemon && scpm_fs::lock(&self.daemon_retry_at).is_none_or(|t| Instant::now() >= t)
     }
 
     /// At the start of a command: if we fell back to our own worker a while ago, try the
     /// daemon again (nothing is in flight between commands, so switching is safe).
     fn begin_command(&self) {
-        let fallback = crate::lock(&self.worker).as_ref().is_some_and(|w| !w.daemon);
+        let fallback = scpm_fs::lock(&self.worker).as_ref().is_some_and(|w| !w.daemon);
         self.retry_daemon.store(fallback && self.daemon_due(), Ordering::SeqCst);
     }
 
@@ -154,7 +154,7 @@ impl WorkerSlot {
         if self.cancelled.load(Ordering::SeqCst) {
             return cancelled();
         }
-        let mut slot = crate::lock(&self.worker);
+        let mut slot = scpm_fs::lock(&self.worker);
         let retry = self.retry_daemon.swap(false, Ordering::SeqCst);
         if let Some(s) = slot.as_ref()
             && s.classpath == classpath
@@ -172,7 +172,7 @@ impl WorkerSlot {
             else {
                 return;
             };
-            let route = crate::lock(&route);
+            let route = scpm_fs::lock(&route);
             if generation <= route.cancelled_upto {
                 return;
             }
@@ -191,17 +191,17 @@ impl WorkerSlot {
             }
         };
         let install = |slot: &mut Option<SlotWorker>, w: Worker, daemon: bool| {
-            crate::lock(&self.live).take();
+            scpm_fs::lock(&self.live).take();
             if let Some(old) = slot.take()
                 && let Ok(old) = Arc::try_unwrap(old.worker)
             {
                 old.shutdown();
             }
             let w = Arc::new(w);
-            *crate::lock(&self.live) = Some(w.clone());
+            *scpm_fs::lock(&self.live) = Some(w.clone());
             {
                 // A cancel that came in while the worker started applies to it too.
-                let route = crate::lock(&self.route);
+                let route = scpm_fs::lock(&self.route);
                 if self.cancelled.load(Ordering::SeqCst) {
                     drop(route);
                     w.kill("was stopped (request cancelled)");
@@ -212,14 +212,14 @@ impl WorkerSlot {
             Ok(w)
         };
         if self.daemon_due() {
-            match crate::daemon::connect_or_start(&classpath, on_event.clone()) {
+            match scpm_jvm::daemon::connect_or_start(&classpath, on_event.clone()) {
                 Ok(w) => {
-                    *crate::lock(&self.daemon_retry_at) = None;
+                    *scpm_fs::lock(&self.daemon_retry_at) = None;
                     return install(&mut slot, w, true);
                 }
                 Err(e) => {
                     eprintln!("warning: compiling without the shared daemon: {e}");
-                    *crate::lock(&self.daemon_retry_at) = Some(Instant::now() + DAEMON_RETRY);
+                    *scpm_fs::lock(&self.daemon_retry_at) = Some(Instant::now() + DAEMON_RETRY);
                     // Keep using our own worker if it is fine.
                     if let Some(s) = slot.as_ref()
                         && s.classpath == classpath
@@ -263,16 +263,16 @@ impl WorkerSlot {
                 Ok(_) => return Ok(w),
                 Err(WorkerError::Exited(_)) if aot_cache.is_some() && !self.cancelled.load(Ordering::SeqCst) => {
                     slot.take();
-                    crate::lock(&self.live).take();
+                    scpm_fs::lock(&self.live).take();
                     if let Some(archive) = &aot_cache {
-                        crate::aot::invalidate_cache(archive);
+                        scpm_jvm::aot::invalidate_cache(archive);
                     }
                     allow_aot = false;
                 }
                 Err(e) => {
                     // Don't keep a worker that failed its handshake (it may still be running).
                     slot.take();
-                    crate::lock(&self.live).take();
+                    scpm_fs::lock(&self.live).take();
                     w.kill("failed to start");
                     return Err(e.into());
                 }
@@ -285,18 +285,18 @@ impl WorkerSlot {
     /// worker is (re)started until [`WorkerSlot::reset_cancel`].
     pub fn cancel(&self, reason: &str) {
         self.cancelled.store(true, Ordering::SeqCst);
-        crate::lock(&self.route).cancelled_upto = self.generations.load(Ordering::SeqCst);
-        if let Some(w) = crate::lock(&self.live).as_ref() {
+        scpm_fs::lock(&self.route).cancelled_upto = self.generations.load(Ordering::SeqCst);
+        if let Some(w) = scpm_fs::lock(&self.live).as_ref() {
             w.kill(reason);
         }
     }
 
     /// Forgets `w` (if it is still the slot's worker), so the next request gets a new one.
     fn discard(&self, w: &Arc<Worker>) {
-        let mut slot = crate::lock(&self.worker);
+        let mut slot = scpm_fs::lock(&self.worker);
         if slot.as_ref().is_some_and(|s| Arc::ptr_eq(&s.worker, w)) {
             slot.take();
-            crate::lock(&self.live).take();
+            scpm_fs::lock(&self.live).take();
         }
     }
 
@@ -307,8 +307,8 @@ impl WorkerSlot {
 
     /// Stops the worker, if one is running.
     pub fn shutdown(&self) {
-        crate::lock(&self.live).take();
-        if let Some(s) = crate::lock(&self.worker).take()
+        scpm_fs::lock(&self.live).take();
+        if let Some(s) = scpm_fs::lock(&self.worker).take()
             && let Ok(w) = Arc::try_unwrap(s.worker)
         {
             w.shutdown();
@@ -336,7 +336,7 @@ impl<'a> WorkerHandle<'a> {
     /// `owned`.
     pub fn shared(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, slot: Arc<WorkerSlot>, owned: bool) -> Self {
         {
-            let mut route = crate::lock(&slot.route);
+            let mut route = scpm_fs::lock(&slot.route);
             route.reporter = Some(reporter.clone());
             route.root = tc.ws.root.clone();
         }
@@ -345,7 +345,7 @@ impl<'a> WorkerHandle<'a> {
     }
 
     fn get(&self) -> Result<Arc<Worker>, String> {
-        let mut failed = crate::lock(&self.failed);
+        let mut failed = scpm_fs::lock(&self.failed);
         if let Some(e) = failed.as_ref() {
             return Err(e.clone());
         }
@@ -374,7 +374,7 @@ impl<'a> WorkerHandle<'a> {
     }
 
     pub fn shutdown(self) {
-        crate::lock(&self.slot.route).reporter = None;
+        scpm_fs::lock(&self.slot.route).reporter = None;
         if self.owned {
             self.slot.shutdown();
         }

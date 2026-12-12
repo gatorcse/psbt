@@ -3,16 +3,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::cache;
 use crate::compile::CompileError;
-use crate::graph::Graph;
-use crate::helpers::Helper;
-use crate::install::{self, InstallError, InstallOptions, InstallSummary};
-use crate::jdk;
-use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
-use crate::out_layout::VariantOut;
-use crate::worker;
-use crate::workspace::{Variant, Workspace};
+use scpm_fs::cache;
+use scpm_jvm::helpers::Helper;
+use scpm_jvm::jdk;
+use scpm_jvm::worker;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::out_layout::VariantOut;
+use scpm_model::workspace::{Variant, Workspace};
+use scpm_resolve::install::{self, InstallError, InstallOptions, InstallSummary};
 
 /// Default [`InstallOptions`] pre-populated with the JVM helper boot closures.
 pub fn install_options() -> InstallOptions {
@@ -177,7 +177,8 @@ pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<Compi
         scalac.push(format!("-Xplugin:{}", jar.display()));
     }
     let mut javac = v.javac_options.clone();
-    let release = v.release.clone().or_else(|| ws.config.toolchain.jdk.as_deref().and_then(crate::version::jdk_major));
+    let release =
+        v.release.clone().or_else(|| ws.config.toolchain.jdk.as_deref().and_then(scpm_model::version::jdk_major));
     if let Some(release) = &release {
         javac.extend(["--release".to_string(), release.clone()]);
         if let Some(s) = &v.scala {
@@ -204,7 +205,7 @@ pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<Compi
 /// explicitly because the compiler runs in the daemon's directory).
 fn semanticdb_options(tc: &Toolchain, scala: &str, root: &Path, out: &Path) -> Result<Vec<String>, CompileError> {
     let (root, out) = (root.display().to_string(), out.display().to_string());
-    if crate::coord::scala_binary_version(scala) == "3" {
+    if scpm_model::coord::scala_binary_version(scala) == "3" {
         return Ok(vec!["-Xsemanticdb".into(), "-sourceroot".into(), root, "-semanticdb-target".into(), out]);
     }
     let boot = install::semanticdb_boot(scala)
@@ -340,7 +341,7 @@ mod tests {
         let opts = ["-Xplugin:tools/a.jar,/abs/b.jar".to_string(), "-deprecation".to_string()];
         assert_eq!(absolute_plugins(root, &opts), ["-Xplugin:/ws/tools/a.jar,/abs/b.jar", "-deprecation"]);
         // One plugin whose classpath has two entries.
-        let sep = crate::jdk::CLASSPATH_SEP;
+        let sep = scpm_jvm::jdk::CLASSPATH_SEP;
         let opts = [format!("-Xplugin:tools/p.jar{sep}tools/support.jar,c.jar")];
         assert_eq!(
             absolute_plugins(root, &opts),

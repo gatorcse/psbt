@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use super::CompileError;
-use crate::fs_util;
+use scpm_fs::fs_util;
 
 /// Normalizes paths inside `root` to `${WS}`-prefixed `/` form for portable fingerprints.
 pub(super) fn portable_path(root: &Path, path: &Path) -> String {
@@ -43,7 +43,7 @@ pub(super) fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<St
                         return String::new();
                     }
                     let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
-                    entries.join(crate::jdk::CLASSPATH_SEP)
+                    entries.join(scpm_jvm::jdk::CLASSPATH_SEP)
                 })
                 .collect();
             out.push(format!("-Xplugin:{}", normalized.join(",")));
@@ -72,7 +72,7 @@ pub(super) fn portable_javac_options(root: &Path, options: &[String]) -> Vec<Str
             return String::new();
         }
         let entries: Vec<String> = std::env::split_paths(cp).map(|e| portable_path(root, &e)).collect();
-        entries.join(crate::jdk::CLASSPATH_SEP)
+        entries.join(scpm_jvm::jdk::CLASSPATH_SEP)
     };
     let mut out = Vec::with_capacity(options.len());
     let mut next: Option<NextKind> = None;
@@ -358,7 +358,7 @@ mod tests {
         fs::create_dir_all(root_a.join("tools")).unwrap();
         fs::create_dir_all(root_b.join("tools")).unwrap();
 
-        let sep = crate::jdk::CLASSPATH_SEP;
+        let sep = scpm_jvm::jdk::CLASSPATH_SEP;
         let j_a = vec![
             "-processorpath".to_string(),
             format!("{}/tools/proc.jar{sep}/cache/ext.jar", root_a.display()),

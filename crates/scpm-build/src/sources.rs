@@ -6,11 +6,11 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::fs_util::{sha256_hex, write_if_changed};
-use crate::resolver::SourcesFetch;
 use crate::toolchain::Toolchain;
-use crate::workspace::Workspace;
+use scpm_fs::cache;
+use scpm_fs::fs_util::{sha256_hex, write_if_changed};
+use scpm_model::workspace::Workspace;
+use scpm_resolve::resolver::SourcesFetch;
 
 /// Whether a locked artifact is a jar (lock keys carry `@<type>` only for other file types,
 /// such as `@aar` or `@exe`, which don't belong on an IDE classpath).
@@ -60,7 +60,7 @@ const NO_SOURCES: &str = ".scpm/ide/no-sources";
 fn sources_fingerprint(ws: &Workspace) -> String {
     let mut text = String::new();
     // The repositories as fetched: mirrors and machine credentials applied (design §5.9).
-    let repos = crate::install::repositories(ws).map(|(repos, _)| repos).unwrap_or_default();
+    let repos = scpm_resolve::install::repositories(ws).map(|(repos, _)| repos).unwrap_or_default();
     for repo in repos {
         let user = match repo.auth() {
             Ok(Some(auth)) => auth.user().to_string(),
@@ -84,10 +84,10 @@ pub fn sources_jars(
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
     let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
-        let (repos, machine) = crate::install::repositories(tc.ws).map_err(|e| e.to_string())?;
+        let (repos, machine) = scpm_resolve::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
-        let host = crate::jdk::host().system.clone();
-        crate::resolver::Resolver::shared()
+        let host = scpm_jvm::jdk::host().system.clone();
+        scpm_resolve::resolver::Resolver::shared()
             .sources(machine, modules, &host, &tc.lock.jdk, &repos, &cache)
             .map_err(|e| e.to_string())
     };

@@ -5,15 +5,15 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use crate::compile::CompileError;
-use crate::install::{self, InstallError};
-use crate::lockfile::{ClasspathEntry, ClasspathKind};
-use crate::out_layout::VariantOut;
-use crate::platform::Platform;
 use crate::toolchain::{
     Toolchain, compiler_options, existing_resource_dirs, push_classpath_entry, verify_required_paths,
 };
-use crate::worker::{self, Java};
-use crate::workspace::Variant;
+use scpm_jvm::worker::{self, Java};
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
+use scpm_model::out_layout::VariantOut;
+use scpm_model::platform::Platform;
+use scpm_model::workspace::Variant;
+use scpm_resolve::install::{self, InstallError};
 
 /// Options for launching the interactive Scala REPL (`scpm console`).
 #[derive(Debug, Clone, Copy, Default)]
@@ -211,20 +211,20 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::lockfile::{ArtifactLock, Classpath, Lockfile, VariantLock};
+    use scpm_model::lockfile::{ArtifactLock, Classpath, Lockfile, VariantLock};
 
     fn dummy_java(major: u32) -> Java {
         Java { path: PathBuf::from("/usr/bin/java"), source: "test".into(), version: format!("{major}.0.0"), major }
     }
 
-    fn setup_workspace(files: &[(&str, &str)]) -> (tempfile::TempDir, crate::workspace::Workspace) {
+    fn setup_workspace(files: &[(&str, &str)]) -> (tempfile::TempDir, scpm_model::workspace::Workspace) {
         let dir = tempfile::tempdir().unwrap();
         for (rel, content) in files {
             let path = dir.path().join(rel);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, content).unwrap();
         }
-        let ws = crate::workspace::load(dir.path()).unwrap();
+        let ws = scpm_model::workspace::load(dir.path()).unwrap();
         (dir, ws)
     }
 
@@ -232,7 +232,7 @@ mod tests {
         ArtifactLock { repo: "central".into(), sha256: "0".repeat(64), size: 0 }
     }
 
-    fn seed_toolchain<'a>(ws: &'a crate::workspace::Workspace, lock: &'a Lockfile, cache: &Path) -> Toolchain<'a> {
+    fn seed_toolchain<'a>(ws: &'a scpm_model::workspace::Workspace, lock: &'a Lockfile, cache: &Path) -> Toolchain<'a> {
         let tc = Toolchain::with_cache(ws, lock, cache).unwrap();
         for key in lock.referenced_artifacts() {
             let path = tc.file(key);

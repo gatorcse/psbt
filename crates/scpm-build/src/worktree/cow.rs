@@ -8,11 +8,11 @@ use super::{SeedMode, WorktreeError};
 
 pub(super) fn should_skip_entry(name: &std::ffi::OsStr) -> bool {
     let Some(s) = name.to_str() else { return false };
-    s == crate::out_layout::OutLayout::LOCK_FILE
+    s == scpm_model::out_layout::OutLayout::LOCK_FILE
         || s == ".scpm-invalid"
         || s.starts_with(".scpm-backup-")
         || s.starts_with(".scpm-clean-")
-        || crate::out_layout::VariantOut::is_test_classes_temp(s)
+        || scpm_model::out_layout::VariantOut::is_test_classes_temp(s)
 }
 
 /// Clones `.scpm/out/` from `src_out` into `dst_out`, using copy-on-write where supported and

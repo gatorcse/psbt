@@ -1590,12 +1590,12 @@ dependencies = [
  "assert_cmd",
  "clap",
  "dirs",
- "ignore",
  "indexmap",
  "insta",
  "libc",
  "predicates",
  "schemars",
+ "scpm-build",
  "scpm-fs",
  "scpm-import",
  "scpm-jvm",
@@ -1605,6 +1605,23 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "scpm-build"
+version = "0.1.0"
+dependencies = [
+ "ignore",
+ "libc",
+ "scpm-fs",
+ "scpm-jvm",
+ "scpm-model",
+ "scpm-resolve",
+ "serde",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
