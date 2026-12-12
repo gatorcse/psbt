@@ -10,11 +10,11 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::graph::Graph;
-use crate::install::{InstallError, classpath_request, collapsed_upstream_variants};
-use crate::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
-use crate::workspace::{Dependency, Variant, Workspace};
+use scpm_fs::cache;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::workspace::{Dependency, Variant, Workspace};
+use scpm_resolve::install::{InstallError, classpath_request, collapsed_upstream_variants};
 
 /// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -51,8 +51,8 @@ pub struct Unexplained {
     pub artifacts: Vec<String>,
 }
 
-/// Chains omitted because a module exceeded [`crate::resolver::DependencyGraph::MAX_CHAINS`] or
-/// [`crate::resolver::DependencyGraph::MAX_STEPS`].
+/// Chains omitted because a module exceeded [`scpm_resolve::resolver::DependencyGraph::MAX_CHAINS`] or
+/// [`scpm_resolve::resolver::DependencyGraph::MAX_STEPS`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Truncated {
@@ -123,8 +123,8 @@ pub fn format_truncated(t: &Truncated) -> String {
             t.variant,
             t.omitted,
             t.module,
-            crate::resolver::DependencyGraph::MAX_CHAINS,
-            crate::resolver::DependencyGraph::MAX_STEPS
+            scpm_resolve::resolver::DependencyGraph::MAX_CHAINS,
+            scpm_resolve::resolver::DependencyGraph::MAX_STEPS
         )
     } else if t.omitted > 0 {
         format!(
@@ -132,13 +132,13 @@ pub fn format_truncated(t: &Truncated) -> String {
             t.variant,
             t.omitted,
             t.module,
-            crate::resolver::DependencyGraph::MAX_CHAINS
+            scpm_resolve::resolver::DependencyGraph::MAX_CHAINS
         )
     } else {
         format!(
             "{}: search stopped after {} steps for {} (additional chains may have been omitted)",
             t.variant,
-            crate::resolver::DependencyGraph::MAX_STEPS,
+            scpm_resolve::resolver::DependencyGraph::MAX_STEPS,
             t.module
         )
     }
@@ -172,7 +172,7 @@ pub fn why(
     selected: &[String],
     system: &str,
 ) -> Result<WhyReport, InstallError> {
-    let (repos, machine) = crate::install::repositories(ws)?;
+    let (repos, machine) = scpm_resolve::install::repositories(ws)?;
     let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
     let mut ran_resolver = false;
@@ -196,9 +196,9 @@ pub fn why(
         owners.extend(collapsed_upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
         ran_resolver = true;
-        let dependency_graph = crate::resolver::Resolver::shared()
+        let dependency_graph = scpm_resolve::resolver::Resolver::shared()
             .graph(machine, &req, system, &lock.jdk, &repos, &cache)
-            .map_err(|e| crate::install::with_notice(e.into(), &repos, true))?;
+            .map_err(|e| scpm_resolve::install::with_notice(e.into(), &repos, true))?;
         for module in &modules {
             let result = dependency_graph.chains_to(module);
             if result.chains.is_empty() {
@@ -253,7 +253,7 @@ pub fn why(
     }
     // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
     if ran_resolver {
-        report.notices.extend(crate::foreign::take_notice(&repos, true));
+        report.notices.extend(scpm_resolve::foreign::take_notice(&repos, true));
     }
     Ok(report)
 }
@@ -323,7 +323,7 @@ mod tests {
             std::fs::create_dir_all(dir.path().join("modules").join(name)).unwrap();
             std::fs::write(dir.path().join("modules").join(name).join("scpm.yaml"), manifest).unwrap();
         }
-        let ws = crate::workspace::load(dir.path()).unwrap();
+        let ws = scpm_model::workspace::load(dir.path()).unwrap();
         let owners = [("c@jvm-3".to_string(), true), ("a@jvm-3".into(), false), ("b@jvm-3".into(), false)];
         // a's provided and test dependencies never reach c's classpath with `workspace:*`; b's do.
         assert_eq!(declared_by(&ws, "c@jvm-3", &owners, "g:x"), "b@jvm-3");

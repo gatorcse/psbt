@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use crate::lock;
-use crate::rpc::error_reply;
-use crate::testing::CancelToken;
-use crate::workspace;
+use scpm_build::testing::CancelToken;
+use scpm_fs::lock;
+use scpm_jvm::rpc::error_reply;
+use scpm_model::workspace;
 
 use super::schema::{tools, validate};
 use super::{
@@ -17,7 +17,7 @@ use super::{
 };
 
 /// Serialises one JSON-RPC message and writes it as a single line so unbuffered protocol
-/// channels (a raw `File` from [`crate::protocol_stdout`]) don't issue a syscall per JSON token.
+/// channels (a raw `File` from [`scpm_fs::protocol_stdout`]) don't issue a syscall per JSON token.
 pub(super) fn send_message(out: &Mutex<Box<dyn Write + Send>>, msg: &Value) {
     let mut line = msg.to_string();
     line.push('\n');

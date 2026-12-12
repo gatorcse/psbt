@@ -12,15 +12,15 @@ use std::sync::OnceLock;
 
 use clap::Parser;
 
-use crate::diag::Diagnostics;
-use crate::filter;
-use crate::graph::Graph;
-use crate::ide;
-use crate::install;
-use crate::lockfile::Lockfile;
-use crate::report::{Mode, RunError};
-use crate::workspace::{self, Workspace};
 use args::{Cli, Command};
+use scpm_build::report::{Mode, RunError};
+use scpm_ide::ide;
+use scpm_model::diag::Diagnostics;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::workspace::{self, Workspace};
+use scpm_resolve::install;
 
 /// Exit codes: 0 success, 1 the command failed (including writing its output), 2 invalid
 /// configuration or usage.
@@ -39,8 +39,8 @@ pub fn main() -> ExitCode {
                 eprintln!("{diags}");
                 if is_ci && Mode::detect(json) == Mode::Github {
                     let prefix = ci_repo_prefix(dir.as_deref());
-                    let report_diags = crate::report::github::from_config_diagnostics(&diags, "ci", &prefix);
-                    crate::report::github::emit(&report_diags, &[], &[], "ci", false, None);
+                    let report_diags = scpm_build::report::github::from_config_diagnostics(&diags, "ci", &prefix);
+                    scpm_build::report::github::emit(&report_diags, &[], &[], "ci", false, None);
                 }
             }
             ExitCode::from(2)
@@ -53,7 +53,7 @@ pub fn main() -> ExitCode {
                 eprintln!("error: {message}");
                 if is_ci && Mode::detect(json) == Mode::Github {
                     let err = RunError::new(message);
-                    crate::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
+                    scpm_build::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
                 }
             }
             ExitCode::from(2)
@@ -75,7 +75,7 @@ pub fn main() -> ExitCode {
                 eprintln!("error: {message}");
                 if is_ci && Mode::detect(json) == Mode::Github {
                     let err = RunError::new(message);
-                    crate::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
+                    scpm_build::report::github::emit(&[], &[], &[], "ci", false, Some(&err));
                 }
             }
             ExitCode::FAILURE
@@ -102,7 +102,7 @@ impl From<install::InstallError> for Failure {
             install::InstallError::MachineConfig(diags) | install::InstallError::Workspace(diags) => {
                 Failure::Config(diags)
             }
-            install::InstallError::Repo(crate::repo::RepoError::CredentialClash(d)) => Failure::Config(d.into()),
+            install::InstallError::Repo(scpm_resolve::repo::RepoError::CredentialClash(d)) => Failure::Config(d.into()),
             other => Failure::Command(other.to_string()),
         }
     }
@@ -126,11 +126,11 @@ impl From<filter::FilterError> for Failure {
     }
 }
 
-impl From<crate::worktree::WorktreeError> for Failure {
-    fn from(e: crate::worktree::WorktreeError) -> Self {
+impl From<scpm_build::worktree::WorktreeError> for Failure {
+    fn from(e: scpm_build::worktree::WorktreeError) -> Self {
         match e {
-            crate::worktree::WorktreeError::Usage(m) => Failure::Usage(m),
-            crate::worktree::WorktreeError::Command(m) => Failure::Command(m),
+            scpm_build::worktree::WorktreeError::Usage(m) => Failure::Usage(m),
+            scpm_build::worktree::WorktreeError::Command(m) => Failure::Command(m),
         }
     }
 }
@@ -146,23 +146,23 @@ impl From<crate::deps::DepsError> for Failure {
     }
 }
 
-impl From<crate::convert::ConvertError> for Failure {
-    fn from(e: crate::convert::ConvertError) -> Self {
+impl From<scpm_import::convert::ConvertError> for Failure {
+    fn from(e: scpm_import::convert::ConvertError) -> Self {
         let message = e.to_string();
         match e {
-            crate::convert::ConvertError::Project(d) | crate::convert::ConvertError::Invalid(d) => {
+            scpm_import::convert::ConvertError::Project(d) | scpm_import::convert::ConvertError::Invalid(d) => {
                 eprintln!("error: {message}");
                 Failure::Config(d)
             }
-            crate::convert::ConvertError::Io(_) => Failure::Command(message),
-            crate::convert::ConvertError::Usage(_) => Failure::Usage(message),
+            scpm_import::convert::ConvertError::Io(_) => Failure::Command(message),
+            scpm_import::convert::ConvertError::Usage(_) => Failure::Usage(message),
         }
     }
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
     if cli.no_daemon {
-        crate::daemon::disable();
+        scpm_jvm::daemon::disable();
     }
     let cwd = std::env::current_dir().map_err(|e| Failure::Usage(e.to_string()))?;
     let start = match &cli.dir {
@@ -238,7 +238,7 @@ fn ci_repo_prefix(dir: Option<&Path>) -> String {
         None => cwd,
     };
     let root = workspace::find_root(&start).map(|(r, _)| r).unwrap_or_else(|_| start.canonicalize().unwrap_or(start));
-    crate::report::repo_prefix(&root)
+    scpm_build::report::repo_prefix(&root)
 }
 
 /// Selects the single variant targeted by `scpm run`, `scpm console`, or `scpm classpath`,
@@ -328,9 +328,9 @@ pub(super) fn ensure_installed(
     graph: &Graph,
     frozen: bool,
 ) -> Result<(Lockfile, Vec<String>), Failure> {
-    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
+    let (lock, summary) = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
-    if !frozen && !crate::fs_util::in_ci() {
+    if !frozen && !scpm_fs::fs_util::in_ci() {
         render::report_refresh(&ide::refresh(ws, &lock));
     }
     Ok((lock, summary.notices))
@@ -338,23 +338,24 @@ pub(super) fn ensure_installed(
 
 /// Install-before-run without the IDE refresh (for the commands that generate IDE files).
 pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Lockfile, Failure> {
-    let (lock, summary) = crate::toolchain::ensure(ws, graph, frozen)?;
+    let (lock, summary) = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
 }
 
 /// A `--system` value must name a system scpm knows.
 pub(super) fn check_system_name(system: &str) -> Result<(), Failure> {
-    match crate::system::known(system) {
+    match scpm_model::system::known(system) {
         Some(_) => Ok(()),
-        None => {
-            Err(Failure::Usage(format!("unknown system `{system}`; known systems: {}", crate::system::known_names())))
-        }
+        None => Err(Failure::Usage(format!(
+            "unknown system `{system}`; known systems: {}",
+            scpm_model::system::known_names()
+        ))),
     }
 }
 
 pub(super) fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option<String>, Failure> {
-    let check = crate::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
+    let check = scpm_jvm::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
     match check.message(ws.settings_file()) {
         Some(msg) if strict => Err(Failure::Command(msg)),
         other => Ok(other),

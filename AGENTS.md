@@ -21,7 +21,7 @@ A fast, package-manager-first workspace tool for Scala: a Rust CLI (`crates/scpm
 
 ## Code Invariants
 
-- Use `crate::lock` for poison-recovering mutexes and `crate::protocol_stdout()` for stdio servers (`bsp`, `mcp`) so fd-1 writes cannot corrupt JSON-RPC streams.
+- Use `scpm_fs::lock` for poison-recovering mutexes and `scpm_fs::protocol_stdout()` for stdio servers (`bsp`, `mcp`) so fd-1 writes cannot corrupt JSON-RPC streams.
 - Guard test prerequisites with `support::skip(...)` (`crates/scpm/tests/integration/support.rs`, which panics in CI) — never bare `eprintln!("skipping…"); return`.
 - Preserve error variants when wrapping/moving errors so config errors still exit `2` and `--json` error kinds stay accurate. In `--json` mode, stdout must hold exactly one JSON document, and notes pushed before an error are lost (put essential context in the error itself).
 - Help text must name the file that actually holds the setting (`scpm.yaml` in single-module workspaces, not `scpm-workspace.yaml`).

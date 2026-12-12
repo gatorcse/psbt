@@ -1604,7 +1604,6 @@ dependencies = [
  "scpm-resolve",
  "serde",
  "serde_json",
- "serde_path_to_error",
  "serde_yaml_ng",
  "sha2",
  "tempfile",

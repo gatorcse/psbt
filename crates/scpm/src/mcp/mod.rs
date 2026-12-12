@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use crate::testing::CancelToken;
-use crate::worker_slot::WorkerSlot;
+use scpm_build::testing::CancelToken;
+use scpm_build::worker_slot::WorkerSlot;
 
 mod protocol;
 mod schema;
@@ -85,7 +85,7 @@ pub(super) fn tool_error(message: impl Into<String>) -> ToolError {
 /// stray writes cannot corrupt the JSON-RPC stream; it is intended for one-shot CLI entry.
 /// Embedders that reuse the process should construct [`Server::with_output`] directly.
 pub fn serve(start: PathBuf) -> io::Result<()> {
-    Server::with_output(start, crate::protocol_stdout()).serve()
+    Server::with_output(start, scpm_fs::protocol_stdout()).serve()
 }
 
 impl Server {
@@ -113,7 +113,7 @@ mod tests {
 
     use serde_json::json;
 
-    use crate::lock;
+    use scpm_fs::lock;
 
     use super::schema::{tools, validate};
     use super::tools::compact;

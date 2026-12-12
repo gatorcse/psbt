@@ -3,16 +3,16 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::cache;
-use crate::config::{VersionConflictPolicy, VersionScheme};
-use crate::coord::CrossKind;
-use crate::filter;
-use crate::graph::Graph;
-use crate::install::{self, InstallSummary};
-use crate::lockfile::Lockfile;
-use crate::semver::MavenVersion;
-use crate::version_scheme::{self, scheme_name};
-use crate::workspace::{self, Workspace};
+use scpm_fs::cache;
+use scpm_model::config::{VersionConflictPolicy, VersionScheme};
+use scpm_model::coord::CrossKind;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::Lockfile;
+use scpm_model::semver::MavenVersion;
+use scpm_model::version_scheme::{self, scheme_name};
+use scpm_model::workspace::{self, Workspace};
+use scpm_resolve::install::{self, InstallSummary};
 
 use super::update::{UpdateChange, apply_version_update};
 use super::{DeclTarget, DepGroup, DepsError, ResolverCtx, collect_dep_groups, collect_variant_metadata, commit_edits};

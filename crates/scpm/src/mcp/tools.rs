@@ -5,17 +5,17 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::compile;
-use crate::filter;
-use crate::graph::Graph;
-use crate::install;
-use crate::lockfile::ClasspathKind;
-use crate::out_layout::{OutLayout, VariantOut};
-use crate::report::{Event, Mode, Reporter, TaskStatus};
-use crate::testing::{self, CancelToken};
-use crate::toolchain::Toolchain;
-use crate::worker_slot::WorkerHandle;
-use crate::workspace::{self, Workspace};
+use scpm_build::compile;
+use scpm_build::report::{Event, Mode, Reporter, TaskStatus};
+use scpm_build::testing::{self, CancelToken};
+use scpm_build::toolchain::Toolchain;
+use scpm_build::worker_slot::WorkerHandle;
+use scpm_model::filter;
+use scpm_model::graph::Graph;
+use scpm_model::lockfile::ClasspathKind;
+use scpm_model::out_layout::{OutLayout, VariantOut};
+use scpm_model::workspace::{self, Workspace};
+use scpm_resolve::install;
 
 use super::protocol::send_message;
 use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError, tool_error};
@@ -104,12 +104,12 @@ impl Server {
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
         let (ws, graph) = self.load()?;
         let frozen = args["frozen"].as_bool().unwrap_or(false);
-        let mut opts = crate::toolchain::install_options();
-        opts.frozen = frozen || crate::fs_util::in_ci();
+        let mut opts = scpm_build::toolchain::install_options();
+        opts.frozen = frozen || scpm_fs::fs_util::in_ci();
         // An explicit install, as `scpm install` is: it may move the lock to the current
         // default system set.
         opts.upgrade_systems = true;
-        let mut summary = crate::toolchain::install(&ws, &graph, opts)?;
+        let mut summary = scpm_build::toolchain::install(&ws, &graph, opts)?;
         summary.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(summary)?)
     }
@@ -121,7 +121,7 @@ impl Server {
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
-        let (lock, _) = crate::toolchain::ensure(&ws, &graph, false)?;
+        let (lock, _) = scpm_build::toolchain::ensure(&ws, &graph, false)?;
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let run = format!("{millis}-{}-mcp", std::process::id());
         let reporter = Arc::new(Reporter::new(Mode::Quiet, &ws.root, &run));
@@ -159,7 +159,7 @@ impl Server {
         });
         let (ok, error) = match &result {
             Ok(ok) => (*ok, None),
-            Err(e) => (false, Some(crate::report::RunError::new(e.as_str()))),
+            Err(e) => (false, Some(scpm_build::report::RunError::new(e.as_str()))),
         };
         let mut doc = compact(
             reporter.finish(command, ok, started.elapsed().as_millis() as u64, error.as_ref()),
@@ -250,8 +250,8 @@ impl Server {
         let (ws, graph) = self.load()?;
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let (lock, _, _) = crate::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
-        let host = &crate::jdk::host().system;
+        let (lock, _, _) = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
+        let host = &scpm_jvm::jdk::host().system;
         let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host)?;
         report.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(report)?)
@@ -265,7 +265,7 @@ impl Server {
             return Err(tool_error(format!("`{target}` matches {} variants; name one", selected.len())));
         };
         let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse()?;
-        let (lock, _) = crate::toolchain::ensure(&ws, &graph, false)?;
+        let (lock, _) = scpm_build::toolchain::ensure(&ws, &graph, false)?;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);
@@ -285,7 +285,7 @@ impl Server {
             cancel: Some(cancelled.clone()),
         };
         let mut report = crate::deps::add(&self.start, &opts)?;
-        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
@@ -301,12 +301,12 @@ impl Server {
             cancel: Some(cancelled.clone()),
         };
         let mut report = crate::deps::remove(&self.start, &opts)?;
-        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
     fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
+        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
         let opts = crate::deps::UpdateOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
@@ -318,12 +318,12 @@ impl Server {
             cancel: Some(cancelled.clone()),
         };
         let mut report = crate::deps::update(&self.start, &opts)?;
-        crate::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
 
     fn outdated(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(crate::version_scheme::parse_scheme);
+        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
         let opts = crate::deps::OutdatedOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
