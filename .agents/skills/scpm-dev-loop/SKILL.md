@@ -61,7 +61,7 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - If `mbx[gc]` logs that free disk space is below `gc.min_free_size` (45 GiB default) and repeatedly evicts shared cache objects (causing unexpected full rebuilds), free disk space (`git worktree prune`, stale caches/targets) or lower `gc.min_free_size` in user `mbx` config.
 
 ## JSON Schemas
-After changing config structs in `crates/scpm/src/config.rs`, regenerate all four schemas (`mise run schemas`) or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
+After changing config structs in `crates/scpm-model/src/config.rs`, regenerate all four schemas (`mise run schemas`) or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:
 
 ```bash
 mise run schemas

@@ -702,7 +702,7 @@ pub(super) fn from_value<T: DeserializeOwned>(value: &Value, file: &Path) -> Res
     serde_path_to_error::deserialize(value.clone()).map_err(|e| Diagnostic::from_value_error(file, e).into())
 }
 
-pub(crate) fn valid_module_name(name: &str) -> bool {
+pub fn valid_module_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "-_.".contains(c))
@@ -716,7 +716,7 @@ pub fn variant_id(module: &str, platform: Platform, scala: Option<&ScalaVersion>
 }
 
 /// `scala-3`, `scala-2.13`, `scala-jvm`, … in the order sbt uses.
-pub(crate) fn source_suffixes(platform: Platform, scala: Option<&ScalaVersion>) -> Vec<String> {
+pub fn source_suffixes(platform: Platform, scala: Option<&ScalaVersion>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(s) = scala {
         let major = s.full.split('.').next().unwrap_or_default().to_string();

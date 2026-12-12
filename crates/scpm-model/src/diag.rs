@@ -92,7 +92,7 @@ impl Diagnostic {
     }
 }
 
-pub(crate) use crate::fs_util::{rel_slash_path, slash_path};
+pub use scpm_fs::fs_util::{rel_slash_path, slash_path};
 
 pub fn ser_path<S: serde::Serializer>(path: &Path, s: S) -> Result<S::Ok, S::Error> {
     s.serialize_str(&slash_path(path))

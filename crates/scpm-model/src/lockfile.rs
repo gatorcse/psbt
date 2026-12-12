@@ -89,7 +89,7 @@ impl ClasspathKind {
         [ClasspathKind::Compile, ClasspathKind::Runtime, ClasspathKind::TestCompile, ClasspathKind::TestRuntime];
 
     /// Own dependency scopes included in this classpath.
-    pub(crate) fn own_scopes(self) -> &'static [Scope] {
+    pub fn own_scopes(self) -> &'static [Scope] {
         match self {
             ClasspathKind::Compile => &[Scope::Compile, Scope::Provided],
             ClasspathKind::Runtime => &[Scope::Compile, Scope::Runtime],
@@ -99,7 +99,7 @@ impl ClasspathKind {
     }
 
     /// Scopes an upstream module contributes (never its provided or test dependencies).
-    pub(crate) fn upstream_scopes(self) -> &'static [Scope] {
+    pub fn upstream_scopes(self) -> &'static [Scope] {
         match self {
             ClasspathKind::Compile | ClasspathKind::TestCompile => &[Scope::Compile],
             ClasspathKind::Runtime | ClasspathKind::TestRuntime => &[Scope::Compile, Scope::Runtime],
@@ -466,16 +466,16 @@ pub struct BootSpec {
 /// Boot entry name for a JVM helper: keyed by a hash of its dependency list, so changing the
 /// list (a new scpm version) re-locks it.
 pub fn helper_boot_name(helper: &str, deps: &str) -> String {
-    format!("{helper}@{}", &crate::fs_util::sha256_hex(deps.as_bytes())[..12])
+    format!("{helper}@{}", &scpm_fs::fs_util::sha256_hex(deps.as_bytes())[..12])
 }
 
 /// Atomically writes `bytes` to `scpm-lock.yaml` in `root` via a same-directory temporary file.
-pub(crate) fn write_lock_bytes(root: &Path, bytes: &[u8]) -> Result<(), LockError> {
+pub fn write_lock_bytes(root: &Path, bytes: &[u8]) -> Result<(), LockError> {
     let path = root.join(LOCK_FILE);
-    crate::fs_util::atomic_write_with(
+    scpm_fs::fs_util::atomic_write_with(
         &path,
         bytes,
-        crate::fs_util::AtomicWriteOptions { sync: true, ..Default::default() },
+        scpm_fs::fs_util::AtomicWriteOptions { sync: true, ..Default::default() },
     )
     .map_err(|source| LockError::Write { path, source })
 }

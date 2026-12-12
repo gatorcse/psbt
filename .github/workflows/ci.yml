@@ -110,7 +110,7 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: ~/.cache/scpm/test-cache
-          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm/src/lockfile.rs', 'crates/scpm/src/natives.rs', 'crates/scpm/src/system.rs', 'worker/deps/**') }}
+          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm/src/install/**', 'crates/scpm-model/src/lockfile.rs', 'crates/scpm-model/src/natives.rs', 'crates/scpm-model/src/system.rs', 'worker/deps/**') }}
           restore-keys: |
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-

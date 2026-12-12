@@ -67,7 +67,7 @@ pub fn from_os_arch(os: &str, arch: &str) -> Option<String> {
 }
 
 /// Iterates `(key, value)` pairs from a JDK `release` file (`KEY="value"` / `KEY=value` lines).
-pub(crate) fn release_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
+pub fn release_entries(text: &str) -> impl Iterator<Item = (&str, &str)> {
     text.lines().filter_map(|line| {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {

@@ -5,7 +5,7 @@ on:
       - docs/**
       - schema/**
       - crates/scpm/src/cli/**
-      - crates/scpm/src/config.rs
+      - crates/scpm-model/src/config.rs
       - crates/scpm/src/machine.rs
       - mise.toml
       - .github/workflows/docs.yml
@@ -15,7 +15,7 @@ on:
       - docs/**
       - schema/**
       - crates/scpm/src/cli/**
-      - crates/scpm/src/config.rs
+      - crates/scpm-model/src/config.rs
       - crates/scpm/src/machine.rs
       - mise.toml
       - .github/workflows/docs.yml

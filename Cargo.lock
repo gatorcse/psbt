@@ -1601,12 +1601,12 @@ dependencies = [
  "rustier",
  "schemars",
  "scpm-fs",
+ "scpm-model",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "serde_yaml_ng",
  "sha2",
- "strsim",
  "tempfile",
  "thiserror",
  "tokio",
@@ -1621,6 +1621,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "scpm-model"
+version = "0.1.0"
+dependencies = [
+ "globset",
+ "ignore",
+ "indexmap",
+ "libc",
+ "schemars",
+ "scpm-fs",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "serde_yaml_ng",
+ "strsim",
  "tempfile",
  "thiserror",
 ]
