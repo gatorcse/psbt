@@ -9,7 +9,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(120);
 
 /// Error returned when acquiring an advisory file lock fails.
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum FileLockError {
+pub enum FileLockError {
     #[error("{0}")]
     Io(#[from] io::Error),
     #[error("timed out waiting for another process to release the lock")]
@@ -17,20 +17,20 @@ pub(crate) enum FileLockError {
 }
 
 /// `<dir>/.<name>.part` (coursier's `CachePath.temporaryFile`).
-pub(crate) fn part_path(dest: &Path) -> PathBuf {
+pub fn part_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!(".{name}.part"))
 }
 
 /// `<dir>/<name>.lock` (coursier's `CachePath.lockFile`).
-pub(crate) fn lock_path(dest: &Path) -> PathBuf {
+pub fn lock_path(dest: &Path) -> PathBuf {
     let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("download");
     dest.with_file_name(format!("{name}.lock"))
 }
 
 /// Takes the per-file lock, waiting (polling, like coursier's retries) while another process
 /// holds it.
-pub(crate) fn acquire(lock_path: &Path) -> Result<File, FileLockError> {
+pub fn acquire(lock_path: &Path) -> Result<File, FileLockError> {
     let started = Instant::now();
     loop {
         let file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(lock_path)?;
@@ -68,14 +68,14 @@ fn is_current(_file: &File, path: &Path) -> bool {
     path.exists()
 }
 
-pub(crate) fn release(lock: File, lock_path: &Path) {
+pub fn release(lock: File, lock_path: &Path) {
     // Coursier deletes the lock file after use; do the same, then drop (unlock) the handle.
     let _ = fs::remove_file(lock_path);
     drop(lock);
 }
 
 #[cfg(unix)]
-pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+pub fn try_lock(file: &File) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
     // SAFETY: `flock` is plain data; zeroed is a valid initial state and we set every field
     // fcntl reads.
@@ -97,7 +97,7 @@ pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn try_lock(file: &File) -> io::Result<bool> {
+pub fn try_lock(file: &File) -> io::Result<bool> {
     // On Windows the JDK's FileChannel.tryLock uses LockFileEx, as does std's try_lock.
     match file.try_lock() {
         Ok(()) => Ok(true),

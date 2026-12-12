@@ -9,7 +9,7 @@ use super::{AtomicWriteOptions, WriteMode, atomic_write_with};
 
 /// `<dir>/.<name>.scpm-sha256`: cached sha256 verdict for a verified artifact copy. Kept out
 /// of coursier's `.part`, `.lock` and `.sha1` naming so `cs` never touches or mistakes it.
-pub(crate) fn verdict_path(dest: &Path) -> PathBuf {
+pub fn verdict_path(dest: &Path) -> PathBuf {
     match dest.file_name() {
         Some(name) => {
             let mut file_name = std::ffi::OsString::from(".");
@@ -34,7 +34,7 @@ struct Sha256Verdict {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileStamp {
+pub struct FileStamp {
     path: PathBuf,
     len: u64,
     modified_secs: i64,
@@ -52,12 +52,12 @@ fn system_time_parts(t: SystemTime) -> Option<(i64, u32)> {
     }
 }
 
-pub(crate) fn file_stamp(path: &Path) -> Option<FileStamp> {
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = fs::metadata(path).ok()?;
     file_stamp_from_meta(path, &meta)
 }
 
-pub(crate) fn file_stamp_from_meta(path: &Path, meta: &fs::Metadata) -> Option<FileStamp> {
+pub fn file_stamp_from_meta(path: &Path, meta: &fs::Metadata) -> Option<FileStamp> {
     if !meta.is_file() {
         return None;
     }
@@ -67,23 +67,23 @@ pub(crate) fn file_stamp_from_meta(path: &Path, meta: &fs::Metadata) -> Option<F
     Some(FileStamp { path: abs, len: meta.len(), modified_secs, modified_nanos })
 }
 
-pub(crate) fn has_verdict(path: &Path) -> bool {
+pub fn has_verdict(path: &Path) -> bool {
     verdict_path(path).is_file()
 }
 
-pub(crate) fn remove_verdict(path: &Path) {
+pub fn remove_verdict(path: &Path) {
     let _ = fs::remove_file(verdict_path(path));
 }
 
 /// Whether `vpath` parses as a supported [`Sha256Verdict`] JSON document.
-pub(crate) fn is_valid_verdict_file(vpath: &Path) -> bool {
+pub fn is_valid_verdict_file(vpath: &Path) -> bool {
     let Ok(bytes) = fs::read(vpath) else {
         return false;
     };
     serde_json::from_slice::<Sha256Verdict>(&bytes).is_ok_and(|v| v.version == VERDICT_VERSION)
 }
 
-pub(crate) fn take_verdict_flag(path: &Path) -> bool {
+pub fn take_verdict_flag(path: &Path) -> bool {
     let had = has_verdict(path);
     if had {
         remove_verdict(path);
@@ -91,7 +91,7 @@ pub(crate) fn take_verdict_flag(path: &Path) -> bool {
     had
 }
 
-pub(crate) fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
+pub fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
     let vpath = verdict_path(path);
     let stamp = file_stamp_from_meta(path, meta)?;
     let Ok(bytes) = fs::read(&vpath) else {
@@ -114,7 +114,7 @@ pub(crate) fn read_verdict(path: &Path, meta: &fs::Metadata) -> Option<String> {
     }
 }
 
-pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
+pub fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let vpath = verdict_path(path);
     let verdict = Sha256Verdict {
         version: VERDICT_VERSION,
@@ -130,7 +130,7 @@ pub(crate) fn write_verdict(path: &Path, stamp: &FileStamp, sha256: &str) {
     let _ = atomic_write_with(&vpath, &json, AtomicWriteOptions { mode: WriteMode::Public, ..Default::default() });
 }
 
-pub(crate) fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
+pub fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>, sha256: &str) {
     if let Some(stamp) = before
         && file_stamp(path).as_ref() == Some(stamp)
     {
@@ -141,7 +141,7 @@ pub(crate) fn write_verdict_if_unchanged(path: &Path, before: Option<&FileStamp>
 /// Checks whether `path` (whose `meta` already matched the expected size) has sha256 `expected`.
 /// Trusts a cached `(path, len, modified)` verdict when `verify` is false; bypasses it when
 /// `verify` is true, updating or removing stale verdicts on completion.
-pub(crate) fn verify_cached_sha256_with(
+pub fn verify_cached_sha256_with(
     path: &Path,
     meta: &fs::Metadata,
     expected: &str,

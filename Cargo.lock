@@ -1600,6 +1600,7 @@ dependencies = [
  "reqwest",
  "rustier",
  "schemars",
+ "scpm-fs",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1609,6 +1610,19 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "scpm-fs"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

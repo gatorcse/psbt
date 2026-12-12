@@ -10,20 +10,17 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-pub(crate) use env::in_ci;
-pub(crate) use hash::hex;
-pub use hash::{sha256_file, sha256_hex};
-pub(crate) use lock::{FileLockError, acquire, lock_path, part_path, release, try_lock};
-#[cfg(test)]
-pub(crate) use verdict::verdict_path;
-pub(crate) use verdict::{
+pub use env::in_ci;
+pub use hash::{hex, sha256_file, sha256_hex};
+pub use lock::{FileLockError, acquire, lock_path, part_path, release, try_lock};
+pub use verdict::{
     FileStamp, file_stamp, file_stamp_from_meta, has_verdict, is_valid_verdict_file, read_verdict, remove_verdict,
-    take_verdict_flag, verify_cached_sha256_with, write_verdict, write_verdict_if_unchanged,
+    take_verdict_flag, verdict_path, verify_cached_sha256_with, write_verdict, write_verdict_if_unchanged,
 };
 
 /// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, git,
 /// error messages, and string joins expect. UNC and other verbatim forms are kept as they are.
-pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     if cfg!(windows)
         && let Some(plain) = path.to_str().and_then(strip_verbatim_drive)
     {
@@ -42,18 +39,18 @@ pub(crate) fn strip_verbatim_drive(path: &str) -> Option<&str> {
 
 /// A path for output: `/`-separated on every OS. Only the platform's separator is converted;
 /// a backslash is an ordinary file name character on Unix.
-pub(crate) fn slash_path(path: &Path) -> String {
+pub fn slash_path(path: &Path) -> String {
     path.to_string_lossy().replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 /// Relative path for output: strips `root` if present and formats with `/`-separators on every OS.
-pub(crate) fn rel_slash_path(root: &Path, path: &Path) -> String {
+pub fn rel_slash_path(root: &Path, path: &Path) -> String {
     slash_path(path.strip_prefix(root).unwrap_or(path))
 }
 
 /// Permission policy for files written via [`atomic_write_with`].
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) enum WriteMode {
+pub enum WriteMode {
     /// Keep the temporary file's private permissions (`0600` on Unix).
     #[default]
     Private,
@@ -65,7 +62,7 @@ pub(crate) enum WriteMode {
 
 /// Options controlling [`atomic_write_with`] and [`atomic_write_if_changed`].
 #[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AtomicWriteOptions {
+pub struct AtomicWriteOptions {
     /// Call `sync_all()` on the temporary file before persisting.
     pub sync: bool,
     /// Create missing parent directories before creating the temporary file.
@@ -76,13 +73,13 @@ pub(crate) struct AtomicWriteOptions {
 
 /// Atomically writes `bytes` to `path` via a same-directory temporary file using default options
 /// (private `0600` permissions on Unix, no `sync_all`, existing parent directory).
-pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_with(path, bytes, AtomicWriteOptions::default())
 }
 
 /// Atomically writes `bytes` to `path` via a unique same-directory temporary file renamed into
 /// place.
-pub(crate) fn atomic_write_with(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<()> {
+pub fn atomic_write_with(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     if opts.create_parents {
         fs::create_dir_all(dir)?;
@@ -115,7 +112,7 @@ pub(crate) fn atomic_write_with(path: &Path, bytes: &[u8], opts: AtomicWriteOpti
 
 /// Atomically writes `bytes` to `path` unless `path` already has identical contents. Returns
 /// whether the file was written.
-pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<bool> {
+pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWriteOptions) -> io::Result<bool> {
     if fs::read(path).is_ok_and(|old| old == bytes) {
         return Ok(false);
     }
@@ -127,7 +124,7 @@ pub(crate) fn atomic_write_if_changed(path: &Path, bytes: &[u8], opts: AtomicWri
 /// that content. The write is atomic: a temporary file in the same directory renamed into place.
 /// A replaced file keeps its permissions; a new one gets `0644` (temporary files are created
 /// `0600`). Returns whether the file was written.
-pub(crate) fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
+pub fn write_if_changed(path: &Path, content: &str) -> io::Result<bool> {
     atomic_write_if_changed(
         path,
         content.as_bytes(),
