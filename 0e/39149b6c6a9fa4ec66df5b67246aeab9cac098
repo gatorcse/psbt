@@ -1,0 +1,78 @@
+crates/scpm-build/src/testing.rs
+  h_1f1269b1d0739b 86-89,107-115,264-266,268-307,410-411,413-414,417,420-427,438-439,448-452,830-854
+crates/scpm-ide/src/bsp/exec.rs
+  h_1f1269b1d0739b 487-493,534
+crates/scpm-jvm/src/rpc.rs
+  h_1f1269b1d0739b 298-301,612-613,627-649
+crates/scpm-jvm/src/worker.rs
+  h_1f1269b1d0739b 680-685
+crates/scpm-model/src/config.rs
+  h_1f1269b1d0739b 441-444
+crates/scpm-model/src/workspace/expand.rs
+  h_1f1269b1d0739b 570
+crates/scpm-model/src/workspace/mod.rs
+  h_1f1269b1d0739b 102-103
+crates/scpm-model/src/workspace/validate.rs
+  h_1f1269b1d0739b 305-311
+crates/scpm/src/cli/args.rs
+  h_1f1269b1d0739b 115-118,132,135-137,624-667
+crates/scpm/src/cli/build.rs
+  h_1f1269b1d0739b 74,80,98-110,120-121,585-587,617,624-625
+crates/scpm/src/cli/mod.rs
+  h_1f1269b1d0739b 186-197,204,210
+crates/scpm/src/mcp/schema.rs
+  h_1f1269b1d0739b 22-24,32-37,69,130-148
+crates/scpm/src/mcp/tools.rs
+  h_1f1269b1d0739b 188-195,199-200
+crates/scpm/tests/integration/compile.rs
+  h_1f1269b1d0739b 2155-2298
+docs/cli/test.md
+  h_1f1269b1d0739b 28,32,35-47
+docs/configuration/module.md
+  h_1f1269b1d0739b 51
+docs/guide/build-and-test.md
+  h_1f1269b1d0739b 38-39,43-52,59
+internal-docs/worker-protocol.md
+  h_1f1269b1d0739b 154-157,225-230
+schema/module.json
+  h_1f1269b1d0739b 184-193
+schema/single-module.json
+  h_1f1269b1d0739b 262-271,648-657
+schema/workspace.json
+  h_1f1269b1d0739b 464-473
+worker/README.md
+  h_1f1269b1d0739b 163-171,226
+worker/it/fixtures/weaver/src/weaverdemo/FirstSuite.scala
+  h_1f1269b1d0739b 1-21
+worker/it/fixtures/weaver/src/weaverdemo/SecondSuite.scala
+  h_1f1269b1d0739b 1-17
+worker/it/fixtures/weaver/src/weaverdemo/SharedResources.scala
+  h_1f1269b1d0739b 1-15
+worker/it/run.sh
+  h_1f1269b1d0739b 17,84,87,606-635
+worker/test-runner/src/main/java/scpm/testrunner/Discovery.java
+  h_1f1269b1d0739b 82-93
+worker/test-runner/src/main/java/scpm/testrunner/Output.java
+  h_1f1269b1d0739b 7,9,11-12,16-32,36-37,45-59,77-98,102,135-137,142-149,156-161,165-181,184,186-191,194-203
+worker/test-runner/src/main/java/scpm/testrunner/RunParams.java
+  h_1f1269b1d0739b 14-16,26-28,70-78
+worker/test-runner/src/main/java/scpm/testrunner/TestRun.java
+  h_1f1269b1d0739b 9,16-23,58-60,120,127-129,131,133-157,169,182-192,204,220-221,224-229,232-235,247-379,381,435-436,443-453,457-479,539-577
+worker/test-runner/src/test/java/scpm/testrunner/DiscoveryTest.java
+  h_1f1269b1d0739b 91-98
+worker/test-runner/src/test/java/scpm/testrunner/RunParamsTest.java
+  h_1f1269b1d0739b 26-27,31-74
+worker/test-runner/src/test/java/scpm/testrunner/TestRunTest.java
+  h_1f1269b1d0739b 4,8-11,13-17,19-26,71-458
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0e39149b6c6a9fa4ec66df5b67246aeab9cac098",
+  "prompts": {},
+  "humans": {
+    "h_1f1269b1d0739b": {
+      "author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
