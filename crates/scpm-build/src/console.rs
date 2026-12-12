@@ -27,7 +27,7 @@ pub struct ConsoleOptions<'a> {
 }
 
 /// Entry-point main class for the Scala REPL of a given Scala binary version.
-pub fn repl_main_class(scala_binary: &str) -> &'static str {
+pub(crate) fn repl_main_class(scala_binary: &str) -> &'static str {
     match scala_binary {
         "3" => "dotty.tools.repl.Main",
         _ => "scala.tools.nsc.MainGenericRunner",
@@ -36,7 +36,7 @@ pub fn repl_main_class(scala_binary: &str) -> &'static str {
 
 /// Boot classpath for the Scala REPL process itself (kept separate from the project classpath
 /// via `-cp <boot> <main> -usejavacp -classpath <project>`).
-pub fn repl_boot_classpath(tc: &Toolchain, scala_full: &str) -> Result<Vec<PathBuf>, CompileError> {
+pub(crate) fn repl_boot_classpath(tc: &Toolchain, scala_full: &str) -> Result<Vec<PathBuf>, CompileError> {
     let compiler = tc.boot(&format!("scala-compiler@{scala_full}"))?;
     if !install::scala3_uses_repl_artifact(scala_full) {
         return Ok(compiler);
@@ -81,7 +81,7 @@ fn artifact_identity(key: &str) -> String {
 /// With `tests == true`, includes `test-classes` (when present on disk), `testResources`, main
 /// outputs, and `TestRuntime` (`dependencies` + `runtimeDependencies` + `providedDependencies` +
 /// `testDependencies`).
-pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec<PathBuf>, CompileError> {
+pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec<PathBuf>, CompileError> {
     let ws = tc.ws;
     let mut required = Vec::new();
     let mut cp = Vec::new();
@@ -136,12 +136,6 @@ pub fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Result<Vec
 
     verify_required_paths(&cp, &required)?;
     Ok(cp)
-}
-
-/// Builds the `java` command that launches the Scala REPL for `v` with inherited stdio.
-pub fn console_command(tc: &Toolchain, v: &Variant, opts: &ConsoleOptions<'_>) -> Result<Command, CompileError> {
-    let java = worker::java()?;
-    console_command_with(tc, v, opts, &java)
 }
 
 fn console_command_with(

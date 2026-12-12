@@ -23,8 +23,6 @@ mod repos;
 mod snapshots;
 mod sources;
 
-pub use options::diff_option_lists;
-
 use deps::set_dep_version;
 use options::{merge_compile_test_list, merge_compile_test_map};
 use repos::{collect_overrides, collect_repositories};
@@ -44,10 +42,8 @@ pub struct WorkspacePlan {
 
 #[derive(Debug, Clone)]
 pub struct ModulePlan {
-    pub sbt_id: String,
     pub name: String,
     pub dir: String,
-    pub is_single_module: bool,
     pub file: ModuleFile,
     pub variant_ids: Vec<String>,
 }
@@ -79,8 +75,7 @@ struct ClassifiedProjects<'a> {
     skipped_projects: HashMap<String, String>,
 }
 
-struct RawModule<'a> {
-    proj: &'a SbtProjectExport,
+struct RawModule {
     rel_dir: String,
     name: String,
     java_only: bool,
@@ -379,13 +374,13 @@ fn assign_module_names<'a>(
     (named_candidates, sbt_to_module)
 }
 
-fn collect_raw_modules<'a>(
+fn collect_raw_modules(
     root: &Path,
-    named_candidates: &[NamedCandidate<'a>],
+    named_candidates: &[NamedCandidate<'_>],
     sbt_to_module: &HashMap<String, String>,
     skipped_projects: &HashMap<String, String>,
     warnings: &mut Vec<ImportWarning>,
-) -> Vec<RawModule<'a>> {
+) -> Vec<RawModule> {
     let mut raw_modules = Vec::with_capacity(named_candidates.len());
     for NamedCandidate { proj, rel_dir, name } in named_candidates {
         let proj = *proj;
@@ -462,7 +457,6 @@ fn collect_raw_modules<'a>(
         });
 
         raw_modules.push(RawModule {
-            proj,
             rel_dir: rel_dir.clone(),
             name: name.clone(),
             java_only,
@@ -481,7 +475,7 @@ fn collect_raw_modules<'a>(
 }
 
 fn build_workspace_catalog(
-    raw_modules: &[RawModule<'_>],
+    raw_modules: &[RawModule],
     single_module: bool,
     no_catalog: bool,
     default_scala: Option<&str>,
@@ -557,7 +551,7 @@ fn build_workspace_catalog(
 
 fn finalize_module_plans(
     root: &Path,
-    raw_modules: &mut [RawModule<'_>],
+    raw_modules: &mut [RawModule],
     single_module: bool,
     no_catalog: bool,
     catalog: &IndexMap<String, Ver>,
@@ -609,14 +603,7 @@ fn finalize_module_plans(
             })
             .collect();
 
-        modules.push(ModulePlan {
-            sbt_id: m.proj.id.clone(),
-            name: m.name.clone(),
-            dir: m.rel_dir.clone(),
-            is_single_module: single_module,
-            file,
-            variant_ids,
-        });
+        modules.push(ModulePlan { name: m.name.clone(), dir: m.rel_dir.clone(), file, variant_ids });
     }
     modules
 }

@@ -91,13 +91,13 @@ pub fn refresh_for_report(
 
 /// Which IDE files [`refresh_with`] may touch.
 #[derive(Debug, Clone, Copy)]
-pub struct RefreshOptions {
+pub(crate) struct RefreshOptions {
     /// The native IntelliJ files (`scpm bsp` leaves them alone: IntelliJ imports over BSP then).
     pub idea: bool,
 }
 
 /// [`refresh`], optionally leaving the IntelliJ files alone.
-pub fn refresh_with(ws: &Workspace, lock: &Lockfile, what: RefreshOptions) -> Refreshed {
+pub(crate) fn refresh_with(ws: &Workspace, lock: &Lockfile, what: RefreshOptions) -> Refreshed {
     let mut out = Refreshed::default();
     match bsp::refresh(&ws.root) {
         Ok(true) => out.written.push(bsp::CONNECTION_FILE.to_string()),

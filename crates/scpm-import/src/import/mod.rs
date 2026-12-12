@@ -12,13 +12,13 @@ use scpm_model::diag::{Diagnostics, rel_slash_path};
 use scpm_model::graph::Graph;
 use scpm_model::workspace;
 
-pub mod convert;
-pub mod plugins;
-pub mod render;
+pub(crate) mod convert;
+pub(crate) mod plugins;
+pub(crate) mod render;
 pub mod sbt_export;
-pub mod sbt_plugin;
+pub(crate) mod sbt_plugin;
 
-pub use plugins::{PluginMappingKind, PluginMappingReport};
+pub use plugins::{PluginMappingKind, PluginMappingReport, is_builtin_sbt_plugin};
 
 #[derive(Debug, Default)]
 pub struct ImportOptions {

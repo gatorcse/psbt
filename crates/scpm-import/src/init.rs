@@ -24,8 +24,8 @@ use scpm_model::version::ScalaVersion;
 use scpm_model::workspace;
 
 /// The Scala version and munit version a new workspace starts with: the ones scpm is tested with.
-pub const DEFAULT_SCALA: &str = "3.9.0";
-pub const DEFAULT_MUNIT: &str = "1.2.1";
+pub(crate) const DEFAULT_SCALA: &str = "3.9.0";
+pub(crate) const DEFAULT_MUNIT: &str = "1.2.1";
 const MUNIT: &str = "org.scalameta::munit";
 const DEFAULT_APP: &str = "app";
 

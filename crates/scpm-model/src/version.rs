@@ -83,7 +83,7 @@ impl RangeRejected {
 /// Whether `s` uses version range or dynamic-version syntax (`^`, `~`, comparators, intervals,
 /// wildcards, unions, Ivy `+` revisions, or `LATEST` / `RELEASE` / `latest.*`). SemVer build
 /// metadata like `1.0.0+build.5` is not a range.
-pub fn looks_like_range(s: &str) -> bool {
+pub(crate) fn looks_like_range(s: &str) -> bool {
     let s = s.trim();
     matches!(
         s.to_ascii_lowercase().as_str(),
@@ -152,7 +152,7 @@ pub fn jdk_major(id: &str) -> Option<String> {
 }
 
 /// Splits a full version `major.minor.patch[-qualifier]` into its numeric parts and qualifier.
-pub fn full_version_parts(s: &str) -> Option<(&str, &str, &str, Option<&str>)> {
+pub(crate) fn full_version_parts(s: &str) -> Option<(&str, &str, &str, Option<&str>)> {
     let (numbers, qualifier) = match s.split_once('-') {
         Some((n, q)) => (n, Some(q)),
         None => (s, None),

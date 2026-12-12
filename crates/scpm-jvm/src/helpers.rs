@@ -217,6 +217,7 @@ pub(crate) fn materialize_embedded(
 }
 
 fn embedded_dest_lock(dest: &Path) -> Arc<Mutex<()>> {
+    // Process-scoped mutex map serializing concurrent embedded JAR materialization per destination path.
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = scpm_fs::lock(map);

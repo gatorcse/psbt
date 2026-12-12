@@ -97,18 +97,25 @@ pub struct WorkerSlot {
     cancelled: AtomicBool,
 }
 
-impl Default for WorkerSlot {
-    fn default() -> Self {
+impl WorkerSlot {
+    /// Creates a worker slot that connects to the shared daemon only when `use_daemon` is true.
+    pub fn new(use_daemon: bool) -> Self {
         WorkerSlot {
             worker: Mutex::new(None),
             live: Mutex::new(None),
             route: Arc::new(Mutex::new(Route::default())),
             generations: AtomicU64::new(0),
-            use_daemon: scpm_jvm::daemon::enabled(),
+            use_daemon,
             daemon_retry_at: Mutex::new(None),
             retry_daemon: AtomicBool::new(false),
             cancelled: AtomicBool::new(false),
         }
+    }
+}
+
+impl Default for WorkerSlot {
+    fn default() -> Self {
+        Self::new(scpm_jvm::daemon::enabled())
     }
 }
 
@@ -326,9 +333,14 @@ pub struct WorkerHandle<'a> {
 }
 
 impl<'a> WorkerHandle<'a> {
-    /// A worker that lives only for this command.
+    /// A worker that lives only for this command, using [`scpm_jvm::daemon::enabled`].
     pub fn new(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>) -> Self {
-        Self::shared(tc, reporter, Arc::new(WorkerSlot::default()), true)
+        Self::with_daemon(tc, reporter, scpm_jvm::daemon::enabled())
+    }
+
+    /// A worker that lives only for this command, using the shared daemon only when `use_daemon` is true.
+    pub fn with_daemon(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, use_daemon: bool) -> Self {
+        Self::shared(tc, reporter, Arc::new(WorkerSlot::new(use_daemon)), true)
     }
 
     /// Uses `slot`'s worker (starting it if needed); leaves it running afterwards unless

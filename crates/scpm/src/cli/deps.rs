@@ -291,9 +291,10 @@ pub(super) fn why(
         scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, Some(&target))?;
     render::report_ensure(&summary);
     let install_notices = summary.notices;
+    let prior_notice = !install_notices.is_empty();
     let selected: Vec<String> =
         filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?.into_iter().collect();
-    let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target)?;
+    let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target, prior_notice)?;
     report.notices.extend(outside_note);
     if json {
         // The install before `why` may have taken the notice (printed on stderr); keep it here too.
