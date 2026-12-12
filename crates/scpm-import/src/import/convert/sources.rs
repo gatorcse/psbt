@@ -4,10 +4,10 @@ use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use crate::diag::slash_path;
-use crate::platform::Platform;
-use crate::version::ScalaVersion;
-use crate::workspace::source_suffixes;
+use scpm_model::diag::slash_path;
+use scpm_model::platform::Platform;
+use scpm_model::version::ScalaVersion;
+use scpm_model::workspace::source_suffixes;
 
 use super::super::ImportWarning;
 use super::super::sbt_export::SbtProjectExport;

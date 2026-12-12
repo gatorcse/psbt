@@ -4,8 +4,8 @@ use std::collections::{BTreeSet, HashMap};
 
 use indexmap::IndexMap;
 
-use crate::config::{CENTRAL_URL, Repository, RepositoryDef};
-use crate::version::{Ver, VersionSpec};
+use scpm_model::config::{CENTRAL_URL, Repository, RepositoryDef};
+use scpm_model::version::{Ver, VersionSpec};
 
 use super::super::ImportWarning;
 use super::super::sbt_export::{SbtBuildExport, SbtModuleDep, SbtResolver};

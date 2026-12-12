@@ -13,12 +13,12 @@ doctest = false
 
 [dependencies]
 scpm-fs.workspace = true
+scpm-import.workspace = true
 scpm-model.workspace = true
 
 clap.workspace = true
 dirs.workspace = true
 futures-util.workspace = true
-globset.workspace = true
 ignore.workspace = true
 indexmap.workspace = true
 libc.workspace = true

@@ -6,11 +6,11 @@ use std::path::{Component, Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::{MODULE_FILE, ModuleFile, WORKSPACE_FILE, WorkspaceFile};
-use crate::diag::{Diagnostics, rel_slash_path};
-use crate::graph::Graph;
-use crate::journal::{GitignorePlan, WriteError, Writer, apply_gitignore, plan_gitignore};
-use crate::workspace;
+use scpm_fs::journal::{GitignorePlan, WriteError, Writer, apply_gitignore, plan_gitignore};
+use scpm_model::config::{MODULE_FILE, ModuleFile, WORKSPACE_FILE, WorkspaceFile};
+use scpm_model::diag::{Diagnostics, rel_slash_path};
+use scpm_model::graph::Graph;
+use scpm_model::workspace;
 
 pub mod convert;
 pub mod plugins;
@@ -58,7 +58,7 @@ pub struct ImportedModuleReport {
 pub struct ImportReport {
     /// `"single-module"` or `"workspace"`.
     pub kind: &'static str,
-    #[serde(serialize_with = "crate::diag::ser_path")]
+    #[serde(serialize_with = "scpm_model::diag::ser_path")]
     pub root: PathBuf,
     pub sbt_version: String,
     pub dry_run: bool,

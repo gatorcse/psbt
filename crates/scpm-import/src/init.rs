@@ -16,12 +16,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::config::{MODULE_FILE, WORKSPACE_FILE};
-use crate::diag::{Diagnostics, rel_slash_path};
-use crate::graph::Graph;
-use crate::journal::{WriteError, Writer, ensure_gitignored};
-use crate::version::ScalaVersion;
-use crate::workspace;
+use scpm_fs::journal::{WriteError, Writer, ensure_gitignored};
+use scpm_model::config::{MODULE_FILE, WORKSPACE_FILE};
+use scpm_model::diag::{Diagnostics, rel_slash_path};
+use scpm_model::graph::Graph;
+use scpm_model::version::ScalaVersion;
+use scpm_model::workspace;
 
 /// The Scala version and munit version a new workspace starts with: the ones scpm is tested with.
 pub const DEFAULT_SCALA: &str = "3.9.0";
@@ -46,7 +46,7 @@ pub struct InitReport {
     /// (a module added to an existing workspace).
     pub kind: &'static str,
     /// The project or workspace root.
-    #[serde(serialize_with = "crate::diag::ser_path")]
+    #[serde(serialize_with = "scpm_model::diag::ser_path")]
     pub root: PathBuf,
     pub module: String,
     /// The module's variant ids, e.g. `app@jvm-3`.

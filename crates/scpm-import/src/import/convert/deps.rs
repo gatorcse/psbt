@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::{DepDetails, DepSpec};
-use crate::coord::Coord;
-use crate::version::{ScalaVersion, Ver};
-use crate::workspace::{DepScope, Scope};
+use scpm_model::config::{DepDetails, DepSpec};
+use scpm_model::coord::Coord;
+use scpm_model::version::{ScalaVersion, Ver};
+use scpm_model::workspace::{DepScope, Scope};
 
 use super::super::ImportWarning;
 use super::super::sbt_export::SbtModuleDep;

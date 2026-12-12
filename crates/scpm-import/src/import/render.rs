@@ -4,8 +4,8 @@ use std::fmt::Write as _;
 
 use indexmap::IndexMap;
 
-use crate::config::{DepSpec, ModuleFile, OneOrMany, Repository, VersionScheme};
-use crate::version::Ver;
+use scpm_model::config::{DepSpec, ModuleFile, OneOrMany, Repository, VersionScheme};
+use scpm_model::version::Ver;
 
 use super::convert::WorkspacePlan;
 
@@ -103,9 +103,9 @@ fn render_module_sections(m: &ModuleFile, single_ws: Option<&WorkspacePlan>) -> 
             .platforms
             .iter()
             .map(|p| match p {
-                crate::platform::Platform::Jvm => "jvm".to_string(),
-                crate::platform::Platform::Js => "js".to_string(),
-                crate::platform::Platform::Native => "native".to_string(),
+                scpm_model::platform::Platform::Jvm => "jvm".to_string(),
+                scpm_model::platform::Platform::Js => "js".to_string(),
+                scpm_model::platform::Platform::Native => "native".to_string(),
             })
             .collect();
         header_lines.push_str(&render_string_list("platforms", &plats, 0));
@@ -417,7 +417,7 @@ fn needs_quoting(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::WorkspaceFile;
+    use scpm_model::config::WorkspaceFile;
 
     #[test]
     fn quotes_yaml_special_scalars_and_floats() {
@@ -447,7 +447,7 @@ mod tests {
             toolchain_scala: Some(Ver("catalog".into())),
             repositories: vec![
                 Repository::Named("central".into()),
-                Repository::Full(crate::config::RepositoryDef {
+                Repository::Full(scpm_model::config::RepositoryDef {
                     id: "sonatype-snapshots".into(),
                     url: "https://s01.oss.sonatype.org/content/repositories/snapshots/".into(),
                     credentials: None,

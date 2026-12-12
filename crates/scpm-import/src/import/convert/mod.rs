@@ -5,10 +5,10 @@ use std::path::{Path, PathBuf};
 
 use indexmap::IndexMap;
 
-use crate::config::{ModuleFile, Repository, VersionScheme};
-use crate::diag::rel_slash_path;
-use crate::version::{ScalaVersion, Ver};
-use crate::workspace::valid_module_name;
+use scpm_model::config::{ModuleFile, Repository, VersionScheme};
+use scpm_model::diag::rel_slash_path;
+use scpm_model::version::{ScalaVersion, Ver};
+use scpm_model::workspace::valid_module_name;
 
 use super::plugins::{
     PluginMappingReport, analyze_plugins, collect_custom_setting_warnings, is_publish_plugin, is_scala_js_plugin,
@@ -724,7 +724,7 @@ fn parse_version_scheme(
     if raw.is_empty() {
         return None;
     }
-    let parsed = crate::version_scheme::parse_scheme(raw);
+    let parsed = scpm_model::version_scheme::parse_scheme(raw);
     if parsed.is_none() {
         warnings.push(ImportWarning {
             scope: proj_name.to_string(),

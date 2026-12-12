@@ -10,15 +10,15 @@ use indexmap::IndexMap;
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
-use crate::config::{DepSpec, MODULE_FILE, ModuleFile, WORKSPACE_FILE};
 use crate::convert::{ConvertError, Move};
-use crate::diag::slash_path;
-use crate::graph::Graph;
 use crate::import::render::render_module_yaml_with_header;
-use crate::journal::Writer;
-use crate::version::{Ver, VersionSpec};
-use crate::workspace::{self, Module, Workspace, valid_module_name};
-use crate::yaml_edit;
+use scpm_fs::journal::Writer;
+use scpm_model::config::{DepSpec, MODULE_FILE, ModuleFile, WORKSPACE_FILE};
+use scpm_model::diag::slash_path;
+use scpm_model::graph::Graph;
+use scpm_model::version::{Ver, VersionSpec};
+use scpm_model::workspace::{self, Module, Workspace, valid_module_name};
+use scpm_model::yaml_edit;
 
 #[derive(Debug, Default, Clone)]
 pub struct ExtractTestkitOptions {
@@ -39,7 +39,7 @@ pub struct ExtractTestkitOptions {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtractTestkitReport {
-    #[serde(serialize_with = "crate::diag::ser_path")]
+    #[serde(serialize_with = "scpm_model::diag::ser_path")]
     pub root: PathBuf,
     pub dry_run: bool,
     pub source_module: String,
@@ -56,7 +56,7 @@ pub struct ExtractTestkitReport {
 
 /// Result of applying a testkit extraction before optional post-convert install / IDE refresh.
 /// Call [`Self::finish`] once post-extraction steps succeed, or [`Self::rollback`] if they fail.
-pub(crate) struct StagedTestkit {
+pub struct StagedTestkit {
     pub report: ExtractTestkitReport,
     pub workspace: Option<(Workspace, Graph)>,
     writer: Writer,
@@ -64,14 +64,14 @@ pub(crate) struct StagedTestkit {
 }
 
 impl StagedTestkit {
-    pub(crate) fn finish(self) -> ExtractTestkitReport {
+    pub fn finish(self) -> ExtractTestkitReport {
         if let Some(dir) = &self.prune_dir {
             prune_empty_dirs(dir);
         }
         self.report
     }
 
-    pub(crate) fn rollback(mut self) {
+    pub fn rollback(mut self) {
         self.writer.undo();
     }
 }
@@ -102,10 +102,7 @@ struct FileSummary {
 /// Extracts shared test helpers from a module into a dedicated testkit module, returning a
 /// [`StagedTestkit`] so callers can run post-convert install/IDE refresh before finalizing or
 /// rolling back on failure.
-pub(crate) fn extract_testkit_staged(
-    start: &Path,
-    opts: &ExtractTestkitOptions,
-) -> Result<StagedTestkit, ConvertError> {
+pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Result<StagedTestkit, ConvertError> {
     let (root, workspace_file) = workspace::find_root(start).map_err(ConvertError::Project)?;
     if workspace_file.is_none() {
         return Err(ConvertError::Usage(format!(

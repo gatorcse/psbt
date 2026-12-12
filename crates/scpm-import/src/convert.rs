@@ -18,12 +18,12 @@ use std::path::{Component, Path, PathBuf};
 use serde::Serialize;
 use serde_yaml_ng::Value;
 
-use crate::config::{MODULE_FILE, WORKSPACE_FILE, WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS};
-use crate::diag::{Diagnostic, Diagnostics};
-use crate::graph::Graph;
-use crate::journal::{WriteError, Writer};
-use crate::workspace::{self, Workspace};
-use crate::yaml_blocks::{Blocks, parses_to, subset};
+use scpm_fs::journal::{WriteError, Writer};
+use scpm_model::config::{MODULE_FILE, WORKSPACE_FILE, WORKSPACE_IDE_KEYS, WORKSPACE_ONLY_KEYS};
+use scpm_model::diag::{Diagnostic, Diagnostics};
+use scpm_model::graph::Graph;
+use scpm_model::workspace::{self, Workspace};
+use scpm_model::yaml_blocks::{Blocks, parses_to, subset};
 
 #[derive(Debug, Default)]
 pub struct ConvertOptions {
@@ -35,7 +35,7 @@ pub struct ConvertOptions {
 #[serde(rename_all = "camelCase")]
 pub struct ConvertReport {
     /// The workspace root (the project's root, unchanged).
-    #[serde(serialize_with = "crate::diag::ser_path")]
+    #[serde(serialize_with = "scpm_model::diag::ser_path")]
     pub root: PathBuf,
     pub module: String,
     /// The module's new directory, relative to the root.
@@ -529,7 +529,7 @@ fn same_module(before: &Workspace, after: &Workspace) -> Result<(), ConvertError
 }
 
 fn slash(p: &Path) -> String {
-    crate::diag::slash_path(p)
+    scpm_model::diag::slash_path(p)
 }
 
 #[cfg(test)]

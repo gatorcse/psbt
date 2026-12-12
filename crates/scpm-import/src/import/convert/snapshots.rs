@@ -5,10 +5,10 @@ use std::path::Path;
 
 use indexmap::IndexMap;
 
-use crate::config::{DepSpec, ModuleFile, OneOrMany};
-use crate::platform::Platform;
-use crate::version::{ScalaVersion, Ver, VersionSpec};
-use crate::workspace::DepScope;
+use scpm_model::config::{DepSpec, ModuleFile, OneOrMany};
+use scpm_model::platform::Platform;
+use scpm_model::version::{ScalaVersion, Ver, VersionSpec};
+use scpm_model::workspace::DepScope;
 
 use super::super::ImportWarning;
 use super::super::sbt_export::{SbtProjectExport, SbtVariantSnapshot};
