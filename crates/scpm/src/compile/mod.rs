@@ -480,10 +480,67 @@ fn sync_resources(
     let prev: BTreeMap<String, SyncedResource> =
         fs::read(manifest_path).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
 
-    for old_rel in prev.keys() {
-        if desired.contains_key(old_rel) {
+    let stale: Vec<&String> = prev.keys().filter(|k| !desired.contains_key(*k)).collect();
+    let mut next: BTreeMap<String, SyncedResource> = BTreeMap::new();
+    let mut to_copy: Vec<(&String, &PathBuf, PathBuf)> = Vec::new();
+    for (rel_key, src) in &desired {
+        let src_meta = fs::metadata(src).map_err(|e| CompileError::Setup(format!("{}: {e}", src.display())))?;
+        let stamp = SyncedResource { len: src_meta.len(), mtime_nanos: modified_nanos(&src_meta) };
+        let dst = classes_dir.join(rel_key);
+        // Never overwrite compiled bytecode/TASTy products that were not created by resource sync.
+        if (rel_key.ends_with(".class") || rel_key.ends_with(".tasty"))
+            && !prev.contains_key(rel_key)
+            && fs::symlink_metadata(&dst).is_ok()
+        {
             continue;
         }
+        // Never delete an existing directory (e.g. a compiled package directory) to place a resource file.
+        if let Ok(meta) = fs::symlink_metadata(&dst)
+            && meta.is_dir()
+        {
+            return Err(CompileError::Setup(format!(
+                "resource `{rel_key}` ({}) collides with existing output directory `{}`",
+                src.display(),
+                dst.display()
+            )));
+        }
+        // Also fail cleanly before mutating outputs if an ancestor under `classes_dir` is a non-directory.
+        let mut ancestor = dst.parent();
+        while let Some(dir) = ancestor {
+            if dir == classes_dir {
+                break;
+            }
+            if let Ok(meta) = fs::symlink_metadata(dir)
+                && !meta.is_dir()
+            {
+                return Err(CompileError::Setup(format!(
+                    "resource `{rel_key}` ({}) collides with existing output file `{}`",
+                    src.display(),
+                    dir.display()
+                )));
+            }
+            ancestor = dir.parent();
+        }
+        let unchanged = prev.get(rel_key).is_some_and(|old| old == &stamp)
+            && dst.is_file()
+            && fs::metadata(&dst).ok().is_some_and(|d| d.len() == stamp.len);
+        if !unchanged {
+            to_copy.push((rel_key, src, dst));
+        }
+        next.insert(rel_key.clone(), stamp);
+    }
+
+    let manifest_up_to_date =
+        if next.is_empty() { !manifest_path.exists() } else { next == prev && manifest_path.is_file() };
+    if stale.is_empty() && to_copy.is_empty() && manifest_up_to_date {
+        return Ok(());
+    }
+
+    // Invalidate the manifest before mutating `classes_dir` so an interrupted or failed sync
+    // never leaves a stale manifest hiding live resource directories on the runtime classpath.
+    remove_stale(manifest_path, false)?;
+
+    for old_rel in stale {
         let dst = classes_dir.join(old_rel);
         match fs::remove_file(&dst) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -503,45 +560,30 @@ fn sync_resources(
         }
     }
 
-    if desired.is_empty() {
-        if !prev.is_empty() {
-            remove_stale(manifest_path, false)?;
-        }
-        return Ok(());
-    }
-
-    fs::create_dir_all(classes_dir).map_err(|e| CompileError::Setup(format!("{}: {e}", classes_dir.display())))?;
-    let mut next: BTreeMap<String, SyncedResource> = BTreeMap::new();
-    for (rel_key, src) in &desired {
-        let src_meta = fs::metadata(src).map_err(|e| CompileError::Setup(format!("{}: {e}", src.display())))?;
-        let stamp = SyncedResource { len: src_meta.len(), mtime_nanos: modified_nanos(&src_meta) };
-        let dst = classes_dir.join(rel_key);
-        // Never overwrite compiled bytecode/TASTy products that were not created by resource sync.
-        if (rel_key.ends_with(".class") || rel_key.ends_with(".tasty"))
-            && !prev.contains_key(rel_key)
-            && fs::symlink_metadata(&dst).is_ok()
-        {
-            continue;
-        }
-        let unchanged = prev.get(rel_key).is_some_and(|old| old == &stamp)
-            && dst.is_file()
-            && fs::metadata(&dst).ok().is_some_and(|d| d.len() == stamp.len);
-        if !unchanged {
+    if !to_copy.is_empty() {
+        fs::create_dir_all(classes_dir).map_err(|e| CompileError::Setup(format!("{}: {e}", classes_dir.display())))?;
+        for (_, src, dst) in to_copy {
             if let Some(parent) = dst.parent() {
                 fs::create_dir_all(parent).map_err(|e| CompileError::Setup(format!("{}: {e}", parent.display())))?;
             }
             if let Ok(meta) = fs::symlink_metadata(&dst) {
-                let rm = if meta.is_dir() { fs::remove_dir_all(&dst) } else { fs::remove_file(&dst) };
-                rm.map_err(|e| CompileError::Setup(format!("replacing resource {}: {e}", dst.display())))?;
+                if meta.is_dir() {
+                    return Err(CompileError::Setup(format!(
+                        "resource `{}` collides with existing output directory `{}`",
+                        src.display(),
+                        dst.display()
+                    )));
+                }
+                fs::remove_file(&dst)
+                    .map_err(|e| CompileError::Setup(format!("replacing resource {}: {e}", dst.display())))?;
             }
             fs::copy(src, &dst).map_err(|e| {
                 CompileError::Setup(format!("copying resource {} to {}: {e}", src.display(), dst.display()))
             })?;
         }
-        next.insert(rel_key.clone(), stamp);
     }
 
-    if next != prev || !manifest_path.is_file() {
+    if !next.is_empty() {
         let bytes = serde_json::to_vec(&next).map_err(|e| CompileError::Setup(e.to_string()))?;
         crate::fs_util::atomic_write(manifest_path, &bytes)
             .map_err(|e| CompileError::Setup(format!("writing {}: {e}", manifest_path.display())))?;
@@ -710,5 +752,52 @@ mod tests {
         assert!(!classes.join(".scpm").exists());
         assert!(!classes.join(".git").exists());
         assert_eq!(fs::read(classes.join("pkg/Suite.class")).unwrap(), b"bytecode");
+    }
+
+    #[test]
+    fn sync_resources_preserves_existing_package_dirs_and_invalidates_manifest_on_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let res = root.join("res");
+        fs::create_dir_all(&res).unwrap();
+        fs::write(res.join("ok.txt"), "ok").unwrap();
+
+        let classes = root.join(".scpm/out/v/classes");
+        fs::create_dir_all(classes.join("pkg")).unwrap();
+        fs::write(classes.join("pkg/Foo.class"), b"bytecode").unwrap();
+        let manifest = root.join(".scpm/out/v/resources.manifest");
+        let dirs = vec![PathBuf::from("res")];
+
+        sync_resources(root, &dirs, &classes, &manifest).unwrap();
+        assert!(manifest.is_file());
+
+        // Adding a resource file `pkg` collides with compiled package dir `classes/pkg`:
+        // must fail cleanly without deleting `classes/pkg/Foo.class`.
+        fs::write(res.join("pkg"), "collides").unwrap();
+        let err = sync_resources(root, &dirs, &classes, &manifest).unwrap_err();
+        assert!(err.to_string().contains("collides with existing output directory"), "{err}");
+        assert_eq!(fs::read(classes.join("pkg/Foo.class")).unwrap(), b"bytecode");
+        assert!(manifest.is_file(), "pre-flight collision leaves prior valid manifest intact");
+
+        // When a mutation actually starts and fails mid-copy (e.g. destination copy fails),
+        // the prior manifest must be invalidated before mutating outputs.
+        fs::remove_file(res.join("pkg")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if unsafe { libc::geteuid() } != 0 {
+                // Make `classes/sub` non-writable so creating `classes/sub/fail.txt` fails after
+                // manifest invalidation.
+                let sub = classes.join("sub");
+                fs::create_dir_all(&sub).unwrap();
+                fs::set_permissions(&sub, fs::Permissions::from_mode(0o555)).unwrap();
+                fs::create_dir_all(res.join("sub")).unwrap();
+                fs::write(res.join("sub/fail.txt"), "data").unwrap();
+                let res_err = sync_resources(root, &dirs, &classes, &manifest);
+                fs::set_permissions(&sub, fs::Permissions::from_mode(0o755)).unwrap();
+                assert!(res_err.is_err());
+                assert!(!manifest.exists(), "manifest must be invalidated before mutating classes_dir");
+            }
+        }
     }
 }

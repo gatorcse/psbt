@@ -13,7 +13,12 @@ use super::super::sbt_export::SbtProjectExport;
 use super::deps::{has_classpath_project_dep, is_aggregate_injected_config, is_auto_scala_dep, is_internal_sbt_config};
 
 fn has_project_content(root: &Path, rel_dir: &str, proj: &SbtProjectExport, depended_on_ids: &HashSet<&str>) -> bool {
-    if proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty()) || depended_on_ids.contains(proj.id.as_str()) {
+    if proj.main_class.as_ref().is_some_and(|s| !s.trim().is_empty())
+        || depended_on_ids.contains(proj.id.as_str())
+        || proj.has_unmanaged_jars
+        || proj.has_source_generators
+        || proj.has_resource_generators
+    {
         return true;
     }
     if proj.dependencies.iter().any(|d| has_classpath_project_dep(d.configuration.as_deref())) {
@@ -27,8 +32,10 @@ fn has_project_content(root: &Path, rel_dir: &str, proj: &SbtProjectExport, depe
     if has_explicit_deps {
         return true;
     }
+    let root_norm = normalize_lexically(root);
     let mod_dir = if rel_dir == "." { root.to_path_buf() } else { root.join(rel_dir) };
-    // Check both reported source/resource dirs and standard src/main + src/test under the project dir.
+    // Check both reported source/resource dirs (inside `root`, matching `compute_custom_dirs`)
+    // and standard src/main + src/test under the project dir.
     let mut source_dirs: Vec<PathBuf> = vec![
         mod_dir.join("src/main/scala"),
         mod_dir.join("src/main/java"),
@@ -38,10 +45,16 @@ fn has_project_content(root: &Path, rel_dir: &str, proj: &SbtProjectExport, depe
     let mut resource_dirs: Vec<PathBuf> = vec![mod_dir.join("src/main/resources"), mod_dir.join("src/test/resources")];
     for snap in &proj.snapshots {
         for d in snap.compile_source_dirs.iter().chain(&snap.test_source_dirs) {
-            source_dirs.push(PathBuf::from(d));
+            let abs = normalize_lexically(Path::new(d));
+            if abs.starts_with(&root_norm) {
+                source_dirs.push(abs);
+            }
         }
         for d in snap.compile_resource_dirs.iter().chain(&snap.test_resource_dirs) {
-            resource_dirs.push(PathBuf::from(d));
+            let abs = normalize_lexically(Path::new(d));
+            if abs.starts_with(&root_norm) {
+                resource_dirs.push(abs);
+            }
         }
     }
     source_dirs.into_iter().any(|d| dir_has_source_files(&d))
