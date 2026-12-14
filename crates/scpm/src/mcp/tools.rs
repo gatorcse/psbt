@@ -102,16 +102,10 @@ impl Server {
     }
 
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let frozen = args["frozen"].as_bool().unwrap_or(false);
-        let mut opts = scpm_build::toolchain::install_options();
-        opts.frozen = frozen || scpm_fs::fs_util::in_ci();
-        // An explicit install, as `scpm install` is: it may move the lock to the current
-        // default system set.
-        opts.upgrade_systems = true;
-        let mut summary = scpm_build::toolchain::install(&ws, &graph, opts)?;
-        summary.warnings.splice(0..0, ws.warnings);
-        Ok(serde_json::to_value(summary)?)
+        let request =
+            scpm_api::InstallRequest { frozen: args["frozen"].as_bool().unwrap_or(false), ..Default::default() };
+        let report = scpm_api::install(&self.start, request)?;
+        Ok(serde_json::to_value(report.summary)?)
     }
 
     /// Runs `body` with a quiet reporter and the shared worker, returning the compact summary.

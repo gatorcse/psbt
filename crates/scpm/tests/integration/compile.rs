@@ -691,6 +691,163 @@ fn removing_every_test_clears_the_report_and_filters_still_must_match() {
     assert!(doc["error"].as_str().unwrap_or_default().contains("no tests matched"), "{doc:#}");
 }
 
+mod explicit_install {
+    use super::{Mcp as McpServer, Path, StdCommand, Value, fs, test_cache};
+    use Client::{Cli, Mcp};
+    use Mode::{Ci, Frozen, Local};
+
+    #[derive(Clone, Copy)]
+    enum Client {
+        Cli,
+        Mcp,
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Local,
+        Frozen,
+        Ci,
+    }
+
+    // Keep stdin open until the MCP reply arrives. EOF cancels in-flight work.
+    fn install(root: &Path, client: Client, mode: Mode) -> Result<Value, String> {
+        let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+        cmd.arg("-C")
+            .arg(root)
+            .env("SCPM_CONFIG", test_cache::empty_user_config())
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env("COURSIER_CACHE", root.join("cache"))
+            .env("CI", (mode == Ci).to_string())
+            .env_remove("GITHUB_ACTIONS")
+            .env_remove("SCPM_NO_TESTKIT_NOTICE");
+        match client {
+            Mcp => {
+                let mut server = McpServer::spawn(cmd);
+                server.send(serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "install", "arguments": {"frozen": mode == Frozen}}
+                }));
+                let (reply, _) = server.read_until(1);
+                assert!(server.finish().success());
+                let doc = &reply["result"]["structuredContent"];
+                if reply["result"]["isError"].as_bool().unwrap() {
+                    return Err(doc["error"].as_str().unwrap().into());
+                }
+                Ok(doc.clone())
+            }
+            Cli => {
+                cmd.args(["--json", "install"]);
+                if mode == Frozen {
+                    cmd.arg("--frozen");
+                }
+                let out = cmd.output().unwrap();
+                let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+                if !out.status.success() {
+                    assert_eq!(out.status.code(), Some(1), "{doc:#}");
+                    assert_eq!(doc["error"]["kind"], "command");
+                    return Err(doc["error"]["message"].as_str().unwrap().into());
+                }
+                Ok(doc)
+            }
+        }
+    }
+
+    #[test]
+    fn project_jdk_precedes_lock_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("scpm.yaml"), "name: core\nscala: none\ntoolchain: {jdk: '99'}\nlock: {jdk: '25'}\n")
+            .unwrap();
+        let message = "toolchain.jdk in scpm.yaml requires JDK 99";
+        for current in [false, true] {
+            if current {
+                for client in [Cli, Mcp] {
+                    let doc = install(root, client, Local).unwrap();
+                    assert_eq!(doc["warnings"].to_string().matches(message).count(), 1, "{doc:#}");
+                }
+            }
+            let request = scpm_api::InstallRequest { frozen: true, ..Default::default() };
+            let error = scpm_api::install(root, request).unwrap_err();
+            assert!(matches!(error, scpm_api::InstallError::ProjectJdk { file: "scpm.yaml", .. }));
+            assert!(error.to_string().contains(message));
+            for mode in [Frozen, Ci] {
+                for client in [Cli, Mcp] {
+                    assert_eq!(install(root, client, mode).unwrap_err(), error.to_string());
+                    assert_eq!(root.join("scpm-lock.yaml").exists(), current);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn workspace_jdk_and_notices() {
+        let Ok(java) = scpm_jvm::jdk::java() else {
+            crate::support::skip("needs a JDK for matching toolchain.jdk");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (module, deps) in [("core", ""), ("app", "testDependencies: {core: 'workspace:test'}\n")] {
+            let path = root.join(module);
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("scpm.yaml"), format!("scala: none\n{deps}")).unwrap();
+        }
+        let settings = root.join("scpm-workspace.yaml");
+        let workspace = |major| format!("modules: [core, app]\ntoolchain: {{jdk: 'temurin:{major}.0.1'}}\n");
+        fs::write(&settings, workspace(99)).unwrap();
+        for client in [Cli, Mcp] {
+            let error = install(root, client, Frozen).unwrap_err();
+            assert!(error.contains("toolchain.jdk in scpm-workspace.yaml requires JDK 99"), "{error}");
+        }
+
+        fs::write(&settings, workspace(java.major)).unwrap();
+        let first = install(root, Cli, Local).unwrap();
+        assert_eq!(first["notes"].to_string().matches("workspace:test").count(), 1, "{first:#}");
+        for client in [Cli, Mcp] {
+            let doc = install(root, client, Frozen).unwrap();
+            assert_eq!(doc["notes"], first["notes"]);
+            assert!(!doc["warnings"].to_string().contains("toolchain.jdk"), "{doc:#}");
+        }
+    }
+
+    #[test]
+    fn refresh_respects_ownership_and_frozen_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = root.join("scpm.yaml");
+        let mbt = root.join(".metals").join("mbt.json");
+        let base = "name: core\nscala: none\n";
+        fs::write(&manifest, base).unwrap();
+        install(root, Cli, Local).unwrap();
+        fs::write(&manifest, format!("{base}ide: {{metals: true}}\n")).unwrap();
+        for client in [Cli, Mcp] {
+            install(root, client, Frozen).unwrap();
+            install(root, client, Ci).unwrap();
+            assert!(!mbt.exists());
+        }
+        let doc = install(root, Mcp, Local).unwrap();
+        assert!(mbt.is_file(), "{doc:#}");
+        let generated = fs::read(&mbt).unwrap();
+        let cli = install(root, Cli, Local).unwrap();
+        assert_eq!(cli["warnings"], doc["warnings"]);
+        assert_eq!(fs::read(&mbt).unwrap(), generated);
+
+        // An importer owns the file even when generation is enabled explicitly.
+        fs::write(root.join("scpm.mbt.sh"), "").unwrap();
+        for client in [Cli, Mcp] {
+            let doc = install(root, client, Local).unwrap();
+            assert_eq!(doc["warnings"].to_string().matches("Metals runs the importer").count(), 1, "{doc:#}");
+        }
+        fs::remove_file(root.join("scpm.mbt.sh")).unwrap();
+        fs::write(&manifest, format!("{base}javacOptions: [-Xlint:all]\n")).unwrap();
+        fs::write(&mbt, "unmanaged").unwrap();
+        for client in [Mcp, Cli] {
+            install(root, client, Local).unwrap();
+            assert_eq!(fs::read_to_string(&mbt).unwrap(), "unmanaged");
+        }
+    }
+}
+
 #[test]
 fn mcp_server_compiles_and_reports() {
     if !prerequisites() {

@@ -1,0 +1,24 @@
+[package]
+name = "scpm-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+doctest = false
+
+[dependencies]
+scpm-build.workspace = true
+scpm-fs.workspace = true
+scpm-ide.workspace = true
+scpm-jvm.workspace = true
+scpm-model.workspace = true
+scpm-resolve.workspace = true
+
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

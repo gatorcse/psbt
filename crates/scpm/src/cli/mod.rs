@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use args::{Cli, Command};
+use scpm_api::{check_project_jdk as check_toolchain_jdk, check_system_name};
 use scpm_build::report::{Mode, RunError};
 use scpm_ide::ide;
 use scpm_model::diag::Diagnostics;
@@ -97,11 +98,15 @@ pub(super) enum Failure {
 
 impl From<install::InstallError> for Failure {
     fn from(e: install::InstallError) -> Self {
+        scpm_api::InstallError::from(e).into()
+    }
+}
+
+impl From<scpm_api::InstallError> for Failure {
+    fn from(e: scpm_api::InstallError) -> Self {
         match e {
-            install::InstallError::MachineConfig(diags) | install::InstallError::Workspace(diags) => {
-                Failure::Config(diags)
-            }
-            install::InstallError::Repo(scpm_resolve::repo::RepoError::CredentialClash(d)) => Failure::Config(d.into()),
+            scpm_api::InstallError::Config(d) => Failure::Config(d),
+            scpm_api::InstallError::Usage(message) => Failure::Usage(message),
             other => Failure::Command(other.to_string()),
         }
     }
@@ -174,7 +179,14 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Ls => deps::ls(&start, &cli.filter, cli.json),
         Command::Config { action, targets } => deps::config(&start, &cli.filter, cli.json, action, targets),
         Command::Install { frozen, verify, systems, all_systems, reset_systems } => {
-            deps::install_cmd(&start, cli.json, frozen, verify, systems, all_systems, reset_systems)
+            let systems = if all_systems {
+                scpm_api::InstallSystems::All
+            } else if systems.is_empty() {
+                scpm_api::InstallSystems::Host
+            } else {
+                scpm_api::InstallSystems::Also(systems)
+            };
+            deps::install_cmd(&start, cli.json, scpm_api::InstallRequest { frozen, verify, systems, reset_systems })
         }
         Command::Ide { target } => build::ide(&start, cli.json, target),
         Command::Compile { targets, tests, frozen } => {
@@ -362,25 +374,6 @@ pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Re
     let (lock, summary) = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
-}
-
-/// A `--system` value must name a system scpm knows.
-pub(super) fn check_system_name(system: &str) -> Result<(), Failure> {
-    match scpm_model::system::known(system) {
-        Some(_) => Ok(()),
-        None => Err(Failure::Usage(format!(
-            "unknown system `{system}`; known systems: {}",
-            scpm_model::system::known_names()
-        ))),
-    }
-}
-
-pub(super) fn check_toolchain_jdk(ws: &Workspace, strict: bool) -> Result<Option<String>, Failure> {
-    let check = scpm_jvm::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
-    match check.message(ws.settings_file()) {
-        Some(msg) if strict => Err(Failure::Command(msg)),
-        other => Ok(other),
-    }
 }
 
 /// A sortable, unique id for a command run: `<unix millis>-<pid>`.

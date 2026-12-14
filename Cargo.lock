@@ -1595,6 +1595,7 @@ dependencies = [
  "libc",
  "predicates",
  "schemars",
+ "scpm-api",
  "scpm-build",
  "scpm-fs",
  "scpm-ide",
@@ -1606,6 +1607,20 @@ dependencies = [
  "serde_json",
  "serde_yaml_ng",
  "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "scpm-api"
+version = "0.1.0"
+dependencies = [
+ "scpm-build",
+ "scpm-fs",
+ "scpm-ide",
+ "scpm-jvm",
+ "scpm-model",
+ "scpm-resolve",
  "tempfile",
  "thiserror",
 ]

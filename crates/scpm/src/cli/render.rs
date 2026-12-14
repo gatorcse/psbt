@@ -52,8 +52,12 @@ pub(super) fn report_refresh(r: &ide::Refreshed) {
     for w in &r.warnings {
         eprintln!("warning: {w}");
     }
-    if !r.written.is_empty() {
-        eprintln!("updated {}", r.written.join(", "));
+    report_updated(&r.written);
+}
+
+pub(super) fn report_updated(files: &[String]) {
+    if !files.is_empty() {
+        eprintln!("updated {}", files.join(", "));
     }
 }
 

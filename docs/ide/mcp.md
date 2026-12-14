@@ -31,13 +31,21 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `ls` | `targets?: string[]` | Lists matching variants and directories |
 | `graph` | `targets?: string[]` | Returns topological `order` and `edges` |
 | `config` | `targets?: string[]` | Returns resolved variant configurations |
-| `install` | `frozen?: boolean` | Installs/restores dependencies and returns `InstallSummary` |
+| `install` | `frozen?: boolean` | Restores dependencies and returns `InstallSummary`. See [JDK checks and IDE updates](#jdk-checks-and-ide-updates). |
 | `why` | `artifact: string` (required), `targets?: string[]` | Explains why an artifact is on the host classpath |
 | `classpath` | `target: string` (required), `kind?: compile\|runtime\|test-compile\|test-runtime` | Returns resolved classpath entries |
 | `add_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `catalog?: string`, `variant?: string`, `noInstall?: boolean`, `dryRun?: boolean` | Adds dependencies to module manifests/catalogs (comment-preserving, rollback-safe) and re-locks |
 | `remove_dependency` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `variant?: string`, `pruneCatalog?: boolean`, `noInstall?: boolean`, `dryRun?: boolean` | Removes dependencies from module manifests (optionally pruning unused catalog entries) and re-locks |
 | `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions (compatible by default; `latest` may cross `versionScheme` bounds) and re-locks unless `noInstall` or `dryRun` |
 | `outdated` | `dependencies?: string[]`, `targets?: string[]`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always` | Lists outdated dependencies with compatible (`versionScheme`) and latest versions |
+
+### JDK checks and IDE updates
+
+By default, `install` can update `scpm-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning.
+
+After a successful non-frozen install, scpm refreshes IDE files it manages, including `.metals/mbt.json`, IntelliJ project files under `.idea/` and `.bsp/scpm.json`. Refresh failures appear in `InstallSummary.warnings`.
+
+With `frozen: true` or `CI=true`, `install` fails if the configured JDK requirement is unmet or the lockfile is missing or stale. It leaves the lockfile and IDE files unchanged.
 
 ## Resources (2 available)
 
