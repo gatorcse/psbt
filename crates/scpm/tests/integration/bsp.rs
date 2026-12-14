@@ -351,17 +351,26 @@ fn bsp_import_refreshes_metals_but_leaves_native_intellij_files_alone() {
     let ws = locked_workspace("app");
     let settings = ws.path().join("scpm-workspace.yaml");
     fs::write(&settings, fs::read_to_string(&settings).unwrap() + "\nide: {idea: true, metals: true}\n").unwrap();
+    let idea = ws.path().join(".idea");
+    fs::create_dir(&idea).unwrap();
+    let modules = idea.join("modules.xml");
+    let original = "<project version=\"4\"><!-- native IntelliJ project --></project>\n";
+    fs::write(&modules, original).unwrap();
+    let assert_idea_unchanged = || {
+        assert_eq!(fs::read_to_string(&modules).unwrap(), original);
+        assert_eq!(fs::read_dir(&idea).unwrap().count(), 1);
+    };
 
     let mut client = Client::start_as(ws.path(), Daemon::Off, "IntelliJ IDEA");
     client.ok("workspace/buildTargets", json!({}));
     assert!(ws.path().join(".metals/mbt.json").is_file());
-    assert!(!ws.path().join(".idea").exists());
+    assert_idea_unchanged();
 
     let util = ws.path().join("modules/util/scpm.yaml");
     fs::write(&util, fs::read_to_string(&util).unwrap() + "\nscalacOptions: [-deprecation]\n").unwrap();
     client.ok("workspace/reload", json!({}));
     assert!(fs::read_to_string(ws.path().join(".metals/mbt.json")).unwrap().contains("-deprecation"));
-    assert!(!ws.path().join(".idea").exists());
+    assert_idea_unchanged();
     client.shutdown();
 }
 
