@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::support::{Reply, Server};
 
+mod ownership;
 mod transactions;
 
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
@@ -884,9 +885,18 @@ fn workspace_boms_presets_variants_and_ambiguous_remove_handling() {
     .unwrap();
     fs::write(ws.path().join("modules/b/scpm.yaml"), "scala: none\n").unwrap();
 
-    // Update `-F a`: updates `boms:` in scpm-workspace.yaml and `presets.used`, leaves `presets.unused` alone.
-    let upd = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update", "-F", "a"]).output().unwrap());
+    // A scoped bulk update skips even single-consumer workspace settings.
+    let before = fs::read_to_string(&ws_file).unwrap();
+    let scoped = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update", "-F", "a"]).output().unwrap());
+    assert_eq!(scoped["changes"], serde_json::json!([]), "{scoped}");
+    for source in ["workspace.boms", "catalog", "presets.used"] {
+        assert!(scoped["warnings"].to_string().contains(source), "{scoped}");
+    }
+    assert_eq!(fs::read_to_string(&ws_file).unwrap(), before);
+    let upd = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "update"]).output().unwrap());
     assert_eq!(upd["ok"], true, "{upd}");
+    let bom = upd["changes"].as_array().unwrap().iter().find(|c| c["coord"] == "org.fix:bom").unwrap();
+    assert_eq!(bom["variants"], serde_json::json!(["a@jvm", "b@jvm"]));
     let ws_after = fs::read_to_string(&ws_file).unwrap();
     assert!(ws_after.contains("org.fix:bom: 1.2.0"), "{ws_after}");
     assert!(ws_after.contains("used:\n    dependencies:\n      org.fix:plib: 1.2.0"), "{ws_after}");

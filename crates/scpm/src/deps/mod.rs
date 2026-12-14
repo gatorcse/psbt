@@ -4,6 +4,7 @@
 mod add;
 mod dedupe;
 mod outdated;
+mod ownership;
 mod remove;
 mod transaction;
 mod update;
@@ -16,12 +17,12 @@ pub(crate) use update::{UpdateOptions, UpdateReport, update};
 
 pub use scpm_model::workspace::DepScope;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scpm_model::config::{MODULE_FILE, ModuleFile, VersionScheme};
-use scpm_model::coord::{Coord, CrossKind};
+use scpm_model::config::{MODULE_FILE, VersionScheme};
+use scpm_model::coord::Coord;
 use scpm_model::diag::Diagnostics;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
@@ -29,7 +30,7 @@ use scpm_model::lockfile::ClasspathKind;
 use scpm_model::platform::Platform;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
-use scpm_model::workspace::{self, Module, Variant, VersionSource, Workspace};
+use scpm_model::workspace::{Module, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallError, classpath_request};
 use scpm_resolve::machine::Machine;
@@ -280,24 +281,6 @@ impl DepsError {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(super) enum DeclTarget {
-    Catalog(String),
-    WorkspaceBom,
-    Module(String),
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct DepGroup {
-    pub(super) target: DeclTarget,
-    pub(super) coord: Coord,
-    pub(super) scope: String,
-    pub(super) current: String,
-    pub(super) variants: BTreeSet<String>,
-    pub(super) maven_modules: BTreeSet<String>,
-    pub(super) source_label: String,
-}
-
 fn matches_dep_filter(coord: &Coord, filters: &[String]) -> bool {
     if filters.is_empty() {
         return true;
@@ -308,127 +291,6 @@ fn matches_dep_filter(coord: &Coord, filters: &[String]) -> bool {
         let f_coord = f.split('@').next().unwrap_or(f);
         f_coord == full || f_coord == base || coord.name == f_coord
     })
-}
-
-/// Presets extended by a module in depth-first application order (parents before children).
-pub(super) fn module_extends_chain(ws: &Workspace, extends: &[String]) -> Vec<String> {
-    fn visit(ws: &Workspace, name: &str, seen: &mut HashSet<String>, out: &mut Vec<String>) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        if let Some(preset) = ws.config.presets.get(name) {
-            for parent in &preset.extends {
-                visit(ws, parent, seen, out);
-            }
-            out.push(name.to_string());
-        }
-    }
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for name in extends {
-        visit(ws, name, &mut seen, &mut out);
-    }
-    out
-}
-
-pub(super) fn selector_matches_variant(sel: &str, v: &Variant) -> bool {
-    scpm_model::selector::VariantSelector::parse(sel).is_ok_and(|parsed| parsed.matches(v.platform, v.scala.as_ref()))
-}
-
-fn variant_declares_bom_locally(
-    ws: &Workspace,
-    parsed_mod: &ModuleFile,
-    extends_chain: &[String],
-    v: &Variant,
-    coord_str: &str,
-    expected_ver: &str,
-) -> bool {
-    if parsed_mod.variants.iter().any(|(sel, vm)| {
-        selector_matches_variant(sel, v) && scope_map_has_coord_version(vm, "boms", coord_str, expected_ver)
-    }) || scope_map_has_coord_version(parsed_mod, "boms", coord_str, expected_ver)
-    {
-        return true;
-    }
-    for pname in extends_chain.iter().rev() {
-        if let Some(preset) = ws.config.presets.get(pname)
-            && (preset.variants.iter().any(|(sel, vm)| {
-                selector_matches_variant(sel, v) && scope_map_has_coord_version(vm, "boms", coord_str, expected_ver)
-            }) || scope_map_has_coord_version(preset, "boms", coord_str, expected_ver))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn collect_dep_groups(
-    ws: &Workspace,
-    plan: &EditPlan,
-    selected: &BTreeSet<String>,
-    dep_filters: &[String],
-) -> Result<Vec<DepGroup>, DepsError> {
-    let mut parsed_mods: HashMap<String, (ModuleFile, Vec<String>)> = HashMap::new();
-    for m in &ws.modules {
-        let p = ws.root.join(workspace::module_file(m));
-        let mf = ws.parse_module_declarations(&p, plan.text(&p)?)?;
-        let chain = module_extends_chain(ws, &mf.extends);
-        parsed_mods.insert(m.name.clone(), (mf, chain));
-    }
-
-    let mut map: BTreeMap<(DeclTarget, String, String, String), DepGroup> = BTreeMap::new();
-    for v in ws.variants() {
-        if !selected.contains(&v.id) {
-            continue;
-        }
-        let items = v
-            .dependencies
-            .iter()
-            .map(|d| (DepScope::from_scope(d.scope).key(), d))
-            .chain(v.compiler_plugins.iter().map(|d| ("compilerPlugins", d)))
-            .chain(v.boms.iter().map(|d| ("boms", d)));
-        for (scope_key, dep) in items {
-            if !matches_dep_filter(&dep.coord, dep_filters) {
-                continue;
-            }
-            if v.scala.is_none() && dep.coord.cross != CrossKind::Java {
-                continue;
-            }
-            let art = match &v.scala {
-                Some(s) => dep.coord.artifact_name(&s.full, v.platform),
-                None => dep.coord.name.clone(),
-            };
-            let mm = format!("{}:{}", dep.coord.org, art);
-            let coord_str = dep.coord.to_string();
-            let (target, source_label, effective_scope) = match dep.source.last() {
-                Some(VersionSource::Catalog { name, .. }) => {
-                    let label = if name == "default" { "catalog".to_string() } else { format!("catalog:{name}") };
-                    (DeclTarget::Catalog(name.clone()), label, scope_key.to_string())
-                }
-                _ if scope_key == "boms"
-                    && parsed_mods.get(&v.module).is_none_or(|(mf, chain)| {
-                        !variant_declares_bom_locally(ws, mf, chain, v, &coord_str, &dep.version)
-                    })
-                    && ws.config.boms.get(&coord_str).is_some_and(|ver| ver.0 == dep.version) =>
-                {
-                    (DeclTarget::WorkspaceBom, "workspace.boms".to_string(), scope_key.to_string())
-                }
-                _ => (DeclTarget::Module(v.module.clone()), v.module.clone(), scope_key.to_string()),
-            };
-            let key = (target.clone(), coord_str, effective_scope.clone(), dep.version.clone());
-            let entry = map.entry(key).or_insert_with(|| DepGroup {
-                target,
-                coord: dep.coord.clone(),
-                scope: effective_scope,
-                current: dep.version.clone(),
-                variants: BTreeSet::new(),
-                maven_modules: BTreeSet::new(),
-                source_label,
-            });
-            entry.variants.insert(v.id.clone());
-            entry.maven_modules.insert(mm);
-        }
-    }
-    Ok(map.into_values().collect())
 }
 
 pub(super) struct VariantMetadata {
@@ -527,23 +389,6 @@ pub(super) fn fetch_common_versions<'a>(
         });
     }
     Ok(common.unwrap_or_default())
-}
-
-pub(super) fn scope_map_has_coord_version(m: &ModuleFile, scope_key: &str, coord: &str, expected: &str) -> bool {
-    let matches_inline = |v: Option<&scpm_model::version::Ver>| {
-        v.is_some_and(
-            |s| matches!(VersionSpec::parse(s.as_str()), Ok(VersionSpec::Exact { ref version }) if version == expected),
-        )
-    };
-    match scope_key {
-        "dependencies" => matches_inline(m.dependencies.get(coord).map(|d| d.version())),
-        "providedDependencies" => matches_inline(m.provided_dependencies.get(coord).map(|d| d.version())),
-        "runtimeDependencies" => matches_inline(m.runtime_dependencies.get(coord).map(|d| d.version())),
-        "testDependencies" => matches_inline(m.test_dependencies.get(coord).map(|d| d.version())),
-        "compilerPlugins" => matches_inline(m.compiler_plugins.get(coord).map(|d| d.version())),
-        "boms" => matches_inline(m.boms.get(coord)),
-        _ => false,
-    }
 }
 
 #[cfg(test)]

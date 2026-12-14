@@ -1,5 +1,4 @@
-use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use serde_yaml_ng::Value;
@@ -17,8 +16,8 @@ use super::validate::{
     unknown_preset,
 };
 use super::{
-    Ctx, Dependency, Module, Scope, Variant, VersionSource, WorkspaceDependency, from_value, parse_file,
-    source_suffixes, valid_module_name, variant_id, workspace_key_help,
+    Ctx, DeclarationOwner, Dependency, DependencyDeclaration, Module, Scope, Variant, VersionSource,
+    WorkspaceDependency, from_value, parse_file, source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
 
 /// Where a module's effective `scala` came from, so errors point at the right file.
@@ -29,11 +28,60 @@ enum ScalaOrigin {
     Module,
 }
 
+/// Record the last layer supplying each version at the same point it is merged.
+/// Only keys surviving expansion are looked up. A later reintroduction after
+/// `!replace` necessarily supplies a new version and overwrites the old origin.
+#[derive(Clone, Default)]
+struct Effective {
+    value: Value,
+    origins: HashMap<&'static str, HashMap<String, DependencyDeclaration>>,
+}
+
+impl Effective {
+    fn merge(&mut self, overlay: Value, file: &Path, owner: &DeclarationOwner, selector: Option<&str>) {
+        for scope in [
+            "dependencies",
+            "providedDependencies",
+            "runtimeDependencies",
+            "testDependencies",
+            "compilerPlugins",
+            "boms",
+        ] {
+            let Some(entries) = overlay.get(scope).and_then(Value::as_mapping) else { continue };
+            for (key, spec) in entries {
+                let Some(key) = key.as_str() else { continue };
+                let version = spec.get("version").unwrap_or(spec);
+                if version.is_null() || version.is_mapping() {
+                    continue;
+                }
+                self.origins.entry(scope).or_default().insert(
+                    key.to_owned(),
+                    DependencyDeclaration {
+                        file: file.to_owned(),
+                        owner: owner.clone(),
+                        selector: selector.map(str::to_owned),
+                        scope,
+                    },
+                );
+            }
+        }
+        merge_module(&mut self.value, overlay);
+    }
+
+    fn declaration(&self, scope: &str, key: &str) -> Result<DependencyDeclaration, Diagnostic> {
+        self.origins
+            .get(scope)
+            .and_then(|entries| entries.get(key))
+            .cloned()
+            .ok_or_else(|| Diagnostic::new(format!("cannot locate dependency declaration `{scope}.{key}`")))
+    }
+}
+
 /// A `variants` entry; entries repeated under the same selector are merged into the first.
 struct VariantEntry {
     key: String,
     selector: VariantSelector,
-    overlays: Vec<Value>,
+    overlays: Vec<(DeclarationOwner, Value)>,
     /// Whether the module's own file has this selector (only then is "matches no variant" an
     /// error: presets may carry entries for variants a module doesn't have).
     in_module: bool,
@@ -42,7 +90,7 @@ struct VariantEntry {
 
 /// A module's config during expansion (design §4.4, "Effective variant config").
 struct Expansion {
-    effective: Value,
+    effective: Effective,
     applied: HashSet<String>,
     variants: Vec<VariantEntry>,
     scala_origin: Option<ScalaOrigin>,
@@ -66,11 +114,13 @@ impl Expansion {
         if own.get("scala").is_some_and(|v| !v.is_null()) {
             self.scala_origin = Some(ScalaOrigin::Preset(name.to_string()));
         }
-        merge_module(&mut self.effective, own);
-        self.add_variants(variants, false);
+        let owner = DeclarationOwner::Preset(name.to_owned());
+        self.effective.merge(own, ctx.ws_file.as_deref().expect("preset has a manifest"), &owner, None);
+        self.add_variants(variants, owner);
     }
 
-    fn add_variants(&mut self, variants: Option<Value>, in_module: bool) {
+    fn add_variants(&mut self, variants: Option<Value>, owner: DeclarationOwner) {
+        let in_module = owner == DeclarationOwner::Module;
         // `variants: !replace {...}` drops the entries inherited so far.
         let variants = match variants.map(untag_replace) {
             Some((value, true)) => {
@@ -87,13 +137,13 @@ impl Expansion {
             let Ok(selector) = VariantSelector::parse(key) else { continue };
             match self.variants.iter_mut().find(|e| e.key == key) {
                 Some(entry) => {
-                    entry.overlays.push(overlay);
+                    entry.overlays.push((owner.clone(), overlay));
                     entry.in_module |= in_module;
                 }
                 None => self.variants.push(VariantEntry {
                     key: key.to_string(),
                     selector,
-                    overlays: vec![overlay],
+                    overlays: vec![(owner.clone(), overlay)],
                     in_module,
                     matched: false,
                 }),
@@ -117,10 +167,10 @@ pub(super) fn split_module(mut value: Value) -> (Value, Option<Value>) {
 pub(super) fn load_module(
     ctx: &Ctx,
     rel_dir: &Path,
-    record: &mut dyn FnMut(&Path, &str),
+    read: &mut dyn FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Module, (String, Diagnostics)> {
-    expand_module(ctx, rel_dir, record).map_err(|d| {
-        let declared = fs::read_to_string(ctx.root.join(rel_dir).join(MODULE_FILE))
+    expand_module(ctx, rel_dir, read).map_err(|d| {
+        let declared = read(&ctx.root.join(rel_dir).join(MODULE_FILE))
             .ok()
             .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
             .and_then(|raw| raw.get("name").and_then(Value::as_str).map(str::to_string));
@@ -134,11 +184,15 @@ fn dir_name(root: &Path, rel_dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn expand_module(ctx: &Ctx, rel_dir: &Path, record: &mut dyn FnMut(&Path, &str)) -> Result<Module, Diagnostics> {
+fn expand_module(
+    ctx: &Ctx,
+    rel_dir: &Path,
+    read: &mut dyn FnMut(&Path) -> std::io::Result<String>,
+) -> Result<Module, Diagnostics> {
     let file = rel_dir.join(MODULE_FILE);
     let (typed, mut raw): (ModuleFile, Value) = match &ctx.root_module {
         Some(module) if rel_dir.as_os_str().is_empty() => module.parse(&file)?,
-        _ => parse_file(ctx.root, &ctx.root.join(&file), record).map_err(workspace_key_help)?,
+        _ => parse_file(ctx.root, &ctx.root.join(&file), read).map_err(workspace_key_help)?,
     };
     let mut diags = Diagnostics::default();
     let checks = module_checks(&typed, "", Kind::Module, Some(depth_of(rel_dir)));
@@ -148,13 +202,13 @@ fn expand_module(ctx: &Ctx, rel_dir: &Path, record: &mut dyn FnMut(&Path, &str))
 
     // Resolution order (design §4.4): toolchain defaults → presets → module → variants.
     let mut exp = Expansion {
-        effective: Value::Mapping(Default::default()),
+        effective: Effective { value: Value::Mapping(Default::default()), ..Default::default() },
         applied: HashSet::new(),
         variants: Vec::new(),
         scala_origin: None,
     };
     if let Some(scala) = &ctx.config.toolchain.scala {
-        exp.effective.as_mapping_mut().expect("mapping").insert("scala".into(), Value::String(scala.0.clone()));
+        exp.effective.value.as_mapping_mut().expect("mapping").insert("scala".into(), Value::String(scala.0.clone()));
         exp.scala_origin = Some(ScalaOrigin::Toolchain);
     }
     let known: Vec<&str> = ctx.presets.keys().map(String::as_str).collect();
@@ -169,14 +223,14 @@ fn expand_module(ctx: &Ctx, rel_dir: &Path, record: &mut dyn FnMut(&Path, &str))
     if own.get("scala").is_some_and(|v| !v.is_null()) {
         exp.scala_origin = Some(ScalaOrigin::Module);
     }
-    merge_module(&mut exp.effective, own);
-    exp.add_variants(own_variants, true);
+    exp.effective.merge(own, &file, &DeclarationOwner::Module, None);
+    exp.add_variants(own_variants, DeclarationOwner::Module);
     if !diags.is_empty() {
         diags.dedup();
         return Err(diags);
     }
 
-    let base: ModuleFile = from_value(&exp.effective, &file)?;
+    let base: ModuleFile = from_value(&exp.effective.value, &file)?;
     let (name, from_dir) = match &base.name {
         Some(n) => (n.clone(), false),
         None => (dir_name(ctx.root, rel_dir), true),
@@ -230,17 +284,22 @@ fn expand_module(ctx: &Ctx, rel_dir: &Path, record: &mut dyn FnMut(&Path, &str))
     for &platform in &platforms {
         for scala in &scalas {
             let id = variant_id(&name, platform, scala.as_ref());
-            let mut value = exp.effective.clone();
+            let mut effective = exp.effective.clone();
             for entry in &mut exp.variants {
                 if entry.selector.matches(platform, scala.as_ref()) {
                     entry.matched = true;
-                    for overlay in &entry.overlays {
-                        merge_module(&mut value, overlay.clone());
+                    for (owner, overlay) in &entry.overlays {
+                        let source = if *owner == DeclarationOwner::Module {
+                            &file
+                        } else {
+                            ctx.ws_file.as_ref().expect("preset has a manifest")
+                        };
+                        effective.merge(overlay.clone(), source, owner, Some(&entry.key));
                     }
                 }
             }
-            match from_value::<ModuleFile>(&value, &file)
-                .and_then(|cfg| build_variant(ctx, &name, rel_dir, &file, id, platform, scala.clone(), cfg))
+            match from_value::<ModuleFile>(&effective.value, &file)
+                .and_then(|cfg| build_variant(ctx, &name, rel_dir, &file, id, platform, scala.clone(), cfg, &effective))
             {
                 Ok(v) => variants.push(v),
                 Err(d) => diags.0.extend(d.0),
@@ -369,6 +428,7 @@ fn build_variant(
     platform: Platform,
     scala: Option<ScalaVersion>,
     cfg: ModuleFile,
+    effective: &Effective,
 ) -> Result<Variant, Diagnostics> {
     let mut diags = Diagnostics::default();
     let mut dependencies = Vec::new();
@@ -443,7 +503,10 @@ fn build_variant(
                 }
                 continue;
             }
-            match external_dependency(ctx, scope, key, spec, scala.is_some()) {
+            match effective
+                .declaration(scope.key(), key)
+                .and_then(|decl| external_dependency(ctx, scope, key, spec, scala.is_some(), decl))
+            {
                 Ok(d) => dependencies.push(d),
                 Err(d) => diags.push(d.in_file(file).at_key(at)),
             }
@@ -456,7 +519,10 @@ fn build_variant(
             diags.push(Diagnostic::new("Java-only modules cannot have compiler plugins").in_file(file).at_key(at));
             continue;
         }
-        match external_dependency(ctx, Scope::Provided, key, spec, true) {
+        match effective
+            .declaration("compilerPlugins", key)
+            .and_then(|decl| external_dependency(ctx, Scope::Provided, key, spec, true, decl))
+        {
             Ok(d) => compiler_plugins.push(d),
             Err(d) => diags.push(d.in_file(file).at_key(at)),
         }
@@ -479,7 +545,7 @@ fn build_variant(
             );
             continue;
         }
-        match bom_dependency(ctx, key, spec) {
+        match effective.declaration("boms", key).and_then(|decl| bom_dependency(ctx, key, spec, decl)) {
             Ok(b) => match boms.iter_mut().find(|w| w.coord == b.coord) {
                 Some(w) => *w = b,
                 None => boms.push(b),
@@ -569,6 +635,7 @@ fn external_dependency(
     key: &str,
     spec: &DepSpec,
     is_scala: bool,
+    declaration: DependencyDeclaration,
 ) -> Result<Dependency, Diagnostic> {
     let coord = Coord::parse(key).map_err(|e| Diagnostic::new(e.to_string()))?;
     if !is_scala && coord.cross != CrossKind::Java {
@@ -601,7 +668,7 @@ fn external_dependency(
     if let Some(n) = &natives {
         check_natives(n).map_err(|d| Diagnostic { message: format!("natives: {}", d.message), ..d })?;
     }
-    Ok(Dependency { scope, coord, version, source, exclude, classifier, kind, transitive, natives })
+    Ok(Dependency { scope, coord, version, source, declaration, exclude, classifier, kind, transitive, natives })
 }
 
 /// A native mapping (`natives:`, `lock.nativeClassifiers`): known systems, and classifiers that
@@ -622,7 +689,12 @@ pub(super) fn check_natives(natives: &std::collections::BTreeMap<String, String>
 }
 
 /// A BOM entry (`org:name: <spec>`): its version resolves through catalogs like a dependency's.
-pub(super) fn bom_dependency(ctx: &Ctx, key: &str, spec: &Ver) -> Result<Dependency, Diagnostic> {
+pub(super) fn bom_dependency(
+    ctx: &Ctx,
+    key: &str,
+    spec: &Ver,
+    declaration: DependencyDeclaration,
+) -> Result<Dependency, Diagnostic> {
     let coord = Coord::parse(key).map_err(|e| Diagnostic::new(e.to_string()))?;
     let (resolved, source) = resolve_catalog(ctx, key, spec)?;
     let version = match resolved {
@@ -639,6 +711,7 @@ pub(super) fn bom_dependency(ctx: &Ctx, key: &str, spec: &Ver) -> Result<Depende
         coord,
         version,
         source,
+        declaration,
         exclude: Vec::new(),
         classifier: None,
         kind: None,

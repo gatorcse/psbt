@@ -129,6 +129,14 @@ Overrides must specify **exact** versions.
 
 During resolution and updates, `policy.versionConflicts` (`error` by default, `warn`, or `off`) checks evicted artifacts against their POM `info.versionScheme` (`early-semver`, `semver-spec`, `pvp`, `strict`, `always`).
 
+### Which version will change?
+
+`update` and `dedupe` edit the declaration that supplies the effective version. For example, if a preset's variant overrides a module dependency, a workspace update changes the preset. A `catalog` reference stays in place when its version changes.
+
+With `-F` (or MCP `targets`), an edit can change only a module's own versions and must leave excluded variants untouched. This also protects a version shared by several variants of one module. Catalogs, presets and workspace BOMs remain workspace-owned even if you select every consumer. A bulk operation skips protected edits with a warning. Naming a dependency that requires a protected edit fails before any files change.
+
+Run `scpm update --dry-run` or `scpm dedupe --dry-run` without a filter to see which variants a shared edit would affect. In JSON, each change includes the owning `file`, the YAML mapping `path` above the coordinate, and the affected `variants`. `scpm outdated --json` reports the version's file and path alongside the selected consumers for each scope.
+
 ### Concurrent edits
 
 `add`, `remove`, `update` and `dedupe` plan changes before taking the workspace's `.scpm/install.lock`. Version lookups can run concurrently. Before writing, scpm checks that the workspace settings, module list and manifest contents still match the plan. If another writer changed them, review the changes and retry the command.

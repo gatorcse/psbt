@@ -2,6 +2,8 @@
 
 Update exact dependency versions in module manifests, presets, and catalogs (defaulting to binary-compatible upgrades per each library's POM `info.versionScheme`, or `early-semver` when unspecified), then re-lock `scpm-lock.yaml`.
 
+With `-F`, only [module-owned versions](/guide/dependencies#which-version-will-change) can change. Omit the filter and use `--dry-run` to preview edits to shared versions and see all affected variants.
+
 ## Examples
 
 ```bash
