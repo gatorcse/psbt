@@ -181,9 +181,22 @@ impl Writer {
             self.write(path, content)?;
             return Ok(false);
         };
+        self.replace_existing(path, original, content)?;
+        Ok(true)
+    }
+
+    /// Recheck at replacement time in case an external editor saved after plan validation.
+    pub fn replace_if_unchanged(&mut self, path: &Path, expected: &[u8], content: &str) -> Result<(), WriteError> {
+        let Some(original) = read_regular(path)?.filter(|bytes| bytes == expected) else {
+            return Err(WriteError(format!("{} changed before replacement; retry the command", path.display())));
+        };
+        self.replace_existing(path, original, content)
+    }
+
+    fn replace_existing(&mut self, path: &Path, original: Vec<u8>, content: &str) -> Result<(), WriteError> {
         replace(path, content.as_bytes())?;
         self.ops.push(Op::Replaced(path.to_path_buf(), original, content.as_bytes().to_vec()));
-        Ok(true)
+        Ok(())
     }
 
     pub fn append(&mut self, path: &Path, original: &[u8], extra: &[u8]) -> Result<(), WriteError> {
@@ -363,6 +376,20 @@ mod tests {
         assert!(tmp.path().join("bar").is_dir() && tmp.path().join("foo").is_dir());
         w.undo();
         assert!(!tmp.path().join("bar").exists() && !tmp.path().join("foo").exists());
+    }
+
+    #[test]
+    fn checked_replacement_leaves_changes_since_validation_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scpm.yaml");
+        let mut writer = Writer::default();
+        fs::write(&path, "external save").unwrap();
+        assert!(writer.replace_if_unchanged(&path, b"original", "edited").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "external save");
+        fs::remove_file(&path).unwrap();
+        assert!(writer.replace_if_unchanged(&path, b"original", "edited").is_err());
+        assert!(writer.undo_checked().is_empty());
+        assert!(!path.exists());
     }
 
     #[test]

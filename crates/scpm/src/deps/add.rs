@@ -1,5 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -18,8 +18,8 @@ use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
-    DepScope, DepsError, ParsedDepArg, ResolverCtx, commit_edits, fetch_common_versions, module_edit_path,
-    parse_dep_arg, read_file_cached, select_target_modules, settings_manifest_path,
+    DepScope, DepsError, EditPlan, ParsedDepArg, ResolverCtx, fetch_common_versions, module_edit_path, parse_dep_arg,
+    select_target_modules, settings_manifest_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -65,7 +65,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to add".into()));
     }
-    let ws = workspace::load(start)?;
+    let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scope = opts.scope.unwrap_or(DepScope::Compile);
@@ -84,7 +84,6 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
         parsed_args.push(parse_dep_arg(raw, true)?);
     }
 
-    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes = Vec::new();
     let ws_settings_path = settings_manifest_path(&ws);
 
@@ -116,11 +115,11 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                             return Err(DepsError::Usage(format!("module `{}` cannot depend on itself", m.name)));
                         }
                         let path = ws.root.join(workspace::module_file(m));
-                        let text = read_file_cached(&mut file_bufs, &path)?;
+                        let text = plan.text(&path)?;
                         let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
                         let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
-                        let updated = yaml_edit::set_entry(&text, &refs, &dep_mod, ver_spec)?;
-                        file_bufs.insert(path.clone(), updated);
+                        let updated = yaml_edit::set_entry(text, &refs, &dep_mod, ver_spec)?;
+                        plan.set(&path, updated)?;
                         changes.push(AddChange {
                             file: rel_slash_path(&ws.root, &path),
                             module: Some(m.name.clone()),
@@ -175,13 +174,13 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
 
                     let resolved_ver = match catalog_write {
                         Some((cat_name, ver)) => {
-                            let text = read_file_cached(&mut file_bufs, &ws_settings_path)?;
+                            let text = plan.text(&ws_settings_path)?;
                             let updated = if cat_name == "default" {
-                                yaml_edit::set_entry(&text, &["catalog"], &coord_str, &ver)?
+                                yaml_edit::set_entry(text, &["catalog"], &coord_str, &ver)?
                             } else {
-                                yaml_edit::set_entry(&text, &["catalogs", &cat_name], &coord_str, &ver)?
+                                yaml_edit::set_entry(text, &["catalogs", &cat_name], &coord_str, &ver)?
                             };
-                            file_bufs.insert(ws_settings_path.clone(), updated);
+                            plan.set(&ws_settings_path, updated)?;
                             changes.push(AddChange {
                                 file: rel_slash_path(&ws.root, &ws_settings_path),
                                 module: None,
@@ -200,11 +199,11 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                     };
                     for m in &targets {
                         let path = ws.root.join(workspace::module_file(m));
-                        let text = read_file_cached(&mut file_bufs, &path)?;
+                        let text = plan.text(&path)?;
                         let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
                         let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
-                        let updated = yaml_edit::set_entry(&text, &refs, &coord_str, &module_spec)?;
-                        file_bufs.insert(path.clone(), updated);
+                        let updated = yaml_edit::set_entry(text, &refs, &coord_str, &module_spec)?;
+                        plan.set(&path, updated)?;
                         changes.push(AddChange {
                             file: rel_slash_path(&ws.root, &path),
                             module: Some(m.name.clone()),
@@ -224,7 +223,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     if opts.dry_run {
         return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings, refresh: None });
     }
-    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
+    let committed = plan.commit(&ws, opts.no_install, opts.cancel.as_deref())?;
     Ok(AddReport {
         ok: true,
         dry_run: false,

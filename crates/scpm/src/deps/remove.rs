@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -15,9 +15,7 @@ use scpm_model::workspace::{self, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::InstallSummary;
 
-use super::{
-    DepScope, DepsError, commit_edits, module_edit_path, read_or_cached, select_target_modules, settings_manifest_path,
-};
+use super::{DepScope, DepsError, EditPlan, module_edit_path, select_target_modules, settings_manifest_path};
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
@@ -58,7 +56,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to remove".into()));
     }
-    let ws = workspace::load(start)?;
+    let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scopes: Vec<DepScope> = match opts.scope {
@@ -66,14 +64,13 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
         None => DepScope::ALL.to_vec(),
     };
 
-    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes = Vec::new();
 
     for dep_name in &opts.dependencies {
         let mut removed_any = false;
         for m in &targets {
             let path = ws.root.join(workspace::module_file(m));
-            let mut text = read_or_cached(&file_bufs, &path)?;
+            let mut text = plan.text(&path)?.to_owned();
             let parsed_mod = ws.parse_module_declarations(&path, &text)?;
             let mut removed_here = false;
             for &sc in &scopes {
@@ -96,7 +93,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
                 }
             }
             if removed_here {
-                file_bufs.insert(path, text);
+                plan.set(&path, text)?;
             }
         }
         if !removed_any {
@@ -116,7 +113,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     }
 
     if opts.prune_catalog {
-        prune_unused_catalog_entries(&ws, &mut file_bufs, &mut changes)?;
+        prune_unused_catalog_entries(&ws, &mut plan, &mut changes)?;
     }
 
     if opts.dry_run {
@@ -129,7 +126,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
             refresh: None,
         });
     }
-    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
+    let committed = plan.commit(&ws, opts.no_install, opts.cancel.as_deref())?;
     Ok(RemoveReport {
         ok: true,
         dry_run: false,
@@ -182,7 +179,7 @@ fn matching_dep_keys(
 
 fn prune_unused_catalog_entries(
     ws: &Workspace,
-    file_bufs: &mut BTreeMap<PathBuf, String>,
+    plan: &mut EditPlan,
     changes: &mut Vec<RemoveChange>,
 ) -> Result<(), DepsError> {
     // Check referenced catalog entries after removing from manifests.
@@ -214,8 +211,8 @@ fn prune_unused_catalog_entries(
         };
     for m in &ws.modules {
         let p = ws.root.join(workspace::module_file(m));
-        let text = read_or_cached(file_bufs, &p)?;
-        let mf = ws.parse_module_declarations(&p, &text)?;
+        let text = plan.text(&p)?;
+        let mf = ws.parse_module_declarations(&p, text)?;
         collect_from_module(&mf, &mut used_default, &mut used_named);
         for v in mf.variants.values() {
             collect_from_module(v, &mut used_default, &mut used_named);
@@ -240,7 +237,7 @@ fn prune_unused_catalog_entries(
         }
     }
     let settings_path = settings_manifest_path(ws);
-    let mut text = read_or_cached(file_bufs, &settings_path)?;
+    let mut text = plan.text(&settings_path)?.to_owned();
     let mut changed = false;
     for key in ws.config.catalog.keys() {
         if key != "scala"
@@ -276,7 +273,7 @@ fn prune_unused_catalog_entries(
         }
     }
     if changed {
-        file_bufs.insert(settings_path, text);
+        plan.set(&settings_path, text)?;
     }
     Ok(())
 }
@@ -295,18 +292,23 @@ mod tests {
         fs::create_dir(dir.path().join("app")).unwrap();
         fs::write(&settings, original).unwrap();
         fs::write(&manifest, "scala: none\ndependencies:\n  org.fix:live: catalog\n").unwrap();
-        let ws = workspace::load(dir.path()).unwrap();
-        let mut files = BTreeMap::new();
+        let (ws, mut plan) = EditPlan::load(dir.path()).unwrap();
         let mut changes = Vec::new();
-
-        fs::write(&manifest, "dependencies: [").unwrap();
-        let err = prune_unused_catalog_entries(&ws, &mut files, &mut changes).unwrap_err();
+        // Parsing pending edits must still propagate a file-anchored configuration error.
+        let path = ws.root.join("app").join("scpm.yaml");
+        plan.set(&path, "dependencies: [".into()).unwrap();
+        let err = prune_unused_catalog_entries(&ws, &mut plan, &mut changes).unwrap_err();
         let DepsError::Config(diags) = err else { panic!("{err}") };
         assert_eq!(diags.0[0].file, Some(Path::new("app").join("scpm.yaml")));
+        assert!(changes.is_empty());
+
+        // A module disappearing after planning invalidates the whole edit before writes.
+        let (ws, mut plan) = EditPlan::load(dir.path()).unwrap();
+        prune_unused_catalog_entries(&ws, &mut plan, &mut changes).unwrap();
+        assert!(changes.is_empty());
         fs::remove_file(&manifest).unwrap();
-        let err = prune_unused_catalog_entries(&ws, &mut files, &mut changes).unwrap_err();
+        let err = plan.commit(&ws, true, None).err().unwrap();
         assert!(err.to_string().contains("scpm.yaml"), "{err}");
-        assert!(changes.is_empty() && files.is_empty());
         assert_eq!(fs::read_to_string(settings).unwrap(), original);
     }
 }

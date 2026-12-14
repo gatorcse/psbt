@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use crate::support::{Reply, Server};
 
+mod transactions;
+
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
     Command::from_std(scpm_process(dir, cache))
 }
@@ -214,7 +216,9 @@ fn rollback_cli_config_error_keeps_exit_two_and_restores_the_manifest() {
     let original = "name: app\nscala: none\ndependencies:\n  org.fix:lib: 1.0.0\n";
     fs::write(&manifest, original).unwrap();
     let out = scpm_cmd(ws.path(), cache.path())
-        .args(["--json", "add", "--test", "--no-install", "org.fix:lib:2.0.0"])
+        // Distinct versions across scopes are legal. A missing catalog entry still
+        // fails workspace validation after the proposed edit has been written.
+        .args(["--json", "add", "--test", "--no-install", "org.fix:missing:catalog"])
         .output()
         .unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
