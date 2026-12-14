@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde::Serialize;
 
@@ -11,11 +11,11 @@ use scpm_model::graph::Graph;
 use scpm_model::lockfile::Lockfile;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version_scheme::{self, scheme_name};
-use scpm_model::workspace::{self, Workspace};
+use scpm_model::workspace::Workspace;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::update::{UpdateChange, apply_version_update};
-use super::{DeclTarget, DepGroup, DepsError, ResolverCtx, collect_dep_groups, collect_variant_metadata, commit_edits};
+use super::{DeclTarget, DepGroup, DepsError, EditPlan, ResolverCtx, collect_dep_groups, collect_variant_metadata};
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupeOptions {
@@ -55,11 +55,11 @@ pub struct DedupeReport {
 }
 
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
-    let ws = workspace::load(start)?;
+    let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
-    let groups = collect_dep_groups(&ws, &selected, &opts.dependencies)?;
+    let groups = collect_dep_groups(&ws, &plan, &selected, &opts.dependencies)?;
     if groups.is_empty() {
         return Ok(DedupeReport {
             ok: true,
@@ -99,7 +99,6 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         buckets.entry((g.coord.to_string(), bucket_key)).or_default().push(g);
     }
 
-    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
     let mut conflicts: Vec<DedupeConflict> = Vec::new();
 
@@ -143,7 +142,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
 
         for g in bucket {
             if g.current != target {
-                apply_version_update(&ws, g, &target, scheme, &mut file_bufs, &mut changes)?;
+                apply_version_update(&ws, g, &target, scheme, &mut plan, &mut changes)?;
             }
         }
     }
@@ -169,7 +168,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
             refresh: None,
         });
     }
-    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, None)?;
+    let committed = plan.commit(&ws, opts.no_install, None)?;
     for c in &conflicts {
         warnings.push(c.message.clone());
     }

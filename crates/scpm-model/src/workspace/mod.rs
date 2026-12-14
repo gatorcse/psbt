@@ -340,8 +340,14 @@ impl Workspace {
 
 /// Finds the workspace containing `start` and loads it.
 pub fn load(start: &Path) -> Result<Workspace, Diagnostics> {
+    load_recording(start, |_, _| {})
+}
+
+/// Load as in [`load`], recording the exact manifest text used for expansion. Editors
+/// must plan against these bytes, not a second read that may already be a newer version.
+pub fn load_recording(start: &Path, mut record: impl FnMut(&Path, &str)) -> Result<Workspace, Diagnostics> {
     let (root, workspace_file) = find_root(start)?;
-    load_at(&root, workspace_file)
+    load_at(&root, workspace_file, &mut record)
 }
 
 /// Walks up from `start` to the nearest `scpm-workspace.yaml`; falls back to the nearest
@@ -364,15 +370,19 @@ pub fn find_root(start: &Path) -> Result<(PathBuf, Option<PathBuf>), Diagnostics
     })
 }
 
-fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Diagnostics> {
+fn load_at(
+    root: &Path,
+    workspace_file: Option<PathBuf>,
+    record: &mut dyn FnMut(&Path, &str),
+) -> Result<Workspace, Diagnostics> {
     let mut diags = Diagnostics::default();
     let (config, raw, root_module) = match &workspace_file {
         Some(path) => {
-            let (config, raw) = parse_file::<WorkspaceFile>(root, path)?;
+            let (config, raw) = parse_file::<WorkspaceFile>(root, path, record)?;
             (config, raw, None)
         }
         None if root.join(MODULE_FILE).is_file() => {
-            let single = split_single(root)?;
+            let single = split_single(root, record)?;
             (single.config, single.raw, Some(single.module))
         }
         None => (WorkspaceFile::default(), Value::Mapping(Default::default()), None),
@@ -412,7 +422,7 @@ fn load_at(root: &Path, workspace_file: Option<PathBuf>) -> Result<Workspace, Di
     let mut failed = BTreeSet::new();
     let mut warnings = Vec::new();
     for dir in discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags, &mut warnings) {
-        match load_module(&ctx, &dir) {
+        match load_module(&ctx, &dir, record) {
             Ok(m) => modules.push(m),
             Err((name, d)) => {
                 failed.insert(name);
@@ -486,9 +496,11 @@ impl RootModule {
 /// Reads a single-module project's `scpm.yaml` (at `root`) as a workspace file holding the
 /// workspace keys and a module file holding the rest, keeping line numbers when the file splits
 /// cleanly by lines.
-fn split_single(root: &Path) -> Result<Single, Diagnostics> {
-    let text = fs::read_to_string(root.join(MODULE_FILE))
+fn split_single(root: &Path, record: &mut dyn FnMut(&Path, &str)) -> Result<Single, Diagnostics> {
+    let path = root.join(MODULE_FILE);
+    let text = fs::read_to_string(&path)
         .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(MODULE_FILE))?;
+    record(&path, &text);
     split_single_text(text)
 }
 
@@ -642,10 +654,15 @@ impl Ctx<'_> {
 }
 
 /// Parses a YAML file into `T` (for validation with positions) and into a raw value (for merging).
-pub(super) fn parse_file<T: DeserializeOwned>(root: &Path, path: &Path) -> Result<(T, Value), Diagnostics> {
+pub(super) fn parse_file<T: DeserializeOwned>(
+    root: &Path,
+    path: &Path,
+    record: &mut dyn FnMut(&Path, &str),
+) -> Result<(T, Value), Diagnostics> {
     let display = rel(root, path);
     let text = fs::read_to_string(path)
         .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
+    record(path, &text);
     parse_text(&display, &text)
 }
 

@@ -39,11 +39,12 @@ pub fn install_tracking_lock(
     ws: &Workspace,
     graph: &Graph,
     opts: InstallOptions,
+    held: Option<&install::InstallGuard>,
 ) -> (Result<InstallSummary, InstallError>, Option<scpm_model::lockfile::LockfileChange>) {
     if let Err(e) = jdk::check_worker() {
         return (Err(InstallError::Systems(e)), None);
     }
-    install::install_tracking_lock(ws, graph, jdk::host(), opts)
+    install::install_tracking_lock(ws, graph, jdk::host(), opts, held)
 }
 
 /// Checks the worker JDK and runs [`install::ensure`] with the detected host and JVM helper boot closures.
