@@ -1,0 +1,105 @@
+crates/scpm-ide/src/ide/mod.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 23,71,78,100
+crates/scpm/tests/integration/bsp.rs
+  s_434b0759ff5356::t_59c7970e8b6a1c 92-108,135-138,158
+crates/scpm/src/cli/build.rs
+  s_434b0759ff5356::t_da4857057a3403 155
+  s_434b0759ff5356::t_18a1e63c778dbf 18,594,666
+crates/scpm-ide/src/ide/idea.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 484,506,559
+crates/scpm-model/src/config.rs
+  s_434b0759ff5356::t_983dac18593549 70,161,188,304,368,384
+crates/scpm/src/deps/update.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 13,60
+crates/scpm/src/deps/remove.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 12,52
+crates/scpm/src/mcp/tools.rs
+  s_434b0759ff5356::t_da4857057a3403 119,267-269,282
+crates/scpm-model/src/lockfile.rs
+  s_434b0759ff5356::t_3f8cf72f6e0efd 118-120,490-491,504-505,507-517,735-739
+  s_434b0759ff5356::t_983dac18593549 452-456,463,473-489,492-503,637-640
+  s_434b0759ff5356::t_1d8cf38dd1549c 506
+crates/scpm-api/src/install.rs
+  s_434b0759ff5356::t_da4857057a3403 8,131,144-146
+crates/scpm-resolve/src/install/tests.rs
+  s_434b0759ff5356::t_f5d69cacc97d87 1081,1103
+  s_434b0759ff5356::t_3f8cf72f6e0efd 275-287,289-290,292-308,1108-1111
+  s_434b0759ff5356::t_da4857057a3403 208,210,220-224,253,263,337,670-681,1061,1104-1107
+  s_434b0759ff5356::t_5e23244b94c012 274,288,291
+crates/scpm-build/src/toolchain.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 10,13,31,42,50,61,72,84-85,89,93-94,98-99,103,113,118,149,159,249,262,264,312,314
+  s_434b0759ff5356::t_3f8cf72f6e0efd 153
+crates/scpm/src/cli/mod.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 21,362,372
+  s_434b0759ff5356::t_3f8cf72f6e0efd 352-353
+  s_434b0759ff5356::t_da4857057a3403 363,373
+crates/scpm-model/src/workspace/mod.rs
+  s_434b0759ff5356::t_983dac18593549 34,51,70
+crates/scpm/src/deps/add.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 12,61
+crates/scpm/tests/integration/install.rs
+  s_434b0759ff5356::t_f5d69cacc97d87 1630-1655
+  s_434b0759ff5356::t_59c7970e8b6a1c 1695-1696
+  s_434b0759ff5356::t_f176b2f5e5a1e4 1629
+crates/scpm/tests/integration/cli.rs
+  s_434b0759ff5356::t_3f8cf72f6e0efd 231-242
+  s_434b0759ff5356::t_8b28994dc9c19e 230
+crates/scpm-model/src/graph.rs
+  s_434b0759ff5356::t_983dac18593549 24
+crates/scpm-resolve/src/install/mod.rs
+  s_434b0759ff5356::t_cb641802f6f98d 6,19,30,38,103-115,341-342,354,364,377,380,383,387,394,402,405,411-413,419,450,489,511-516,518-520,834-835,863,869,872-877,879,896-902,904,916,922-923,925-930,932-935,937-938,944,956,965,969,981-982
+  s_434b0759ff5356::t_3f8cf72f6e0efd 924
+  s_434b0759ff5356::t_0448b56f2cec7f 438,878,903,931,936
+crates/scpm-build/src/sources.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 85-95,100
+crates/scpm/src/deps/transaction.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 10,19
+  s_434b0759ff5356::t_da4857057a3403 123,125,128,137,142
+crates/scpm-ide/src/ide/metals.rs
+  s_434b0759ff5356::t_3f8cf72f6e0efd 290-292
+  s_434b0759ff5356::t_18a1e63c778dbf 212,227,286-288
+  s_434b0759ff5356::t_59c7970e8b6a1c 224-225,230
+  s_434b0759ff5356::t_e04b6971ec6566 226,228-229,289,293
+crates/scpm/tests/integration/deps/transactions.rs
+  s_434b0759ff5356::t_f5d69cacc97d87 61-78
+  s_434b0759ff5356::t_e91b85d5364807 60
+crates/scpm-build/src/console.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 106,110,124,132,236,324,335-336,338,346,351,416,423-425,452
+  s_434b0759ff5356::t_205524ee75c101 229-233
+crates/scpm/src/deps/dedupe.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 11,54
+crates/scpm-resolve/src/install/fetch.rs
+  s_434b0759ff5356::t_7b4528a7a1909a 8,13-21,26-33,35-40,42-45,47,206,211-212,219,223-224,235,272-290,292-296,298-314,317,321-322
+  s_434b0759ff5356::t_f5d69cacc97d87 198
+  s_434b0759ff5356::t_931535fd996343 291,297
+crates/scpm-build/src/testing.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 704,711,785,899
+crates/scpm-ide/src/bsp/targets.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 152
+  s_434b0759ff5356::t_59c7970e8b6a1c 203-224
+crates/scpm/src/why.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 16,171,176,182,194,202
+crates/scpm-ide/src/bsp/model.rs
+  s_434b0759ff5356::t_3f8cf72f6e0efd 386
+  s_434b0759ff5356::t_18a1e63c778dbf 15,36,186-187,303-304,576,597
+crates/scpm/src/cli/deps.rs
+  s_434b0759ff5356::t_da4857057a3403 84,93,227-228,231-232,236,287-288
+crates/scpm-ide/src/bsp/debug.rs
+  s_434b0759ff5356::t_18a1e63c778dbf 323,391,494
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fe8c09e437724b424227069bc4bc1d5eac6c5fdc",
+  "prompts": {},
+  "sessions": {
+    "s_434b0759ff5356": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a276d4-234d-7ca1-a52f-a02e545d3d0d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
