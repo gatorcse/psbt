@@ -1,0 +1,44 @@
+crates/scpm-import/src/testkit.rs
+  s_6d040b1a45daee::t_c366bdeec34345 140-141,163
+crates/scpm/tests/integration/deps.rs
+  s_6d040b1a45daee::t_06b5b0d6e07ef5 612-614,616-618,656
+  s_6d040b1a45daee::t_3292f5ca77777a 585-611,619-635,637-653,660-662
+  s_6d040b1a45daee::t_e45b62674f37c5 654-655,657-659
+  s_6d040b1a45daee::t_2868866b423707 615,636
+crates/scpm/src/deps/update.rs
+  s_6d040b1a45daee::t_c366bdeec34345 22,94,234
+crates/scpm-model/src/workspace/mod.rs
+  s_6d040b1a45daee::t_c366bdeec34345 303-315,491-496
+crates/scpm/src/deps/outdated.rs
+  s_6d040b1a45daee::t_c366bdeec34345 60
+crates/scpm/src/deps/dedupe.rs
+  s_6d040b1a45daee::t_c366bdeec34345 62
+crates/scpm/src/deps/mod.rs
+  s_6d040b1a45daee::t_c366bdeec34345 382-384,386,390-392,450
+  s_6d040b1a45daee::t_5b962f9cf94512 385
+crates/scpm/src/deps/remove.rs
+  s_6d040b1a45daee::t_e45b62674f37c5 283-312
+  s_6d040b1a45daee::t_c366bdeec34345 19,77,217-218
+crates/scpm-model/src/yaml_edit.rs
+  s_6d040b1a45daee::t_0b7fb8a0731c0c 699-700
+  s_6d040b1a45daee::t_1b06b3d54593cf 107,293-304,492,604-606,668-671,713,735,787,805,808-812
+  s_6d040b1a45daee::t_85318d31440fd8 893-901
+  s_6d040b1a45daee::t_e45b62674f37c5 892,902-929
+  s_6d040b1a45daee::t_06b5b0d6e07ef5 282,286-289,613-614
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b27fa24bd938f66d027d1c6885ccd1249b4ead33",
+  "prompts": {},
+  "sessions": {
+    "s_6d040b1a45daee": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2760c-c37d-7483-a3e8-ec39db3bfbdc",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
