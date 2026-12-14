@@ -1596,6 +1596,7 @@ dependencies = [
  "predicates",
  "schemars",
  "scpm-api",
+ "scpm-bsp",
  "scpm-build",
  "scpm-fs",
  "scpm-ide",
@@ -1623,6 +1624,21 @@ dependencies = [
  "scpm-resolve",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "scpm-bsp"
+version = "0.1.0"
+dependencies = [
+ "scpm-build",
+ "scpm-fs",
+ "scpm-ide",
+ "scpm-jvm",
+ "scpm-model",
+ "scpm-resolve",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

@@ -1,11 +1,9 @@
-//! IDE integration (IntelliJ IDEA, Metals, `.bsp/scpm.json`) and Build Server Protocol (BSP)
-//! server for `scpm`.
+//! Project and connection-file generation for IntelliJ IDEA, Metals and BSP clients.
 
 // Diagnostics are deliberately rich values; they are only built on error paths.
 #![allow(clippy::result_large_err)]
 
-/// The BSP version scpm implements (a narrow subset of it; design §10.3).
+/// BSP version advertised by both the connection file and the server handshake.
 pub const BSP_VERSION: &str = "2.1.0";
 
-pub mod bsp;
 pub mod ide;

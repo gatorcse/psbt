@@ -288,7 +288,11 @@ fn lifecycle_framing_and_setup_without_resolution() {
     // No `cs` needed: nothing here loads the workspace.
     let ws = workspace("app");
     let mut c = Client::start(ws.path(), Daemon::Shared);
-    let caps = c.ok("build/initialize", json!({"displayName": "again", "version": "1", "bspVersion": "2.1.0", "rootUri": "file:///", "capabilities": {}}))["capabilities"].clone();
+    let init = c.ok(
+        "build/initialize",
+        json!({"displayName": "again", "version": "1", "bspVersion": "2.1.0", "rootUri": "file:///", "capabilities": {}}),
+    );
+    let caps = &init["capabilities"];
     for key in [
         "jvmRunEnvironmentProvider",
         "jvmTestEnvironmentProvider",
@@ -312,6 +316,9 @@ fn lifecycle_framing_and_setup_without_resolution() {
     assert!(String::from_utf8_lossy(&out.stdout).starts_with("Wrote .bsp/scpm.json"));
     let conn: Value = serde_json::from_str(&fs::read_to_string(ws.path().join(".bsp/scpm.json")).unwrap()).unwrap();
     assert_eq!(conn["name"], "scpm");
+    assert_eq!(conn["bspVersion"], "2.1.0");
+    assert_eq!(conn["bspVersion"], init["bspVersion"]);
+    assert_eq!(conn["version"], init["version"]);
     assert_eq!(conn["argv"][1], "bsp");
     let recorded = Path::new(conn["argv"][0].as_str().unwrap());
     assert_eq!(recorded, bin.as_path());
@@ -334,6 +341,28 @@ fn lifecycle_framing_and_setup_without_resolution() {
         assert_eq!(recorded, shim.as_path());
         assert_eq!(recorded.canonicalize().unwrap(), bin.canonicalize().unwrap());
     }
+}
+
+#[test]
+fn bsp_import_refreshes_metals_but_leaves_native_intellij_files_alone() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let settings = ws.path().join("scpm-workspace.yaml");
+    fs::write(&settings, fs::read_to_string(&settings).unwrap() + "\nide: {idea: true, metals: true}\n").unwrap();
+
+    let mut client = Client::start_as(ws.path(), Daemon::Off, "IntelliJ IDEA");
+    client.ok("workspace/buildTargets", json!({}));
+    assert!(ws.path().join(".metals/mbt.json").is_file());
+    assert!(!ws.path().join(".idea").exists());
+
+    let util = ws.path().join("modules/util/scpm.yaml");
+    fs::write(&util, fs::read_to_string(&util).unwrap() + "\nscalacOptions: [-deprecation]\n").unwrap();
+    client.ok("workspace/reload", json!({}));
+    assert!(fs::read_to_string(ws.path().join(".metals/mbt.json")).unwrap().contains("-deprecation"));
+    assert!(!ws.path().join(".idea").exists());
+    client.shutdown();
 }
 
 #[test]
