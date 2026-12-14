@@ -1,0 +1,48 @@
+crates/scpm-bsp/src/bsp/mod.rs
+  s_e92ab704789680::t_3ae459c76a3a63 1-822
+Cargo.toml
+  s_e92ab704789680::t_3ae459c76a3a63 14
+crates/scpm-bsp/Cargo.toml
+  s_e92ab704789680::t_3ae459c76a3a63 1-25
+crates/scpm/src/cli/build.rs
+  s_e92ab704789680::t_3ae459c76a3a63 473
+crates/scpm-bsp/src/lib.rs
+  s_e92ab704789680::t_3ae459c76a3a63 1-6
+crates/scpm-bsp/src/bsp/model.rs
+  s_e92ab704789680::t_3ae459c76a3a63 1-601
+crates/scpm-ide/src/lib.rs
+  s_e92ab704789680::t_3ae459c76a3a63 1,6
+crates/scpm-ide/src/ide/mod.rs
+  s_e92ab704789680::t_3ae459c76a3a63 75-79,99,101,105
+crates/scpm/tests/integration/bsp.rs
+  s_e92ab704789680::t_62b8bc2e830582 291-295,319-321,346-365
+  s_9b6a4db0fcb5c4::t_4e054249d8ea79 366-367
+crates/scpm/Cargo.toml
+  s_e92ab704789680::t_3ae459c76a3a63 16
+Cargo.lock
+  s_e92ab704789680::t_0b89a511b592c9 1599,1629-1643
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1913d498192d55127e84d8568eaee09167b98484",
+  "prompts": {},
+  "sessions": {
+    "s_9b6a4db0fcb5c4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720a-f7f9-7950-b41c-69931837930c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    },
+    "s_e92ab704789680": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a276d4-18df-7fa0-8fa3-e1ccbb2385c3",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
