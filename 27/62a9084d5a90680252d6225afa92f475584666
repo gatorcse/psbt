@@ -1,0 +1,62 @@
+crates/scpm/src/deps/dedupe.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 2,14,18,58,62,145,171
+crates/scpm/src/deps/mod.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 8,28,34,39-40,270-273,364,366,373
+crates/scpm/src/deps/update.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 2,21-23,64,94,120,141,152,189,196,198,200,202,214-216,232,265,282,316
+crates/scpm/src/deps/remove.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 2,18,59,73,96,116,129,182,214-215,240,276,295,297-300,303-308,310
+crates/scpm/tests/integration/deps/transactions.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 1-321
+crates/scpm/tests/integration/deps.rs
+  s_efd70dffe76476::t_87b9084bf1934a 215-231
+  s_efd70dffe76476::t_4ead60cbfbea11 16-17
+  s_9b6a4db0fcb5c4::t_c47b7819f68daa 213-214
+crates/scpm-fs/src/journal.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 184-196,199,381-393
+  s_efd70dffe76476::t_5920be4bdbad9f 394
+crates/scpm-model/src/workspace/expand.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 117-122,137,141
+crates/scpm/src/deps/transaction.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 1-148
+docs/guide/dependencies.md
+  s_efd70dffe76476::t_4ead60cbfbea11 132-137
+crates/scpm/src/cli/deps.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 84
+crates/scpm-resolve/src/install/guard.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 1-72
+crates/scpm-resolve/src/install/mod.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 26,31,133-134,448,451-452,458,462,488-489,821-822,827,895,899-903
+crates/scpm-model/src/workspace/mod.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 343-348,350,373-377,381,385,425,499-501,503,657-661,665
+crates/scpm/src/deps/outdated.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 15,55,59
+crates/scpm/src/deps/add.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 1-2,21-22,68,118,121-122,177,179,181,183,202,205-206,226
+crates/scpm-build/src/toolchain.rs
+  s_efd70dffe76476::t_4ead60cbfbea11 42,47
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2762a9084d5a90680252d6225afa92f475584666",
+  "prompts": {},
+  "sessions": {
+    "s_9b6a4db0fcb5c4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720a-f7f9-7950-b41c-69931837930c",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    },
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
