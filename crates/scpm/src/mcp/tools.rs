@@ -164,7 +164,7 @@ impl Server {
         }
         match result {
             Ok(_) => Ok(doc),
-            Err(message) => Err(ToolError { message, partial: Some(doc) }),
+            Err(message) => Err(ToolError { partial: Some(doc), ..tool_error(message) }),
         }
     }
 
@@ -298,7 +298,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::add(&self.start, &opts)?;
+        let mut report = crate::deps::add(&self.start, &opts).map_err(ToolError::dependency)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -314,7 +314,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::remove(&self.start, &opts)?;
+        let mut report = crate::deps::remove(&self.start, &opts).map_err(ToolError::dependency)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -331,7 +331,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::update(&self.start, &opts)?;
+        let mut report = crate::deps::update(&self.start, &opts).map_err(ToolError::dependency)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }

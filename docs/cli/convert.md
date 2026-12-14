@@ -19,7 +19,7 @@ scpm convert testkit core
 ## Notes
 
 - **`scpm convert workspace`**: Splits workspace-level keys (`catalog`, `repositories`, `toolchain`, `lock`, `presets`, `ide`) into `scpm-workspace.yaml`, keeping module name, variant IDs, and locks valid.
-- **`scpm convert testkit`**: Creates a `<module>-testkit` module, moves shared test helpers/abstract suites to its `src/main/`, keeps concrete test suites in `<module>/src/test/`, and rewrites downstream `workspace:test` entries to `workspace:*`. Rolls back cleanly on any validation or install error.
+- **`scpm convert testkit`**: Creates a `<module>-testkit` module, moves shared test helpers/abstract suites to its `src/main/`, keeps concrete test suites in `<module>/src/test/`, and rewrites downstream `workspace:test` entries to `workspace:*`. On validation or installation failure, scpm attempts to undo the conversion and reports any [rollback conflicts](/guide/dependencies#rollback).
 
 ## Reference
 

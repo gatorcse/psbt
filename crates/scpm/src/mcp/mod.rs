@@ -67,16 +67,27 @@ pub(super) struct ToolError {
     pub(super) message: String,
     /// Partial results (e.g. the summary of a build that hit an error).
     pub(super) partial: Option<Value>,
+    /// A cancelled request has no reply, so the server must surface rollback failures.
+    pub(super) incomplete_rollback: bool,
+}
+
+impl ToolError {
+    fn dependency(error: crate::deps::DepsError) -> Self {
+        Self {
+            incomplete_rollback: matches!(error, crate::deps::DepsError::Rollback { .. }),
+            ..tool_error(error.to_string())
+        }
+    }
 }
 
 impl<E: std::fmt::Display> From<E> for ToolError {
     fn from(e: E) -> Self {
-        ToolError { message: e.to_string(), partial: None }
+        tool_error(e.to_string())
     }
 }
 
 pub(super) fn tool_error(message: impl Into<String>) -> ToolError {
-    ToolError { message: message.into(), partial: None }
+    ToolError { message: message.into(), partial: None, incomplete_rollback: false }
 }
 
 /// `scpm mcp`: serves stdin/stdout on a protected protocol channel.

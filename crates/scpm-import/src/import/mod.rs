@@ -81,7 +81,7 @@ pub enum ImportError {
     Io(String),
     #[error("{0}")]
     Sbt(String),
-    #[error("the generated configuration does not load as a workspace, so all file changes were rolled back")]
+    #[error("the generated configuration does not load as a workspace")]
     Invalid(Diagnostics),
 }
 
@@ -122,7 +122,7 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
             .map_err(|e| ImportError::Io(format!("cannot write {}: {e}", out_path.display())))?;
     }
 
-    let plan = convert::plan_import(&root, &export, opts)?;
+    let mut plan = convert::plan_import(&root, &export, opts)?;
 
     // Build list of (relative_path, rendered_content) in deterministic order.
     let mut files: Vec<(String, String)> = Vec::new();
@@ -170,6 +170,9 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         .collect();
 
     let gitignore = plan_gitignore(&root)?;
+    if let GitignorePlan::Skip(message) = gitignore {
+        plan.warnings.push(ImportWarning { scope: ".gitignore".into(), message: message.into(), help: None });
+    }
     if opts.dry_run {
         validate_dry_run(&files, plan.single_module)?;
         let mut created = Vec::new();
@@ -184,7 +187,7 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         match gitignore {
             GitignorePlan::Create => created.push(".gitignore".into()),
             GitignorePlan::Append(_) => updated.push(".gitignore".into()),
-            GitignorePlan::Noop => {}
+            GitignorePlan::Noop | GitignorePlan::Skip(_) => {}
         }
         return Ok(ImportReport {
             kind,
@@ -217,10 +220,13 @@ pub fn import_sbt(dir: &Path, opts: &ImportOptions) -> Result<ImportReport, Impo
         Ok(())
     })();
 
-    if let Err(e) = write_res {
-        w.undo();
-        return Err(e);
-    }
+    write_res.map_err(|mut error| {
+        match &mut error {
+            ImportError::Invalid(diags) => crate::rollback_diagnostics(&mut w, diags),
+            ImportError::Io(m) | ImportError::Usage(m) | ImportError::Sbt(m) => crate::rollback_message(&mut w, m),
+        }
+        error
+    })?;
 
     let created = w.created_files().iter().map(|p| rel_slash_path(&root, p)).collect();
     let updated = w.updated_files().iter().map(|p| rel_slash_path(&root, p)).collect();

@@ -15,7 +15,8 @@ use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{
-    BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile, VariantLock,
+    BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile,
+    LockfileChange, VariantLock,
 };
 use scpm_model::platform::Platform;
 use scpm_model::system::Host;
@@ -448,33 +449,26 @@ pub fn install_tracking_lock(
     graph: &Graph,
     host: &Host,
     opts: InstallOptions,
-) -> (Result<InstallSummary, InstallError>, Option<Vec<u8>>) {
+) -> (Result<InstallSummary, InstallError>, Option<LockfileChange>) {
     let mut moved = None;
-    let mut written_lock = None;
-    let res = install_moving(ws, graph, host, opts, &mut moved, Some(&mut written_lock)).map_err(|e| match moved {
+    let mut change = None;
+    let res = install_moving(ws, graph, host, opts, &mut moved, Some(&mut change)).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
     });
-    (res, written_lock)
+    (res, change)
 }
 
-/// Restores `scpm-lock.yaml` to `prev_lock` under `.scpm/install.lock`, only if the lockfile on
-/// disk still matches what our run wrote (`written_lock`), so a concurrent install's newer lock is
-/// never clobbered.
-pub fn rollback_lockfile(ws_root: &Path, prev_lock: Option<&[u8]>, written_lock: Option<&[u8]>) {
-    let Some(expected) = written_lock else { return };
-    let Ok(_guard) = acquire_install_lock(ws_root) else { return };
+/// Restore the previous bytes under the install lock only if our output is still current.
+pub fn rollback_lockfile(ws_root: &Path, change: LockfileChange) -> Result<(), scpm_fs::journal::WriteError> {
+    use scpm_fs::journal::{WriteError, check_output};
+    let _guard = acquire_install_lock(ws_root).map_err(|e| WriteError(e.to_string()))?;
     let lock_path = ws_root.join(scpm_model::lockfile::LOCK_FILE);
-    if std::fs::read(&lock_path).ok().as_deref() != Some(expected) {
-        return;
-    }
-    match prev_lock {
-        Some(bytes) => {
-            let _ = scpm_model::lockfile::write_lock_bytes(ws_root, bytes);
-        }
-        None => {
-            let _ = std::fs::remove_file(&lock_path);
-        }
+    check_output(&lock_path, &change.written)?;
+    match change.previous {
+        Some(bytes) => scpm_model::lockfile::write_lock_bytes(ws_root, &bytes).map_err(|e| WriteError(e.to_string())),
+        None => std::fs::remove_file(&lock_path)
+            .map_err(|e| WriteError(format!("cannot remove {}: {e}", lock_path.display()))),
     }
 }
 
@@ -860,7 +854,7 @@ fn write_and_restore(
     plan: &StalePlan,
     mut lock: Lockfile,
     install_lock: Option<std::fs::File>,
-    written_lock: Option<&mut Option<Vec<u8>>>,
+    written_lock: Option<&mut Option<LockfileChange>>,
     msgs: &mut InstallMessages,
 ) -> Result<RestoreOutcome, InstallError> {
     // Restores download only the host system's files (and those of systems asked for).
@@ -885,10 +879,14 @@ fn write_and_restore(
     {
         lock.native_mappings = Some(table.version);
     }
-    let lockfile_written = if env.opts.frozen { false } else { lock.write(&env.ws.root)? };
-    if lockfile_written && let Some(slot) = written_lock {
-        *slot = std::fs::read(env.ws.root.join(scpm_model::lockfile::LOCK_FILE)).ok();
-    }
+    let lockfile_written = if env.opts.frozen {
+        false
+    } else if let Some(slot) = written_lock {
+        *slot = lock.write_tracking(&env.ws.root)?;
+        slot.is_some()
+    } else {
+        lock.write(&env.ws.root)?
+    };
     drop(install_lock);
 
     // Re-locking contacted the repositories.
@@ -924,7 +922,7 @@ fn install_moving(
     host: &Host,
     opts: InstallOptions,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
-    written_lock: Option<&mut Option<Vec<u8>>>,
+    written_lock: Option<&mut Option<LockfileChange>>,
 ) -> Result<InstallSummary, InstallError> {
     let install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
     // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit

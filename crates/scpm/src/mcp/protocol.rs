@@ -37,7 +37,7 @@ fn tool_result(id: Value, result: Result<Value, ToolError>) -> Value {
             "structuredContent": value,
             "isError": false,
         }),
-        Err(ToolError { message, partial }) => {
+        Err(ToolError { message, partial, .. }) => {
             let mut structured = partial.unwrap_or_else(|| json!({}));
             structured["error"] = message.clone().into();
             json!({
@@ -239,8 +239,14 @@ impl Server {
         } else if let Some(key) = read_key {
             lock(&self.active_reads).remove(&key);
         }
-        // A cancelled request gets no response.
-        (!cancelled.load(Ordering::SeqCst)).then(|| tool_result(id, result))
+        // A cancelled request gets no response. Only log incomplete rollbacks.
+        if cancelled.load(Ordering::SeqCst) {
+            if let Err(ToolError { incomplete_rollback: true, message, .. }) = result {
+                eprintln!("cancelled `{name}`: {message}");
+            }
+            return None;
+        }
+        Some(tool_result(id, result))
     }
 
     fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {

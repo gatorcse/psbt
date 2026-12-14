@@ -1,9 +1,10 @@
-//! File changes that can be taken back: `scpm init` and `scpm convert` record everything they
-//! do, and undo it (newest first) when the result doesn't load.
+//! Undo file changes newest first, leaving later saves and deletions alone.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::fs_util::{AtomicWriteOptions, WriteMode, atomic_write_with};
 
 /// A file operation that failed, as a message naming the path.
 #[derive(Debug)]
@@ -13,19 +14,102 @@ fn io_error(what: &str, path: &Path, e: io::Error) -> WriteError {
     WriteError(format!("cannot {what} {}: {e}", path.display()))
 }
 
+/// Refuse links before reading or looking up permissions for atomic replacement.
+fn read_regular(path: &Path) -> Result<Option<Vec<u8>>, WriteError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_symlink() => {
+            Err(WriteError(format!("{} is a symbolic link; refusing to overwrite", path.display())))
+        }
+        Ok(meta) if !meta.is_file() => Err(WriteError(format!("{} is not a regular file", path.display()))),
+        Ok(_) => fs::read(path).map(Some).map_err(|e| io_error("read", path, e)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error("stat", path, e)),
+    }
+}
+
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
+    // A rename only needs access to the directory on Unix. Check the existing file
+    // without truncating it, including ACLs and read-only modes even when privileged.
+    let meta = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .and_then(|file| file.metadata())
+        .map_err(|e| io_error("write", path, e))?;
+    if meta.permissions().readonly() {
+        return Err(WriteError(format!("{} is read-only", path.display())));
+    }
+    let opts = AtomicWriteOptions { mode: WriteMode::PreserveOrPublic, ..Default::default() };
+    atomic_write_with(path, bytes, opts).map_err(|e| io_error("write", path, e))
+}
+
+// Publish only complete files. Never overwrite a path that appeared during the write.
+fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let builder = &mut tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Same as create_new, subject to the process umask.
+        builder.permissions(fs::Permissions::from_mode(0o666));
+    }
+    let mut file = builder.tempfile_in(parent)?;
+    io::Write::write_all(&mut file, bytes)?;
+    file.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
 enum Op {
-    /// A directory or file this writer created.
-    Created(PathBuf),
-    /// A file appended to, with its previous content.
-    Appended(PathBuf, Vec<u8>),
+    Dir(PathBuf),
+    Created(PathBuf, Vec<u8>),
+    Appended(PathBuf, Vec<u8>, Vec<u8>),
     Renamed {
         from: PathBuf,
         to: PathBuf,
     },
     /// A file removed, with its content.
     Removed(PathBuf, Vec<u8>),
-    /// An existing file overwritten, with its previous content.
-    Replaced(PathBuf, Vec<u8>),
+    /// Both versions are needed to distinguish our output from a later save.
+    Replaced(PathBuf, Vec<u8>, Vec<u8>),
+}
+
+impl Op {
+    fn undo(self) -> Result<(), WriteError> {
+        match self {
+            Self::Dir(path) => match fs::remove_dir(&path) {
+                Ok(()) => Ok(()),
+                // A later save may need this directory. Report conflicts on the files themselves.
+                Err(e) if matches!(e.kind(), io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound) => Ok(()),
+                Err(e) => Err(io_error("remove directory", &path, e)),
+            },
+            Self::Created(path, written) => {
+                check_output(&path, &written)?;
+                fs::remove_file(&path).map_err(|e| io_error("remove", &path, e))
+            }
+            Self::Appended(path, original, written) | Self::Replaced(path, original, written) => {
+                check_output(&path, &written)?;
+                replace(&path, &original)
+            }
+            Self::Removed(path, original) => create(&path, &original).map_err(|e| io_error("restore", &path, e)),
+            Self::Renamed { from, to } => {
+                match fs::symlink_metadata(&from) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(io_error("stat", &from, e)),
+                    Ok(_) => return Err(WriteError(format!("{} was recreated", from.display()))),
+                }
+                fs::rename(to, &from).map_err(|e| io_error("restore", &from, e))
+            }
+        }
+    }
+}
+
+/// Check a rollback target before replacing or deleting it. Best effort for external
+/// editors: a save can race the final comparison and rename.
+pub fn check_output(path: &Path, written: &[u8]) -> Result<(), WriteError> {
+    match read_regular(path)? {
+        Some(current) if current == written => Ok(()),
+        Some(_) => Err(WriteError(format!("{} changed after scpm wrote it, left untouched", path.display()))),
+        None => Err(WriteError(format!("{} was deleted after scpm wrote it, left absent", path.display()))),
+    }
 }
 
 #[derive(Default)]
@@ -39,7 +123,7 @@ impl Writer {
         // One at a time, each recorded once made: a failure part way still undoes the others.
         for d in missing.into_iter().rev() {
             match fs::create_dir(&d) {
-                Ok(()) => self.ops.push(Op::Created(d)),
+                Ok(()) => self.ops.push(Op::Dir(d)),
                 // `a/b/..` once `a/b` exists: it was never missing, so nothing to record.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && d.is_dir() => {}
                 Err(e) => return Err(io_error("create", &d, e)),
@@ -53,39 +137,32 @@ impl Writer {
         if let Some(parent) = path.parent() {
             self.create_dir_all(parent)?;
         }
-        // `create_new`: a file that appeared since the caller's check is not overwritten either.
-        let mut f =
-            fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| io_error("write", path, e))?;
-        self.ops.push(Op::Created(path.to_path_buf()));
-        io::Write::write_all(&mut f, content.as_bytes()).map_err(|e| io_error("write", path, e))
+        create(path, content.as_bytes()).map_err(|e| io_error("write", path, e))?;
+        self.ops.push(Op::Created(path.to_path_buf(), content.as_bytes().to_vec()));
+        Ok(())
     }
 
     /// Writes a new file, or replaces an existing regular file while recording its previous
     /// content for [`Self::undo`]. Returns `true` when an existing file was replaced. Symlinks
     /// are rejected so replacing a workspace path never follows a link outside the workspace.
     pub fn write_or_replace(&mut self, path: &Path, content: &str) -> Result<bool, WriteError> {
-        match fs::symlink_metadata(path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                Err(WriteError(format!("{} is a symbolic link; refusing to overwrite", path.display())))
-            }
-            Ok(_) => {
-                let original = fs::read(path).map_err(|e| io_error("read", path, e))?;
-                self.ops.push(Op::Replaced(path.to_path_buf(), original));
-                fs::write(path, content.as_bytes()).map_err(|e| io_error("write", path, e))?;
-                Ok(true)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.write(path, content)?;
-                Ok(false)
-            }
-            Err(e) => Err(io_error("stat", path, e)),
-        }
+        let Some(original) = read_regular(path)? else {
+            self.write(path, content)?;
+            return Ok(false);
+        };
+        replace(path, content.as_bytes())?;
+        self.ops.push(Op::Replaced(path.to_path_buf(), original, content.as_bytes().to_vec()));
+        Ok(true)
     }
 
     pub fn append(&mut self, path: &Path, original: &[u8], extra: &[u8]) -> Result<(), WriteError> {
-        // Recorded first: a write that fails part way still gets the original back on undo.
-        self.ops.push(Op::Appended(path.to_path_buf(), original.to_vec()));
-        fs::write(path, [original, extra].concat()).map_err(|e| io_error("write", path, e))
+        if read_regular(path)?.as_deref() != Some(original) {
+            return Err(WriteError(format!("{} changed before append", path.display())));
+        }
+        let written = [original, extra].concat();
+        replace(path, &written)?;
+        self.ops.push(Op::Appended(path.to_path_buf(), original.to_vec(), written));
+        Ok(())
     }
 
     /// Moves a file or directory to a path that doesn't exist yet.
@@ -110,7 +187,7 @@ impl Writer {
         self.ops
             .iter()
             .filter_map(|op| match op {
-                Op::Created(p) if p.is_file() => Some(p.clone()),
+                Op::Created(p, _) => Some(p.clone()),
                 _ => None,
             })
             .collect()
@@ -121,7 +198,7 @@ impl Writer {
         self.ops
             .iter()
             .filter_map(|op| match op {
-                Op::Appended(p, _) => Some(p.clone()),
+                Op::Appended(p, ..) => Some(p.clone()),
                 _ => None,
             })
             .collect()
@@ -132,30 +209,21 @@ impl Writer {
         self.ops
             .iter()
             .filter_map(|op| match op {
-                Op::Appended(p, _) | Op::Replaced(p, _) => Some(p.clone()),
+                Op::Appended(p, ..) | Op::Replaced(p, ..) => Some(p.clone()),
                 _ => None,
             })
             .collect()
     }
 
-    /// Takes back everything, newest first. Best effort: a directory that is no longer empty
-    /// stays.
+    /// Try every reversal, even when a later save or an I/O error prevents one of them.
+    pub fn undo_checked(&mut self) -> Vec<WriteError> {
+        self.ops.drain(..).rev().filter_map(|op| op.undo().err()).collect()
+    }
+
+    /// Best-effort rollback for callers without a structured error report.
     pub fn undo(&mut self) {
-        for op in self.ops.drain(..).rev() {
-            match op {
-                Op::Created(path) if path.is_dir() => {
-                    let _ = fs::remove_dir(&path);
-                }
-                Op::Created(path) => {
-                    let _ = fs::remove_file(&path);
-                }
-                Op::Appended(path, original) | Op::Removed(path, original) | Op::Replaced(path, original) => {
-                    let _ = fs::write(path, original);
-                }
-                Op::Renamed { from, to } => {
-                    let _ = fs::rename(to, from);
-                }
-            }
+        for e in self.undo_checked() {
+            eprintln!("incomplete rollback: {}", e.0);
         }
     }
 }
@@ -165,11 +233,18 @@ pub enum GitignorePlan {
     Create,
     Append(Vec<u8>),
     Noop,
+    /// Leave the file alone and include this warning in the command report.
+    Skip(&'static str),
 }
 
 /// Plans whether `<root>/.gitignore` needs `.scpm/` created or appended.
 pub fn plan_gitignore(root: &Path) -> Result<GitignorePlan, WriteError> {
     let path = root.join(".gitignore");
+    if path.is_symlink() {
+        return Ok(GitignorePlan::Skip(
+            "Skipped .gitignore because it is a symbolic link. Check that Git ignores .scpm/.",
+        ));
+    }
     match fs::read(&path) {
         Ok(bytes) => {
             // Read leniently: a .gitignore that isn't UTF-8 is still appended to, byte for byte.
@@ -191,15 +266,16 @@ pub fn apply_gitignore(root: &Path, plan: GitignorePlan, w: &mut Writer) -> Resu
             let sep = if bytes.is_empty() || bytes.ends_with(b"\n") { "" } else { "\n" };
             w.append(&path, &bytes, format!("{sep}.scpm/\n").as_bytes())
         }
-        GitignorePlan::Noop => Ok(()),
+        GitignorePlan::Noop | GitignorePlan::Skip(_) => Ok(()),
     }
 }
 
-/// Ensures `.scpm/` (build output, run logs) is in `<root>/.gitignore`, recording the write or
-/// append in `w`.
-pub fn ensure_gitignored(root: &Path, w: &mut Writer) -> Result<(), WriteError> {
-    let plan = plan_gitignore(root)?;
-    apply_gitignore(root, plan, w)
+/// Add `.scpm/` to a regular `.gitignore`, returning a warning if the file was skipped.
+pub fn ensure_gitignored(root: &Path, w: &mut Writer) -> Result<Option<&'static str>, WriteError> {
+    match plan_gitignore(root)? {
+        GitignorePlan::Skip(message) => Ok(Some(message)),
+        plan => apply_gitignore(root, plan, w).map(|()| None),
+    }
 }
 
 #[cfg(test)]
@@ -273,6 +349,114 @@ mod tests {
         let mut w = Writer::default();
         assert!(w.write_or_replace(&link, "clobbered\n").is_err());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "secret\n");
+    }
+
+    #[test]
+    fn rollback_reports_every_conflict_and_io_failure_and_continues() {
+        let tmp = tempfile::tempdir().unwrap();
+        let restored = tmp.path().join("unchanged");
+        let created = tmp.path().join("created");
+        let dir = tmp.path().join("blocked");
+        let mut w = Writer::default();
+        fs::write(&restored, b"original").unwrap();
+        w.write_or_replace(&restored, "written").unwrap();
+        w.write_or_replace(&created, "new").unwrap();
+        fs::write(&created, "saved later").unwrap();
+        // A regular file replacing a directory is a real cleanup error.
+        w.create_dir_all(&dir).unwrap();
+        fs::remove_dir(&dir).unwrap();
+        fs::write(&dir, "keep me").unwrap();
+
+        let failures = w.undo_checked();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures[0].0.contains("blocked"));
+        assert!(failures[1].0.contains("created"));
+        assert_eq!(fs::read_to_string(&restored).unwrap(), "original");
+        assert_eq!(fs::read_to_string(&created).unwrap(), "saved later");
+        assert_eq!(fs::read_to_string(dir).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn rollback_skips_nonempty_directories_and_reports_only_the_changed_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("new");
+        let path = dir.join("nested/scpm.yaml");
+        let mut w = Writer::default();
+        w.write(&path, "new").unwrap();
+        fs::write(&path, "later save").unwrap();
+        fs::write(dir.join("unrelated"), "keep me").unwrap();
+
+        let failures = w.undo_checked();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].0.contains("scpm.yaml"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "later save");
+        assert_eq!(fs::read_to_string(dir.join("unrelated")).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn rollback_respects_read_only_files_on_replace_append_and_restore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scpm.yaml");
+        fs::write(&path, "original").unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly.clone()).unwrap();
+        let mut w = Writer::default();
+        assert!(w.write_or_replace(&path, "new").is_err());
+        assert!(w.append(&path, b"original", b"extra").is_err());
+        assert!(w.undo_checked().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+        w.write_or_replace(&path, "written").unwrap();
+        fs::set_permissions(&path, readonly).unwrap();
+        let failures = w.undo_checked();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].0.contains("scpm.yaml"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "written");
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_rejects_a_substituted_symlink_even_when_contents_match() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scpm.yaml");
+        let outside = tmp.path().join("other");
+        fs::write(&path, "original").unwrap();
+        fs::write(&outside, "written").unwrap();
+        let mut w = Writer::default();
+        w.write_or_replace(&path, "written").unwrap();
+        fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&outside, &path).unwrap();
+        let failures = w.undo_checked();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].0.contains("symbolic link"));
+        assert!(path.is_symlink());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "written");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_replaces_atomically_and_keeps_permissions_in_both_directions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("scpm.yaml");
+        fs::write(&path, "original").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let original = tmp.path().join("original");
+        fs::hard_link(&path, &original).unwrap();
+        let mut w = Writer::default();
+        w.write_or_replace(&path, "written").unwrap();
+        assert_eq!(fs::read_to_string(original).unwrap(), "original");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
+        let written = tmp.path().join("written");
+        fs::hard_link(&path, &written).unwrap();
+        assert!(w.undo_checked().is_empty());
+        assert_eq!(fs::read_to_string(written).unwrap(), "written");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o640);
     }
 
     #[test]

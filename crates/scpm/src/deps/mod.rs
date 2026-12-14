@@ -47,6 +47,8 @@ pub enum DepsError {
     Install(#[from] InstallError),
     #[error("{0}")]
     Command(String),
+    #[error("{source}\n{detail}")]
+    Rollback { source: Box<DepsError>, detail: String },
 }
 
 impl From<filter::FilterError> for DepsError {
@@ -247,48 +249,32 @@ pub(super) fn commit_edits(
     cancel: Option<&AtomicBool>,
 ) -> Result<CommitResult, DepsError> {
     check_cancelled(cancel)?;
-    let prev_lock = (!no_install).then(|| fs::read(ws_root.join(scpm_model::lockfile::LOCK_FILE)).ok()).flatten();
     let mut writer = Writer::default();
-    for (path, content) in edits {
-        if let Err(e) = writer.write_or_replace(path, content) {
-            writer.undo();
-            return Err(e.into());
+    let mut written_lock = None;
+    let apply = (|| -> Result<_, DepsError> {
+        for (path, content) in edits {
+            writer.write_or_replace(path, content)?;
         }
-    }
-    if let Err(e) = check_cancelled(cancel) {
-        writer.undo();
-        return Err(e);
-    }
-    let loaded = workspace::load(ws_root).and_then(|w| Graph::build(&w).map(|g| (w, g)));
-    let (new_ws, new_graph) = match loaded {
-        Ok(pair) => pair,
-        Err(diags) => {
-            writer.undo();
-            return Err(DepsError::Config(diags));
+        check_cancelled(cancel)?;
+        let ws = workspace::load(ws_root)?;
+        let graph = Graph::build(&ws)?;
+        check_cancelled(cancel)?;
+        if no_install {
+            return Ok((ws, None));
         }
-    };
-    if no_install {
+        let opts = scpm_build::toolchain::install_options();
+        let (res, written) = scpm_build::toolchain::install_tracking_lock(&ws, &graph, opts);
+        written_lock = written;
+        let summary = res?;
+        check_cancelled(cancel)?;
+        Ok((ws, Some(summary)))
+    })();
+
+    let (new_ws, summary) =
+        apply.map_err(|source| source.with_rollback(ws_root, writer.undo_checked(), written_lock))?;
+    let Some(mut summary) = summary else {
         return Ok(CommitResult { install: None, warnings: new_ws.warnings, refresh: None });
-    }
-    if let Err(e) = check_cancelled(cancel) {
-        writer.undo();
-        return Err(e);
-    }
-    let opts = scpm_build::toolchain::install_options();
-    let (res, written_lock) = scpm_build::toolchain::install_tracking_lock(&new_ws, &new_graph, opts);
-    let mut summary = match res {
-        Ok(s) => s,
-        Err(e) => {
-            writer.undo();
-            install::rollback_lockfile(ws_root, prev_lock.as_deref(), written_lock.as_deref());
-            return Err(DepsError::Install(e));
-        }
     };
-    if let Err(e) = check_cancelled(cancel) {
-        writer.undo();
-        install::rollback_lockfile(ws_root, prev_lock.as_deref(), written_lock.as_deref());
-        return Err(e);
-    }
     summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
     let warnings = summary.warnings.clone();
     let refresh = Lockfile::read(&new_ws.root)
@@ -296,6 +282,27 @@ pub(super) fn commit_edits(
         .flatten()
         .and_then(|lock| scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
     Ok(CommitResult { install: Some(summary), warnings, refresh })
+}
+
+impl DepsError {
+    pub(crate) fn with_rollback(
+        self,
+        root: &Path,
+        mut failures: Vec<scpm_fs::journal::WriteError>,
+        written_lock: Option<scpm_model::lockfile::LockfileChange>,
+    ) -> Self {
+        if let Some(change) = written_lock
+            && let Err(e) = install::rollback_lockfile(root, change)
+        {
+            failures.push(e);
+        }
+        if failures.is_empty() {
+            return self;
+        }
+        let reasons = failures.into_iter().map(|e| e.0).collect::<Vec<_>>().join("\n  ");
+        let detail = format!("incomplete rollback:\n  {reasons}\nReview the affected files and rerun `scpm install`.");
+        Self::Rollback { source: Box::new(self), detail }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

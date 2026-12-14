@@ -39,7 +39,7 @@ pub fn install_tracking_lock(
     ws: &Workspace,
     graph: &Graph,
     opts: InstallOptions,
-) -> (Result<InstallSummary, InstallError>, Option<Vec<u8>>) {
+) -> (Result<InstallSummary, InstallError>, Option<scpm_model::lockfile::LockfileChange>) {
     if let Err(e) = jdk::check_worker() {
         return (Err(InstallError::Systems(e)), None);
     }

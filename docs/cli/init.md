@@ -19,7 +19,7 @@ scpm init modules/core --scala 3.9.0
 
 - Inside an existing workspace, `DIR` must match the `modules:` globs in `scpm-workspace.yaml`.
 - `--scala` refuses `2.12.*` and Scala `3.0`–`3.2` because the generated `munit 1.2.1` test suite requires Scala `>= 3.3` or `2.13`.
-- Automatically appends `.scpm/` to `.gitignore` if absent.
+- Automatically appends `.scpm/` to `.gitignore` if absent. If `.gitignore` is a symbolic link, scpm leaves it untouched and warns you to check the ignore rules.
 
 ## Reference
 
