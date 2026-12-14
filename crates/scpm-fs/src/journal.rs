@@ -42,7 +42,7 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), WriteError> {
     atomic_write_with(path, bytes, opts).map_err(|e| io_error("write", path, e))
 }
 
-// Publish only complete files. Never overwrite a path that appeared during the write.
+// Prefer publishing a complete file. Never overwrite a path that appeared during the write.
 fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let builder = &mut tempfile::Builder::new();
@@ -54,7 +54,38 @@ fn create(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let mut file = builder.tempfile_in(parent)?;
     io::Write::write_all(&mut file, bytes)?;
-    file.persist_noclobber(path).map_err(|e| e.error)?;
+    match file.persist_noclobber(path) {
+        Ok(_) => Ok(()),
+        Err(e) => create_after_persist_error(path, bytes, e.error),
+    }
+}
+
+// Some mounts support neither exclusive rename nor hard links. A failed link can
+// also return EPERM. Exclusive creation still protects existing files and symlinks.
+fn create_after_persist_error(path: &Path, bytes: &[u8], error: io::Error) -> io::Result<()> {
+    use io::ErrorKind::{InvalidInput, PermissionDenied, Unsupported};
+    let unsupported = matches!(error.kind(), Unsupported | PermissionDenied | InvalidInput);
+    // Apple platforms distinguish ENOTSUP from EOPNOTSUPP.
+    #[cfg(target_vendor = "apple")]
+    let unsupported = unsupported || matches!(error.raw_os_error(), Some(libc::ENOTSUP | libc::EOPNOTSUPP));
+    if !unsupported {
+        return Err(error);
+    }
+    let mut file = fs::File::create_new(path)?;
+    if let Err(write_error) = io::Write::write_all(&mut file, bytes) {
+        // Only clean up our own partial write. A later save wins here too.
+        let written = io::Seek::stream_position(&mut file);
+        drop(file);
+        let cleanup = written.and_then(|n| {
+            let prefix = bytes.get(..n as usize).ok_or_else(|| io::Error::other("unexpected file position"))?;
+            check_output(path, prefix).map_err(|e| io::Error::other(e.0))?;
+            fs::remove_file(path)
+        });
+        if let Err(e) = cleanup {
+            return Err(io::Error::new(write_error.kind(), format!("{write_error}\nincomplete rollback: {e}")));
+        }
+        return Err(write_error);
+    }
     Ok(())
 }
 
@@ -281,6 +312,23 @@ pub fn ensure_gitignored(root: &Path, w: &mut Writer) -> Result<Option<&'static 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_creation_without_hard_links_still_refuses_to_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("scpm.yaml");
+        let create = |error: io::ErrorKind| create_after_persist_error(&path, b"new", error.into());
+        assert_eq!(create(io::ErrorKind::AlreadyExists).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(!path.exists());
+        #[cfg(target_vendor = "apple")]
+        create_after_persist_error(&path, b"new", io::Error::from_raw_os_error(libc::ENOTSUP)).unwrap();
+        #[cfg(not(target_vendor = "apple"))]
+        create(io::ErrorKind::Unsupported).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        fs::write(&path, "later save").unwrap();
+        assert_eq!(create(io::ErrorKind::PermissionDenied).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&path).unwrap(), b"later save");
+    }
 
     #[test]
     fn undo_takes_back_every_kind_of_change_newest_first() {
