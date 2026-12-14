@@ -129,6 +129,12 @@ Overrides must specify **exact** versions.
 
 During resolution and updates, `policy.versionConflicts` (`error` by default, `warn`, or `off`) checks evicted artifacts against their POM `info.versionScheme` (`early-semver`, `semver-spec`, `pvp`, `strict`, `always`).
 
+### Concurrent edits
+
+`add`, `remove`, `update` and `dedupe` plan changes before taking the workspace's `.scpm/install.lock`. Version lookups can run concurrently. Before writing, scpm checks that the workspace settings, module list and manifest contents still match the plan. If another writer changed them, review the changes and retry the command.
+
+These commands share the lock with non-frozen installs, including installs started by a build. An ordinary install releases it before downloading missing artifacts. A dependency edit holds it through installation and any rollback, so another writer may have to wait for downloads. `--no-install` still locks while applying and validating changes. Dry runs, `dedupe --check` and frozen installs skip this lock.
+
 ### Rollback
 
 If a dependency edit fails or is cancelled, scpm checks each manifest and lockfile against the bytes it wrote before undoing that change. If it detects a later save or deletion, it leaves that file alone and continues restoring the others. A saved manifest may still contain part of the attempted edit, even if the command failed.

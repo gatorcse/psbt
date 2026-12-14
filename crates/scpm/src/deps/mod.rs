@@ -5,6 +5,7 @@ mod add;
 mod dedupe;
 mod outdated;
 mod remove;
+mod transaction;
 mod update;
 
 pub(crate) use add::{AddOptions, AddReport, add};
@@ -16,26 +17,26 @@ pub(crate) use update::{UpdateOptions, UpdateReport, update};
 pub use scpm_model::workspace::DepScope;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scpm_fs::journal::Writer;
 use scpm_model::config::{MODULE_FILE, ModuleFile, VersionScheme};
 use scpm_model::coord::{Coord, CrossKind};
 use scpm_model::diag::Diagnostics;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{ClasspathKind, Lockfile};
+use scpm_model::lockfile::ClasspathKind;
 use scpm_model::platform::Platform;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
 use scpm_model::workspace::{self, Module, Variant, VersionSource, Workspace};
 use scpm_model::yaml_edit;
-use scpm_resolve::install::{self, InstallError, InstallSummary, classpath_request};
+use scpm_resolve::install::{self, InstallError, classpath_request};
 use scpm_resolve::machine::Machine;
 use scpm_resolve::repo::Repo;
 use scpm_resolve::resolver::Resolver;
+
+use transaction::EditPlan;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DepsError {
@@ -232,58 +233,6 @@ pub(super) fn module_edit_path(variant: Option<&str>, scope_key: &str) -> Vec<St
     }
 }
 
-pub(super) struct CommitResult {
-    pub(super) install: Option<InstallSummary>,
-    pub(super) warnings: Vec<String>,
-    pub(super) refresh: Option<(Workspace, Lockfile)>,
-}
-
-/// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
-/// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
-/// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
-/// can refresh IDE files outside `deps`.
-pub(super) fn commit_edits(
-    ws_root: &Path,
-    edits: &BTreeMap<PathBuf, String>,
-    no_install: bool,
-    cancel: Option<&AtomicBool>,
-) -> Result<CommitResult, DepsError> {
-    check_cancelled(cancel)?;
-    let mut writer = Writer::default();
-    let mut written_lock = None;
-    let apply = (|| -> Result<_, DepsError> {
-        for (path, content) in edits {
-            writer.write_or_replace(path, content)?;
-        }
-        check_cancelled(cancel)?;
-        let ws = workspace::load(ws_root)?;
-        let graph = Graph::build(&ws)?;
-        check_cancelled(cancel)?;
-        if no_install {
-            return Ok((ws, None));
-        }
-        let opts = scpm_build::toolchain::install_options();
-        let (res, written) = scpm_build::toolchain::install_tracking_lock(&ws, &graph, opts);
-        written_lock = written;
-        let summary = res?;
-        check_cancelled(cancel)?;
-        Ok((ws, Some(summary)))
-    })();
-
-    let (new_ws, summary) =
-        apply.map_err(|source| source.with_rollback(ws_root, writer.undo_checked(), written_lock))?;
-    let Some(mut summary) = summary else {
-        return Ok(CommitResult { install: None, warnings: new_ws.warnings, refresh: None });
-    };
-    summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
-    let warnings = summary.warnings.clone();
-    let refresh = Lockfile::read(&new_ws.root)
-        .ok()
-        .flatten()
-        .and_then(|lock| scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
-    Ok(CommitResult { install: Some(summary), warnings, refresh })
-}
-
 impl DepsError {
     pub(crate) fn with_rollback(
         self,
@@ -296,6 +245,10 @@ impl DepsError {
         {
             failures.push(e);
         }
+        self.with_rollback_failures(failures)
+    }
+
+    fn with_rollback_failures(self, failures: Vec<scpm_fs::journal::WriteError>) -> Self {
         if failures.is_empty() {
             return self;
         }
@@ -386,17 +339,16 @@ fn variant_declares_bom_locally(
     false
 }
 
-pub(super) fn collect_dep_groups(
+fn collect_dep_groups(
     ws: &Workspace,
+    plan: &EditPlan,
     selected: &BTreeSet<String>,
     dep_filters: &[String],
 ) -> Result<Vec<DepGroup>, DepsError> {
     let mut parsed_mods: HashMap<String, (ModuleFile, Vec<String>)> = HashMap::new();
     for m in &ws.modules {
         let p = ws.root.join(workspace::module_file(m));
-        let text =
-            fs::read_to_string(&p).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", p.display())))?;
-        let mf = ws.parse_module_declarations(&p, &text)?;
+        let mf = ws.parse_module_declarations(&p, plan.text(&p)?)?;
         let chain = module_extends_chain(ws, &mf.extends);
         parsed_mods.insert(m.name.clone(), (mf, chain));
     }
@@ -570,23 +522,6 @@ pub(super) fn scope_map_has_coord_version(m: &ModuleFile, scope_key: &str, coord
         "boms" => matches_inline(m.boms.get(coord)),
         _ => false,
     }
-}
-
-pub(super) fn read_file_cached(bufs: &mut BTreeMap<PathBuf, String>, path: &Path) -> Result<String, DepsError> {
-    if let Some(existing) = bufs.get(path) {
-        return Ok(existing.clone());
-    }
-    let text =
-        fs::read_to_string(path).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))?;
-    bufs.insert(path.to_path_buf(), text.clone());
-    Ok(text)
-}
-
-pub(super) fn read_or_cached(bufs: &BTreeMap<PathBuf, String>, path: &Path) -> Result<String, DepsError> {
-    if let Some(existing) = bufs.get(path) {
-        return Ok(existing.clone());
-    }
-    fs::read_to_string(path).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", path.display())))
 }
 
 #[cfg(test)]
