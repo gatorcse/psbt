@@ -1,0 +1,25 @@
+crates/scpm-model/src/filter.rs
+  s_bf9761124169eb::t_c1ade5782645e0 9
+  s_bf9761124169eb::t_468cc3c279f1ad 155,280-334
+  s_bf9761124169eb::t_c72fa0e49b5af8 150-154
+internal-docs/design.md
+  s_bf9761124169eb::t_c1ade5782645e0 1398
+docs/guide/filtering.md
+  s_bf9761124169eb::t_c1ade5782645e0 23-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8ef4f5725622f7016e8b89c8891d15d4012ae231",
+  "prompts": {},
+  "sessions": {
+    "s_bf9761124169eb": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a276af-5808-7f20-9763-6a1d0aa148a8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
