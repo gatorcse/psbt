@@ -213,14 +213,14 @@ pub fn why(
                 let mut evictions: Vec<Eviction> = Vec::new();
                 if let Some(resolved) = version_of(&chain[0]) {
                     for (owner, include_test) in &owners {
-                        if let Some(requested) = root_requested_version(ws, id, owner, *include_test, &root_mod)
-                            && !requested.is_empty()
-                            && requested != resolved
-                        {
+                        for requested in root_requested_versions(ws, id, owner, *include_test, &root_mod) {
+                            if requested.is_empty() || requested == resolved {
+                                continue;
+                            }
                             evictions.push(Eviction {
                                 from: owner.clone(),
                                 to: root_mod.clone(),
-                                requested,
+                                requested: requested.to_string(),
                                 resolved: resolved.to_string(),
                             });
                         }
@@ -283,20 +283,25 @@ fn declared_by(ws: &Workspace, id: &str, owners: &[(String, bool)], root: &str) 
         .to_string()
 }
 
-/// The requested version of a direct dependency `root` (`org:name`) declared by `owner` on `id`'s
-/// test runtime classpath.
-fn root_requested_version(ws: &Workspace, id: &str, owner: &str, include_test: bool, root: &str) -> Option<String> {
+/// Distinct requests for a direct dependency across the owner's contributing scopes.
+fn root_requested_versions<'a>(
+    ws: &'a Workspace,
+    id: &str,
+    owner: &str,
+    include_test: bool,
+    root: &str,
+) -> BTreeSet<&'a str> {
     let scopes = if owner == id || include_test {
         ClasspathKind::TestRuntime.own_scopes()
     } else {
         ClasspathKind::TestRuntime.upstream_scopes()
     };
-    let ov = ws.variant(owner)?;
-    let dep = ov
-        .dependencies
+    let Some(ov) = ws.variant(owner) else { return BTreeSet::new() };
+    ov.dependencies
         .iter()
-        .find(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)?;
-    Some(dep.version.clone())
+        .filter(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)
+        .map(|d| d.version.as_str())
+        .collect()
 }
 
 /// `org:name` of a key or coordinate (`org:name:version…`).

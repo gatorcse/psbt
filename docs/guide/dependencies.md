@@ -31,10 +31,6 @@ dependencies:
     transitive: true
 ```
 
-::: warning Duplicate Coordinates Across Scopes
-Declaring the same dependency coordinate in two scopes (for example `dependencies` and `testDependencies`) with **different versions** is a load-time configuration error.
-:::
-
 ## Dependency scopes
 
 | Key | Compile | Runtime | Test compile | Test runtime | Propagated downstream |
@@ -44,6 +40,8 @@ Declaring the same dependency coordinate in two scopes (for example `dependencie
 | `runtimeDependencies` | No | Yes | No | Yes | Runtime only |
 | `testDependencies` | No | No | Yes | Yes | Not propagated |
 | `compilerPlugins` | `-Xplugin` | No | `-Xplugin` | No | Not propagated |
+
+You can request different versions of the same library in different scopes. scpm resolves each classpath independently. For example, if `dependencies` requests `1.0.0` and `testDependencies` requests `1.1.0`, only the test classpaths see both requests. Normal version reconciliation and `policy.versionConflicts` apply wherever requests overlap. A test declaration does not force a downgrade.
 
 `compilerPlugins` are rejected on Java-only (`scala: none`) modules.
 

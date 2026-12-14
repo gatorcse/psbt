@@ -70,6 +70,10 @@ fn single_module_import_from_export_loads_with_scpm_config() {
                     base_dep("org.typelevel", "cats-core", "2.13.0", "binary"),
                     SbtModuleDep {
                         configurations: Some("test".into()),
+                        ..base_dep("org.typelevel", "cats-core", "2.12.0", "binary")
+                    },
+                    SbtModuleDep {
+                        configurations: Some("test".into()),
                         ..base_dep("org.scalameta", "munit", "1.2.1", "binary")
                     },
                 ],
@@ -96,6 +100,14 @@ fn single_module_import_from_export_loads_with_scpm_config() {
     assert_eq!(variants[0]["id"], "my-app@jvm-3");
     assert_eq!(variants[0]["mainClass"], "com.acme.Main");
     assert_eq!(variants[0]["organization"], "com.acme");
+    let cats: Vec<_> = variants[0]["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["coord"] == "org.typelevel::cats-core")
+        .map(|d| (d["scope"].as_str().unwrap(), d["version"].as_str().unwrap()))
+        .collect();
+    assert_eq!(cats, [("compile", "2.13.0"), ("test", "2.12.0")]);
     assert_eq!(variants[0]["scalacOptions"], serde_json::json!(["-deprecation", "-Xfatal-warnings"]));
 }
 
