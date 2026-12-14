@@ -20,6 +20,10 @@ Use `-F` / `--filter` (repeatable) to narrow workspace commands—`ls`, `config`
 | `[origin/main]` | Modules owning files changed since `git merge-base origin/main HEAD` (plus uncommitted/untracked files) |
 | `!core`, `!core@2.13` | Excludes matching variants after positive selectors are unioned |
 
+With `^`, scpm follows the graph from every matching variant, then removes **all initial matches** from that selector's result. For example, if `core-a` depends on `core-b` and `core-b` depends on `lib`, `core*^...` selects only `lib`. The result can be empty even when the selector matched modules.
+
+The same rule applies to changed modules. Use `...[origin/main]` to include changed modules and their dependents in CI. Use `...^[origin/main]` to select only dependents that didn't change.
+
 ## Combining selectors
 
 Positive selectors are **unioned**, and `!` exclusions are **subtracted** afterward. If you pass only `!` exclusions, selection starts from all variants in the workspace:
