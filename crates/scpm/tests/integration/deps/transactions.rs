@@ -57,16 +57,14 @@ fn queued_mcp_add(root: &Path, cache: &Path, args: Value) -> Mcp {
     mcp
 }
 
-#[test]
-fn selected_classpath_conflicts_if_workspace_changes_while_waiting() {
+fn assert_queued_classpath_conflict(change: impl FnOnce(&Path)) {
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let manifest = ws.path().join("scpm.yaml");
     fs::write(&manifest, "name: lib\nscala: none\n").unwrap();
     let guard = scpm_resolve::install::InstallGuard::acquire(ws.path(), None).unwrap();
     let cli = queued_cli(ws.path(), cache.path(), &["classpath", "lib", "-F", "lib"]);
-    // Same targets and dependencies, different compiler settings absent from the lock input hash.
-    fs::write(&manifest, "name: lib\nscala: none\njavacOptions: [-g]\n").unwrap();
+    change(ws.path());
     drop(guard);
     let out = cli.wait_with_output().unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -74,6 +72,22 @@ fn selected_classpath_conflicts_if_workspace_changes_while_waiting() {
     let message = crate::support::error_message(&doc, "config");
     assert!(message.contains("workspace changed while waiting"), "{doc}");
     assert!(!ws.path().join("scpm-lock.yaml").exists());
+}
+
+#[test]
+fn selected_classpath_conflicts_if_workspace_changes_while_waiting() {
+    // Same targets and dependencies, different compiler settings absent from the lock input hash.
+    assert_queued_classpath_conflict(|root| {
+        fs::write(root.join("scpm.yaml"), "name: lib\nscala: none\njavacOptions: [-g]\n").unwrap();
+    });
+}
+
+#[test]
+fn selected_classpath_conflicts_if_a_platform_source_directory_appears_while_waiting() {
+    // A newly discovered source root changes the expanded variant without a manifest edit.
+    assert_queued_classpath_conflict(|root| {
+        fs::create_dir_all(root.join("src").join("main").join("scala-jvm")).unwrap();
+    });
 }
 
 #[test]

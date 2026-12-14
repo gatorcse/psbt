@@ -1634,7 +1634,7 @@ fn classpath_keeps_the_installed_projection_when_another_writer_replaces_the_loc
     let replacement = lock_path.clone();
     let repo = Server::start(move |req, _| {
         if req.path == HELLO_JAR_PATH && replacement.with_extension("ready").exists() {
-            // Install has read its input and is restoring the jar into the second cache.
+            // The frozen classpath command is restoring the JAR into the second cache.
             fs::write(&replacement, "lockfileVersion: 1\nsystems: []\njdk: '25'\n").unwrap();
         }
         match files.get(&req.path) {

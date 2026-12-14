@@ -1058,7 +1058,7 @@ fn frozen_install_does_not_take_or_block_on_install_lock() {
 }
 
 #[test]
-fn install_rejects_stale_selection_under_lock_and_keeps_concurrent_edits() {
+fn install_rejects_an_old_selection_but_install_current_adopts_the_new_snapshot() {
     let (dir, ws_old, graph_old) = workspace(&[("a", "scala: none\n"), ("b", "scala: none\n")]);
     let (repos, _) = repositories(&ws_old).unwrap();
     let ctx = lock_context(&ws_old, &Lockfile::default(), false, false).ctx;
@@ -1078,7 +1078,8 @@ fn install_rejects_stale_selection_under_lock_and_keeps_concurrent_edits() {
     }
     lock.write(dir.path()).unwrap();
 
-    // A concurrent edit publishes both its manifest and lock before the stale caller acquires the guard.
+    // Reproduce the state after a writer publishes its manifest and lock. The CLI
+    // transaction tests separately synchronize an actual caller on guard contention.
     let guard = acquire_install_lock(dir.path()).unwrap();
     std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n").unwrap();
     let ws_new = scpm_model::workspace::load(dir.path()).unwrap();
@@ -1098,11 +1099,12 @@ fn install_rejects_stale_selection_under_lock_and_keeps_concurrent_edits() {
     );
     lock.write(dir.path()).unwrap();
 
+    let published = std::fs::read(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap();
     drop(guard);
-
     let err = install(&ws_old, &graph_old, &test_host(), InstallOptions::default()).unwrap_err();
     assert!(matches!(err, InstallError::Workspace(_)));
     assert!(err.to_string().contains("workspace changed while waiting"), "{err}");
+    assert_eq!(std::fs::read(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap(), published);
     // An explicit install without selected targets can take the entire updated snapshot.
     let current = install_current(ws_old, graph_old, &test_host(), InstallOptions::default()).unwrap();
     assert_eq!(current.workspace, ws_new);

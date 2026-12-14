@@ -297,9 +297,18 @@ fn load_model(
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
-    let graph = Graph::build(&ws).map_err(config)?;
+    // On failure only the initial warnings are available. On success report
+    // just the warnings belonging to the snapshot returned under the guard.
+    let initial_warnings = ws.warnings.clone();
+    let graph = Graph::build(&ws).map_err(|e| {
+        initial_warnings.iter().for_each(|w| warn(w.clone()));
+        config(e)
+    })?;
     let install::InstalledWorkspace { workspace: ws, graph, installed } =
-        scpm_build::toolchain::ensure_current(ws, graph).map_err(|e| transient(e.to_string()))?;
+        scpm_build::toolchain::ensure_current(ws, graph).map_err(|e| {
+            initial_warnings.into_iter().for_each(warn);
+            transient(e.to_string())
+        })?;
     let install::Installed { lock, summary, lock_stamp: lock_seen, .. } = installed;
     let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
