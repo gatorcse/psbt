@@ -330,8 +330,6 @@ fn collect_external_deps(
     out: &mut NormalizedSnapshot,
     warnings: &mut Vec<ImportWarning>,
 ) -> bool {
-    // Track first declared version per coordinate so conflicting versions across scopes don't fail load.
-    let mut seen_coords: HashMap<String, (DepScope, String)> = HashMap::new();
     let mut had_semanticdb = false;
 
     for dep in &snap.library_dependencies {
@@ -367,24 +365,24 @@ fn collect_external_deps(
 
         let spec = build_dep_spec(dep, rev);
         for sc in scopes {
-            if sc != DepScope::Plugin {
-                if let Some((prev_scope, prev_ver)) = seen_coords.get(&coord_str) {
-                    if prev_ver != rev {
-                        warnings.push(ImportWarning {
-                            scope: proj.id.clone(),
-                            message: format!(
-                                "`{coord_str}` has conflicting versions `{prev_ver}` ({prev_scope:?}) and `{rev}` ({sc:?}); kept `{prev_ver}`"
-                            ),
-                            help: None,
-                        });
-                        continue;
-                    }
-                } else {
-                    seen_coords.insert(coord_str.clone(), (sc, rev.to_string()));
-                }
+            // Each scope has its own map, but a single map can only store one version per key.
+            let deps = out.scope_map_mut(sc);
+            if sc != DepScope::Plugin
+                && let Some(prev) = deps.get(&coord_str)
+                && prev.version().as_str() != rev
+            {
+                let kept = prev.version().as_str();
+                warnings.push(ImportWarning {
+                    scope: proj.id.clone(),
+                    message: format!(
+                        "`{coord_str}` has conflicting versions `{kept}` and `{rev}` in `{}`, kept `{kept}`",
+                        sc.key()
+                    ),
+                    help: None,
+                });
+                continue;
             }
-
-            out.scope_map_mut(sc).insert(coord_str.clone(), spec.clone());
+            deps.insert(coord_str.clone(), spec.clone());
         }
     }
 
