@@ -38,6 +38,7 @@ ide:
 - Setting `ide.idea: true` in `scpm-workspace.yaml` refreshes `.idea/` on every non-frozen `scpm install` using cached sources JARs.
 
 ::: info Current Limitations
+- Native IntelliJ modules share a dependency list between main and test sources. If the locked classpaths select different versions of a library, IntelliJ tests can see both and load the main version first. Use `scpm test` or run tests through [BSP](/ide/bsp) to use the locked test classpath.
 - Non-primary upstream variants fall back to module libraries pointing at `.scpm/out/<id>/classes`.
 - Interactive verification inside a live IntelliJ IDEA GUI session remains manual (`#49`).
 :::

@@ -125,7 +125,7 @@ Overrides must specify **exact** versions.
 - [`scpm remove`](/cli/remove): remove dependencies from module manifests (optionally pruning unused catalog entries with `--prune-catalog`) and re-lock.
 - [`scpm outdated`](/cli/outdated): check repositories (`refresh: true`) for newer compatible (`versionScheme`) and latest versions.
 - [`scpm update`](/cli/update): bump exact versions within `versionScheme` bounds (or `--latest` for breaking bumps) across manifests, presets, and catalogs.
-- [`scpm dedupe`](/cli/dedupe): align divergent dependency versions across modules and evicted direct dependencies.
+- [`scpm dedupe`](/cli/dedupe): align divergent versions across modules and scopes, including evicted direct dependencies. Run `scpm dedupe --dry-run` first if you intentionally use different versions in different scopes.
 
 During resolution and updates, `policy.versionConflicts` (`error` by default, `warn`, or `off`) checks evicted artifacts against their POM `info.versionScheme` (`early-semver`, `semver-spec`, `pvp`, `strict`, `always`).
 

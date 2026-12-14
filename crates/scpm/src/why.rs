@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 
+use indexmap::IndexSet;
 use serde::Serialize;
 
 use scpm_fs::cache;
@@ -283,20 +284,20 @@ fn declared_by(ws: &Workspace, id: &str, owners: &[(String, bool)], root: &str) 
         .to_string()
 }
 
-/// Distinct requests for a direct dependency across the owner's contributing scopes.
+/// Distinct requests for a direct dependency in the owner's scope order.
 fn root_requested_versions<'a>(
     ws: &'a Workspace,
     id: &str,
     owner: &str,
     include_test: bool,
     root: &str,
-) -> BTreeSet<&'a str> {
+) -> IndexSet<&'a str> {
     let scopes = if owner == id || include_test {
         ClasspathKind::TestRuntime.own_scopes()
     } else {
         ClasspathKind::TestRuntime.upstream_scopes()
     };
-    let Some(ov) = ws.variant(owner) else { return BTreeSet::new() };
+    let Some(ov) = ws.variant(owner) else { return IndexSet::new() };
     ov.dependencies
         .iter()
         .filter(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)

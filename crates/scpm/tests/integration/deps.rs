@@ -426,7 +426,7 @@ fn dedupe_aligns_compatible_versions_and_blocks_incompatible_without_force() {
 #[test]
 fn scoped_versions_reconcile_per_classpath() {
     let mut repo = Repo::default();
-    for v in ["1.0.0", "1.1.0", "1.2.0"] {
+    for v in ["1.9.0", "1.10.0", "1.11.0"] {
         repo.module(&format!("org.fix:lib:{v}"), &[], Some("early-semver"));
     }
     let server = Server::maven(repo.files, None);
@@ -436,8 +436,8 @@ fn scoped_versions_reconcile_per_classpath() {
         ws.path().join("scpm.yaml"),
         format!(
             "name: app\nscala: none\nrepositories:\n  - id: local\n    url: {}\n\
-             dependencies:\n  org.fix:lib: 1.0.0\nruntimeDependencies:\n  org.fix:lib: 1.1.0\n\
-             testDependencies:\n  org.fix:lib: 1.2.0\n",
+             dependencies:\n  org.fix:lib: 1.9.0\nruntimeDependencies:\n  org.fix:lib: 1.10.0\n\
+             testDependencies:\n  org.fix:lib: 1.11.0\n",
             server.url("/maven")
         ),
     )
@@ -446,17 +446,17 @@ fn scoped_versions_reconcile_per_classpath() {
     scpm_cmd(ws.path(), cache.path()).arg("install").assert().success();
     let lock: Value = serde_yaml_ng::from_str(&fs::read_to_string(ws.path().join("scpm-lock.yaml")).unwrap()).unwrap();
     let app = &lock["variants"]["app@jvm"];
-    assert_eq!(app["compileClasspath"], serde_json::json!(["org.fix:lib:1.0.0"]));
-    assert_eq!(app["runtimeClasspath"], serde_json::json!(["org.fix:lib:1.1.0"]));
-    assert_eq!(app["testCompileClasspath"], serde_json::json!(["org.fix:lib:1.2.0"]));
-    assert_eq!(app["testRuntimeClasspath"], serde_json::json!(["org.fix:lib:1.2.0"]));
+    assert_eq!(app["compileClasspath"], serde_json::json!(["org.fix:lib:1.9.0"]));
+    assert_eq!(app["runtimeClasspath"], serde_json::json!(["org.fix:lib:1.10.0"]));
+    assert_eq!(app["testCompileClasspath"], serde_json::json!(["org.fix:lib:1.11.0"]));
+    assert_eq!(app["testRuntimeClasspath"], serde_json::json!(["org.fix:lib:1.11.0"]));
 
     let why = json_out(&scpm_cmd(ws.path(), cache.path()).args(["--json", "why", "org.fix:lib"]).output().unwrap());
     let evictions = why["paths"][0]["evictions"].as_array().unwrap();
     assert_eq!(evictions.len(), 2);
-    assert_eq!(evictions[0]["requested"], "1.0.0");
-    assert_eq!(evictions[1]["requested"], "1.1.0");
-    assert!(evictions.iter().all(|e| e["resolved"] == "1.2.0"));
+    assert_eq!(evictions[0]["requested"], "1.9.0");
+    assert_eq!(evictions[1]["requested"], "1.10.0");
+    assert!(evictions.iter().all(|e| e["resolved"] == "1.11.0"));
 }
 
 #[test]
