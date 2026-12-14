@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
+use scpm_api::{CommandError, compile_error};
 use scpm_build::compile;
 use scpm_build::report::{Event, Mode, Reporter, TaskStatus};
 use scpm_build::testing::{self, CancelToken};
@@ -18,7 +19,7 @@ use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install;
 
 use super::protocol::send_message;
-use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError, tool_error};
+use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError};
 
 impl Server {
     pub(super) fn run_tool(
@@ -45,7 +46,7 @@ impl Server {
             "remove_dependency" => self.remove_dependency(&args, cancelled),
             "update" => self.update(&args, cancelled),
             "outdated" => self.outdated(&args, cancelled),
-            _ => Err(tool_error(format!("unknown tool `{name}`"))),
+            _ => Err(ToolError::usage(format!("unknown tool `{name}`"))),
         }
     }
 
@@ -111,7 +112,7 @@ impl Server {
     /// Runs `body` with a quiet reporter and the shared worker, returning the compact summary.
     fn build<F>(&self, args: &Value, command: &str, progress: Progress, body: F) -> Result<Value, ToolError>
     where
-        F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &WorkerHandle, &Arc<Reporter>) -> Result<bool, String>,
+        F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &WorkerHandle, &Arc<Reporter>) -> Result<bool, CommandError>,
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
@@ -144,19 +145,16 @@ impl Server {
         let started = Instant::now();
         // Like the CLI, hold the workspace lock while building, so another scpm command (or
         // server) doesn't write the same outputs; released before the next call.
-        let result = compile::workspace_lock(&ws.root).map_err(|e| e.to_string()).and_then(|_guard| {
-            let tc = Toolchain::new(&ws, &lock).map_err(|e| e.to_string())?;
+        let result = compile::workspace_lock(&ws.root).map_err(compile_error).and_then(|_guard| {
+            let tc = Toolchain::new(&ws, &lock).map_err(compile_error)?;
             let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
             let result = body(&tc, &graph, &selected, &handle, &reporter);
             handle.shutdown();
             result
         });
-        let (ok, error) = match &result {
-            Ok(ok) => (*ok, None),
-            Err(e) => (false, Some(scpm_build::report::RunError::new(e.as_str()))),
-        };
+        let ok = matches!(result, Ok(true));
         let mut doc = compact(
-            reporter.finish(command, ok, started.elapsed().as_millis() as u64, error.as_ref()),
+            reporter.finish(command, ok, started.elapsed().as_millis() as u64, result.as_ref().err()),
             max_items(args),
         );
         if !ws.warnings.is_empty() {
@@ -164,7 +162,7 @@ impl Server {
         }
         match result {
             Ok(_) => Ok(doc),
-            Err(message) => Err(ToolError { partial: Some(doc), ..tool_error(message) }),
+            Err(error) => Err(ToolError { partial: Some(doc), ..error.into() }),
         }
     }
 
@@ -172,7 +170,7 @@ impl Server {
         let tests = args["tests"].as_bool().unwrap_or(false);
         self.build(args, "compile", progress, |tc, graph, selected, handle, _| {
             compile::compile(tc, graph, selected, compile::Scope { tests, runtime: false }, handle)
-                .map_err(|e| e.to_string())
+                .map_err(compile_error)
         })
     }
 
@@ -180,9 +178,9 @@ impl Server {
         let suites = string_array(args, "suites");
         let tests = string_array(args, "tests");
         let suite_parallelism = match args.get("suiteParallelism").and_then(Value::as_u64) {
-            Some(0) => return Err(tool_error("`suiteParallelism` must be at least 1")),
+            Some(0) => return Err(ToolError::usage("`suiteParallelism` must be at least 1")),
             Some(n) if n > i32::MAX as u64 => {
-                return Err(tool_error(format!("`suiteParallelism` must be at most {}", i32::MAX)));
+                return Err(ToolError::usage(format!("`suiteParallelism` must be at most {}", i32::MAX)));
             }
             Some(n) => Some(n as u32),
             None => None,
@@ -210,11 +208,13 @@ impl Server {
                 None,
                 None,
             )
-            .map_err(|e| e.to_string())?
+            .map_err(compile_error)?
             {
                 testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
                 testing::CompileAndTestOutcome::Failed => Ok(false),
-                testing::CompileAndTestOutcome::NoFilteredMatch => Err("no tests matched `suites` / `tests`".into()),
+                testing::CompileAndTestOutcome::NoFilteredMatch => {
+                    Err(CommandError::new("no tests matched `suites` / `tests`"))
+                }
             }
         })
     }
@@ -276,9 +276,9 @@ impl Server {
         let target = args["target"].as_str().unwrap_or_default();
         let selected = filter::select(&ws, &graph, &[target.to_string()], &self.start.canonicalize()?)?;
         let [id] = selected.iter().collect::<Vec<_>>()[..] else {
-            return Err(tool_error(format!("`{target}` matches {} variants; name one", selected.len())));
+            return Err(ToolError::usage(format!("`{target}` matches {} variants; name one", selected.len())));
         };
-        let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse()?;
+        let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?;
         let (lock, _) = scpm_build::toolchain::ensure(&ws, &graph, false)?;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {
@@ -291,14 +291,14 @@ impl Server {
         let opts = crate::deps::AddOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
-            scope: args["scope"].as_str().map(str::parse).transpose()?,
+            scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
             catalog: args["catalog"].as_str().map(str::to_string),
             variant: args["variant"].as_str().map(str::to_string),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::add(&self.start, &opts).map_err(ToolError::dependency)?;
+        let mut report = crate::deps::add(&self.start, &opts)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -307,14 +307,14 @@ impl Server {
         let opts = crate::deps::RemoveOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
-            scope: args["scope"].as_str().map(str::parse).transpose()?,
+            scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
             variant: args["variant"].as_str().map(str::to_string),
             prune_catalog: args["pruneCatalog"].as_bool().unwrap_or(false),
             no_install: args["noInstall"].as_bool().unwrap_or(false),
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::remove(&self.start, &opts).map_err(ToolError::dependency)?;
+        let mut report = crate::deps::remove(&self.start, &opts)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -331,7 +331,7 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::update(&self.start, &opts).map_err(ToolError::dependency)?;
+        let mut report = crate::deps::update(&self.start, &opts)?;
         scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
         Ok(serde_json::to_value(report)?)
     }

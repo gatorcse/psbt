@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
+use scpm_api::CommandError;
 use scpm_build::testing::CancelToken;
 use scpm_build::worker_slot::WorkerSlot;
 
@@ -64,7 +65,7 @@ pub(super) type Progress = Option<(Value, Arc<AtomicBool>)>;
 
 /// A tool failure, reported as `isError` content (the model can correct it).
 pub(super) struct ToolError {
-    pub(super) message: String,
+    pub(super) error: CommandError,
     /// Partial results (e.g. the summary of a build that hit an error).
     pub(super) partial: Option<Value>,
     /// A cancelled request has no reply, so the server must surface rollback failures.
@@ -72,22 +73,58 @@ pub(super) struct ToolError {
 }
 
 impl ToolError {
-    fn dependency(error: crate::deps::DepsError) -> Self {
-        Self {
-            incomplete_rollback: matches!(error, crate::deps::DepsError::Rollback { .. }),
-            ..tool_error(error.to_string())
-        }
+    fn usage(message: impl Into<String>) -> Self {
+        CommandError::usage(message).into()
     }
 }
 
-impl<E: std::fmt::Display> From<E> for ToolError {
-    fn from(e: E) -> Self {
-        tool_error(e.to_string())
+impl From<CommandError> for ToolError {
+    fn from(error: CommandError) -> Self {
+        Self { error, partial: None, incomplete_rollback: false }
     }
 }
 
-pub(super) fn tool_error(message: impl Into<String>) -> ToolError {
-    ToolError { message: message.into(), partial: None, incomplete_rollback: false }
+impl From<crate::deps::DepsError> for ToolError {
+    fn from(error: crate::deps::DepsError) -> Self {
+        let incomplete_rollback = matches!(error, crate::deps::DepsError::Rollback { .. });
+        Self { error: error.into(), partial: None, incomplete_rollback }
+    }
+}
+
+impl From<scpm_model::diag::Diagnostics> for ToolError {
+    fn from(e: scpm_model::diag::Diagnostics) -> Self {
+        CommandError::from(e).into()
+    }
+}
+
+impl From<scpm_model::filter::FilterError> for ToolError {
+    fn from(e: scpm_model::filter::FilterError) -> Self {
+        Self::usage(e.to_string())
+    }
+}
+
+impl From<scpm_api::InstallError> for ToolError {
+    fn from(e: scpm_api::InstallError) -> Self {
+        CommandError::from(e).into()
+    }
+}
+
+impl From<scpm_resolve::install::InstallError> for ToolError {
+    fn from(e: scpm_resolve::install::InstallError) -> Self {
+        scpm_api::InstallError::from(e).into()
+    }
+}
+
+impl From<serde_json::Error> for ToolError {
+    fn from(e: serde_json::Error) -> Self {
+        CommandError::new(e.to_string()).into()
+    }
+}
+
+impl From<io::Error> for ToolError {
+    fn from(e: io::Error) -> Self {
+        CommandError::new(e.to_string()).into()
+    }
 }
 
 /// `scpm mcp`: serves stdin/stdout on a protected protocol channel.

@@ -288,8 +288,14 @@ fn ci_fails_on_a_stale_lock_and_names_the_variant() {
     let doc: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(doc["command"], "ci");
     assert_eq!(doc["ok"], false);
-    assert!(doc["error"].as_str().unwrap().contains("out of date for: b@jvm\n"), "{doc:#}");
+    assert!(support::error_message(&doc, "command").contains("out of date for: b@jvm\n"), "{doc:#}");
     assert_eq!(doc["tasks"], serde_json::json!([]), "nothing is compiled after a failed install");
+    assert_eq!(doc["errors"], 0, "counts compiler diagnostics");
+    assert!(doc["durationMs"].is_u64());
+    assert_eq!(doc["tests"]["failed"], 0);
+    let out = ci_scpm().args(["--json", "install", "--frozen"]).assert().code(1).get_output().stdout.clone();
+    let install: Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(install["error"], doc["error"]);
     // One run in the event log, and the lock is untouched.
     let log = fs::read_to_string(dir.path().join(".scpm/runs/latest.ndjson")).unwrap();
     let events: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
@@ -587,6 +593,9 @@ fn json_errors_are_structured() {
     let out = scpm(dir.path()).args(["--json", "ls"]).assert().code(2).get_output().stdout.clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["ok"], false);
+    let message = support::error_message(&v, "config");
+    assert!(message.starts_with("modules/a/scpm.yaml:"), "{message}");
+    assert!(message.contains("unknown value"));
     let d = &v["error"]["diagnostics"][0];
     assert_eq!(d["file"], "modules/a/scpm.yaml");
     assert_eq!(d["key"], "platforms[0]");
@@ -1878,6 +1887,19 @@ fn init_makes_a_single_module_project_that_converts_to_a_workspace() {
 }
 
 #[test]
+fn convert_config_error_keeps_context_and_location() {
+    let dir = workspace(&[("scpm.yaml", "name: app\nplatforms: [jmv]\n")]);
+    let summary = "the project does not load, so nothing was changed";
+    let err = config_error(dir.path(), &["convert", "workspace"]);
+    once(&err, summary);
+    let out = scpm(dir.path()).args(["--json", "convert", "workspace"]).assert().code(2);
+    let doc: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    let message = support::error_message(&doc, "config");
+    assert!(message.starts_with(&format!("{summary}\nscpm.yaml:")), "{message}");
+    assert_eq!(doc["error"]["diagnostics"][0]["file"], "scpm.yaml");
+}
+
+#[test]
 fn invalid_toolchain_jdk_is_a_config_error() {
     let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\ntoolchain:\n  jdk: temurin\n")]);
     let err = config_error(dir.path(), &["ls"]);
@@ -1961,7 +1983,7 @@ fn toolchain_jdk_enforcement_errors_in_ci_and_frozen_install() {
     let ci_doc: Value = serde_json::from_slice(&json_out).unwrap();
     assert_eq!(ci_doc["ok"], false);
     assert!(
-        ci_doc["error"].as_str().is_some_and(|m| m.contains("toolchain.jdk in scpm.yaml requires JDK 99")),
+        support::error_message(&ci_doc, "command").contains("toolchain.jdk in scpm.yaml requires JDK 99"),
         "{ci_doc:#}"
     );
 }

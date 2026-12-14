@@ -2,7 +2,18 @@
 
 mod install;
 
+// The reporter is also used by the build engine, below the application layer.
+pub use scpm_build::report::{ErrorKind, RunError as CommandError};
+
 pub use install::{InstallError, InstallReport, InstallRequest, InstallSystems, install};
 
 // Also used by the CLI until its implicit install paths migrate to this crate.
 pub use install::{check_project_jdk, check_system_name};
+
+/// Preserve nested installation errors (including configuration diagnostics) during a build.
+pub fn compile_error(error: scpm_build::compile::CompileError) -> CommandError {
+    match error {
+        scpm_build::compile::CompileError::Install(e) => InstallError::from(e).into(),
+        other => CommandError::new(other.to_string()),
+    }
+}

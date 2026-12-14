@@ -161,17 +161,42 @@ type Listener = Box<dyn Fn(&Event) + Send + Sync>;
 /// view; the event log keeps everything).
 const MAX_BUFFERED_LINES: usize = 5_000;
 
-/// A run-level error that stopped the command outside any single task.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Classification of a failure outside a build task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ErrorKind {
+    Config,
+    Usage,
+    Command,
+}
+
+/// A non-task failure, shared by standalone command errors and build summaries.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RunError {
+    pub kind: ErrorKind,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<scpm_model::diag::Diagnostics>,
     /// Workspace-relative (or absolute) file to anchor a GitHub annotation to, if any.
+    #[serde(skip)]
     pub file: Option<String>,
+}
+
+impl From<scpm_model::diag::Diagnostics> for RunError {
+    fn from(diagnostics: scpm_model::diag::Diagnostics) -> Self {
+        // Diagnostics' Display adds a CLI severity prefix. Keep it out of the shared message.
+        let message = diagnostics.0.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        Self { kind: ErrorKind::Config, message, diagnostics: Some(diagnostics), file: None }
+    }
 }
 
 impl RunError {
     pub fn new(message: impl Into<String>) -> Self {
-        RunError { message: message.into(), file: None }
+        Self { kind: ErrorKind::Command, message: message.into(), diagnostics: None, file: None }
+    }
+
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self { kind: ErrorKind::Usage, ..Self::new(message) }
     }
 
     pub fn in_file(mut self, file: impl Into<String>) -> Self {
@@ -365,12 +390,15 @@ impl Reporter {
         let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         let tests = TestCounts::of(&state.tests);
-        let error_msg = error.map(|e| e.message.as_str());
-        let doc = summary_doc(&state, command, ok, duration_ms, error_msg);
+        let doc = summary_doc(&state, command, ok, duration_ms, error);
         match self.mode {
             Mode::Text | Mode::Github => {
-                if let Some(e) = error_msg {
-                    eprintln!("error: {e}");
+                if let Some(e) = error {
+                    if let Some(diags) = &e.diagnostics {
+                        eprintln!("{diags}");
+                    } else {
+                        eprintln!("error: {}", e.message);
+                    }
                 }
                 let failed =
                     state.tasks.iter().filter(|t| matches!(t.1, TaskStatus::Failed | TaskStatus::Crashed)).count();
@@ -401,7 +429,7 @@ impl Reporter {
                 let prefix = |f: Option<String>| {
                     f.map(|f| if Path::new(&f).is_absolute() { f } else { format!("{}{f}", self.repo_prefix) })
                 };
-                let diags: Vec<Diagnostic> = state
+                let mut diags: Vec<Diagnostic> = state
                     .diagnostics
                     .iter()
                     .cloned()
@@ -421,7 +449,14 @@ impl Reporter {
                         t
                     })
                     .collect();
-                let run_error = error.map(|e| RunError { message: e.message.clone(), file: prefix(e.file.clone()) });
+                let run_error = error.and_then(|e| {
+                    if let Some(config) = &e.diagnostics {
+                        diags.extend(github::from_config_diagnostics(config, command, &self.repo_prefix));
+                        None
+                    } else {
+                        Some(RunError { file: prefix(e.file.clone()), ..e.clone() })
+                    }
+                });
                 github::emit(&diags, &tests, &state.tasks, command, ok, run_error.as_ref())
             }
             Mode::Json => println!("{}", serde_json::to_string_pretty(&doc).expect("json")),
@@ -432,7 +467,13 @@ impl Reporter {
 }
 
 /// The compact JSON summary of a run (for `--json` and the MCP server).
-fn summary_doc(state: &State, command: &str, ok: bool, duration_ms: u64, error: Option<&str>) -> serde_json::Value {
+fn summary_doc(
+    state: &State,
+    command: &str,
+    ok: bool,
+    duration_ms: u64,
+    error: Option<&RunError>,
+) -> serde_json::Value {
     let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
     let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
     let tests = TestCounts::of(&state.tests);
@@ -478,7 +519,7 @@ fn summary_doc(state: &State, command: &str, ok: bool, duration_ms: u64, error: 
         });
     }
     if let Some(e) = error {
-        doc["error"] = e.into();
+        doc["error"] = serde_json::json!(e);
     }
     doc
 }

@@ -51,6 +51,28 @@ pub enum DepsError {
     Rollback { source: Box<DepsError>, detail: String },
 }
 
+/// Both adapters must retain the classification and context of a failed rollback.
+impl From<DepsError> for scpm_api::CommandError {
+    fn from(e: DepsError) -> Self {
+        match e {
+            DepsError::Usage(m) => Self::usage(m),
+            DepsError::Config(d) => d.into(),
+            DepsError::Install(e) => scpm_api::InstallError::from(e).into(),
+            DepsError::Command(m) => Self::new(m),
+            DepsError::Rollback { source, detail } => {
+                let mut error = Self::from(*source);
+                if let Some(mut diags) = error.diagnostics.take() {
+                    diags.push(scpm_model::diag::Diagnostic::new(detail));
+                    return diags.into();
+                }
+                error.message.push('\n');
+                error.message.push_str(&detail);
+                error
+            }
+        }
+    }
+}
+
 impl From<filter::FilterError> for DepsError {
     fn from(e: filter::FilterError) -> Self {
         DepsError::Usage(e.to_string())

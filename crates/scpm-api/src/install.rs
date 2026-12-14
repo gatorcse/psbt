@@ -62,6 +62,29 @@ impl From<EngineError> for InstallError {
     }
 }
 
+impl From<InstallError> for crate::CommandError {
+    fn from(error: InstallError) -> Self {
+        match error {
+            InstallError::Config(d) => d.into(),
+            InstallError::Usage(message) => Self::usage(message),
+            InstallError::ProjectJdk { file, message } => Self::new(message).in_file(file),
+            InstallError::Install(e) if install_error_is_lockfile(&e) => {
+                Self::new(e.to_string()).in_file(scpm_model::lockfile::LOCK_FILE)
+            }
+            other => Self::new(other.to_string()),
+        }
+    }
+}
+
+fn install_error_is_lockfile(e: &EngineError) -> bool {
+    match e {
+        EngineError::Stale(_) | EngineError::CorruptLock(_) | EngineError::Lock(_) => true,
+        EngineError::Systems(msg) | EngineError::Resolve(msg) => msg.starts_with(scpm_model::lockfile::LOCK_FILE),
+        EngineError::WithNotice { error, .. } => install_error_is_lockfile(error),
+        _ => false,
+    }
+}
+
 /// Validate an explicitly requested system before verification or network access.
 pub fn check_system_name(name: &str) -> Result<(), InstallError> {
     if system::known(name).is_none() {

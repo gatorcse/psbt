@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
+use scpm_api::{ErrorKind, compile_error};
 use scpm_build::compile;
 use scpm_build::report::{Event, Mode, Reporter, RunError};
 use scpm_build::testing;
@@ -16,7 +17,6 @@ use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::Lockfile;
 use scpm_model::workspace::{self, Workspace};
-use scpm_resolve::install;
 
 pub(super) fn compile(
     start: &Path,
@@ -38,7 +38,7 @@ pub(super) fn compile(
     selectors.extend(targets);
     let selected = filter::select(&ws, &graph, &selectors, &super::invocation_dir(start)?)?;
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+    let _guard = compile::workspace_lock(&ws.root)?;
     let started = std::time::Instant::now();
     let run_id = super::new_run_id();
     let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
@@ -51,18 +51,10 @@ pub(super) fn compile(
         result
     });
     let elapsed = started.elapsed().as_millis() as u64;
-    match result {
-        Ok(ok) => {
-            reporter.finish("compile", ok, elapsed, None);
-            if ok { Ok(()) } else { Err(Failure::Silent) }
-        }
-        // The reporter includes the error, so JSON output stays one document.
-        Err(e) => {
-            let err = run_error_from_compile(&e);
-            reporter.finish("compile", false, elapsed, Some(&err));
-            Err(Failure::Silent)
-        }
-    }
+    let ok = matches!(result, Ok(true));
+    let error = result.err().map(compile_error);
+    reporter.finish("compile", ok, elapsed, error.as_ref());
+    reported_outcome(ok, error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -114,7 +106,7 @@ pub(super) fn test(
         );
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let ws_lock = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+    let ws_lock = compile::workspace_lock(&ws.root)?;
     let started = std::time::Instant::now();
     let run_id = super::new_run_id();
     let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
@@ -131,7 +123,16 @@ pub(super) fn test(
     };
     let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, use_daemon, Some(ws_lock));
     reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_ref());
-    if ok { Ok(()) } else { Err(Failure::Silent) }
+    reported_outcome(ok, error)
+}
+
+/// The reporter already emitted the summary. Only the exit status remains.
+fn reported_outcome(ok: bool, error: Option<RunError>) -> Result<(), Failure> {
+    match error {
+        Some(error) => Err(Failure::Exit(super::error_exit(error.kind))),
+        None if !ok => Err(Failure::Silent),
+        None => Ok(()),
+    }
 }
 
 pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> Result<(), Failure> {
@@ -158,18 +159,18 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
             // Config / credential errors exit 2 directly; a stale lock or failed download goes into
             // the run's single summary.
             Err(e) => {
-                let run_err = run_error_from_install(&e);
-                if let Failure::Config(diags) = Failure::from(e) {
-                    return Err(Failure::Config(diags));
+                let error = RunError::from(scpm_api::InstallError::from(e));
+                if error.kind == ErrorKind::Config {
+                    return Err(Failure::Report(error));
                 }
-                Err(run_err)
+                Err(error)
             }
         }
     };
     // Held until the run's log is written, as for `compile` and `test`, so another command in this
     // checkout never builds or writes `.scpm/runs` at the same time; a failed install's summary is
     // written under it too.
-    let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+    let _guard = compile::workspace_lock(&ws.root)?;
     let run_id = super::new_run_id();
     let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
     reporter.emit(Event::RunStart { run: run_id, command: "ci".into() });
@@ -184,7 +185,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
         }
     };
     reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_ref());
-    if ok { Ok(()) } else { Err(Failure::Silent) }
+    reported_outcome(ok, error)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -211,7 +212,7 @@ pub(super) fn run_main(
     } else {
         super::ensure_installed(&ws, &graph, frozen)?.0
     };
-    let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+    let tc = compile::Toolchain::new(&ws, &lock)?;
     let v = ws.variant(&id).expect("selected ids exist");
     compile_variant_for_launch(
         &tc,
@@ -228,11 +229,10 @@ pub(super) fn run_main(
     }
     if print_command {
         let main = main.as_deref().or(v.main_class.as_deref()).ok_or_else(|| {
-            Failure::Command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
+            Failure::command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
         })?;
-        let cmd = testing::main_command(&tc, v, main, &extra_jvm_options, &args)
-            .map_err(|e| Failure::Command(e.to_string()))?;
-        let launch_cwd = std::env::current_dir().map_err(|e| Failure::Command(e.to_string()))?;
+        let cmd = testing::main_command(&tc, v, main, &extra_jvm_options, &args)?;
+        let launch_cwd = std::env::current_dir().map_err(|e| Failure::command(e.to_string()))?;
         let program = PathBuf::from(cmd.get_program());
         let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         return render::print_launch_command(json, &v.id, "main", &launch_cwd, &program, &cmd_args, &v.env, None);
@@ -240,7 +240,7 @@ pub(super) fn run_main(
     match testing::exec_main_with(&tc, v, main.as_deref(), &extra_jvm_options, &args) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-        Err(e) => Err(Failure::Command(e.to_string())),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -263,18 +263,18 @@ pub(super) fn console(
     let id = super::select_single_variant(&ws, &graph, target, filter, start, "start a console for")?;
     let v = ws.variant(&id).expect("selected ids exist");
     if v.platform != scpm_model::platform::Platform::Jvm {
-        return Err(Failure::Usage(format!(
+        return Err(Failure::usage(format!(
             "`{}` targets {} (`scpm console` only supports JVM variants)",
             v.id, v.platform
         )));
     }
     if v.scala.is_none() {
-        return Err(Failure::Usage(format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id)));
+        return Err(Failure::usage(format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id)));
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+    let tc = compile::Toolchain::new(&ws, &lock)?;
     {
-        let _guard = compile::workspace_lock(&ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+        let _guard = compile::workspace_lock(&ws.root)?;
         // Build output goes to stderr only; stdout and stdin belong to the REPL.
         report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
         let run_id = super::new_run_id();
@@ -284,7 +284,7 @@ pub(super) fn console(
         let compiled = compile::compile(&tc, &graph, &target, compile::Scope { tests, runtime: true }, &handle);
         // Stop the compile worker before the REPL starts.
         handle.shutdown();
-        if !compiled.map_err(|e| Failure::Command(e.to_string()))? {
+        if !compiled? {
             return Err(Failure::Silent);
         }
     }
@@ -296,7 +296,7 @@ pub(super) fn console(
     match scpm_build::console::exec_console(&tc, v, &opts) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-        Err(e) => Err(Failure::Command(e.to_string())),
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -305,14 +305,14 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
         IdeTarget::MetalsV2 { output, write_importer, force, sources, frozen } => {
             let (ws, graph) = super::load_quiet(start)?;
             let lock = super::install_quietly(&ws, &graph, frozen)?;
-            let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+            let tc = compile::Toolchain::new(&ws, &lock)?;
             let opts = ide::metals::Options {
                 output: output.map(|o| start.join(o)),
                 sources: sources.options(),
                 write_importer,
                 force,
             };
-            let mut s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::Command(e.to_string()))?;
+            let mut s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::command(e.to_string()))?;
             s.warnings.splice(0..0, ws.warnings);
             if json {
                 render::print_json(&s)?;
@@ -338,8 +338,8 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
         }
         IdeTarget::Bsp { force } => {
             let (root, _) = workspace::find_root(start)?;
-            let exe = ide::bsp::invoked_exe().map_err(|e| Failure::Command(e.to_string()))?;
-            let s = ide::bsp::setup(&root, &exe, force).map_err(|e| Failure::Command(e.to_string()))?;
+            let exe = ide::bsp::invoked_exe().map_err(|e| Failure::command(e.to_string()))?;
+            let s = ide::bsp::setup(&root, &exe, force).map_err(|e| Failure::command(e.to_string()))?;
             if ide::idea::generated_before(&root) {
                 eprintln!(
                     "warning: this workspace also has IntelliJ project files from `scpm ide idea`; importing it over BSP replaces that setup (open one or the other, and delete `.idea/` before a BSP import)"
@@ -355,10 +355,10 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
         IdeTarget::Idea(args) => {
             let (ws, graph) = super::load_quiet(start)?;
             let lock = super::install_quietly(&ws, &graph, args.frozen)?;
-            let tc = compile::Toolchain::new(&ws, &lock).map_err(|e| Failure::Command(e.to_string()))?;
+            let tc = compile::Toolchain::new(&ws, &lock)?;
             let mut s =
                 ide::idea::generate(&tc, &ide::idea::Options { sources: args.sources.options(), force: args.force })
-                    .map_err(|e| Failure::Command(e.to_string()))?;
+                    .map_err(|e| Failure::command(e.to_string()))?;
             if let Some(w) = s.skipped_warning() {
                 s.warnings.insert(0, w);
             }
@@ -431,10 +431,10 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
         }
         DaemonAction::Logs { tail } => {
             let Some(log) = scpm_jvm::daemon::logs().into_iter().next() else {
-                return Err(Failure::Command("no daemon logs".into()));
+                return Err(Failure::command("no daemon logs".into()));
             };
             let text =
-                std::fs::read_to_string(&log).map_err(|e| Failure::Command(format!("{}: {e}", log.display())))?;
+                std::fs::read_to_string(&log).map_err(|e| Failure::command(format!("{}: {e}", log.display())))?;
             let lines: Vec<&str> = text.lines().collect();
             let from = tail.map_or(0, |n| lines.len().saturating_sub(n));
             if json {
@@ -451,7 +451,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
         }
         DaemonAction::Top { interval, once } => {
             if !interval.is_finite() || interval <= 0.0 {
-                return Err(Failure::Usage("--interval must be a positive finite number".into()));
+                return Err(Failure::usage("--interval must be a positive finite number".into()));
             }
             if json {
                 render::print_json(&scpm_jvm::daemon::top::collect_snapshot())?;
@@ -462,7 +462,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
         }
         DaemonAction::Serve { key, classpath, jvm_options } => {
             scpm_jvm::daemon::serve(scpm_jvm::daemon::ServeArgs { key, classpath, jvm_options })
-                .map_err(|e| Failure::Command(e.to_string()))
+                .map_err(|e| Failure::command(e.to_string()))
         }
     }
 }
@@ -473,14 +473,14 @@ pub(super) fn bsp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
     match scpm_ide::bsp::serve(start, use_daemon) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-        Err(e) => Err(Failure::Command(e.to_string())),
+        Err(e) => Err(Failure::command(e.to_string())),
     }
 }
 
 pub(super) fn mcp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    crate::mcp::serve(start, use_daemon).map_err(|e| Failure::Command(e.to_string()))?;
+    crate::mcp::serve(start, use_daemon).map_err(|e| Failure::command(e.to_string()))?;
     Ok(())
 }
 
@@ -548,7 +548,7 @@ fn compile_variant_for_launch(
     json_on_error: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let _guard = compile::workspace_lock(&tc.ws.root).map_err(|e| Failure::Command(e.to_string()))?;
+    let _guard = compile::workspace_lock(&tc.ws.root)?;
     let started = std::time::Instant::now();
     // Build output goes to stderr only; stdout belongs to the launched program or `--print-command`.
     let run_id = super::new_run_id();
@@ -578,11 +578,11 @@ fn compile_variant_for_launch(
             Err(Failure::Silent)
         }
         Err(e) => {
+            let err = compile_error(e);
             if json_on_error {
-                let err = run_error_from_compile(&e);
                 reporter.finish(command, false, elapsed, Some(&err));
             }
-            Err(Failure::Command(e.to_string()))
+            Err(Failure::Report(err))
         }
     }
 }
@@ -602,20 +602,20 @@ fn print_test_command(
     json: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let tc = compile::Toolchain::new(ws, lock).map_err(|e| Failure::Command(e.to_string()))?;
-    let variants = testing::with_tests(&tc, selected).map_err(|e| Failure::Command(e.to_string()))?;
+    let tc = compile::Toolchain::new(ws, lock)?;
+    let variants = testing::with_tests(&tc, selected)?;
     let [v] = variants.as_slice() else {
         if variants.is_empty() {
-            return Err(Failure::Command("no test sources in the selected modules".into()));
+            return Err(Failure::command("no test sources in the selected modules".into()));
         }
         let ids: Vec<&str> = variants.iter().map(|v| v.id.as_str()).collect();
-        return Err(Failure::Usage(format!(
+        return Err(Failure::usage(format!(
             "`--print-command` matches {} test variants; name one: {}",
             ids.len(),
             ids.join(", ")
         )));
     };
-    let runner_cp = testing::runner_classpath(&tc).map_err(|e| Failure::Command(e.to_string()))?;
+    let runner_cp = testing::runner_classpath(&tc)?;
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
     compile_variant_for_launch(
         &tc,
@@ -627,9 +627,9 @@ fn print_test_command(
         use_daemon,
     )?;
     let mut classpath = runner_cp;
-    classpath.extend(testing::runtime_classpath(&tc, v, true).map_err(|e| Failure::Command(e.to_string()))?);
-    let java = scpm_jvm::worker::java().map_err(|e| Failure::Command(e.to_string()))?;
-    let joined = std::env::join_paths(&classpath).map_err(|e| Failure::Command(e.to_string()))?;
+    classpath.extend(testing::runtime_classpath(&tc, v, true)?);
+    let java = scpm_jvm::worker::java().map_err(|e| Failure::command(e.to_string()))?;
+    let joined = std::env::join_paths(&classpath).map_err(|e| Failure::command(e.to_string()))?;
     let mut cmd_args = v.jvm_options.clone();
     cmd_args.extend(extra_jvm_options);
     cmd_args.push("-cp".into());
@@ -651,7 +651,7 @@ fn print_test_command(
         "method": "run",
         "params": params,
     }))
-    .map_err(|e| Failure::Command(e.to_string()))?;
+    .map_err(|e| Failure::command(e.to_string()))?;
     let namespace = format!("{}:test", v.id);
     render::print_launch_command(json, &namespace, "test", &test_cwd, &java.path, &cmd_args, &v.env, Some(&req_line))
 }
@@ -676,7 +676,7 @@ fn compile_and_test(
             // Toolchain setup failed (e.g., missing JDK); clear stale reports before returning.
             // On the normal path, `testing::compile_and_test` clears them first.
             testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-            return (false, Some(run_error_from_compile(&e)));
+            return (false, Some(compile_error(e)));
         }
     };
     let cancel = testing::CancelToken::new();
@@ -700,7 +700,7 @@ fn compile_and_test(
         Ok(testing::CompileAndTestOutcome::NoFilteredMatch) => {
             (false, Some(RunError::new("no tests matched --suite / --test")))
         }
-        Err(e) => (false, Some(run_error_from_compile(&e))),
+        Err(e) => (false, Some(compile_error(e))),
     }
 }
 
@@ -709,30 +709,5 @@ fn report_helper_notice(helper: scpm_jvm::helpers::Helper) {
         && let Some(n) = jars.notice
     {
         eprintln!("note: {n}");
-    }
-}
-
-fn install_error_is_lockfile(e: &install::InstallError) -> bool {
-    match e {
-        install::InstallError::Stale(_) | install::InstallError::CorruptLock(_) | install::InstallError::Lock(_) => {
-            true
-        }
-        install::InstallError::Systems(msg) | install::InstallError::Resolve(msg) => {
-            msg.starts_with(scpm_model::lockfile::LOCK_FILE)
-        }
-        install::InstallError::WithNotice { error, .. } => install_error_is_lockfile(error),
-        _ => false,
-    }
-}
-
-fn run_error_from_install(e: &install::InstallError) -> RunError {
-    let err = RunError::new(e.to_string());
-    if install_error_is_lockfile(e) { err.in_file(scpm_model::lockfile::LOCK_FILE) } else { err }
-}
-
-fn run_error_from_compile(e: &compile::CompileError) -> RunError {
-    match e {
-        compile::CompileError::Install(ie) => run_error_from_install(ie),
-        other => RunError::new(other.to_string()),
     }
 }

@@ -13,7 +13,7 @@ use scpm_model::workspace;
 use super::schema::{tools, validate};
 use super::{
     ActiveCall, INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, RESOURCE_NOT_FOUND,
-    SUPPORTED_PROTOCOLS, Server, ToolError, tool_error,
+    SUPPORTED_PROTOCOLS, Server, ToolError,
 };
 
 /// Serialises one JSON-RPC message and writes it as a single line so unbuffered protocol
@@ -37,9 +37,9 @@ fn tool_result(id: Value, result: Result<Value, ToolError>) -> Value {
             "structuredContent": value,
             "isError": false,
         }),
-        Err(ToolError { message, partial, .. }) => {
-            let mut structured = partial.unwrap_or_else(|| json!({}));
-            structured["error"] = message.clone().into();
+        Err(ToolError { error, partial, .. }) => {
+            // A partial build summary already contains the typed run error.
+            let structured = partial.unwrap_or_else(|| json!({"error": error}));
             json!({
                 "content": [{"type": "text", "text": structured.to_string()}],
                 "structuredContent": structured,
@@ -199,7 +199,7 @@ impl Server {
         };
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
         if let Err(message) = validate(&tool["inputSchema"], &args) {
-            return Some(tool_result(id, Err(tool_error(message))));
+            return Some(tool_result(id, Err(ToolError::usage(message))));
         }
         let progress = params.pointer("/_meta/progressToken").cloned();
         let builds = !tool["annotations"]["readOnlyHint"].as_bool().unwrap_or(false);
@@ -233,7 +233,7 @@ impl Server {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.run_tool(name, &args, progress, &cancelled, &test_cancel)
         }))
-        .unwrap_or_else(|_| Err(tool_error(format!("internal error in `{name}`"))));
+        .unwrap_or_else(|_| Err(scpm_api::CommandError::new(format!("internal error in `{name}`")).into()));
         if builds {
             *lock(&self.current) = None;
         } else if let Some(key) = read_key {
@@ -241,8 +241,8 @@ impl Server {
         }
         // A cancelled request gets no response. Only log incomplete rollbacks.
         if cancelled.load(Ordering::SeqCst) {
-            if let Err(ToolError { incomplete_rollback: true, message, .. }) = result {
-                eprintln!("cancelled `{name}`: {message}");
+            if let Err(ToolError { incomplete_rollback: true, error, .. }) = result {
+                eprintln!("cancelled `{name}`: {}", error.message);
             }
             return None;
         }
@@ -251,7 +251,7 @@ impl Server {
 
     fn read_resource(&self, params: &Value) -> Result<Value, (i64, String)> {
         let uri = params["uri"].as_str().unwrap_or_default();
-        let internal = |e: ToolError| (INTERNAL_ERROR, e.message);
+        let internal = |e: ToolError| (INTERNAL_ERROR, e.error.message);
         let (text, mime) = match uri {
             "scpm://workspace" => (self.ls(&json!({})).map_err(internal)?.to_string(), "application/json"),
             "scpm://run/latest" => {
