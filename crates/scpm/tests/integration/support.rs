@@ -9,6 +9,27 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Decode the same non-task error in CLI documents and MCP structuredContent.
+#[track_caller]
+pub fn error_message<'a>(doc: &'a serde_json::Value, expected_kind: &str) -> &'a str {
+    use serde::Deserialize;
+    #[derive(Deserialize)]
+    struct Error<'a> {
+        kind: &'a str,
+        message: &'a str,
+    }
+    let error = match Error::deserialize(&doc["error"]) {
+        Ok(error) => error,
+        Err(e) => panic!("{e}: {doc:#}"),
+    };
+    assert_eq!(error.kind, expected_kind, "{doc:#}");
+    assert!(!error.message.is_empty(), "{doc:#}");
+    if error.kind == "config" {
+        assert!(doc["error"]["diagnostics"].as_array().is_some_and(|v| !v.is_empty()), "{doc:#}");
+    }
+    error.message
+}
+
 /// Skips a test whose prerequisite tools are missing, except in CI, where they must be there.
 pub fn skip(why: &str) {
     if std::env::var_os("CI").is_some_and(|v| !v.is_empty()) {

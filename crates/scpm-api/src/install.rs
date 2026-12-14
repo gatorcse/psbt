@@ -5,7 +5,7 @@ use scpm_ide::ide;
 use scpm_jvm::{helpers, jdk};
 use scpm_model::diag::Diagnostics;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::{LOCK_FILE, LockError, Lockfile};
 use scpm_model::{system, workspace};
 use scpm_resolve::install::{InstallError as EngineError, InstallSummary, RestoreSystems};
 use scpm_resolve::repo::RepoError;
@@ -59,6 +59,29 @@ impl From<EngineError> for InstallError {
             EngineError::Repo(RepoError::CredentialClash(d)) => Self::Config(d.into()),
             other => Self::Install(Box::new(other)),
         }
+    }
+}
+
+impl From<InstallError> for crate::CommandError {
+    fn from(error: InstallError) -> Self {
+        match error {
+            InstallError::Config(d) => d.into(),
+            InstallError::Usage(message) => Self::usage(message),
+            InstallError::ProjectJdk { file, message } => Self::new(message).in_file(file),
+            InstallError::Install(e) if install_error_is_lockfile(&e) => Self::new(e.to_string()).in_file(LOCK_FILE),
+            other => Self::new(other.to_string()),
+        }
+    }
+}
+
+fn install_error_is_lockfile(e: &EngineError) -> bool {
+    match e {
+        // The install guard also uses LockError::Write for .scpm and its install.lock.
+        EngineError::Lock(LockError::Write { path, .. }) => path.ends_with(LOCK_FILE),
+        EngineError::Stale(_) | EngineError::CorruptLock(_) | EngineError::Lock(_) => true,
+        EngineError::Systems(msg) | EngineError::Resolve(msg) => msg.starts_with(LOCK_FILE),
+        EngineError::WithNotice { error, .. } => install_error_is_lockfile(error),
+        _ => false,
     }
 }
 
@@ -137,4 +160,33 @@ fn refresh_managed_files(ws: &workspace::Workspace) -> Result<ide::Refreshed, In
     };
     let (lock, _) = toolchain::host_projection(&lock)?;
     Ok(ide::refresh(ws, &lock))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn error_file(error: EngineError) -> Option<String> {
+        let command: crate::CommandError = InstallError::from(error).into();
+        command.file
+    }
+
+    #[test]
+    fn install_guard_writes_do_not_blame_the_workspace_lockfile() {
+        let root = Path::new("project");
+        for path in [root.join(LOCK_FILE), root.join(".scpm"), root.join(".scpm").join("install.lock")] {
+            let expected = (path == root.join(LOCK_FILE)).then_some(LOCK_FILE);
+            let error = LockError::Write { path, source: std::io::Error::other("write failed") };
+            assert_eq!(error_file(EngineError::Lock(error)).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn only_lockfile_prefixed_system_and_resolver_messages_get_a_location() {
+        for make_error in [EngineError::Systems, EngineError::Resolve] {
+            let error = make_error(format!("{LOCK_FILE} is missing an entry"));
+            assert_eq!(error_file(error).as_deref(), Some(LOCK_FILE));
+            assert_eq!(error_file(make_error(format!("failed before reading {LOCK_FILE}"))), None);
+        }
+    }
 }

@@ -223,7 +223,29 @@ fn rollback_cli_config_error_keeps_exit_two_and_restores_the_manifest() {
         .unwrap();
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(out.status.code(), Some(2), "{doc}");
-    assert_eq!(doc["error"]["kind"], "config", "{doc}");
+    assert!(crate::support::error_message(&doc, "config").contains("org.fix:missing"), "{doc}");
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+}
+
+#[test]
+fn rollback_cli_graph_error_keeps_exit_two_and_restores_the_manifest() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    // The edited manifest is valid YAML, but graph validation fails on reload.
+    fs::write(ws.path().join("scpm-workspace.yaml"), "modules: [app, core]\n").unwrap();
+    fs::create_dir(ws.path().join("app")).unwrap();
+    fs::create_dir(ws.path().join("core")).unwrap();
+    fs::write(ws.path().join("core/scpm.yaml"), "scala: none\ndependencies: {app: 'workspace:*'}\n").unwrap();
+    let manifest = ws.path().join("app/scpm.yaml");
+    let original = "scala: none\n";
+    fs::write(&manifest, original).unwrap();
+    let out = scpm_cmd(ws.path(), cache.path())
+        .args(["--json", "add", "-F", "app", "--no-install", "core"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{doc}");
+    assert!(crate::support::error_message(&doc, "config").contains("dependency cycle"), "{doc}");
     assert_eq!(fs::read_to_string(manifest).unwrap(), original);
 }
 
@@ -254,7 +276,7 @@ fn rollback_mcp_reports_a_concurrent_deletion_without_recreating_the_file() {
     let reply = mcp.read_until(1);
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     assert!(!app.exists(), "{reply}");
-    let message = reply["result"]["structuredContent"]["error"].as_str().unwrap();
+    let message = crate::support::error_message(&reply["result"]["structuredContent"], "command");
     for part in ["lib", "rollback", "scpm.yaml", "scpm install"] {
         assert!(message.contains(part), "{reply}");
     }

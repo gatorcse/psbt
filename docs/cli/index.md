@@ -93,7 +93,34 @@ Options:
 
 ## `--json` error envelope
 
-When `--json` is set, normal `scpm` commands emit a single JSON document on stdout (excluding `--help`, `--version`, and CLI parse output handled before command dispatch, `scpm run` and `scpm console` without `--print-command` which hand stdout to the launched JVM program, and the stdio protocol servers `scpm mcp` and `scpm bsp`; `scpm run --print-command`, `scpm test --print-command`, `scpm ide bsp`, and pre-launch errors from `scpm run` and `scpm console` emit JSON, except compilation failures on normal `scpm run`/`scpm console` which are reported on stderr):
-- Config error (exit `2`): `{"ok": false, "error": {"kind": "config", "diagnostics": [...]}}`
-- Usage error (exit `2`): `{"ok": false, "error": {"kind": "usage", "message": "..."}}`
-- Command error (exit `1`): `{"ok": false, "error": {"kind": "command", "message": "..."}}`
+With `--json`, normal commands write one JSON document to stdout. This includes `scpm run --print-command`, `scpm test --print-command` and `scpm ide bsp`.
+
+- `scpm run` and `scpm console` give stdout to the launched JVM. Pre-launch errors use JSON, except that normal runs and console sessions report compilation failures on stderr.
+- `scpm mcp` and `scpm bsp` reserve stdout for their protocols.
+- Help, version and argument parsing output occur before command dispatch and follow the CLI parser's format.
+
+When a command fails outside an individual task, read `error.kind` and `error.message`. Configuration errors also include `error.diagnostics`, with the file, key, position and help when available.
+
+| `error.kind` | Exit | Example |
+| --- | --- | --- |
+| `config` | `2` | A manifest contains an invalid value |
+| `usage` | `2` | A filter matches no variants |
+| `command` | `1` | A frozen install finds a stale lockfile |
+
+A build summary retains its command, duration, tasks, diagnostics and test results when available. Check `ok` first. A compiler error or failing test can set `ok` to `false` with no `error` field. Inspect the failed tasks, `diagnostics` and `tests.failures` in that case. The `errors` count covers compiler diagnostics and can be zero when setup fails.
+
+### Migrating from string errors
+
+**Breaking change.** Older `compile`, `test` and `ci` summaries and MCP tool results could return a string. A test summary previously contained a field like this one.
+
+```json
+{"ok": false, "error": "no tests matched --suite / --test"}
+```
+
+The same summary now includes a structured error.
+
+```json
+{"ok": false, "error": {"kind": "command", "message": "no tests matched --suite / --test"}}
+```
+
+Read `error.message` wherever you displayed the old string. To support older versions too, check for a string first and fall back to `error.diagnostics` for older configuration errors that lack a message.

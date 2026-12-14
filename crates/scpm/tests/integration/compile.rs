@@ -167,6 +167,7 @@ fn reports_diagnostics_and_skips_dependents() {
     .unwrap();
     let (ok, doc) = compile_json(ws.path(), &["app"]);
     assert!(!ok);
+    assert!(doc.get("error").is_none(), "{doc:#}");
     let d = &doc["diagnostics"][0];
     assert_eq!(d["file"], "modules/util/src/main/scala-3/util/Broken.scala");
     assert_eq!(d["severity"], "error");
@@ -290,7 +291,10 @@ fn json_output_is_one_document_when_the_worker_cannot_start() {
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).expect("exactly one JSON document");
     assert_eq!(doc["ok"], false);
-    assert!(doc["error"].as_str().unwrap().contains("SCPM_WORKER_JAR points to /nonexistent/worker.jar"), "{doc:#}");
+    assert!(
+        support::error_message(&doc, "command").contains("SCPM_WORKER_JAR points to /nonexistent/worker.jar"),
+        "{doc:#}"
+    );
 }
 
 #[test]
@@ -327,6 +331,7 @@ fn runs_tests_and_mains() {
     let out = scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.Fail*"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(doc.get("error").is_none(), "{doc:#}");
     assert_eq!(doc["tests"]["passed"], 0, "--suite filters suites");
     let f = &doc["tests"]["failures"][0];
     assert_eq!(f["suite"], "app.FailSuite");
@@ -401,7 +406,10 @@ fn ci_builds_and_tests_only_what_the_filter_selects() {
     // `ci` doesn't lock: the fixture has no lock yet.
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["error"].as_str().unwrap().contains("scpm-lock.yaml is out of date for: app@jvm-3"), "{doc:#}");
+    assert!(
+        support::error_message(&doc, "command").contains("scpm-lock.yaml is out of date for: app@jvm-3"),
+        "{doc:#}"
+    );
     assert!(!ws.path().join("scpm-lock.yaml").exists());
 
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/app");
@@ -495,7 +503,7 @@ fn test_failures_crashes_and_timeouts_are_reported() {
     let out = scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.NoSuch*"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["error"].as_str().unwrap().contains("no tests matched"), "{doc:#}");
+    assert!(support::error_message(&doc, "command").contains("no tests matched"), "{doc:#}");
 
     // System.exit in a test: crashed, and the JUnit report says so.
     fs::write(
@@ -587,7 +595,7 @@ fn a_test_compile_failure_leaves_no_stale_junit_report() {
     let out = scpm(ws.path()).args(["--json", "test", "app", "-t", "no such test"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["error"].as_str().unwrap_or_default().contains("no tests matched"), "{doc:#}");
+    assert!(support::error_message(&doc, "command").contains("no tests matched"), "{doc:#}");
 }
 
 /// An `scpm mcp` child driven by a test, with a deadline on every reply; a test that fails
@@ -688,7 +696,62 @@ fn removing_every_test_clears_the_report_and_filters_still_must_match() {
     let out = scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.*"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(doc["error"].as_str().unwrap_or_default().contains("no tests matched"), "{doc:#}");
+    assert!(support::error_message(&doc, "command").contains("no tests matched"), "{doc:#}");
+}
+
+#[test]
+fn cli_and_mcp_decode_the_same_non_task_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = || {
+        let mut process = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+        process
+            .arg("-C")
+            .arg(dir.path())
+            .env("SCPM_CONFIG", test_cache::empty_user_config())
+            .env("SCPM_NO_DAEMON", "1")
+            .env("SCPM_TEST_SKIP_BOOT", "1");
+        process
+    };
+    let mut mcp = Mcp::spawn(client());
+    for (id, kind, manifest, args, tool, arguments) in [
+        (
+            1,
+            "command",
+            "name: app\nscala: none\n",
+            &["install", "--frozen"][..],
+            "install",
+            serde_json::json!({"frozen":true}),
+        ),
+        (
+            2,
+            "usage",
+            "name: app\nscala: none\n",
+            &["compile", "missing"],
+            "compile",
+            serde_json::json!({"targets":["missing"]}),
+        ),
+        (3, "config", "name: app\nplatforms: [jmv]\n", &["install"], "install", serde_json::json!({})),
+    ] {
+        fs::write(dir.path().join("scpm.yaml"), manifest).unwrap();
+        let out = client().arg("--json").args(args).output().unwrap();
+        let cli: Value = serde_json::from_slice(&out.stdout).expect("one CLI document");
+        assert_eq!(out.status.code(), Some(if kind == "command" { 1 } else { 2 }), "{cli:#}");
+        assert_eq!(cli["ok"], false);
+        support::error_message(&cli, kind);
+
+        mcp.send(serde_json::json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments}
+        }));
+        let result = &mcp.read_until(id).0["result"];
+        assert_eq!(result["isError"], true, "{result:#}");
+        let doc = &result["structuredContent"];
+        support::error_message(doc, kind);
+        assert_eq!(doc["error"], cli["error"]);
+        let text: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(&text, doc);
+    }
+    assert!(mcp.finish().success());
 }
 
 mod explicit_install {
@@ -731,7 +794,7 @@ mod explicit_install {
                 assert!(server.finish().success());
                 let doc = &reply["result"]["structuredContent"];
                 if reply["result"]["isError"].as_bool().unwrap() {
-                    return Err(doc["error"].as_str().unwrap().into());
+                    return Err(crate::support::error_message(doc, "command").into());
                 }
                 Ok(doc.clone())
             }
@@ -744,8 +807,7 @@ mod explicit_install {
                 let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
                 if !out.status.success() {
                     assert_eq!(out.status.code(), Some(1), "{doc:#}");
-                    assert_eq!(doc["error"]["kind"], "command");
-                    return Err(doc["error"]["message"].as_str().unwrap().into());
+                    return Err(crate::support::error_message(&doc, "command").into());
                 }
                 Ok(doc)
             }
@@ -899,6 +961,7 @@ fn mcp_server_compiles_and_reports() {
     mcp.send(call(4, "compile", serde_json::json!({"targets": ["app"]})));
     let r = mcp.read_until(4).0["result"]["structuredContent"].clone();
     assert_eq!(r["ok"], false);
+    assert!(r.get("error").is_none(), "{r:#}");
     assert_eq!(r["diagnostics"][0]["file"], "modules/app/src/main/scala/app/Broken.scala");
     assert_eq!(r["tasks"]["problems"][0]["status"], "failed");
 
@@ -911,6 +974,7 @@ fn mcp_server_compiles_and_reports() {
     mcp.send(call(6, "test", serde_json::json!({"targets": ["app"], "suites": ["app.LoudSuite"]})));
     let t = mcp.read_until(6).0["result"].clone();
     assert_eq!(t["isError"], false, "{t:#}");
+    assert!(t["structuredContent"].get("error").is_none(), "{t:#}");
     assert_eq!(t["structuredContent"]["tests"]["failed"], 1, "{t:#}");
     assert_eq!(
         t["structuredContent"]["tests"]["failures"][0]["failure"]["file"],
@@ -936,7 +1000,11 @@ fn mcp_server_compiles_and_reports() {
     mcp.send(call(18, "test", serde_json::json!({"targets": ["javalib"], "suites": ["*"]})));
     let t = mcp.read_until(18).0["result"].clone();
     assert_eq!(t["isError"], true, "{t:#}");
-    assert!(t["structuredContent"]["error"].as_str().unwrap_or_default().contains("no tests matched"), "{t:#}");
+    assert!(support::error_message(&t["structuredContent"], "command").contains("no tests matched"), "{t:#}");
+
+    assert_eq!(t["structuredContent"]["command"], "test");
+    assert!(t["structuredContent"]["durationMs"].is_u64());
+    assert_eq!(t["structuredContent"]["tests"]["failed"], 0);
 
     // Every tool returns an object as structuredContent; bad arguments are tool errors.
     for (id, name, args) in [
@@ -953,6 +1021,7 @@ fn mcp_server_compiles_and_reports() {
     mcp.send(call(12, "compile", serde_json::json!({"targets": "app"})));
     let bad = mcp.read_until(12).0;
     assert_eq!(bad["result"]["isError"], true);
+    support::error_message(&bad["result"]["structuredContent"], "usage");
 
     // A call cancelled while it waits behind a running build is never answered.
     mcp.send(call(13, "test", serde_json::json!({"targets": ["app"], "suites": ["app.MainSuite"]})));

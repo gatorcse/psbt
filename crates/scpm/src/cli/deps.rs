@@ -46,11 +46,10 @@ pub(super) fn init(
         match e {
             // Said first, then the diagnostics that explain it.
             scpm_import::init::InitError::Invalid(d) | scpm_import::init::InitError::Workspace(d) => {
-                eprintln!("error: {message}");
-                Failure::Config(d)
+                Failure::config_with_context(message, d)
             }
-            scpm_import::init::InitError::Io(_) => Failure::Command(message),
-            scpm_import::init::InitError::Usage(_) => Failure::Usage(message),
+            scpm_import::init::InitError::Io(_) => Failure::command(message),
+            scpm_import::init::InitError::Usage(_) => Failure::usage(message),
         }
     })?;
     if json {
@@ -118,14 +117,11 @@ pub(super) fn import(start: &Path, filter: &[String], json: bool, from: ImportSo
             let report = scpm_import::import::import_sbt(start, &opts).map_err(|e| {
                 let message = e.to_string();
                 match e {
-                    scpm_import::import::ImportError::Invalid(d) => {
-                        eprintln!("error: {message}");
-                        Failure::Config(d)
-                    }
+                    scpm_import::import::ImportError::Invalid(d) => Failure::config_with_context(message, d),
                     scpm_import::import::ImportError::Io(_) | scpm_import::import::ImportError::Sbt(_) => {
-                        Failure::Command(message)
+                        Failure::command(message)
                     }
-                    scpm_import::import::ImportError::Usage(_) => Failure::Usage(message),
+                    scpm_import::import::ImportError::Usage(_) => Failure::usage(message),
                 }
             })?;
             if json {

@@ -47,6 +47,12 @@ After a successful non-frozen install, scpm refreshes IDE files it manages, incl
 
 With `frozen: true` or `CI=true`, `install` fails if the configured JDK requirement is unmet or the lockfile is missing or stale. It leaves the lockfile and IDE files unchanged.
 
+## Tool errors
+
+When `result.isError` is true, read `result.structuredContent.error.kind` and `.message`. These follow the [CLI error contract](/cli/#json-error-envelope), including `error.diagnostics` for configuration failures. The text content contains the same JSON. Clients that previously read a string at `structuredContent.error` should now read `structuredContent.error.message`.
+
+An executed compile or test can return `isError: false` with `structuredContent.ok: false`. Inspect the task problems, diagnostics and test failures. Invalid JSON-RPC requests still use the protocol's top-level `error.code` and `error.message`.
+
 ## Resources (2 available)
 
 | URI | MIME type | Contents |
