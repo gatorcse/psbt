@@ -1,0 +1,21 @@
+crates/scpm-resolve/src/install/mod.rs
+  s_434b0759ff5356::t_ce22aad07e8994 498-499
+crates/scpm-resolve/src/install/tests.rs
+  s_434b0759ff5356::t_ce22aad07e8994 307-308
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "786ec45cdf11400564f2d8e0031209c5a76dd234",
+  "prompts": {},
+  "sessions": {
+    "s_434b0759ff5356": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a276d4-234d-7ca1-a52f-a02e545d3d0d",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
