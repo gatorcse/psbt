@@ -211,64 +211,14 @@ pub(super) fn config(
     }
 }
 
-pub(super) fn install_cmd(
-    start: &Path,
-    json: bool,
-    frozen: bool,
-    verify: bool,
-    systems: Vec<String>,
-    all_systems: bool,
-    reset_systems: bool,
-) -> Result<(), Failure> {
-    let (ws, graph) = super::load_quiet(start)?;
-    let frozen = frozen || scpm_fs::fs_util::in_ci();
-    let toolchain_jdk_warning = super::check_toolchain_jdk(&ws, frozen)?;
-    for s in &systems {
-        super::check_system_name(s)?;
-    }
-    let restore = if all_systems {
-        install::RestoreSystems::All
-    } else if systems.is_empty() {
-        install::RestoreSystems::Host
-    } else {
-        install::RestoreSystems::Also(systems)
-    };
-    let mut helper_warnings = Vec::new();
-    if verify {
-        let helper_report = scpm_jvm::helpers::verify_cached().map_err(|e| Failure::Command(e.to_string()))?;
-        if helper_report.repaired > 0 {
-            helper_warnings.push(format!(
-                "{} cached helper jar{} did not match the built-in list and {} downloaded again",
-                helper_report.repaired,
-                if helper_report.repaired == 1 { "" } else { "s" },
-                if helper_report.repaired == 1 { "was" } else { "were" }
-            ));
-        }
-    }
-    let mut opts = scpm_build::toolchain::install_options();
-    opts.frozen = frozen;
-    opts.verify = verify;
-    opts.restore = restore;
-    opts.reset_systems = reset_systems;
-    opts.upgrade_systems = true;
-    let mut summary = scpm_build::toolchain::install(&ws, &graph, opts)?;
-    summary.warnings.extend(helper_warnings);
-    summary.warnings.splice(0..0, ws.warnings.iter().cloned());
-    if let Some(warning) = toolchain_jdk_warning {
-        summary.warnings.push(warning);
-    }
-    if let Some(notice) = workspace::test_dep_notice(&ws) {
-        summary.notes.push(notice);
-    }
+pub(super) fn install_cmd(start: &Path, json: bool, request: scpm_api::InstallRequest) -> Result<(), Failure> {
+    let report = scpm_api::install(start, request)?;
     if json {
-        render::print_json(&summary)?;
+        render::print_json(&report.summary)?;
     } else {
-        render::print_install_summary(&summary)?;
+        render::print_install_summary(&report.summary)?;
     }
-    if !frozen && let Some(lock) = Lockfile::read(&ws.root).map_err(|e| Failure::Command(e.to_string()))? {
-        let (lock, _) = scpm_build::toolchain::host_projection(&lock)?;
-        render::report_refresh(&ide::refresh(&ws, &lock));
-    }
+    render::report_updated(&report.refreshed);
     Ok(())
 }
 

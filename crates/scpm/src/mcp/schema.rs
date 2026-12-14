@@ -77,7 +77,9 @@ pub(super) fn tools() -> Value {
          "inputSchema": schema(json!({"targets": targets}), json!([])), "annotations": read_only},
         {"name": "config", "description": "Fully resolved configuration of modules or variants (name targets to keep it short).",
          "inputSchema": schema(json!({"targets": targets}), json!([])), "annotations": read_only},
-        {"name": "install", "description": "Lock dependencies and download them.",
+        {"name": "install", "description": "Restore dependencies, update the lockfile and refresh managed IDE files. \
+            An unmet toolchain.jdk requirement produces a warning. Frozen mode (also enabled by CI=true) fails on \
+            an unmet JDK requirement or a missing or stale lockfile and skips lockfile and IDE updates.",
          "inputSchema": schema(json!({"frozen": {"type": "boolean"}}), json!([])), "annotations": build},
         {"name": "why", "description": "Explain why an artifact (org::name, org:name_3 or name) is on the classpath.",
          "inputSchema": schema(json!({"artifact": {"type": "string"}, "targets": targets}), json!(["artifact"])), "annotations": build},
