@@ -1,0 +1,21 @@
+crates/scpm-fs/src/journal.rs
+  s_295961d38104f0::t_6b8893a2de20a5 67-71,323-325
+  s_295961d38104f0::t_ceadd7e1bcebfe 45,57-66,72-88,316-322,326-331
+  s_295961d38104f0::t_d134c227f6b6d4 332
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ab7230534a1a891809b19abf46fdaa1949477b47",
+  "prompts": {},
+  "sessions": {
+    "s_295961d38104f0": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2760c-0b41-79c1-ad6d-9856f61cf594",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
