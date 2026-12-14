@@ -10,7 +10,7 @@ use scpm_model::config::VersionScheme;
 use scpm_model::diag::rel_slash_path;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
 use scpm_model::workspace::{self, Variant, Workspace};
@@ -57,7 +57,7 @@ pub struct UpdateReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {

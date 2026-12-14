@@ -149,7 +149,7 @@ impl Server {
     /// Artifact keys on a target's classpaths: compile for a main target; test compile plus test
     /// runtime for a test target (as for Metals v2's mbt.json).
     fn artifact_keys(model: &Model, r: &TargetRef) -> Vec<String> {
-        let Some(vlock) = model.lock.variants.get(&r.variant) else { return Vec::new() };
+        let Some(vlock) = model.lock.variant(&r.variant) else { return Vec::new() };
         let kinds: &[ClasspathKind] =
             if r.test { &[ClasspathKind::TestCompile, ClasspathKind::TestRuntime] } else { &[ClasspathKind::Compile] };
         let mut keys = Vec::new();
@@ -200,31 +200,28 @@ impl Server {
         let refs = Self::refs(&model, &params["targets"], false)?;
         let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
         let (sources, _) = sources::sources_jars(&tc, &all, SourcesOptions::default(), &mut Vec::new());
-        let items: Vec<Value> = refs
-            .iter()
-            .map(|r| {
-                let modules: Vec<Value> = Self::artifact_keys(&model, r)
-                    .iter()
-                    .filter_map(|key| {
-                        let parts: Vec<&str> = key.split(':').collect();
-                        let (org, name, version, classifier) = match parts.as_slice() {
-                            [g, a, v] => (*g, *a, *v, None),
-                            [g, a, v, c] => (*g, *a, *v, Some(*c)),
-                            _ => return None,
-                        };
-                        let mut artifacts = vec![json!({"uri": file_uri(&tc.file(key)), "classifier": classifier})];
-                        if let Some(src) = sources::sources_module(key).and_then(|m| sources.get(&m)) {
-                            artifacts.push(json!({"uri": file_uri(src), "classifier": "sources"}));
-                        }
-                        Some(json!({
-                            "name": format!("{org}:{name}"), "version": version, "dataKind": "maven",
-                            "data": {"organization": org, "name": name, "version": version, "artifacts": artifacts},
-                        }))
-                    })
-                    .collect();
-                json!({"target": {"uri": r.uri}, "modules": modules})
-            })
-            .collect();
+        let mut items = Vec::new();
+        for r in &refs {
+            let mut modules = Vec::new();
+            for key in Self::artifact_keys(&model, r) {
+                let parts: Vec<&str> = key.split(':').collect();
+                let (org, name, version, classifier) = match parts.as_slice() {
+                    [g, a, v] => (*g, *a, *v, None),
+                    [g, a, v, c] => (*g, *a, *v, Some(*c)),
+                    _ => continue,
+                };
+                let path = tc.file(&key).map_err(internal)?;
+                let mut artifacts = vec![json!({"uri": file_uri(&path), "classifier": classifier})];
+                if let Some(src) = sources::sources_module(&key).and_then(|m| sources.get(&m)) {
+                    artifacts.push(json!({"uri": file_uri(src), "classifier": "sources"}));
+                }
+                modules.push(json!({
+                    "name": format!("{org}:{name}"), "version": version, "dataKind": "maven",
+                    "data": {"organization": org, "name": name, "version": version, "artifacts": artifacts},
+                }));
+            }
+            items.push(json!({"target": {"uri": r.uri}, "modules": modules}));
+        }
         Ok(json!({"items": items}))
     }
 

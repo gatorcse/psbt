@@ -5,37 +5,46 @@ use crate::fetch::FetchItem;
 use crate::repo::{self, Auth, Repo};
 use scpm_fs::cache;
 use scpm_fs::fs_util;
-use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::lockfile::{ArtifactLock, ClasspathEntry, ClasspathKind, Lockfile, ProjectedLock};
 use scpm_model::workspace::Workspace;
 
 use super::{InstallError, RestoreSystems, projection_with_host, repositories};
 
-pub(super) fn restore_keys(
+/// Keep the primary system's view even when the download set spans several systems.
+#[derive(Debug)]
+pub(super) struct RestorePlan {
+    pub lock: ProjectedLock,
+    pub keys: BTreeSet<String>,
+    pub outside_note: Option<String>,
+}
+
+pub(super) fn restore_plan(
     lock: &Lockfile,
     host: &str,
     restore: &RestoreSystems,
     notes: &mut Vec<String>,
-) -> Result<BTreeSet<String>, InstallError> {
-    if matches!(restore, RestoreSystems::None) {
-        return Ok(BTreeSet::new());
-    }
-    let mut keys: BTreeSet<String> = BTreeSet::new();
-    if !matches!(restore, RestoreSystems::Only(_)) {
-        let (view, outside) = projection_with_host(lock, host, Some(host))?;
-        notes.extend(outside);
-        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
-    }
-    let others: Vec<&String> = match restore {
-        RestoreSystems::Host | RestoreSystems::None => Vec::new(),
-        RestoreSystems::Also(others) => others.iter().collect(),
-        RestoreSystems::All => lock.systems.iter().collect(),
-        RestoreSystems::Only(system) => vec![system],
+) -> Result<RestorePlan, InstallError> {
+    let target = match restore {
+        RestoreSystems::Only(system) | RestoreSystems::MetadataOnly(system) => system.as_str(),
+        _ => host,
     };
-    for system in others {
-        let (view, _) = projection_with_host(lock, system, Some(host))?;
-        keys.extend(view.referenced_artifacts().into_iter().map(str::to_string));
+    let (view, outside_note) = projection_with_host(lock, target, Some(host))?;
+    if matches!(restore, RestoreSystems::MetadataOnly(_)) {
+        return Ok(RestorePlan { lock: view, keys: BTreeSet::new(), outside_note });
     }
-    Ok(keys)
+    notes.extend(outside_note);
+    let mut keys: BTreeSet<String> = view.referenced_artifacts().into_iter().map(str::to_string).collect();
+    let others = match restore {
+        RestoreSystems::Also(others) => others.as_slice(),
+        RestoreSystems::All => lock.systems.as_slice(),
+        _ => &[],
+    };
+    for system in others.iter().filter(|s| *s != target) {
+        let (other, note) = projection_with_host(lock, system, Some(host))?;
+        notes.extend(note);
+        keys.extend(other.referenced_artifacts().into_iter().map(str::to_string));
+    }
+    Ok(RestorePlan { lock: view, keys, outside_note: None })
 }
 
 /// The configured repositories serving `url`, matched against where they are downloaded from
@@ -186,8 +195,7 @@ pub(crate) fn promote_cached_source(
     false
 }
 
-/// Every artifact the lock references, as download instructions. For a projection
-/// ([`Lockfile::project`]), that is one system's files.
+/// Every artifact the universal lock references, as download instructions across all systems.
 pub fn fetch_items(
     lock: &Lockfile,
     repos: &[Repo],
@@ -195,25 +203,25 @@ pub fn fetch_items(
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
     let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
-    fetch_items_of(lock, &keys, repos, cache, false, warnings)
+    fetch_items_of(|k| lock.artifacts.get(k), &keys, repos, cache, false, warnings)
 }
 
 /// [`fetch_items`] for the artifacts `keys` names. When `verify` is true, cached fallback
 /// copies are re-hashed instead of trusting a cached sha256 verdict.
-pub(super) fn fetch_items_of(
-    lock: &Lockfile,
+pub(super) fn fetch_items_of<'a>(
+    artifact: impl Fn(&str) -> Option<&'a ArtifactLock>,
     keys: &BTreeSet<String>,
     repos: &[Repo],
     cache: &Path,
     verify: bool,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<FetchItem>, InstallError> {
-    fetch_items_with_hasher(lock, keys, repos, cache, verify, warnings, fs_util::sha256_file)
+    fetch_items_with_hasher(artifact, keys, repos, cache, verify, warnings, fs_util::sha256_file)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn fetch_items_with_hasher(
-    lock: &Lockfile,
+pub(super) fn fetch_items_with_hasher<'a>(
+    artifact: impl Fn(&str) -> Option<&'a ArtifactLock>,
     keys: &BTreeSet<String>,
     repos: &[Repo],
     cache: &Path,
@@ -224,7 +232,7 @@ pub(super) fn fetch_items_with_hasher(
     let access = repo_access_map(repos, Some(warnings));
     let mut items = Vec::new();
     for key in keys.iter().map(String::as_str) {
-        let art = lock.artifacts.get(key).ok_or_else(|| {
+        let art = artifact(key).ok_or_else(|| {
             InstallError::Resolve(format!(
                 "{} references {key}, which has no artifacts entry",
                 scpm_model::lockfile::LOCK_FILE
@@ -261,27 +269,55 @@ pub(super) fn fetch_items_with_hasher(
     Ok(items)
 }
 
-/// Absolute classpath for a variant from a projected lock ([`ensure`]): cached jars, and
-/// upstream modules' class directories (`.scpm/out/<id>/classes`).
+/// Concrete paths for one projection. Rebuild from the shared cache, including verified
+/// fallback copies, so a new process needs no in-memory record of the last download.
+pub struct ArtifactPaths<'a> {
+    root: &'a Path,
+    lock: &'a ProjectedLock,
+    files: HashMap<String, PathBuf>,
+}
+
+impl<'a> ArtifactPaths<'a> {
+    pub fn new(ws: &'a Workspace, lock: &'a ProjectedLock, cache: &Path) -> Result<Self, InstallError> {
+        let (repos, _) = repositories(ws)?;
+        let keys = lock.referenced_artifacts().into_iter().map(str::to_owned).collect();
+        // Repository warnings are already reported during installation.
+        let items = fetch_items_of(|k| lock.artifact(k), &keys, &repos, cache, false, &mut Vec::new())?;
+        let files = items.into_iter().map(|i| (i.key, i.dest)).collect();
+        Ok(Self { root: &ws.root, lock, files })
+    }
+
+    pub fn file(&self, key: &str) -> Result<PathBuf, InstallError> {
+        self.files.get(key).cloned().ok_or_else(|| {
+            InstallError::Resolve(format!(
+                "{} has no path for {key} on {}",
+                scpm_model::lockfile::LOCK_FILE,
+                self.lock.system()
+            ))
+        })
+    }
+
+    pub fn classpath(&self, id: &str, kind: ClasspathKind) -> Result<Vec<(Option<String>, PathBuf)>, InstallError> {
+        let variant = self.lock.variant(id).ok_or_else(|| InstallError::Stale(vec![id.to_owned()]))?;
+        kind.entries(variant)
+            .into_iter()
+            .map(|e| match e {
+                ClasspathEntry::Module { module, test } => {
+                    Ok((None, scpm_model::out_layout::VariantOut::new(self.root, module).classes_for(*test)))
+                }
+                ClasspathEntry::Artifact(key) => Ok((Some(key.clone()), self.file(key)?)),
+            })
+            .collect()
+    }
+}
+
+/// Absolute classpath for a variant, including upstream modules' class directories.
 pub fn classpath_files(
     ws: &Workspace,
-    lock: &Lockfile,
+    lock: &ProjectedLock,
     id: &str,
     kind: ClasspathKind,
 ) -> Result<Vec<PathBuf>, InstallError> {
-    let (repos, _) = repositories(ws)?;
-    let cache = cache::cache_dir();
-    let variant = lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
-    let by_key: HashMap<String, FetchItem> =
-        fetch_items(lock, &repos, &cache, &mut Vec::new())?.into_iter().map(|i| (i.key.clone(), i)).collect();
-    Ok(kind
-        .entries(variant)
-        .into_iter()
-        .map(|e| match e {
-            ClasspathEntry::Module { module, test } => {
-                scpm_model::out_layout::VariantOut::new(&ws.root, module).classes_for(*test)
-            }
-            ClasspathEntry::Artifact(key) => by_key[key].dest.clone(),
-        })
-        .collect())
+    let paths = ArtifactPaths::new(ws, lock, &cache::cache_dir())?;
+    Ok(paths.classpath(id, kind)?.into_iter().map(|(_, path)| path).collect())
 }

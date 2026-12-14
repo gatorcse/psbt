@@ -31,7 +31,7 @@ use crate::version::ScalaVersion;
 use crate::yaml_blocks::{Blocks, parses_to, subset, subset_or_odd};
 
 /// A loaded, fully resolved workspace.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
     #[serde(serialize_with = "ser_path")]
@@ -48,7 +48,7 @@ pub struct Workspace {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Module {
     pub name: String,
@@ -67,7 +67,7 @@ impl Module {
 }
 
 /// One buildable unit: a module on one platform with one Scala version.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Variant {
     /// `core@jvm-3`, or `core@jvm` for a Java-only module.

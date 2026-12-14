@@ -8,7 +8,7 @@ use scpm_model::config::{VersionConflictPolicy, VersionScheme};
 use scpm_model::coord::CrossKind;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version_scheme::{self, scheme_name};
 use scpm_model::workspace::Workspace;
@@ -51,7 +51,7 @@ pub struct DedupeReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {

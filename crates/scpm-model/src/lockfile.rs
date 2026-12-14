@@ -115,10 +115,9 @@ impl ClasspathKind {
         }
     }
 
-    /// The classpath's entries, from a projected lock (`install::ensure` returns one): the host
-    /// system's classpath. On a lock that isn't projected, only the entries on every system.
-    pub fn entries(self, lock: &VariantLock) -> Vec<&ClasspathEntry> {
-        self.classpath(lock).common()
+    /// The selected system's entries in resolver order. A raw variant must be projected first.
+    pub fn entries(self, variant: ProjectedVariant<'_>) -> Vec<&ClasspathEntry> {
+        self.classpath(variant.0).common()
     }
 
     pub fn name(self) -> &'static str {
@@ -450,21 +449,69 @@ impl Lockfile {
     }
 
     /// The lock as `system` sees it: every classpath and boot entry is that system's projection,
-    /// with no `systems` left. For a system outside the set, that is the entries on every system.
-    pub fn project(&self, system: &str) -> Lockfile {
+    /// with no conditions left. Outside the set only a common-only lock is safe to use.
+    pub fn project(&self, system: &str) -> Option<ProjectedLock> {
+        if !self.systems.iter().any(|s| s == system) && self.has_system_specific_entries() {
+            return None;
+        }
         let mut lock = self.clone();
         let project = |c: &mut Classpath| *c = Classpath::plain(c.project(system));
         lock.boot.values_mut().for_each(project);
         for v in lock.variants.values_mut() {
             v.classpaths_mut().into_iter().for_each(project);
         }
-        lock
+        Some(ProjectedLock { system: system.to_owned(), lock })
     }
 
     /// Drops artifacts that nothing references any more.
     pub fn prune(&mut self) {
         let used: BTreeSet<String> = self.referenced_artifacts().into_iter().map(str::to_string).collect();
         self.artifacts.retain(|k, _| used.contains(k));
+    }
+}
+
+/// Read-only classpaths for a single, checked system. Unlike the universal lock this
+/// cannot be written to disk, changed after projection, or projected a second time.
+#[derive(Debug, Clone)]
+pub struct ProjectedLock {
+    system: String,
+    lock: Lockfile,
+}
+
+impl ProjectedLock {
+    pub fn system(&self) -> &str {
+        &self.system
+    }
+
+    pub fn jdk(&self) -> &str {
+        &self.lock.jdk
+    }
+
+    pub fn variant(&self, id: &str) -> Option<ProjectedVariant<'_>> {
+        self.lock.variants.get(id).map(ProjectedVariant)
+    }
+
+    pub fn boot(&self, name: &str) -> Option<&Classpath> {
+        self.lock.boot.get(name)
+    }
+
+    pub fn referenced_artifacts(&self) -> BTreeSet<&str> {
+        self.lock.referenced_artifacts()
+    }
+
+    pub fn artifact(&self, key: &str) -> Option<&ArtifactLock> {
+        self.lock.artifacts.get(key)
+    }
+}
+
+/// A variant from a checked projection, also used in BSP target signatures.
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(transparent)]
+pub struct ProjectedVariant<'a>(&'a VariantLock);
+
+impl<'a> ProjectedVariant<'a> {
+    pub fn compiler_plugins(self) -> Vec<&'a ClasspathEntry> {
+        self.0.compiler_plugins.common()
     }
 }
 
@@ -587,8 +634,10 @@ variants:
         assert_eq!(keys(v.compile_classpath.project("macos-aarch64")), ["module:util@jvm-3", "g:common:1"]);
         assert_eq!(keys(v.runtime_classpath.project("linux-x86_64")), ["g:b:1", "g:a:1"]);
         assert_eq!(keys(v.runtime_classpath.project("windows-x86_64")), Vec::<String>::new());
-        let projected = lock.project("linux-aarch64");
-        assert!(!projected.has_system_specific_entries());
+        let projected = lock.project("linux-aarch64").unwrap();
+        assert_eq!(projected.system(), "linux-aarch64");
+        assert!(!projected.lock.has_system_specific_entries());
+        assert!(lock.project("windows-x86_64").is_none());
         assert_eq!(
             projected.referenced_artifacts().into_iter().collect::<Vec<_>>(),
             ["g:a:1", "g:b:1", "g:common:1", "g:n:1:linux-aarch_64"]
@@ -683,9 +732,10 @@ variants:
             test_runtime_classpath: Classpath::plain([entry("tr")]),
             ..Default::default()
         };
-        assert_eq!(ClasspathKind::Compile.entries(&vlock), vec![&entry("c")]);
-        assert_eq!(ClasspathKind::Runtime.entries(&vlock), vec![&entry("r")]);
-        assert_eq!(ClasspathKind::TestCompile.entries(&vlock), vec![&entry("tc")]);
-        assert_eq!(ClasspathKind::TestRuntime.entries(&vlock), vec![&entry("tr")]);
+        let vlock = ProjectedVariant(&vlock);
+        assert_eq!(ClasspathKind::Compile.entries(vlock), vec![&entry("c")]);
+        assert_eq!(ClasspathKind::Runtime.entries(vlock), vec![&entry("r")]);
+        assert_eq!(ClasspathKind::TestCompile.entries(vlock), vec![&entry("tc")]);
+        assert_eq!(ClasspathKind::TestRuntime.entries(vlock), vec![&entry("tr")]);
     }
 }

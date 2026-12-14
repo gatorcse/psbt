@@ -1,6 +1,5 @@
 //! Locked toolchain artifacts, compiler options, and runtime classpath assembly.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use scpm_fs::cache;
@@ -8,10 +7,10 @@ use scpm_jvm::helpers::Helper;
 use scpm_jvm::jdk;
 use scpm_jvm::worker::{self, WorkerError};
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, ProjectedLock};
 use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::{Variant, Workspace};
-use scpm_resolve::install::{self, InstallError, InstallOptions, InstallSummary};
+use scpm_resolve::install::{self, InstallError, InstallOptions, Installed};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CompileError {
@@ -29,7 +28,7 @@ pub fn install_options() -> InstallOptions {
 }
 
 /// Checks the worker JDK matches the host JDK and runs [`install::install`] with the detected host.
-pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<InstallSummary, InstallError> {
+pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<Installed, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
     install::install(ws, graph, jdk::host(), opts)
 }
@@ -40,7 +39,7 @@ pub fn install_tracking_lock(
     graph: &Graph,
     opts: InstallOptions,
     held: Option<&install::InstallGuard>,
-) -> (Result<InstallSummary, InstallError>, Option<scpm_model::lockfile::LockfileChange>) {
+) -> (Result<Installed, InstallError>, Option<scpm_model::lockfile::LockfileChange>) {
     if let Err(e) = jdk::check_worker() {
         return (Err(InstallError::Systems(e)), None);
     }
@@ -48,7 +47,7 @@ pub fn install_tracking_lock(
 }
 
 /// Checks the worker JDK and runs [`install::ensure`] with the detected host and JVM helper boot closures.
-pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<(Lockfile, InstallSummary), InstallError> {
+pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Installed, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
     install::ensure(ws, graph, frozen, jdk::host(), &worker::boot_specs())
 }
@@ -59,7 +58,7 @@ pub fn ensure_for(
     graph: &Graph,
     frozen: bool,
     system: Option<&str>,
-) -> Result<(Lockfile, InstallSummary), InstallError> {
+) -> Result<Installed, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
     install::ensure_for(ws, graph, frozen, system, jdk::host(), &worker::boot_specs())
 }
@@ -70,14 +69,9 @@ pub fn ensure_without_restore(
     graph: &Graph,
     frozen: bool,
     system: Option<&str>,
-) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
+) -> Result<Installed, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
     install::ensure_without_restore(ws, graph, frozen, system, jdk::host(), &worker::boot_specs())
-}
-
-/// [`install::host_projection`] for the detected host JDK system.
-pub fn host_projection(lock: &Lockfile) -> Result<(Lockfile, Option<String>), InstallError> {
-    install::host_projection(lock, &jdk::host().system)
 }
 
 /// Compatibility wrapper for [`VariantOut::classes`] (`.scpm/out/<id>/classes`).
@@ -87,30 +81,26 @@ pub fn classes_dir(root: &Path, id: &str) -> PathBuf {
 
 pub struct Toolchain<'a> {
     pub ws: &'a Workspace,
-    pub lock: &'a Lockfile,
-    files: HashMap<String, PathBuf>,
+    pub lock: &'a ProjectedLock,
+    files: install::ArtifactPaths<'a>,
 }
 
 impl<'a> Toolchain<'a> {
-    pub fn new(ws: &'a Workspace, lock: &'a Lockfile) -> Result<Toolchain<'a>, CompileError> {
+    pub fn new(ws: &'a Workspace, lock: &'a ProjectedLock) -> Result<Toolchain<'a>, CompileError> {
         Self::with_cache(ws, lock, &cache::cache_dir())
     }
 
-    pub fn with_cache(ws: &'a Workspace, lock: &'a Lockfile, cache: &Path) -> Result<Toolchain<'a>, CompileError> {
-        // The same repositories, mirrors and credentials as the install that just ran (design
-        // §5.9); its warnings were printed there, so they aren't repeated here.
-        let (repos, _) = install::repositories(ws)?;
-        let files =
-            install::fetch_items(lock, &repos, cache, &mut Vec::new())?.into_iter().map(|i| (i.key, i.dest)).collect();
+    pub fn with_cache(ws: &'a Workspace, lock: &'a ProjectedLock, cache: &Path) -> Result<Toolchain<'a>, CompileError> {
+        let files = install::ArtifactPaths::new(ws, lock, cache)?;
         Ok(Toolchain { ws, lock, files })
     }
 
-    pub fn file(&self, key: &str) -> PathBuf {
-        self.files[key].clone()
+    pub fn file(&self, key: &str) -> Result<PathBuf, InstallError> {
+        self.files.file(key)
     }
 
     pub fn boot(&self, name: &str) -> Result<Vec<PathBuf>, CompileError> {
-        let keys = self.lock.boot.get(name).ok_or_else(|| {
+        let keys = self.lock.boot(name).ok_or_else(|| {
             CompileError::Setup(format!("the lockfile has no `{name}` boot entry; run `scpm install`"))
         })?;
         Ok(keys
@@ -120,22 +110,12 @@ impl<'a> Toolchain<'a> {
                 ClasspathEntry::Artifact(k) => Some(self.file(k)),
                 ClasspathEntry::Module { .. } => None,
             })
-            .collect())
+            .collect::<Result<_, _>>()?)
     }
 
     /// Classpath files of a variant, with upstream modules as their classes directories.
     pub fn classpath(&self, id: &str, kind: ClasspathKind) -> Result<Vec<(Option<String>, PathBuf)>, CompileError> {
-        let vlock = self.lock.variants.get(id).ok_or_else(|| InstallError::Stale(vec![id.to_string()]))?;
-        Ok(kind
-            .entries(vlock)
-            .into_iter()
-            .map(|e| match e {
-                ClasspathEntry::Module { module, test } => {
-                    (None, VariantOut::new(&self.ws.root, module).classes_for(*test))
-                }
-                ClasspathEntry::Artifact(key) => (Some(key.clone()), self.file(key)),
-            })
-            .collect())
+        Ok(self.files.classpath(id, kind)?)
     }
 
     /// Classpath for the compile worker process itself.
@@ -166,18 +146,17 @@ pub struct CompilerOptions {
 /// classes directory when the workspace sets `ide.semanticdb`.
 pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<CompilerOptions, CompileError> {
     let ws = tc.ws;
-    let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
+    let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     // Relative `-Xplugin:` paths resolve against the workspace root (daemon and foreground alike).
     let mut scalac = absolute_plugins(&ws.root, &v.scalac_options);
     let plugins: Vec<PathBuf> = vlock
-        .compiler_plugins
-        .common()
+        .compiler_plugins()
         .into_iter()
         .filter_map(|e| match e {
             ClasspathEntry::Artifact(k) => Some(tc.file(k)),
             ClasspathEntry::Module { .. } => None,
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     for jar in &plugins {
         scalac.push(format!("-Xplugin:{}", jar.display()));
     }
@@ -267,7 +246,7 @@ pub(crate) fn push_classpath_entry(
     entry: &ClasspathEntry,
     cp: &mut Vec<PathBuf>,
     required: &mut Vec<usize>,
-) {
+) -> Result<(), InstallError> {
     required.push(cp.len());
     match entry {
         ClasspathEntry::Module { module, test } => {
@@ -280,8 +259,9 @@ pub(crate) fn push_classpath_entry(
                 cp.extend(existing_resource_dirs(&tc.ws.root, res));
             }
         }
-        ClasspathEntry::Artifact(key) => cp.push(tc.file(key)),
+        ClasspathEntry::Artifact(key) => cp.push(tc.file(key)?),
     }
+    Ok(())
 }
 
 /// Checks that every required classpath entry index in `cp` exists on disk.
@@ -329,9 +309,9 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
     if !out.resources_manifest().is_file() {
         cp.extend(existing_resource_dirs(&ws.root, &v.resources));
     }
-    let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
+    let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {
-        push_classpath_entry(tc, entry, &mut cp, &mut required);
+        push_classpath_entry(tc, entry, &mut cp, &mut required)?;
     }
     Ok((cp, required))
 }
