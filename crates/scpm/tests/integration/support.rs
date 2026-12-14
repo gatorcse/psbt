@@ -18,7 +18,10 @@ pub fn error_message<'a>(doc: &'a serde_json::Value, expected_kind: &str) -> &'a
         kind: &'a str,
         message: &'a str,
     }
-    let error = Error::deserialize(&doc["error"]).unwrap_or_else(|e| panic!("{e}: {doc:#}"));
+    let error = match Error::deserialize(&doc["error"]) {
+        Ok(error) => error,
+        Err(e) => panic!("{e}: {doc:#}"),
+    };
     assert_eq!(error.kind, expected_kind, "{doc:#}");
     assert!(!error.message.is_empty(), "{doc:#}");
     if error.kind == "config" {
