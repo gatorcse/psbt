@@ -14,7 +14,11 @@ use serde_json::Value;
 use crate::support::{Reply, Server};
 
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
-    let mut cmd = Command::cargo_bin("scpm").unwrap();
+    Command::from_std(scpm_process(dir, cache))
+}
+
+fn scpm_process(dir: &Path, cache: &Path) -> StdCommand {
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
     let config = dir.join(".user-config.yaml");
     if !config.exists() {
         fs::write(&config, "").unwrap();
@@ -106,13 +110,8 @@ impl Mcp {
     const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
     fn spawn(mut cmd: StdCommand) -> Mcp {
-        let mut child = cmd
-            .arg("mcp")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child =
+            cmd.arg("mcp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = std::sync::mpsc::channel();
@@ -168,6 +167,150 @@ impl Drop for Mcp {
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
+    }
+}
+
+// An exact pin first contacts the repository during install, after all manifest writes.
+// Synchronizing there keeps these tests independent of the placement of install.lock.
+#[test]
+fn rollback_cli_preserves_a_concurrent_save_and_restores_the_other_manifest() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::create_dir(ws.path().join("app")).unwrap();
+    let app = ws.path().join("app/scpm.yaml");
+    let path = app.clone();
+    let server = Server::start(move |req, seen| {
+        if req.path.ends_with("missing-1.0.0.pom") && seen == 0 {
+            let edited = fs::read_to_string(&path).unwrap();
+            assert!(edited.contains("org.fix:missing: catalog"));
+            fs::write(&path, format!("{edited}# concurrent save\n")).unwrap();
+        }
+        Reply::Status(404, vec![])
+    });
+    let workspace = ws.path().join("scpm-workspace.yaml");
+    let original = format!("modules: [app]\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven"));
+    fs::write(&workspace, &original).unwrap();
+    fs::write(&app, "scala: none\n").unwrap();
+    let out = scpm_cmd(ws.path(), cache.path())
+        .args(["--json", "add", "-F", "app", "--catalog", "org.fix:missing:1.0.0"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"]["kind"], "command", "{doc}");
+    assert_eq!(fs::read_to_string(workspace).unwrap(), original);
+    assert!(fs::read_to_string(app).unwrap().ends_with("# concurrent save\n"), "{doc}");
+    let message = doc["error"]["message"].as_str().unwrap();
+    for part in ["missing", "rollback", "scpm.yaml", "scpm install"] {
+        assert!(message.contains(part), "{doc}");
+    }
+}
+
+#[test]
+fn rollback_cli_config_error_keeps_exit_two_and_restores_the_manifest() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let manifest = ws.path().join("scpm.yaml");
+    let original = "name: app\nscala: none\ndependencies:\n  org.fix:lib: 1.0.0\n";
+    fs::write(&manifest, original).unwrap();
+    let out = scpm_cmd(ws.path(), cache.path())
+        .args(["--json", "add", "--test", "--no-install", "org.fix:lib:2.0.0"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{doc}");
+    assert_eq!(doc["error"]["kind"], "config", "{doc}");
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+}
+
+fn rollback_mcp_add(root: &Path, cache: &Path, server: &Server) -> (Mcp, String) {
+    let original = format!("name: app\nscala: none\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven"));
+    fs::write(root.join("scpm.yaml"), &original).unwrap();
+    let mut cmd = scpm_process(root, cache);
+    cmd.stderr(fs::File::create(root.join("server.log")).unwrap());
+    let mut mcp = Mcp::spawn(cmd);
+    mcp.send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"add_dependency","arguments":{"dependencies":["org.fix:lib:1.0.0"]}}}));
+    (mcp, original)
+}
+
+#[test]
+fn rollback_mcp_reports_a_concurrent_deletion_without_recreating_the_file() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let app = ws.path().join("scpm.yaml");
+    let path = app.clone();
+    let server = Server::start(move |req, seen| {
+        if req.path.ends_with("lib-1.0.0.pom") && seen == 0 {
+            fs::remove_file(&path).unwrap();
+        }
+        Reply::Status(404, vec![])
+    });
+    let (mut mcp, _) = rollback_mcp_add(ws.path(), cache.path(), &server);
+    let reply = mcp.read_until(1);
+    assert_eq!(reply["result"]["isError"], true, "{reply}");
+    assert!(!app.exists(), "{reply}");
+    let message = reply["result"]["structuredContent"]["error"].as_str().unwrap();
+    for part in ["lib", "rollback", "scpm.yaml", "scpm install"] {
+        assert!(message.contains(part), "{reply}");
+    }
+    assert!(mcp.finish().success());
+}
+
+#[test]
+fn rollback_mcp_cancellation_logs_a_conflict_and_keeps_the_save() {
+    rollback_cancel_mcp_add(true);
+}
+
+#[test]
+fn rollback_mcp_cancellation_is_quiet_after_successful_restore() {
+    rollback_cancel_mcp_add(false);
+}
+
+fn rollback_cancel_mcp_add(concurrent_save: bool) {
+    use std::sync::{Mutex, mpsc};
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let mut repo = Repo::default();
+    repo.module("org.fix:lib:1.0.0", &[], None);
+    let (ready, written) = mpsc::channel();
+    let (resume, wait) = mpsc::channel();
+    let wait = Mutex::new(wait);
+    let server = Server::start(move |req, seen| {
+        if req.path.ends_with("lib-1.0.0.pom") && seen == 0 {
+            ready.send(()).unwrap();
+            scpm_fs::lock(&wait).recv_timeout(Mcp::REPLY_TIMEOUT).unwrap();
+        }
+        match repo.files.get(&req.path) {
+            Some(bytes) => Reply::Ok(bytes.clone()),
+            None => Reply::Status(404, vec![]),
+        }
+    });
+    let (mut mcp, original) = rollback_mcp_add(ws.path(), cache.path(), &server);
+    written.recv_timeout(Mcp::REPLY_TIMEOUT).unwrap();
+    let app = ws.path().join("scpm.yaml");
+    let edited = fs::read_to_string(&app).unwrap();
+    assert!(edited.contains("org.fix:lib: 1.0.0"));
+    let expected = if concurrent_save {
+        let saved = format!("{edited}# concurrent save\n");
+        fs::write(&app, &saved).unwrap();
+        saved
+    } else {
+        original
+    };
+    mcp.send(serde_json::json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    // Both messages are handled inline on the input thread, so ping acknowledges cancellation.
+    mcp.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"ping"}));
+    mcp.read_until(2);
+    resume.send(()).unwrap();
+    assert!(mcp.finish().success());
+    assert_eq!(fs::read_to_string(app).unwrap(), expected);
+    assert!(!ws.path().join("scpm-lock.yaml").exists());
+    let log = fs::read_to_string(ws.path().join("server.log")).unwrap();
+    if concurrent_save {
+        assert!(log.contains("rollback") && log.contains("scpm.yaml") && log.contains("cancelled"), "{log}");
+    } else {
+        assert!(!log.contains("cancelled") && !log.contains("rollback"), "{log}");
     }
 }
 
@@ -485,25 +628,13 @@ fn mcp_write_tools_and_outdated() {
 
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
-    let config = ws.path().join(".user-config.yaml");
-    fs::write(&config, "").unwrap();
     fs::write(
         ws.path().join("scpm.yaml"),
         format!("name: mcpapp\nscala: none\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven")),
     )
     .unwrap();
 
-    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
-    cmd.arg("-C")
-        .arg(ws.path())
-        .env("COURSIER_CACHE", cache.path())
-        .env("SCPM_AOT_DIR", crate::test_cache::aot_dir())
-        .env("SCPM_TEST_SKIP_BOOT", "1")
-        .env("SCPM_CONFIG", &config)
-        .env("SCPM_DAEMON_DIR", ws.path().join(".scpm-daemon"))
-        .env_remove("CI")
-        .env_remove("COURSIER_CREDENTIALS");
-    let mut mcp = Mcp::spawn(cmd);
+    let mut mcp = Mcp::spawn(scpm_process(ws.path(), cache.path()));
 
     mcp.send(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "test", "version": "1.0"}}}));
     assert_eq!(mcp.read_until(1)["result"]["serverInfo"]["name"], "scpm");

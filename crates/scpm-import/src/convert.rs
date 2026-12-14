@@ -8,8 +8,7 @@
 //! `scpm-workspace.yaml` with their comments. The module keeps its name, so its variant ids,
 //! build outputs and lock entries stay the same, and the lock stays fresh.
 //!
-//! The result is loaded back before the command returns; if it doesn't load, every change is
-//! taken back.
+//! Reload before returning. If validation fails, undo our changes and report any conflicts.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -74,8 +73,19 @@ pub enum ConvertError {
     Io(String),
     #[error("the project does not load, so nothing was changed")]
     Project(Diagnostics),
-    #[error("the converted workspace does not load, so the project was restored")]
+    #[error("the converted workspace does not load")]
     Invalid(Diagnostics),
+}
+
+impl ConvertError {
+    /// Include incomplete rollback in the returned error so JSON clients see it too.
+    pub(crate) fn rollback(mut self, writer: &mut Writer) -> Self {
+        match &mut self {
+            Self::Invalid(diags) | Self::Project(diags) => crate::rollback_diagnostics(writer, diags),
+            Self::Io(message) | Self::Usage(message) => crate::rollback_message(writer, message),
+        }
+        self
+    }
 }
 
 impl From<WriteError> for ConvertError {
@@ -118,13 +128,7 @@ pub fn to_workspace(start: &Path, opts: &ConvertOptions) -> Result<ConvertReport
         same_module(&ws, &loaded)?;
         Ok(loaded)
     });
-    let loaded = match result {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            w.undo();
-            return Err(e);
-        }
-    };
+    let loaded = result.map_err(|e| e.rollback(&mut w))?;
     let rel = |p: &Path| slash(p.strip_prefix(&root).unwrap_or(p));
     Ok(ConvertReport {
         root: root.clone(),

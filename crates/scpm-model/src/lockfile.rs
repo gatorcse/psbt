@@ -362,6 +362,13 @@ impl LockError {
     }
 }
 
+/// Exact bytes on either side of a successful write. A missing previous file is distinct
+/// from an empty file. This is only held in memory for rollback.
+pub struct LockfileChange {
+    pub previous: Option<Vec<u8>>,
+    pub written: Vec<u8>,
+}
+
 impl Lockfile {
     /// Reads the lockfile at `root`, or `None` if there is none.
     pub fn read(root: &Path) -> Result<Option<Lockfile>, LockError> {
@@ -411,13 +418,21 @@ impl Lockfile {
 
     /// Writes the lockfile if its content changed. Returns whether it was written.
     pub fn write(&self, root: &Path) -> Result<bool, LockError> {
-        let path = root.join(LOCK_FILE);
-        let new = self.to_yaml();
-        if fs::read_to_string(&path).is_ok_and(|old| old == new) {
-            return Ok(false);
-        }
-        write_lock_bytes(root, new.as_bytes())?;
-        Ok(true)
+        Ok(self.write_tracking(root)?.is_some())
+    }
+
+    /// Keep the bytes compared and written here so callers never have to infer the
+    /// result from a second read that might already reflect somebody else's save.
+    pub fn write_tracking(&self, root: &Path) -> Result<Option<LockfileChange>, LockError> {
+        let written = self.to_yaml().into_bytes();
+        let previous = match fs::read(root.join(LOCK_FILE)) {
+            Ok(old) if old == written => return Ok(None),
+            Ok(old) => Some(old),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        write_lock_bytes(root, &written)?;
+        Ok(Some(LockfileChange { previous, written }))
     }
 
     fn classpaths(&self) -> impl Iterator<Item = &Classpath> {

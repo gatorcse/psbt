@@ -80,17 +80,15 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
             let mut staged = scpm_import::testkit::extract_testkit_staged(start, &opts).map_err(Failure::from)?;
             let mut install_summary = None;
             if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
-                let prev_lock = std::fs::read(loaded.root.join(scpm_model::lockfile::LOCK_FILE)).ok();
                 let install_opts = scpm_build::toolchain::install_options();
                 let (res, written_lock) =
                     scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts);
                 let mut summary = match res {
                     Ok(s) => s,
                     Err(e) => {
-                        let root = loaded.root.clone();
-                        staged.rollback();
-                        install::rollback_lockfile(&root, prev_lock.as_deref(), written_lock.as_deref());
-                        return Err(Failure::from(e));
+                        return Err(crate::deps::DepsError::Install(e)
+                            .with_rollback(&loaded.root, staged.rollback(), written_lock)
+                            .into());
                     }
                 };
                 staged.report.warnings.extend(summary.warnings.iter().cloned());

@@ -1082,22 +1082,22 @@ fn rollback_lockfile_restores_only_when_unmodified_by_concurrent_install() {
     let dir = tempfile::tempdir().unwrap();
     let lock_path = dir.path().join(scpm_model::lockfile::LOCK_FILE);
     let prev = b"lockfileVersion: 1\n# previous\n";
-    let ours = b"lockfileVersion: 1\n# ours\n";
     let newer = b"lockfileVersion: 1\n# newer\n";
-
-    std::fs::write(&lock_path, ours).unwrap();
-    rollback_lockfile(dir.path(), Some(prev), Some(ours));
-    assert_eq!(std::fs::read(&lock_path).unwrap(), prev);
-
-    // If another install overwrote the lock in the meantime, rollback must leave `newer` alone.
-    std::fs::write(&lock_path, newer).unwrap();
-    rollback_lockfile(dir.path(), Some(prev), Some(ours));
-    assert_eq!(std::fs::read(&lock_path).unwrap(), newer);
+    let write = || Lockfile::default().write_tracking(dir.path()).unwrap().unwrap();
 
     // When no previous lock existed and ours is still on disk, rollback removes it.
-    std::fs::write(&lock_path, ours).unwrap();
-    rollback_lockfile(dir.path(), None, Some(ours));
+    rollback_lockfile(dir.path(), write()).unwrap();
     assert!(!lock_path.exists());
+
+    std::fs::write(&lock_path, prev).unwrap();
+    rollback_lockfile(dir.path(), write()).unwrap();
+    assert_eq!(std::fs::read(&lock_path).unwrap(), prev);
+
+    let ours = write();
+    std::fs::write(&lock_path, newer).unwrap();
+    let err = rollback_lockfile(dir.path(), ours).unwrap_err();
+    assert!(err.0.contains("scpm-lock.yaml"));
+    assert_eq!(std::fs::read(&lock_path).unwrap(), newer);
 }
 
 #[test]

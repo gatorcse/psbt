@@ -131,6 +131,12 @@ Overrides must specify **exact** versions.
 
 During resolution and updates, `policy.versionConflicts` (`error` by default, `warn`, or `off`) checks evicted artifacts against their POM `info.versionScheme` (`early-semver`, `semver-spec`, `pvp`, `strict`, `always`).
 
+### Rollback
+
+If a dependency edit fails or is cancelled, scpm checks each manifest and lockfile against the bytes it wrote before undoing that change. If it detects a later save or deletion, it leaves that file alone and continues restoring the others. A saved manifest may still contain part of the attempted edit, even if the command failed.
+
+If scpm reports an incomplete rollback, review the listed files, reconcile any dependency and catalog changes, then run `scpm install`. For cancelled MCP requests, check the server's stderr. The checks are best effort, so avoid editing the same files during a dependency command.
+
 ## Renovate automation
 
 The repository ships a shareable Renovate JSONata preset (`renovate/default.json`) covering `scpm.yaml` and `scpm-workspace.yaml` catalogs (cross-build `::` / `:::` dependencies declared inside child module manifests need a local `scala:` version or `variants.<scala>` block for single-file matching; workspace catalogs and presets use `scpm-workspace.yaml`), plus a composite lockfile fix-up GitHub Action (`.github/actions/lock-fixup/action.yml`) for free hosted Renovate PRs:

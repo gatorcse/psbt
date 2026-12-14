@@ -8,8 +8,8 @@
 //! `modules:` globs must match. It never overwrites a file and needs no network: the first
 //! `scpm install` (or `run`, `test`, …) resolves.
 //!
-//! What it wrote is loaded back as a workspace before it returns. If that fails, everything it
-//! created is removed again and the error says why.
+//! Reload the workspace before returning. On failure, undo our changes and report conflicts
+//! alongside the original error.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -66,8 +66,8 @@ pub enum InitError {
     Usage(String),
     #[error("{0}")]
     Io(String),
-    /// The files were written but don't load as a workspace; they have been removed again.
-    #[error("the new files do not load as a workspace, so they were removed again")]
+    /// The files were written but don't load as a workspace.
+    #[error("the new files do not load as a workspace")]
     Invalid(Diagnostics),
     /// The workspace a module was to be added to does not load as it is.
     #[error("the workspace does not load, so no module was added")]
@@ -83,11 +83,13 @@ pub fn init(dir: &Path, opts: &InitOptions) -> Result<InitReport, InitError> {
         check_scala(v)?;
     }
     let mut w = Writer::default();
-    let result = init_in(dir, opts, &mut w);
-    if result.is_err() {
-        w.undo();
-    }
-    result
+    init_in(dir, opts, &mut w).map_err(|mut error| {
+        match &mut error {
+            InitError::Invalid(diags) | InitError::Workspace(diags) => crate::rollback_diagnostics(&mut w, diags),
+            InitError::Io(m) | InitError::Usage(m) => crate::rollback_message(&mut w, m),
+        }
+        error
+    })
 }
 
 fn init_in(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<InitReport, InitError> {
@@ -117,12 +119,17 @@ fn init_in(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<InitReport,
             project.display()
         )));
     }
+    let new_project = enclosing.is_none();
     let (kind, root, module) = match enclosing {
         None if opts.workspace => ("workspace", dir.clone(), new_workspace(&dir, opts, w)?),
         None => ("single-module", dir.clone(), new_single(&dir, opts, w)?),
         Some(root) => ("module", root.clone(), new_module(&root, &dir, opts, w)?),
     };
 
+    let mut warnings = Vec::new();
+    if new_project && let Some(message) = ensure_gitignored(&root, w)? {
+        warnings.push(message.into());
+    }
     let ws = workspace::load(&root).map_err(InitError::Invalid)?;
     Graph::build(&ws).map_err(InitError::Invalid)?;
     let Some(m) = ws.modules.iter().find(|m| m.name == module) else {
@@ -148,6 +155,7 @@ fn init_in(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<InitReport,
             })?,
         }
     }
+    warnings.extend(ws.warnings);
     Ok(InitReport {
         kind,
         root: root.clone(),
@@ -155,7 +163,7 @@ fn init_in(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<InitReport,
         variants: m.variants.iter().map(|v| v.id.clone()).collect(),
         created: w.created_files().iter().map(|p| rel(&root, p)).collect(),
         updated: w.appended().iter().map(|p| rel(&root, p)).collect(),
-        warnings: ws.warnings,
+        warnings,
     })
 }
 
@@ -185,7 +193,6 @@ fn new_single(dir: &Path, opts: &InitOptions, w: &mut Writer) -> Result<String, 
     ));
     w.write(&dir.join(MODULE_FILE), &yaml)?;
     write_sources(dir, &pkg, "Main", true, true, w)?;
-    ensure_gitignored(dir, w)?;
     Ok(name)
 }
 
@@ -238,7 +245,6 @@ fn new_workspace(root: &Path, opts: &InitOptions, w: &mut Writer) -> Result<Stri
         ),
     )?;
     write_sources(&module_dir, &pkg, "Main", true, true, w)?;
-    ensure_gitignored(root, w)?;
     Ok(name)
 }
 
@@ -564,6 +570,30 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         fs::write(other.path().join(".gitignore"), "/.scpm/\n").unwrap();
         assert!(init(other.path(), &InitOptions::default()).unwrap().updated.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_init_skips_linked_gitignores_and_warns() {
+        for workspace in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let shared = tmp.path().join("shared");
+            let link = tmp.path().join(".gitignore");
+            if !workspace {
+                fs::write(&shared, "target\n").unwrap();
+            }
+            std::os::unix::fs::symlink(&shared, &link).unwrap();
+            let report = init(tmp.path(), &InitOptions { workspace, ..Default::default() }).unwrap();
+            assert!(report.updated.is_empty());
+            assert!(!report.created.iter().any(|s| s == ".gitignore"));
+            assert!(report.warnings.iter().any(|s| s.contains(".gitignore") && s.contains("symbolic link")));
+            assert_eq!(fs::read_link(link).unwrap(), shared);
+            if workspace {
+                assert!(!shared.exists());
+            } else {
+                assert_eq!(fs::read_to_string(shared).unwrap(), "target\n");
+            }
+        }
     }
 
     #[test]

@@ -146,6 +146,21 @@ impl From<crate::deps::DepsError> for Failure {
             crate::deps::DepsError::Config(d) => Failure::Config(d),
             crate::deps::DepsError::Install(ie) => Failure::from(ie),
             crate::deps::DepsError::Command(m) => Failure::Command(m),
+            crate::deps::DepsError::Rollback { source, detail } => {
+                let mut failure = Failure::from(*source);
+                match &mut failure {
+                    Failure::Config(diags) => diags.push(scpm_model::diag::Diagnostic::new(detail)),
+                    Failure::Command(m) | Failure::Usage(m) => {
+                        m.push('\n');
+                        m.push_str(&detail);
+                    }
+                    Failure::Output(e) => return Failure::Command(format!("{e}\n{detail}")),
+                    Failure::Silent | Failure::Exit(_) => {
+                        return Failure::Command(format!("dependency edit failed\n{detail}"));
+                    }
+                }
+                failure
+            }
         }
     }
 }
@@ -380,4 +395,25 @@ pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Re
 pub(super) fn new_run_id() -> String {
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     format!("{millis}-{}", std::process::id())
+}
+
+#[test]
+fn rollback_keeps_the_original_configuration_diagnostic_and_classification() {
+    use crate::deps::DepsError;
+    use scpm_fs::journal::WriteError;
+    let original = scpm_model::diag::Diagnostic::new("invalid version").in_file("scpm.yaml");
+    for error in [
+        DepsError::Config(original.clone().into()),
+        DepsError::Install(install::InstallError::Workspace(original.clone().into())),
+    ] {
+        let error = error.with_rollback(
+            Path::new("."),
+            vec![WriteError("newer save".into()), WriteError("disk full".into())],
+            None,
+        );
+        let Failure::Config(diags) = Failure::from(error) else { panic!("lost config error") };
+        assert_eq!(diags.0[0], original);
+        assert!(diags.0[1].message.contains("newer save"));
+        assert!(diags.0[1].message.contains("disk full"));
+    }
 }

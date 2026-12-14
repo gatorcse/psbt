@@ -70,8 +70,8 @@ impl StagedTestkit {
         self.report
     }
 
-    pub fn rollback(mut self) {
-        self.writer.undo();
+    pub fn rollback(mut self) -> Vec<scpm_fs::journal::WriteError> {
+        self.writer.undo_checked()
     }
 }
 
@@ -287,13 +287,7 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
         Ok((loaded, loaded_graph))
     })();
 
-    let (loaded, loaded_graph) = match apply_res {
-        Ok(res) => res,
-        Err(e) => {
-            w.undo();
-            return Err(e);
-        }
-    };
+    let (loaded, loaded_graph) = apply_res.map_err(|e| e.rollback(&mut w))?;
 
     let prune_dir = root.join(&source_mod.dir).join("src/test");
 
@@ -1086,6 +1080,56 @@ mod tests {
         let ws = workspace::load(root).unwrap();
         assert!(workspace::test_to_test_edges(&ws).is_empty());
         assert!(ws.module("core-testkit").is_some());
+    }
+
+    #[test]
+    fn rollback_testkit_validation_reports_conflicts_in_config_diagnostics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = tmp.path().join("scpm.yaml");
+        fs::write(&manifest, "name: app\nscala: none\n").unwrap();
+        let mut writer = Writer::default();
+        writer.write_or_replace(&manifest, "name: edited\nscala: none\n").unwrap();
+        // Model a save between staging and the workspace validation pass.
+        let saved = "name: [invalid\n";
+        fs::write(&manifest, saved).unwrap();
+        let original = workspace::load(tmp.path()).unwrap_err();
+        let error = ConvertError::Invalid(original.clone()).rollback(&mut writer);
+        assert!(!error.to_string().contains("restored"));
+        let ConvertError::Invalid(diags) = error else { panic!("lost configuration error") };
+        assert!(diags.0.starts_with(&original.0));
+        let json = serde_json::to_value(&diags).unwrap();
+        let message = json[original.0.len()]["message"].as_str().unwrap();
+        assert!(message.contains("incomplete rollback") && message.contains("scpm.yaml"), "{json}");
+        assert_eq!(fs::read_to_string(manifest).unwrap(), saved);
+    }
+
+    #[test]
+    fn rollback_testkit_preserves_a_saved_manifest_and_reverts_other_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let manifest = root.join("core/scpm.yaml");
+        let helper = root.join("core/src/test/scala/Helper.scala");
+        let workspace = root.join("scpm-workspace.yaml");
+        fs::create_dir_all(helper.parent().unwrap()).unwrap();
+        fs::write(&workspace, "modules: [core]\n").unwrap();
+        fs::write(&manifest, "scala: 3.9.0\ntestDependencies:\n  org.scalameta::munit: 1.2.1\n").unwrap();
+        fs::write(&helper, "object Helper\n").unwrap();
+
+        let staged = extract_testkit_staged(
+            root,
+            &ExtractTestkitOptions { module: "core".into(), all: true, ..Default::default() },
+        )
+        .unwrap();
+        assert!(!helper.exists());
+        let saved = "scala: 3.9.0\n# concurrent save\n";
+        fs::write(&manifest, saved).unwrap();
+        let failures = staged.rollback();
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].0.contains("scpm.yaml"));
+        assert_eq!(fs::read_to_string(manifest).unwrap(), saved);
+        assert_eq!(fs::read_to_string(workspace).unwrap(), "modules: [core]\n");
+        assert_eq!(fs::read_to_string(helper).unwrap(), "object Helper\n");
+        assert!(!root.join("core-testkit").exists());
     }
 
     #[test]
