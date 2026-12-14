@@ -59,7 +59,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
-    let groups = collect_dep_groups(&ws, &selected, &opts.dependencies);
+    let groups = collect_dep_groups(&ws, &selected, &opts.dependencies)?;
     if groups.is_empty() {
         return Ok(DedupeReport {
             ok: true,

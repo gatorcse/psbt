@@ -300,6 +300,19 @@ impl Workspace {
         self.modules.iter().find(|m| m.name == name)
     }
 
+    /// Parse declarations before preset and variant expansion, including pending edits.
+    /// Use the loader's single-file split and typed YAML parser so editors see the same
+    /// numeric selectors and `!replace` values as a fresh workspace load.
+    pub fn parse_module_declarations(&self, path: &Path, text: &str) -> Result<ModuleFile, Diagnostics> {
+        let file = rel(&self.root, path);
+        let (module, _) = if self.workspace_file.is_none() {
+            split_single_text(text.to_owned())?.module.parse(&file)?
+        } else {
+            parse_text::<ModuleFile>(&file, text).map_err(workspace_key_help)?
+        };
+        Ok(module)
+    }
+
     /// Working directory for `v`'s tests under `base_root` (`ws.root`, or BSP's `display_root`).
     pub fn test_working_dir_under(&self, base_root: &Path, v: &Variant) -> PathBuf {
         match v.test_working_dir {
@@ -474,9 +487,13 @@ impl RootModule {
 /// workspace keys and a module file holding the rest, keeping line numbers when the file splits
 /// cleanly by lines.
 fn split_single(root: &Path) -> Result<Single, Diagnostics> {
-    let display = PathBuf::from(MODULE_FILE);
     let text = fs::read_to_string(root.join(MODULE_FILE))
-        .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
+        .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(MODULE_FILE))?;
+    split_single_text(text)
+}
+
+fn split_single_text(text: String) -> Result<Single, Diagnostics> {
+    let display = PathBuf::from(MODULE_FILE);
     let raw: Value = serde_yaml_ng::from_str(&text).map_err(|e| Diagnostic::from_yaml_syntax(&display, e))?;
     let Value::Mapping(map) = &raw else {
         // Empty, or not a mapping: the module parse says what's wrong, if anything.

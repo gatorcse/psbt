@@ -20,8 +20,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use serde_yaml_ng::Value;
-
 use scpm_fs::journal::Writer;
 use scpm_model::config::{MODULE_FILE, ModuleFile, VersionScheme};
 use scpm_model::coord::{Coord, CrossKind};
@@ -381,11 +379,17 @@ fn variant_declares_bom_locally(
     false
 }
 
-pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: &[String]) -> Vec<DepGroup> {
+pub(super) fn collect_dep_groups(
+    ws: &Workspace,
+    selected: &BTreeSet<String>,
+    dep_filters: &[String],
+) -> Result<Vec<DepGroup>, DepsError> {
     let mut parsed_mods: HashMap<String, (ModuleFile, Vec<String>)> = HashMap::new();
     for m in &ws.modules {
         let p = ws.root.join(workspace::module_file(m));
-        let mf = fs::read_to_string(&p).map(|t| parse_module_file(ws, &t)).unwrap_or_default();
+        let text =
+            fs::read_to_string(&p).map_err(|e| DepsError::Command(format!("cannot read {}: {e}", p.display())))?;
+        let mf = ws.parse_module_declarations(&p, &text)?;
         let chain = module_extends_chain(ws, &mf.extends);
         parsed_mods.insert(m.name.clone(), (mf, chain));
     }
@@ -443,7 +447,7 @@ pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, de
             entry.maven_modules.insert(mm);
         }
     }
-    map.into_values().collect()
+    Ok(map.into_values().collect())
 }
 
 pub(super) struct VariantMetadata {
@@ -559,21 +563,6 @@ pub(super) fn scope_map_has_coord_version(m: &ModuleFile, scope_key: &str, coord
         "boms" => matches_inline(m.boms.get(coord)),
         _ => false,
     }
-}
-
-pub(super) fn parse_module_file(ws: &Workspace, text: &str) -> ModuleFile {
-    let Ok(mut val) = serde_yaml_ng::from_str::<Value>(text) else {
-        return ModuleFile::default();
-    };
-    if ws.workspace_file.is_none()
-        && let Some(map) = val.as_mapping_mut()
-    {
-        for key in scpm_model::config::WORKSPACE_ONLY_KEYS {
-            map.remove(Value::String((*key).to_string()));
-        }
-        map.remove(Value::String("ide".to_string()));
-    }
-    serde_yaml_ng::from_value(val).unwrap_or_default()
 }
 
 pub(super) fn read_file_cached(bufs: &mut BTreeMap<PathBuf, String>, path: &Path) -> Result<String, DepsError> {

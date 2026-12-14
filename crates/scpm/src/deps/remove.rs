@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -17,8 +16,7 @@ use scpm_model::yaml_edit;
 use scpm_resolve::install::InstallSummary;
 
 use super::{
-    DepScope, DepsError, commit_edits, module_edit_path, parse_module_file, read_or_cached, select_target_modules,
-    settings_manifest_path,
+    DepScope, DepsError, commit_edits, module_edit_path, read_or_cached, select_target_modules, settings_manifest_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -76,7 +74,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
         for m in &targets {
             let path = ws.root.join(workspace::module_file(m));
             let mut text = read_or_cached(&file_bufs, &path)?;
-            let parsed_mod = parse_module_file(&ws, &text);
+            let parsed_mod = ws.parse_module_declarations(&path, &text)?;
             let mut removed_here = false;
             for &sc in &scopes {
                 let yaml_path = module_edit_path(opts.variant.as_deref(), sc.key());
@@ -216,11 +214,8 @@ fn prune_unused_catalog_entries(
         };
     for m in &ws.modules {
         let p = ws.root.join(workspace::module_file(m));
-        let text = match file_bufs.get(&p) {
-            Some(t) => t.clone(),
-            None => fs::read_to_string(&p).unwrap_or_default(),
-        };
-        let mf = parse_module_file(ws, &text);
+        let text = read_or_cached(file_bufs, &p)?;
+        let mf = ws.parse_module_declarations(&p, &text)?;
         collect_from_module(&mf, &mut used_default, &mut used_named);
         for v in mf.variants.values() {
             collect_from_module(v, &mut used_default, &mut used_named);
@@ -284,4 +279,34 @@ fn prune_unused_catalog_entries(
         file_bufs.insert(settings_path, text);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn prune_aborts_if_a_module_becomes_invalid_or_unreadable_after_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = dir.path().join("scpm-workspace.yaml");
+        let manifest = dir.path().join("app").join("scpm.yaml");
+        let original = "modules: [app]\ncatalog:\n  org.fix:live: 1.0.0\n";
+        fs::create_dir(dir.path().join("app")).unwrap();
+        fs::write(&settings, original).unwrap();
+        fs::write(&manifest, "scala: none\ndependencies:\n  org.fix:live: catalog\n").unwrap();
+        let ws = workspace::load(dir.path()).unwrap();
+        let mut files = BTreeMap::new();
+        let mut changes = Vec::new();
+
+        fs::write(&manifest, "dependencies: [").unwrap();
+        let err = prune_unused_catalog_entries(&ws, &mut files, &mut changes).unwrap_err();
+        let DepsError::Config(diags) = err else { panic!("{err}") };
+        assert_eq!(diags.0[0].file, Some(Path::new("app").join("scpm.yaml")));
+        fs::remove_file(&manifest).unwrap();
+        let err = prune_unused_catalog_entries(&ws, &mut files, &mut changes).unwrap_err();
+        assert!(err.to_string().contains("scpm.yaml"), "{err}");
+        assert!(changes.is_empty() && files.is_empty());
+        assert_eq!(fs::read_to_string(settings).unwrap(), original);
+    }
 }
