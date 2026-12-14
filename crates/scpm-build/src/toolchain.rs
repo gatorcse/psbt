@@ -27,10 +27,21 @@ pub fn install_options() -> InstallOptions {
     InstallOptions::with_boot_specs(worker::boot_specs())
 }
 
-/// Checks the worker JDK matches the host JDK and runs [`install::install`] with the detected host.
-pub fn install(ws: &Workspace, graph: &Graph, opts: InstallOptions) -> Result<Installed, InstallError> {
+/// Checks the worker JDK matches the host JDK and installs an unfiltered workspace.
+pub fn install_current(
+    ws: Workspace,
+    graph: Graph,
+    opts: InstallOptions,
+) -> Result<install::InstalledWorkspace, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
-    install::install(ws, graph, jdk::host(), opts)
+    install::install_current(ws, graph, jdk::host(), opts)
+}
+
+/// Load an entire build model before any target selection, respecting CI's frozen policy.
+pub fn ensure_current(ws: Workspace, graph: Graph) -> Result<install::InstalledWorkspace, InstallError> {
+    let mut opts = install_options();
+    opts.frozen = scpm_fs::fs_util::in_ci();
+    install_current(ws, graph, opts)
 }
 
 /// Checks the worker JDK and runs [`install::install_tracking_lock`] with the detected host.

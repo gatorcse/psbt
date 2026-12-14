@@ -297,11 +297,12 @@ fn load_model(
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
+    let graph = Graph::build(&ws).map_err(config)?;
+    let install::InstalledWorkspace { workspace: ws, graph, installed } =
+        scpm_build::toolchain::ensure_current(ws, graph).map_err(|e| transient(e.to_string()))?;
+    let install::Installed { lock, summary, lock_stamp: lock_seen, .. } = installed;
     let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
-    let graph = Graph::build(&ws).map_err(config)?;
-    let scpm_resolve::install::Installed { lock, summary, lock_stamp: lock_seen, .. } =
-        scpm_build::toolchain::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
     summary.warnings.iter().for_each(|w| warn(w.clone()));
     if !scpm_fs::fs_util::in_ci() {
         // Not the native IntelliJ files: rewriting them while IntelliJ imports over BSP fights it.

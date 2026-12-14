@@ -439,6 +439,46 @@ pub fn install(ws: &Workspace, graph: &Graph, host: &Host, opts: InstallOptions)
     install_tracking_lock(ws, graph, host, opts, None).0
 }
 
+/// An unfiltered caller can use the latest workspace, including edits committed or
+/// rolled back while it waited. Return all three pieces together so it can discard
+/// any earlier derived state.
+#[derive(Debug)]
+pub struct InstalledWorkspace {
+    pub workspace: Workspace,
+    pub graph: Graph,
+    pub installed: Installed,
+}
+
+fn load_under_guard(root: &Path) -> Result<(InstallGuard, Workspace, Graph), InstallError> {
+    let guard = acquire_install_lock(root)?;
+    let workspace = scpm_model::workspace::load(root).map_err(InstallError::Workspace)?;
+    if workspace.root != root {
+        return Err(InstallError::Workspace(
+            scpm_model::diag::Diagnostic::new("workspace root changed while waiting for the install lock")
+                .with_help("retry the command in the updated workspace")
+                .into(),
+        ));
+    }
+    let graph = Graph::build(&workspace).map_err(InstallError::Workspace)?;
+    Ok((guard, workspace, graph))
+}
+
+/// Install the whole workspace without any preselected targets.
+pub fn install_current(
+    workspace: Workspace,
+    graph: Graph,
+    host: &Host,
+    opts: InstallOptions,
+) -> Result<InstalledWorkspace, InstallError> {
+    if opts.frozen {
+        let installed = install(&workspace, &graph, host, opts)?;
+        return Ok(InstalledWorkspace { workspace, graph, installed });
+    }
+    let (guard, workspace, graph) = load_under_guard(&workspace.root)?;
+    let installed = install_prepared(&workspace, &graph, host, opts, Some(guard), None)?;
+    Ok(InstalledWorkspace { workspace, graph, installed })
+}
+
 /// A dependency transaction lends its guard through restore and retains it for rollback.
 /// Standalone installs acquire their own guard and release it before downloads.
 pub fn install_tracking_lock(
@@ -448,13 +488,55 @@ pub fn install_tracking_lock(
     opts: InstallOptions,
     held: Option<&InstallGuard>,
 ) -> (Result<Installed, InstallError>, Option<LockfileChange>) {
-    let mut moved = None;
     let mut change = None;
-    let res = install_moving(ws, graph, host, opts, held, &mut moved, Some(&mut change)).map_err(|e| match moved {
+    let res = validate_snapshot(ws, graph, opts.frozen, held)
+        .and_then(|guard| install_prepared(ws, graph, host, opts, guard, Some(&mut change)));
+    (res, change)
+}
+
+/// A caller that already selected variants must keep its original workspace and graph.
+fn validate_snapshot(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    held: Option<&InstallGuard>,
+) -> Result<Option<InstallGuard>, InstallError> {
+    if held.is_some_and(|guard| guard.root != ws.root) {
+        return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
+    }
+    // Dependency edits reload under their borrowed guard. Frozen installs never wait or write.
+    if frozen || held.is_some() {
+        if &Graph::build(ws).map_err(InstallError::Workspace)? != graph {
+            return Err(InstallError::Workspace(
+                scpm_model::diag::Diagnostic::new("workspace and dependency graph do not match").into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let (guard, current, current_graph) = load_under_guard(&ws.root)?;
+    if &current != ws || &current_graph != graph {
+        return Err(InstallError::Workspace(
+            scpm_model::diag::Diagnostic::new("workspace changed while waiting for the install lock")
+                .with_help("retry the command to select targets from the updated workspace")
+                .into(),
+        ));
+    }
+    Ok(Some(guard))
+}
+
+fn install_prepared(
+    ws: &Workspace,
+    graph: &Graph,
+    host: &Host,
+    opts: InstallOptions,
+    guard: Option<InstallGuard>,
+    change: Option<&mut Option<LockfileChange>>,
+) -> Result<Installed, InstallError> {
+    let mut moved = None;
+    install_moving(ws, graph, host, opts, guard, &mut moved, change).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
-    });
-    (res, change)
+    })
 }
 
 /// A re-lock that moved the default set and then failed (a system that can't resolve, a
@@ -910,32 +992,10 @@ fn install_moving(
     graph: &Graph,
     host: &Host,
     opts: InstallOptions,
-    held: Option<&InstallGuard>,
+    install_lock: Option<InstallGuard>,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
     written_lock: Option<&mut Option<LockfileChange>>,
 ) -> Result<Installed, InstallError> {
-    if held.is_some_and(|guard| guard.root != ws.root) {
-        return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
-    }
-    // An edit already reloaded the workspace under its guard after publishing the manifests.
-    let install_lock = (!opts.frozen && held.is_none()).then(|| acquire_install_lock(&ws.root)).transpose()?;
-    // Selection and validation happen before waiting. Never combine those results with
-    // a different workspace (even if its variant names and lock inputs happen to match).
-    if install_lock.is_some() {
-        let current = scpm_model::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
-        let current_graph = Graph::build(&current).map_err(InstallError::Workspace)?;
-        if &current != ws || &current_graph != graph {
-            return Err(InstallError::Workspace(
-                scpm_model::diag::Diagnostic::new("workspace changed while waiting for the install lock")
-                    .with_help("retry the command to select targets from the updated workspace")
-                    .into(),
-            ));
-        }
-    } else if &Graph::build(ws).map_err(InstallError::Workspace)? != graph {
-        return Err(InstallError::Workspace(
-            scpm_model::diag::Diagnostic::new("workspace and dependency graph do not match").into(),
-        ));
-    }
     reject_unsupported_platforms(ws)?;
 
     let (repos, machine) = repositories(ws)?;

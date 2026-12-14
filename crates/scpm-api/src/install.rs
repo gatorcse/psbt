@@ -108,7 +108,9 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     let frozen = request.frozen || scpm_fs::fs_util::in_ci();
-    let jdk_warning = check_project_jdk(&ws, frozen)?;
+    if frozen {
+        check_project_jdk(&ws, true)?;
+    }
 
     let mut opts = toolchain::install_options();
     opts.frozen = frozen;
@@ -128,7 +130,9 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
     opts.upgrade_systems = true;
 
     let repaired = if request.verify { helpers::verify_cached()?.repaired } else { 0 };
-    let scpm_resolve::install::Installed { lock, mut summary, .. } = toolchain::install(&ws, &graph, opts)?;
+    let current = toolchain::install_current(ws, graph, opts)?;
+    let ws = current.workspace;
+    let scpm_resolve::install::Installed { lock, mut summary, .. } = current.installed;
     summary.warnings.splice(0..0, ws.warnings.iter().cloned());
     if repaired > 0 {
         let (suffix, verb) = if repaired == 1 { ("", "was") } else { ("s", "were") };
@@ -136,7 +140,9 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
             "{repaired} cached helper jar{suffix} did not match the built-in list and {verb} downloaded again"
         ));
     }
-    summary.warnings.extend(jdk_warning);
+    if !frozen {
+        summary.warnings.extend(check_project_jdk(&ws, false)?);
+    }
     summary.notes.extend(workspace::test_dep_notice(&ws));
 
     let mut report = InstallReport { summary, refreshed: Vec::new() };

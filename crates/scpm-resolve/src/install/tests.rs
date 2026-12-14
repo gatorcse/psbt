@@ -1103,7 +1103,11 @@ fn install_rejects_stale_selection_under_lock_and_keeps_concurrent_edits() {
     let err = install(&ws_old, &graph_old, &test_host(), InstallOptions::default()).unwrap_err();
     assert!(matches!(err, InstallError::Workspace(_)));
     assert!(err.to_string().contains("workspace changed while waiting"), "{err}");
-    let installed = install(&ws_new, &graph_new, &test_host(), InstallOptions::default()).unwrap();
+    // An explicit install without selected targets can take the entire updated snapshot.
+    let current = install_current(ws_old, graph_old, &test_host(), InstallOptions::default()).unwrap();
+    assert_eq!(current.workspace, ws_new);
+    assert_eq!(current.graph, graph_new);
+    let installed = current.installed;
     assert!(installed.summary.relocked.is_empty());
     assert_eq!(
         ClasspathKind::Compile.entries(installed.lock.variant("b@jvm").unwrap()),
