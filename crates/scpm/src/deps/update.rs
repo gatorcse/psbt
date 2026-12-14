@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -18,9 +18,9 @@ use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
-    DeclTarget, DepGroup, DepsError, ParsedDepArg, ResolverCtx, collect_dep_groups, collect_variant_metadata,
-    commit_edits, fetch_common_versions, module_extends_chain, parse_dep_arg, read_file_cached,
-    scope_map_has_coord_version, selector_matches_variant, settings_manifest_path,
+    DeclTarget, DepGroup, DepsError, EditPlan, ParsedDepArg, ResolverCtx, collect_dep_groups, collect_variant_metadata,
+    fetch_common_versions, module_extends_chain, parse_dep_arg, scope_map_has_coord_version, selector_matches_variant,
+    settings_manifest_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -61,7 +61,7 @@ pub struct UpdateReport {
 }
 
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
-    let ws = workspace::load(start)?;
+    let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
@@ -91,7 +91,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
     }
 
-    let groups = collect_dep_groups(&ws, &selected, &name_filters)?;
+    let groups = collect_dep_groups(&ws, &plan, &selected, &name_filters)?;
     if !name_filters.is_empty() && groups.is_empty() {
         return Err(DepsError::Usage(format!(
             "no matching dependencies found in the selected modules ({})",
@@ -103,7 +103,6 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     let cache = cache::cache_dir();
     let mut warnings = ws.warnings.clone();
 
-    let mut file_bufs: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
 
     if !explicit_pins.is_empty() {
@@ -118,7 +117,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                 g,
                 new_ver,
                 opts.scheme.unwrap_or(VersionScheme::EarlySemver),
-                &mut file_bufs,
+                &mut plan,
                 &mut changes,
             )?;
         }
@@ -139,7 +138,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
                 let cand = version_scheme::pick_candidates(&available, &g.current, scheme, opts.pre);
                 let chosen = if opts.latest { cand.latest } else { cand.compatible };
                 if let Some(new_ver) = chosen {
-                    apply_version_update(&ws, g, &new_ver, scheme, &mut file_bufs, &mut changes)?;
+                    apply_version_update(&ws, g, &new_ver, scheme, &mut plan, &mut changes)?;
                 }
             }
             Ok(())
@@ -150,7 +149,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     if changes.is_empty() || opts.dry_run {
         return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings, refresh: None });
     }
-    let committed = commit_edits(&ws.root, &file_bufs, opts.no_install, opts.cancel.as_deref())?;
+    let committed = plan.commit(&ws, opts.no_install, opts.cancel.as_deref())?;
     let mut commit_warnings = committed.warnings;
     for w in warnings {
         if !commit_warnings.contains(&w) {
@@ -187,20 +186,20 @@ pub(super) fn apply_version_update(
     g: &DepGroup,
     new_ver: &str,
     scheme: VersionScheme,
-    file_bufs: &mut BTreeMap<PathBuf, String>,
+    plan: &mut EditPlan,
     changes: &mut Vec<UpdateChange>,
 ) -> Result<(), DepsError> {
     let coord_str = g.coord.to_string();
     let ws_settings_path = settings_manifest_path(ws);
     match &g.target {
         DeclTarget::Catalog(cat_name) => {
-            let text = read_file_cached(file_bufs, &ws_settings_path)?;
+            let text = plan.text(&ws_settings_path)?;
             let updated = if cat_name == "default" {
-                yaml_edit::set_entry(&text, &["catalog"], &coord_str, new_ver)?
+                yaml_edit::set_entry(text, &["catalog"], &coord_str, new_ver)?
             } else {
-                yaml_edit::set_entry(&text, &["catalogs", cat_name], &coord_str, new_ver)?
+                yaml_edit::set_entry(text, &["catalogs", cat_name], &coord_str, new_ver)?
             };
-            file_bufs.insert(ws_settings_path.clone(), updated);
+            plan.set(&ws_settings_path, updated)?;
             push_unique_update_change(
                 changes,
                 rel_slash_path(&ws.root, &ws_settings_path),
@@ -212,9 +211,9 @@ pub(super) fn apply_version_update(
             );
         }
         DeclTarget::WorkspaceBom => {
-            let text = read_file_cached(file_bufs, &ws_settings_path)?;
-            let updated = yaml_edit::set_entry(&text, &["boms"], &coord_str, new_ver)?;
-            file_bufs.insert(ws_settings_path.clone(), updated);
+            let text = plan.text(&ws_settings_path)?;
+            let updated = yaml_edit::set_entry(text, &["boms"], &coord_str, new_ver)?;
+            plan.set(&ws_settings_path, updated)?;
             push_unique_update_change(
                 changes,
                 rel_slash_path(&ws.root, &ws_settings_path),
@@ -230,7 +229,7 @@ pub(super) fn apply_version_update(
                 return Err(DepsError::Command(format!("module `{mod_name}` not found")));
             };
             let mod_path = ws.root.join(workspace::module_file(m));
-            let mut mod_text = read_file_cached(file_bufs, &mod_path)?;
+            let mut mod_text = plan.text(&mod_path)?.to_owned();
             let parsed_mod = ws.parse_module_declarations(&mod_path, &mod_text)?;
             let selected_variants: Vec<&Variant> = g.variants.iter().filter_map(|vid| ws.variant(vid)).collect();
 
@@ -263,7 +262,7 @@ pub(super) fn apply_version_update(
                 remaining.clear();
             }
             if !updated_mod_selectors.is_empty() || updated_mod_top {
-                file_bufs.insert(mod_path.clone(), mod_text);
+                plan.set(&mod_path, mod_text)?;
                 push_unique_update_change(
                     changes,
                     rel_slash_path(&ws.root, &mod_path),
@@ -280,7 +279,7 @@ pub(super) fn apply_version_update(
 
             // Remaining variants inherit from a preset in this module's `extends` closure.
             let chain = module_extends_chain(ws, &parsed_mod.extends);
-            let mut ws_text = read_file_cached(file_bufs, &ws_settings_path)?;
+            let mut ws_text = plan.text(&ws_settings_path)?.to_owned();
             let mut preset_updated = false;
             for v in remaining {
                 for pname in chain.iter().rev() {
@@ -314,7 +313,7 @@ pub(super) fn apply_version_update(
                 }
             }
             if preset_updated {
-                file_bufs.insert(ws_settings_path.clone(), ws_text);
+                plan.set(&ws_settings_path, ws_text)?;
                 push_unique_update_change(
                     changes,
                     rel_slash_path(&ws.root, &ws_settings_path),

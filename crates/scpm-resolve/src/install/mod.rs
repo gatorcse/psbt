@@ -23,10 +23,12 @@ use scpm_model::system::Host;
 use scpm_model::workspace::Workspace;
 
 pub(crate) mod fetch;
+mod guard;
 mod lock;
 mod plan;
 
 pub use fetch::{classpath_files, fetch_items};
+pub use guard::{InstallGuard, rollback_lockfile};
 pub use plan::classpath_request;
 pub use plan::{
     bridge_boot, compiler_scala, repl_boot, scala3_uses_repl_artifact, semanticdb_boot, semanticdb_enabled,
@@ -128,6 +130,8 @@ pub struct InstallSummary {
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
+    #[error("was stopped (request cancelled)")]
+    Cancelled,
     #[error("{0}")]
     Unsupported(String),
     #[error("{} is out of date for: {}\n  help: run `scpm install` and commit the result", scpm_model::lockfile::LOCK_FILE, .0.join(", "))]
@@ -441,35 +445,25 @@ pub fn install(
     host: &Host,
     opts: InstallOptions,
 ) -> Result<InstallSummary, InstallError> {
-    install_tracking_lock(ws, graph, host, opts).0
+    install_tracking_lock(ws, graph, host, opts, None).0
 }
 
+/// A dependency transaction lends its guard through restore and retains it for rollback.
+/// Standalone installs acquire their own guard and release it before downloads.
 pub fn install_tracking_lock(
     ws: &Workspace,
     graph: &Graph,
     host: &Host,
     opts: InstallOptions,
+    held: Option<&InstallGuard>,
 ) -> (Result<InstallSummary, InstallError>, Option<LockfileChange>) {
     let mut moved = None;
     let mut change = None;
-    let res = install_moving(ws, graph, host, opts, &mut moved, Some(&mut change)).map_err(|e| match moved {
+    let res = install_moving(ws, graph, host, opts, held, &mut moved, Some(&mut change)).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
     });
     (res, change)
-}
-
-/// Restore the previous bytes under the install lock only if our output is still current.
-pub fn rollback_lockfile(ws_root: &Path, change: LockfileChange) -> Result<(), scpm_fs::journal::WriteError> {
-    use scpm_fs::journal::{WriteError, check_output};
-    let _guard = acquire_install_lock(ws_root).map_err(|e| WriteError(e.to_string()))?;
-    let lock_path = ws_root.join(scpm_model::lockfile::LOCK_FILE);
-    check_output(&lock_path, &change.written)?;
-    match change.previous {
-        Some(bytes) => scpm_model::lockfile::write_lock_bytes(ws_root, &bytes).map_err(|e| WriteError(e.to_string())),
-        None => std::fs::remove_file(&lock_path)
-            .map_err(|e| WriteError(format!("cannot remove {}: {e}", lock_path.display()))),
-    }
 }
 
 /// A re-lock that moved the default set and then failed (a system that can't resolve, a
@@ -491,31 +485,8 @@ fn with_moved_set(e: InstallError, to: &[String], from: &[String]) -> InstallErr
     }
 }
 
-/// Serializes non-frozen `install` runs across processes and threads in one workspace
-/// (`read -> resolve -> write`), using `.scpm/install.lock` rather than `.scpm/out/.lock` so
-/// concurrent builds and installs never block or deadlock against each other.
-fn acquire_install_lock(root: &Path) -> Result<std::fs::File, InstallError> {
-    let dir = root.join(".scpm");
-    std::fs::create_dir_all(&dir).map_err(|source| LockError::Write { path: dir.clone(), source })?;
-    let path = dir.join("install.lock");
-    let err = |source: std::io::Error| LockError::Write { path: path.clone(), source };
-    let file =
-        std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path).map_err(err)?;
-    match file.try_lock() {
-        Ok(()) => return Ok(file),
-        Err(std::fs::TryLockError::WouldBlock) => {
-            eprintln!("waiting for another scpm install in this workspace to finish…");
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-        }
-        Err(std::fs::TryLockError::Error(source)) => return Err(err(source).into()),
-    }
-    loop {
-        match file.lock() {
-            Ok(()) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(source) => return Err(err(source).into()),
-        }
-    }
+fn acquire_install_lock(root: &Path) -> Result<InstallGuard, InstallError> {
+    InstallGuard::acquire(root, None)
 }
 
 struct InstallEnv<'a> {
@@ -847,13 +818,13 @@ fn resolve_and_build_lock(
     Ok((lock, started.elapsed().as_millis()))
 }
 
-/// Runs pre-write host/restore checks, writes the lockfile under the install lock, releases the
-/// lock, and downloads any missing artifacts.
+/// Runs pre-write checks and writes the lockfile. Release only a standalone install's
+/// guard before downloads. An editing caller still owns its guard in case restore fails.
 fn write_and_restore(
     env: &InstallEnv<'_>,
     plan: &StalePlan,
     mut lock: Lockfile,
-    install_lock: Option<std::fs::File>,
+    install_lock: Option<InstallGuard>,
     written_lock: Option<&mut Option<LockfileChange>>,
     msgs: &mut InstallMessages,
 ) -> Result<RestoreOutcome, InstallError> {
@@ -921,10 +892,15 @@ fn install_moving(
     graph: &Graph,
     host: &Host,
     opts: InstallOptions,
+    held: Option<&InstallGuard>,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
     written_lock: Option<&mut Option<LockfileChange>>,
 ) -> Result<InstallSummary, InstallError> {
-    let install_lock = (!opts.frozen).then(|| acquire_install_lock(&ws.root)).transpose()?;
+    if held.is_some_and(|guard| guard.root != ws.root) {
+        return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
+    }
+    // An edit already reloaded the workspace under its guard after publishing the manifests.
+    let install_lock = (!opts.frozen && held.is_none()).then(|| acquire_install_lock(&ws.root)).transpose()?;
     // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
     // never marks the newer entry stale and overwrites it.
     let (reloaded_ws, reloaded_graph);

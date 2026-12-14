@@ -13,6 +13,8 @@ use serde_json::Value;
 
 use crate::support::{Reply, Server};
 
+mod transactions;
+
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
     Command::from_std(scpm_process(dir, cache))
 }
@@ -208,6 +210,25 @@ fn rollback_cli_preserves_a_concurrent_save_and_restores_the_other_manifest() {
 
 #[test]
 fn rollback_cli_config_error_keeps_exit_two_and_restores_the_manifest() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let manifest = ws.path().join("scpm.yaml");
+    let original = "name: app\nscala: none\ndependencies:\n  org.fix:lib: 1.0.0\n";
+    fs::write(&manifest, original).unwrap();
+    let out = scpm_cmd(ws.path(), cache.path())
+        // Distinct versions across scopes are legal. A missing catalog entry still
+        // fails workspace validation after the proposed edit has been written.
+        .args(["--json", "add", "--test", "--no-install", "org.fix:missing:catalog"])
+        .output()
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(2), "{doc}");
+    assert!(crate::support::error_message(&doc, "config").contains("org.fix:missing"), "{doc}");
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+}
+
+#[test]
+fn rollback_cli_graph_error_keeps_exit_two_and_restores_the_manifest() {
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     // The edited manifest is valid YAML, but graph validation fails on reload.

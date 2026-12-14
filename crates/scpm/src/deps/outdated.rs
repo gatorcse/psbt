@@ -10,10 +10,9 @@ use scpm_model::config::VersionScheme;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::version_scheme;
-use scpm_model::workspace;
 use scpm_resolve::install;
 
-use super::{DepsError, ResolverCtx, collect_dep_groups, collect_variant_metadata, fetch_common_versions};
+use super::{DepsError, EditPlan, ResolverCtx, collect_dep_groups, collect_variant_metadata, fetch_common_versions};
 
 #[derive(Debug, Clone, Default)]
 pub struct OutdatedOptions {
@@ -53,11 +52,11 @@ pub struct OutdatedReport {
 }
 
 pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, DepsError> {
-    let ws = workspace::load(start)?;
+    let (ws, plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
-    let groups = collect_dep_groups(&ws, &selected, &opts.dependencies)?;
+    let groups = collect_dep_groups(&ws, &plan, &selected, &opts.dependencies)?;
     if groups.is_empty() {
         return Ok(OutdatedReport { ok: true, outdated: Vec::new(), checked: 0, up_to_date: 0, warnings: ws.warnings });
     }

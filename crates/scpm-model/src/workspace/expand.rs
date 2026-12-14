@@ -114,8 +114,12 @@ pub(super) fn split_module(mut value: Value) -> (Value, Option<Value>) {
 /// Loads one module. On failure, also returns the module's name (from `name:` if the file has
 /// one, else the directory) so that its dependents aren't reported as depending on an unknown
 /// module.
-pub(super) fn load_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, (String, Diagnostics)> {
-    expand_module(ctx, rel_dir).map_err(|d| {
+pub(super) fn load_module(
+    ctx: &Ctx,
+    rel_dir: &Path,
+    record: &mut dyn FnMut(&Path, &str),
+) -> Result<Module, (String, Diagnostics)> {
+    expand_module(ctx, rel_dir, record).map_err(|d| {
         let declared = fs::read_to_string(ctx.root.join(rel_dir).join(MODULE_FILE))
             .ok()
             .and_then(|text| serde_yaml_ng::from_str::<Value>(&text).ok())
@@ -130,11 +134,11 @@ fn dir_name(root: &Path, rel_dir: &Path) -> String {
     dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-pub(super) fn expand_module(ctx: &Ctx, rel_dir: &Path) -> Result<Module, Diagnostics> {
+fn expand_module(ctx: &Ctx, rel_dir: &Path, record: &mut dyn FnMut(&Path, &str)) -> Result<Module, Diagnostics> {
     let file = rel_dir.join(MODULE_FILE);
     let (typed, mut raw): (ModuleFile, Value) = match &ctx.root_module {
         Some(module) if rel_dir.as_os_str().is_empty() => module.parse(&file)?,
-        _ => parse_file(ctx.root, &ctx.root.join(&file)).map_err(workspace_key_help)?,
+        _ => parse_file(ctx.root, &ctx.root.join(&file), record).map_err(workspace_key_help)?,
     };
     let mut diags = Diagnostics::default();
     let checks = module_checks(&typed, "", Kind::Module, Some(depth_of(rel_dir)));

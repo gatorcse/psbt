@@ -81,7 +81,7 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
             if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
                 let install_opts = scpm_build::toolchain::install_options();
                 let (res, written_lock) =
-                    scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts);
+                    scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts, None);
                 let mut summary = match res {
                     Ok(s) => s,
                     Err(e) => {
