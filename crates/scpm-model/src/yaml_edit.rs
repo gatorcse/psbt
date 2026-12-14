@@ -104,7 +104,7 @@ pub fn set_entry(text: &str, path: &[&str], key: &str, value: &str) -> Result<St
 ///
 /// If removing `key` leaves its parent mapping (and ancestor mappings along `path`) empty, those
 /// empty mapping headers are removed too so `scpm.yaml` does not end up with `dependencies:`
-/// parsing as `null`.
+/// parsing as `null`. An empty `!replace` mapping must remain to suppress inherited entries.
 pub fn remove_entry(text: &str, path: &[&str], key: &str) -> Result<Option<String>, EditError> {
     let raw = parse_root_mapping(text)?;
     if lookup_value(&raw, path).and_then(|v| lookup_key(v, key)).is_none() {
@@ -279,11 +279,27 @@ fn lookup_value<'a>(mut val: &'a Value, path: &[&str]) -> Option<&'a Value> {
 
 fn lookup_key<'a>(val: &'a Value, key: &str) -> Option<&'a Value> {
     let map = val.as_mapping()?;
-    map.iter().find_map(|(k, v)| match k {
+    let value = map.iter().find_map(|(k, v)| match k {
         Value::String(s) if s == key => Some(v),
         Value::Number(n) if n.to_string() == key => Some(v),
         _ => None,
+    })?;
+    Some(match value {
+        Value::Tagged(tagged) if tagged.tag == "replace" => &tagged.value,
+        _ => value,
     })
+}
+
+/// Split off a local replacement tag and its spacing without losing the original spelling.
+fn split_replace(rest: &str) -> (&str, &str) {
+    if let Some(after) = rest.strip_prefix("!replace")
+        && (after.is_empty() || after.starts_with([' ', '\t']))
+    {
+        let payload = after.trim_start_matches([' ', '\t']);
+        (&rest[..rest.len() - payload.len()], payload)
+    } else {
+        ("", rest)
+    }
 }
 
 fn indent_of(line: &str) -> usize {
@@ -473,7 +489,7 @@ fn split_scalar_and_comment(rest: &str) -> Result<(&str, &str), EditError> {
 
 /// Returns `(prefix_ws_and_brace, inner, suffix_brace_and_comment)` if `rest` is a single-line flow mapping.
 fn split_flow_mapping(rest: &str) -> Option<(&str, &str, &str)> {
-    let trimmed = rest.trim_start_matches([' ', '\t']);
+    let (_, trimmed) = split_replace(rest.trim_start_matches([' ', '\t']));
     if !trimmed.starts_with('{') {
         return None;
     }
@@ -585,29 +601,17 @@ fn set_in_flow(
     let mut items = parse_flow_entries(inner)?;
     if path.is_empty() {
         if let Some((_, _, val)) = items.iter_mut().find(|(_, k, _)| k == key) {
-            if let Some((_, inner_nested, _)) = split_flow_mapping(val)
-                && let Ok(mut nested) = parse_flow_entries(inner_nested)
-                && nested.iter().any(|(_, nk, _)| nk == "version")
-            {
-                for (_, nk, nv) in &mut nested {
-                    if nk == "version" {
-                        *nv = new_scalar.to_string();
-                    }
-                }
-                let joined = nested.iter().map(|(rk, _, rv)| format!("{rk} {rv}")).collect::<Vec<_>>().join(", ");
-                *val = format!("{{{joined}}}");
-            } else {
-                *val = new_scalar.to_string();
-            }
+            // set_entry already redirected detailed dependencies to their version field.
+            let (tag, _) = split_replace(val);
+            *val = format!("{tag}{new_scalar}");
         } else {
             items.push((format!("{}:", yaml_key(key)), key.to_string(), new_scalar.to_string()));
         }
     } else {
         let sub = path[0];
         if let Some((_, _, val)) = items.iter_mut().find(|(_, k, _)| k == sub) {
-            let mut sub_line = val.clone();
-            set_in_flow(&mut sub_line, 0, &path[1..], key, new_scalar, eol)?;
-            *val = sub_line;
+            // Only the outer line has a line ending. Nested values must stay inline.
+            set_in_flow(val, 0, &path[1..], key, new_scalar, "")?;
         } else {
             let mut leaf = format!("{}: {}", yaml_key(key), new_scalar);
             for &seg in path[1..].iter().rev() {
@@ -661,6 +665,10 @@ fn remove_in_flow(line: &mut String, rest_start: usize, path: &[&str], key: &str
         return Ok((false, false));
     }
     if items.is_empty() {
+        if !split_replace(rest).0.is_empty() {
+            *line = format!("{}{prefix}{suffix}{line_eol}", &body[..rest_start]);
+            return Ok((true, false));
+        }
         return Ok((true, true));
     }
     let lead_sp = if inner.starts_with(' ') { " " } else { "" };
@@ -688,7 +696,8 @@ fn set_in_lines(
         .map_or(if range_start == 0 && range_end == lines.len() { 0 } else { parent_indent + 2 }, |e| e.indent);
     if path.is_empty() {
         if let Some(entry) = entries.iter().find(|e| e.key == key) {
-            if entry.rest.is_empty() || entry.rest.starts_with('#') {
+            let (tag, rest) = split_replace(&entry.rest);
+            if rest.is_empty() || rest.starts_with('#') {
                 return Err(EditError(format!("`{key}` is a block value, expected a scalar")));
             }
             let line = &mut lines[entry.start];
@@ -700,9 +709,8 @@ fn set_in_lines(
                 ""
             };
             let body = &line[..line.len() - line_eol.len()];
-            let rest = &body[entry.val_col..];
             let (_, comment_suffix) = split_scalar_and_comment(rest)?;
-            let new_body = format!("{}{new_scalar}{comment_suffix}", &body[..entry.val_col]);
+            let new_body = format!("{}{tag}{new_scalar}{comment_suffix}", &body[..entry.val_col]);
             *line = format!("{new_body}{}", if line_eol.is_empty() { eol } else { line_eol });
             return Ok(());
         }
@@ -724,7 +732,7 @@ fn set_in_lines(
 
     let head = path[0];
     if let Some(entry) = entries.iter().find(|e| e.key == head) {
-        let trimmed_rest = entry.rest.trim();
+        let (_, trimmed_rest) = split_replace(entry.rest.trim());
         if trimmed_rest.starts_with('{') {
             return set_in_flow(&mut lines[entry.start], entry.val_col, &path[1..], key, new_scalar, eol);
         }
@@ -776,7 +784,7 @@ fn remove_with_prune(
     let entry_start = entry.start;
     let entry_end = entry.end;
     let val_col = entry.val_col;
-    let trimmed_rest = entry.rest.trim().to_string();
+    let (tag, trimmed_rest) = split_replace(entry.rest.trim());
     if trimmed_rest.starts_with('{') {
         let (changed, empty) = remove_in_flow(&mut lines[entry_start], val_col, &path[1..], key)?;
         if empty {
@@ -794,11 +802,14 @@ fn remove_with_prune(
     }
     let delta = before_len - lines.len();
     let new_end = entry_end - delta;
-    // If no entries remain inside `head`, remove `head` itself (leaving any blank/comment lines
-    // only if there are sibling entries, or removing the header line cleanly).
+    // Keep a replacement even when empty. Deleting it would re-enable inherited entries.
     let remaining = scan_entries(lines, entry_start + 1, new_end)?;
     if remaining.is_empty() {
-        lines.drain(entry_start..new_end);
+        if tag.is_empty() {
+            lines.drain(entry_start..new_end);
+        } else {
+            lines[entry_start].insert_str(val_col + tag.trim_end().len(), " {}");
+        }
     }
     Ok(true)
 }
@@ -876,6 +887,44 @@ variants:
             parsed["variants"]["2.13"]["testDependencies"]["org.scalameta::munit"],
             Value::String("1.2.1".into())
         );
+    }
+
+    #[test]
+    fn rejects_tagged_blocks_without_a_version_as_non_scalar() {
+        for header in ["!replace", "!replace # keep"] {
+            let src = format!("dependencies:\n  g:a: {header}\n    classifier: tests\n");
+            let err = set_entry(&src, &["dependencies"], "g:a", "2.0.0").unwrap_err();
+            assert_eq!(err.0, "`g:a` is a block value, expected a scalar");
+        }
+    }
+
+    #[test]
+    fn preserves_nested_replacement_tags_and_dependency_details() {
+        let path = &["variants", "3", "dependencies"];
+        for src in [
+            "variants: !replace # targets\n  3:\n    dependencies: !replace\n      g:a: !replace\n        version: !replace 1.0.0 # pin\n        classifier: tests\n",
+            "variants: !replace { 3: { dependencies: !replace { g:a: !replace { version: !replace 1.0.0, classifier: tests } } } } # targets\n",
+        ] {
+            let updated = set_entry(src, path, "g:a", "2.0.0").unwrap();
+            assert_eq!(updated, src.replace("1.0.0", "2.0.0"));
+            let removed = remove_entry(&updated, path, "g:a").unwrap().unwrap();
+            assert!(removed.contains("dependencies: !replace {}"), "{removed}");
+            assert!(removed.contains("# targets"), "{removed}");
+            let added = set_entry(&removed, path, "g:b", "1.0.0").unwrap();
+            assert!(added.contains("dependencies: !replace {g:b: 1.0.0}"), "{added}");
+        }
+    }
+
+    #[test]
+    fn retains_empty_replacement_when_pruning_ancestor_variants() {
+        let path = &["variants", "3", "dependencies"];
+        for src in [
+            "variants: !replace  # targets\r\n  3:\r\n    dependencies:\r\n      g:a: 1.0.0\r\n",
+            "variants: !replace { 3: { dependencies: { g:a: 1.0.0 } } }  # targets\r\n",
+        ] {
+            let removed = remove_entry(src, path, "g:a").unwrap().unwrap();
+            assert_eq!(removed, "variants: !replace {}  # targets\r\n");
+        }
     }
 
     #[test]

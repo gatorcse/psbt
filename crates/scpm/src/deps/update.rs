@@ -19,7 +19,7 @@ use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
     DeclTarget, DepGroup, DepsError, ParsedDepArg, ResolverCtx, collect_dep_groups, collect_variant_metadata,
-    commit_edits, fetch_common_versions, module_extends_chain, parse_dep_arg, parse_module_file, read_file_cached,
+    commit_edits, fetch_common_versions, module_extends_chain, parse_dep_arg, read_file_cached,
     scope_map_has_coord_version, selector_matches_variant, settings_manifest_path,
 };
 
@@ -91,7 +91,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
     }
 
-    let groups = collect_dep_groups(&ws, &selected, &name_filters);
+    let groups = collect_dep_groups(&ws, &selected, &name_filters)?;
     if !name_filters.is_empty() && groups.is_empty() {
         return Err(DepsError::Usage(format!(
             "no matching dependencies found in the selected modules ({})",
@@ -231,7 +231,7 @@ pub(super) fn apply_version_update(
             };
             let mod_path = ws.root.join(workspace::module_file(m));
             let mut mod_text = read_file_cached(file_bufs, &mod_path)?;
-            let parsed_mod = parse_module_file(ws, &mod_text);
+            let parsed_mod = ws.parse_module_declarations(&mod_path, &mod_text)?;
             let selected_variants: Vec<&Variant> = g.variants.iter().filter_map(|vid| ws.variant(vid)).collect();
 
             let mut remaining: Vec<&Variant> = Vec::new();

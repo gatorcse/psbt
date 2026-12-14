@@ -8,7 +8,6 @@ use std::path::{Component, Path, PathBuf};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use indexmap::IndexMap;
 use serde::Serialize;
-use serde_yaml_ng::Value;
 
 use crate::convert::{ConvertError, Move};
 use crate::import::render::render_module_yaml_with_header;
@@ -138,7 +137,8 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
     let source_manifest_abs = root.join(&source_manifest_rel);
     let source_manifest_text = fs::read_to_string(&source_manifest_abs)
         .map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", source_manifest_abs.display())))?;
-    let source_raw = parse_raw_module(&source_manifest_text, &source_manifest_rel)?;
+    let source_raw =
+        ws.parse_module_declarations(&source_manifest_rel, &source_manifest_text).map_err(ConvertError::Project)?;
 
     // Reject if the source module itself depends on an upstream via `workspace:test`:
     // downstream modules transitively rely on that upstream's tests, so extract bottom-up first.
@@ -160,7 +160,7 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
         let abs = root.join(&rel);
         let text =
             fs::read_to_string(&abs).map_err(|e| ConvertError::Io(format!("cannot read {}: {e}", abs.display())))?;
-        let parsed = parse_raw_module(&text, &rel)?;
+        let parsed = ws.parse_module_declarations(&rel, &text).map_err(ConvertError::Project)?;
         if has_workspace_test_dep(&parsed, &source_mod.name) {
             dependents.push((m, rel, text, parsed));
         }
@@ -315,22 +315,6 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
         writer: w,
         prune_dir: Some(prune_dir),
     })
-}
-
-fn parse_raw_module(text: &str, rel_path: &Path) -> Result<ModuleFile, ConvertError> {
-    let mut val: Value = serde_yaml_ng::from_str(text)
-        .map_err(|e| ConvertError::Io(format!("cannot parse {}: {e}", rel_path.display())))?;
-    if let Some(variants) = val.get_mut("variants").and_then(Value::as_mapping_mut) {
-        let entries: Vec<(Value, Value)> = std::mem::take(variants).into_iter().collect();
-        for (k, v) in entries {
-            let k = match k {
-                Value::Number(n) => Value::String(n.to_string()),
-                other => other,
-            };
-            variants.insert(k, v);
-        }
-    }
-    serde_yaml_ng::from_value(val).map_err(|e| ConvertError::Io(format!("cannot parse {}: {e}", rel_path.display())))
 }
 
 fn first_workspace_test_dep(mf: &ModuleFile) -> Option<String> {

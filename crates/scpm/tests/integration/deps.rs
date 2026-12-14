@@ -583,6 +583,84 @@ fn policy_version_conflicts_change_invalidates_existing_lock() {
 }
 
 #[test]
+fn prune_keeps_catalog_references_in_another_modules_tagged_numeric_variant() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let settings = root.join("scpm-workspace.yaml");
+    fs::write(&settings, "modules: [a, b]\ncatalog:\n  org.fix:unused: 1.0.0\n  org.fix:live: 2.0.0\n").unwrap();
+    fs::create_dir(root.join("a")).unwrap();
+    fs::create_dir(root.join("b")).unwrap();
+    fs::write(root.join("a/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:unused: catalog\n").unwrap();
+    let other =
+        "scala: 3.3.4\nrelease: !replace '17'\nvariants: !replace\n  3:\n    dependencies: { org.fix:live: catalog }\n";
+    fs::write(root.join("b/scpm.yaml"), other).unwrap();
+
+    let run = |args: &[&str]| json_out(&scpm_cmd(root, cache.path()).args(args).output().unwrap());
+    let preview = run(&["remove", "-F", "a", "--prune-catalog", "org.fix:unused", "--dry-run", "--json"]);
+    assert_eq!(preview["changes"].as_array().unwrap().len(), 2, "{preview}");
+    let applied = run(&["remove", "-F", "a", "--prune-catalog", "org.fix:unused", "--no-install", "--json"]);
+    assert_eq!(applied["changes"], preview["changes"]);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), "modules: [a, b]\ncatalog:\n  org.fix:live: 2.0.0\n");
+    assert_eq!(fs::read_to_string(root.join("b/scpm.yaml")).unwrap(), other);
+    let reloaded = run(&["config", "-F", "b", "--json"]);
+    assert_eq!(reloaded[0]["dependencies"][0]["version"], "2.0.0");
+}
+
+#[test]
+fn edit_numeric_variant_and_replacement_dependencies_then_reload() {
+    for (manifest, selector) in [
+        (
+            "variants:\n  3: # selector\n    dependencies:\n      org.fix:one: 1.0.0 # version\n",
+            &["--variant", "3"][..],
+        ),
+        ("dependencies: !replace # intentional\n  org.fix:one: 1.0.0 # version\n", &[][..]),
+        ("dependencies: !replace { org.fix:one: 1.0.0 } # intentional\n", &[][..]),
+    ] {
+        let ws = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let path = ws.path().join("scpm.yaml");
+        let preset = if selector.is_empty() {
+            "presets:\n  lib:\n    dependencies:\n      org.fix:hidden: 3.0.0\nextends: [lib]\n"
+        } else {
+            ""
+        };
+        let src = format!("name: core\nscala: 3.3.4\n{preset}{manifest}# trailing comment\n");
+        fs::write(&path, &src).unwrap();
+        let edit = |cmd: &str, dep: &str, args: &[&str]| {
+            json_out(
+                &scpm_cmd(ws.path(), cache.path())
+                    .args([cmd, dep, "--no-install", "--json"])
+                    .args(args)
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let deps = || {
+            let config = json_out(&scpm_cmd(ws.path(), cache.path()).args(["config", "--json"]).output().unwrap());
+            config[0]["dependencies"].as_array().unwrap().clone()
+        };
+        let updated = edit("update", "org.fix:one:1.2.0", &[]);
+        assert_eq!(updated["changes"][0]["to"], "1.2.0", "{updated}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), src.replace("1.0.0", "1.2.0"));
+        assert_eq!(deps()[0]["version"], "1.2.0");
+        edit("add", "org.fix:two:2.0.0", selector);
+        assert_eq!(deps().len(), 2);
+        edit("remove", "org.fix:one", selector);
+        assert_eq!(deps()[0]["coord"], "org.fix:two");
+        edit("remove", "org.fix:two", selector);
+        assert!(deps().is_empty());
+        let contents = fs::read_to_string(&path).unwrap();
+        assert!(contents.ends_with("# trailing comment\n"), "{contents}");
+        if selector.is_empty() {
+            assert!(contents.contains("dependencies: !replace {} # intentional"), "{contents}");
+        } else {
+            assert!(!contents.contains("variants:"), "{contents}");
+        }
+    }
+}
+
+#[test]
 fn workspace_boms_presets_variants_and_ambiguous_remove_handling() {
     let mut r = Repo::default();
     r.module("org.fix:bom:1.0.0", &[], Some("early-semver"))
