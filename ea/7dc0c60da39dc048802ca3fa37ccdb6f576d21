@@ -1,0 +1,70 @@
+crates/scpm/tests/integration/deps.rs
+  s_af155c21f923cd::t_9f9983fb2593ee 16,888-896,898-899
+crates/scpm/src/deps/update.rs
+  s_af155c21f923cd::t_32e54da368a114 110
+  s_af155c21f923cd::t_e71971fe59a90a 115-116,140,146
+  s_af155c21f923cd::t_820a367c03c893 104-109,111-112,114,117,120,131,142-145,147-148
+  s_af155c21f923cd::t_42afd8fdb431ba 1,10,16,20,41-42,95,121-122,149,153,178-192
+  s_af155c21f923cd::t_60492c7a9808f1 22,126-130,132-138
+crates/scpm/src/deps/mod.rs
+  s_af155c21f923cd::t_8138fab83e1b61 7,20,24-25,33
+crates/scpm/tests/integration/deps/ownership.rs
+  s_af155c21f923cd::t_32e54da368a114 174-175
+  s_af155c21f923cd::t_9f9983fb2593ee 1-173,176-187,218
+  s_af155c21f923cd::t_ef3cdf1f1a4d8f 188-215,219-226,231-234,277
+  s_af155c21f923cd::t_820a367c03c893 227-230,235-239,276
+  s_af155c21f923cd::t_4dfac828bdd4a2 240-275
+  s_af155c21f923cd::t_1a18e692195409 216-217
+docs/cli/dedupe.md
+  s_af155c21f923cd::t_4dfac828bdd4a2 7-8
+  s_af155c21f923cd::t_32e54da368a114 5-6
+crates/scpm/src/cli/render.rs
+  s_af155c21f923cd::t_42afd8fdb431ba 372,379,385-386,441-450
+  s_af155c21f923cd::t_32e54da368a114 436
+crates/scpm/src/deps/transaction.rs
+  s_af155c21f923cd::t_a21079701c7e1d 14-15,90-95,97-108,113,118,136-138
+  s_af155c21f923cd::t_6e00745c277a56 96
+crates/scpm/src/deps/outdated.rs
+  s_af155c21f923cd::t_42afd8fdb431ba 15-16,34-35,58,62,84,94,100-103,105-111
+  s_af155c21f923cd::t_ef3cdf1f1a4d8f 96-99,104
+crates/scpm/src/deps/ownership.rs
+  s_af155c21f923cd::t_8138fab83e1b61 1-13,21-25,27-36,38-48,50-53,60-65,67-95,101-111,113,115-140,142-169
+  s_af155c21f923cd::t_ef3cdf1f1a4d8f 54-59,66,96-100
+  s_af155c21f923cd::t_e71971fe59a90a 14-20,26,37,49,114
+  s_af155c21f923cd::t_2bf8707b4fb526 112,141
+crates/scpm/src/deps/dedupe.rs
+  s_af155c21f923cd::t_32e54da368a114 115,157-162,172,184
+  s_af155c21f923cd::t_42afd8fdb431ba 90,182,198
+  s_af155c21f923cd::t_4dfac828bdd4a2 1,16,18,57-84,112,117-118,163-170
+crates/scpm-model/src/workspace/mod.rs
+  s_af155c21f923cd::t_820a367c03c893 481,824-827,829
+  s_af155c21f923cd::t_c1929b52e82584 207-240,251-252,463-469
+  s_af155c21f923cd::t_a21079701c7e1d 387-392,395-396,398,426,431,435,485,559,561,718,721
+  s_af155c21f923cd::t_e71971fe59a90a 386,393-394,399,425,434,480,482-484
+  s_af155c21f923cd::t_e384ddd0eb5b8a 397
+docs/cli/update.md
+  s_af155c21f923cd::t_32e54da368a114 5-6
+docs/guide/dependencies.md
+  s_af155c21f923cd::t_32e54da368a114 132-139
+crates/scpm-model/src/workspace/expand.rs
+  s_af155c21f923cd::t_a21079701c7e1d 170,172,187-189,191,195
+  s_af155c21f923cd::t_32e54da368a114 71-76,173,506-509,522-524,548
+  s_af155c21f923cd::t_c1929b52e82584 1,19-20,31-47,49-63,65-70,77-79,84,93,117-119,122-123,140,146,205,211,226-227,233,287,291-297,301-302,431,525,638,671,692-695,697,714
+  s_af155c21f923cd::t_2980991cb88f8f 48,64,190,696
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "ea7dc0c60da39dc048802ca3fa37ccdb6f576d21",
+  "prompts": {},
+  "sessions": {
+    "s_af155c21f923cd": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a276d3-f1fd-74b2-a486-49bf58d02518",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
