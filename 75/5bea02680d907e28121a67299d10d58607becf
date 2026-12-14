@@ -1,0 +1,25 @@
+crates/scpm/src/why.rs
+  s_6165a7bf60b217::t_40248db07debd1 11,287,294,300
+docs/guide/dependencies.md
+  s_6165a7bf60b217::t_40248db07debd1 128
+crates/scpm/tests/integration/deps.rs
+  s_6165a7bf60b217::t_40248db07debd1 429,439-440,449-452,457-459
+docs/ide/intellij.md
+  s_6165a7bf60b217::t_40248db07debd1 41
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "755bea02680d907e28121a67299d10d58607becf",
+  "prompts": {},
+  "sessions": {
+    "s_6165a7bf60b217": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2765f-51da-7c00-9e00-91ee8dc35a69",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
