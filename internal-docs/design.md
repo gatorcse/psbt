@@ -1395,6 +1395,7 @@ We copy pnpm 12's semantics almost verbatim, so the docs can say "same as pnpm".
 **Filtering** uses pnpm's selector syntax:
 - `-F core...` — core and its dependencies
 - `-F ...core` — core and its dependents
+- `-F 'core*^...'` and `-F '...^core*'` follow dependencies and dependents respectively, then exclude every variant initially matched by `core*`, even if traversal reached it again.
 - `-F '[origin/main]'` — modules changed since the merge base
 - `-F ./modules/**` — by path
 - `!` excludes

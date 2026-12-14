@@ -6,6 +6,7 @@
 //! | `core@jvm-3`, `core@2.13`, `core@*-2.13` | matching variants (selector grammar: design §4.4) |
 //! | `core...` / `core^...` | core and its dependencies / only its dependencies |
 //! | `...core` / `...^core` | core and its dependents / only its dependents |
+//! | `core*^...` / `...^core*` | dependencies / dependents of all matches, excluding every initially matched variant |
 //! | `./modules/**`, `{modules/core}`, `.`, `../util` | modules by directory, relative to the invocation directory |
 //! | `[origin/main]` | modules changed since the merge base with that ref |
 //! | `!sel` | excludes |
@@ -140,14 +141,17 @@ fn expand(ws: &Workspace, graph: &Graph, sel: &Selector, cwd: &Path) -> Result<B
         return Err(FilterError::NoMatch(sel.raw.clone()));
     }
     let mut out = BTreeSet::new();
-    if sel.include_self {
-        out.extend(base.iter().cloned());
-    }
     if sel.dependencies {
         out.extend(graph.closure(&base, true));
     }
     if sel.dependents {
         out.extend(graph.closure(&base, false));
+    }
+    if sel.include_self {
+        out.extend(base);
+    } else {
+        // A cycle or an edge between two matches can bring starting variants back into the closure.
+        out.retain(|id| !base.contains(id));
     }
     Ok(out)
 }
@@ -273,6 +277,61 @@ fn changed_files(root: &Path, git_ref: &str) -> Result<Vec<String>, FilterError>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{MODULE_FILE, WORKSPACE_FILE};
+
+    fn check_filters(modules: &[(&str, &str)], cases: &[(&[&str], &[&str])]) {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join(WORKSPACE_FILE), "modules: ['modules/*']\n").unwrap();
+        for (name, yaml) in modules {
+            let dir = root.path().join("modules").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(MODULE_FILE), yaml).unwrap();
+        }
+        let ws = crate::workspace::load(root.path()).unwrap();
+        let graph = Graph::build(&ws).unwrap();
+        for &(filters, expected) in cases {
+            let selectors: Vec<_> = filters.iter().map(|s| s.to_string()).collect();
+            let actual = select(&ws, &graph, &selectors, &ws.root).unwrap();
+            assert_eq!(actual.into_iter().collect::<Vec<_>>(), expected, "{filters:?}");
+        }
+    }
+
+    #[test]
+    fn exclusive_filters_omit_the_start_of_legal_cycles() {
+        for scope in ["testDependencies", "dependencies"] {
+            let a = format!("scala: none\n{scope}: {{b: 'workspace:*'}}\n");
+            check_filters(
+                &[("a", &a), ("b", "scala: none\ntestDependencies: {a: 'workspace:*'}\n")],
+                &[
+                    (&["a^..."], &["b@jvm"]),
+                    (&["...^a"], &["b@jvm"]),
+                    (&["...^a^..."], &["b@jvm"]),
+                    (&["a..."], &["a@jvm", "b@jvm"]),
+                    (&["...a"], &["a@jvm", "b@jvm"]),
+                    (&["a", "a^..."], &["a@jvm", "b@jvm"]),
+                    (&["a...", "!a^..."], &["a@jvm"]),
+                ],
+            );
+        }
+    }
+
+    #[test]
+    fn exclusive_globs_omit_all_matching_variants_but_traverse_them() {
+        check_filters(
+            &[
+                ("app", "scala: ['3.9.0', '2.13.18']\ndependencies: {core-a: 'workspace:*'}\n"),
+                ("core-a", "scala: ['3.9.0', '2.13.18']\ndependencies: {core-b: 'workspace:*'}\n"),
+                ("core-b", "scala: ['3.9.0', '2.13.18']\ndependencies: {lib: 'workspace:*'}\n"),
+                ("lib", "scala: ['3.9.0', '2.13.18']\n"),
+            ],
+            &[
+                (&["core*^..."], &["lib@jvm-2.13", "lib@jvm-3"]),
+                (&["...^core*"], &["app@jvm-2.13", "app@jvm-3"]),
+                (&["...^core*@3^..."], &["app@jvm-3", "lib@jvm-3"]),
+                (&["*^..."], &[]),
+            ],
+        );
+    }
 
     #[test]
     fn parses_forms() {
