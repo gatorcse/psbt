@@ -495,6 +495,8 @@ pub fn install_tracking_lock(
 }
 
 /// A caller that already selected variants must keep its original workspace and graph.
+/// Compare expanded inputs too. A source directory appearing during the wait can change
+/// what gets compiled, even if dependency hashes and selected variant IDs still match.
 fn validate_snapshot(
     ws: &Workspace,
     graph: &Graph,

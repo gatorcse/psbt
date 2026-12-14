@@ -269,8 +269,6 @@ fn restores_download_only_the_host_systems_files() {
     );
 }
 
-/// An up-to-date lock with several systems resolves nothing, so no resolver is asked and
-/// the install only restores, frozen or not.
 #[test]
 fn selected_paths_preserve_order_and_exclude_other_systems_natives() {
     let (dir, ws, _) = workspace(&[("a", "scala: none\n")]);
@@ -306,6 +304,8 @@ fn selected_paths_preserve_order_and_exclude_other_systems_natives() {
     }
 }
 
+/// An up-to-date lock with several systems resolves nothing, so no resolver is asked and
+/// the install only restores, frozen or not.
 #[test]
 fn an_up_to_date_lock_with_several_systems_only_restores() {
     let (dir, _, _) = workspace(&[("a", "scala: none\n")]);
