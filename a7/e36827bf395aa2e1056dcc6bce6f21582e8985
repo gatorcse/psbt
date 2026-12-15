@@ -1,0 +1,59 @@
+crates/scpm-bsp/src/bsp/exec.rs
+  s_35eb9afabf3615::t_d68a9a9c60bf31 10,17,256,667
+crates/scpm-build/src/lib.rs
+  s_35eb9afabf3615::t_d68a9a9c60bf31 9
+docs/ide/mcp.md
+  s_35eb9afabf3615::t_df9232fcefa89c 30
+crates/scpm-api/src/diagnostics.rs
+  s_35eb9afabf3615::t_9347c0ce231cf0 38
+  s_35eb9afabf3615::t_6fe39c51b16ad7 25-30,35
+  s_35eb9afabf3615::t_dd3466a57f4e10 1-24,31-34,36-37,39-40
+crates/scpm-build/src/report.rs
+  s_35eb9afabf3615::t_9347c0ce231cf0 57-65,507,509,887-893,901-902
+  s_35eb9afabf3615::t_76481750bdacc9 39-40
+  s_35eb9afabf3615::t_f6a6b3cd7c1283 894-900
+  s_35eb9afabf3615::t_b64614ab2839c3 903
+crates/scpm-build/src/compile/mod.rs
+  s_35eb9afabf3615::t_d68a9a9c60bf31 18,111-118,240,322,598,605-606,637
+crates/scpm/src/mcp/mod.rs
+  s_35eb9afabf3615::t_9347c0ce231cf0 172,176,184-185
+crates/scpm-api/tests/diagnostics.rs
+  s_35eb9afabf3615::t_aaaaa3ab01fdcc 5,20-24,34
+  s_35eb9afabf3615::t_b881c3b5b7b9ed 1-4,6-19,25-33,35-44
+crates/scpm/tests/integration/bsp.rs
+  s_35eb9afabf3615::t_fe828746ee04e0 613-642
+  s_35eb9afabf3615::t_2692dbbabac9b9 612
+crates/scpm-api/src/lib.rs
+  s_35eb9afabf3615::t_df9232fcefa89c 3,7,9
+crates/scpm-api/Cargo.toml
+  s_35eb9afabf3615::t_aaaaa3ab01fdcc 24
+crates/scpm/tests/integration/compile.rs
+  s_35eb9afabf3615::t_d6ff3be8792056 694-728,730-758
+  s_35eb9afabf3615::t_fe828746ee04e0 272-278,285-287
+  s_35eb9afabf3615::t_3696bba55d04d7 693,729
+crates/scpm/src/mcp/tools.rs
+  s_35eb9afabf3615::t_5f2febbfdabca6 223-225,229-231,235-240,245-248
+  s_35eb9afabf3615::t_9347c0ce231cf0 380-382,388-389
+  s_35eb9afabf3615::t_f4a71a718ac28a 390
+crates/scpm-build/src/output.rs
+  s_35eb9afabf3615::t_76481750bdacc9 95-97
+  s_35eb9afabf3615::t_233685540a7a3c 1-94,98-102
+Cargo.lock
+  s_35eb9afabf3615::t_f2709fe96a9414 1625
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a7e36827bf395aa2e1056dcc6bce6f21582e8985",
+  "prompts": {},
+  "sessions": {
+    "s_35eb9afabf3615": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2773c-f53c-73e1-b2fb-d6cb74da4ee8",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
