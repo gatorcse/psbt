@@ -80,9 +80,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     for raw in &opts.dependencies {
         parsed_args.push(parse_dep_arg(raw, true)?);
     }
-    if let Some(catalog) = &opts.catalog
-        && (opts.variant.is_some() || !opts.filter.is_empty())
-    {
+    if let Some(catalog) = &opts.catalog {
         let selected = targets.iter().flat_map(|t| &t.variants).map(|v| v.id.as_str()).collect();
         for arg in &parsed_args {
             if let ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } = arg {

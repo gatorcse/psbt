@@ -138,6 +138,30 @@ fn catalog_pins_cannot_change_an_excluded_consumer() {
 }
 
 #[test]
+fn implicit_module_selection_also_protects_other_catalog_consumers() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let settings = root.join("scpm-workspace.yaml");
+    let original = "modules: [a, b]\ncatalog:\n  org.fix:lib: 1.0.0\n";
+    fs::write(&settings, original).unwrap();
+    let manifest = "scala: none\ndependencies:\n  org.fix:lib: catalog\n";
+    for name in ["a", "b"] {
+        fs::create_dir(root.join(name)).unwrap();
+        fs::write(root.join(name).join("scpm.yaml"), manifest).unwrap();
+    }
+    let args = ["add", "--catalog", "org.fix:lib:1.1.0", "--no-install"];
+    let out = scpm_cmd(&root.join("a"), cache.path()).arg("--json").args(args).output().unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(error_message(&doc, "usage").contains("b@jvm"), "{doc}");
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    assert_eq!(fs::read_to_string(root.join("a/scpm.yaml")).unwrap(), manifest);
+    scpm_cmd(root, cache.path()).args(args).args(["-F", "*"]).assert().success();
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original.replace("1.0.0", "1.1.0"));
+}
+
+#[test]
 fn remove_hint_only_mentions_inherited_dependencies_in_the_target_scope_and_variant() {
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

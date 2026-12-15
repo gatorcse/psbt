@@ -139,7 +139,7 @@ If `core` builds for both Scala 3 and 2.13 on the JVM, scpm rejects `-F core@3 -
 scpm add org.typelevel::cats-core -F core@3 --variant 3 --dry-run
 ```
 
-An unpinned add looks up versions only for the matching variants, even without `-F`. A filtered or variant-specific `add --catalog` cannot change a version used by an excluded variant. In JSON, module changes list the affected IDs in `variants` and include `variant` for an explicit selector.
+An unpinned add looks up versions only for the matching variants, even without `-F`. To change an existing version with `add --catalog`, select every variant that uses it. This also applies when you run the command from a module directory. In JSON, module changes list the affected IDs in `variants` and include `variant` for an explicit selector.
 
 ### Which version will change?
 
