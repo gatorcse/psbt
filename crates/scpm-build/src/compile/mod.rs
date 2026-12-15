@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use portable::{hash_workspace_option_paths, portable_javac_options, portable_path, portable_scalac_options};
 
+use crate::output::compiled_files;
 use crate::report::{Diagnostic, Event, TaskStatus};
 use scpm_fs::cache;
 use scpm_fs::fs_util;
@@ -107,6 +108,14 @@ fn remove_stale(path: &Path, dir: bool) -> Result<(), CompileError> {
     }
 }
 
+/// Unlike an explicit target clean, a compile leaves test reports to the test runner.
+fn clear_compiled_outputs(out: &VariantOut, test: bool) -> Result<(), CompileError> {
+    for file in compiled_files(out, test) {
+        remove_stale(&file, false)?;
+    }
+    remove_stale(&out.classes_for(test), true)
+}
+
 /// A schedulable unit: a variant's main or test sources.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Node {
@@ -135,7 +144,6 @@ struct Plan {
     resource_dirs: Vec<PathBuf>,
     classes: PathBuf,
     resources_manifest: PathBuf,
-    analysis: PathBuf,
     fingerprint_file: PathBuf,
 }
 
@@ -208,7 +216,6 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         Vec::new()
     };
     classpath.retain(|(k, _)| !k.as_deref().is_some_and(is_scala_library));
-    let analysis = out.analysis_for(node.test);
     let cache = cache::cache_dir();
     // Upstream modules' analyses let Zinc see their API changes (like sbt's inter-project
     // lookup) instead of treating their classes directories as opaque libraries.
@@ -230,7 +237,7 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         sources: sources.clone(),
         classpath: classpath.into_iter().map(|(_, p)| p).collect(),
         classes_dir: classes.clone(),
-        analysis_file: analysis.clone(),
+        analysis_file: out.analysis_for(node.test),
         scalac_options,
         javac_options,
         java_home: None,
@@ -250,7 +257,6 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         resource_dirs,
         classes,
         resources_manifest,
-        analysis,
         fingerprint_file,
     })
 }
@@ -313,13 +319,7 @@ pub fn compile(
             if source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
                 // No test sources (any more): drop output left by deleted tests rather than
                 // scheduling a test node, which would also build test-only upstream modules.
-                // The fingerprint goes first so a partial cleanup is never mistaken for a
-                // finished build.
-                let out = VariantOut::new(&tc.ws.root, &v.id);
-                remove_stale(&out.test_fingerprint(), false)?;
-                remove_stale(&out.test_analysis(), false)?;
-                remove_stale(&out.test_classes(), true)?;
-                remove_stale(&out.test_resources_manifest(), false)?;
+                clear_compiled_outputs(&VariantOut::new(&tc.ws.root, &v.id), true)?;
             } else {
                 frontier.push(Node { variant: t.clone(), test: true });
             }
@@ -593,26 +593,17 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
         end(TaskStatus::UpToDate, 0, None, Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
-    let diagnostics_file = plan.out.diagnostics_for(plan.node.test);
-    let test_classes_cache = plan.node.test.then(|| plan.out.test_classes_cache());
     if plan.sources_empty {
         // Nothing to compile: make sure no output from deleted sources lingers.
-        remove_stale(&plan.fingerprint_file, false)?;
-        remove_stale(&plan.analysis, false)?;
-        remove_stale(&plan.classes, true)?;
-        remove_stale(&plan.resources_manifest, false)?;
-        remove_stale(&diagnostics_file, false)?;
-        if let Some(tc_cache) = &test_classes_cache {
-            remove_stale(tc_cache, false)?;
-        }
+        clear_compiled_outputs(&plan.out, plan.node.test)?;
         fs::create_dir_all(&plan.classes).map_err(|e| CompileError::Setup(e.to_string()))?;
         sync_resources(&plan.ws_root, &plan.resource_dirs, &plan.classes, &plan.resources_manifest)?;
         let _ = fs::write(&plan.fingerprint_file, &plan.fingerprint);
         end(TaskStatus::Ok, 0, Some("no sources".into()), Some(0));
         return Ok(Some(plan.fingerprint.clone()));
     }
-    if let Some(tc_cache) = &test_classes_cache {
-        let _ = fs::remove_file(tc_cache);
+    if plan.node.test {
+        let _ = fs::remove_file(plan.out.test_classes_cache());
     }
     worker.reporter.emit(Event::TaskStart { task: task.clone() });
     let started = Instant::now();
@@ -643,6 +634,7 @@ fn compile_plan(plan: &Plan, worker: &WorkerHandle) -> Result<Option<String>, Co
     // Without the ANSI rendering (agents read these), written atomically.
     let diagnostics: Vec<Diagnostic> =
         worker.reporter.diagnostics_for(&task).into_iter().map(|d| Diagnostic { rendered: None, ..d }).collect();
+    let diagnostics_file = plan.out.diagnostics_for(plan.node.test);
     let _ = scpm_fs::fs_util::atomic_write(&diagnostics_file, &serde_json::to_vec(&diagnostics).unwrap_or_default());
     let compiled_sources = (status == TaskStatus::Ok).then_some(result.compiled_sources);
     end(status, elapsed, result.message, compiled_sources);

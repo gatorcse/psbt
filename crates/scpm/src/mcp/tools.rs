@@ -14,7 +14,6 @@ use scpm_build::worker_slot::WorkerHandle;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
-use scpm_model::out_layout::{OutLayout, VariantOut};
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install;
 
@@ -221,41 +220,32 @@ impl Server {
 
     /// Current diagnostics of every compiled task (persisted per task), ranked and paged.
     fn diagnostics(&self, args: &Value) -> Result<Value, ToolError> {
-        let ws = workspace::load(&self.start)?;
-        let file = args["file"].as_str();
-        let mut diags: Vec<Value> = Vec::new();
-        for entry in std::fs::read_dir(OutLayout::root(&ws.root)).into_iter().flatten().flatten() {
-            let out = VariantOut::from_dir(entry.path());
-            for test in [false, true] {
-                let list: Vec<Value> = out.read_cached_diagnostics(test);
-                diags.extend(list.into_iter().filter(|d| {
-                    file.is_none_or(|f| d["file"].as_str().is_some_and(|df| df == f || df.ends_with(&format!("/{f}"))))
-                }));
-            }
-        }
-        let total = diags.len();
-        let mut diags = rank_diagnostics(diags);
+        let request = scpm_api::DiagnosticsRequest { file: args["file"].as_str() };
+        let report = scpm_api::diagnostics(&self.start, request)?;
+        let total = report.diagnostics.len();
         let offset = args["offset"].as_u64().unwrap_or(0) as usize;
         let max = max_items(args);
         let with_actions = args["withActions"].as_bool().unwrap_or(false);
-        let page: Vec<Value> = diags
-            .drain(..)
+        let page: Vec<_> = report
+            .diagnostics
+            .into_iter()
             .skip(offset)
             .take(max)
             .map(|mut d| {
-                if let Some(o) = d.as_object_mut() {
-                    o.remove("rendered");
-                    if !with_actions {
-                        o.remove("actions");
-                    }
+                d.rendered = None;
+                if !with_actions {
+                    d.actions.clear();
+                }
+                if let Some(short) = truncate_message(&d.message) {
+                    d.message = short;
                 }
                 d
             })
             .collect();
-        let mut doc =
-            json!({"diagnostics": page, "total": total, "nextOffset": (offset + max < total).then_some(offset + max)});
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
+        let next = offset.saturating_add(page.len());
+        let mut doc = json!({"diagnostics": page, "total": total, "nextOffset": (next < total).then_some(next)});
+        if !report.warnings.is_empty() {
+            doc["warnings"] = json!(report.warnings);
         }
         Ok(doc)
     }
@@ -366,22 +356,6 @@ fn truncate_message(m: &str) -> Option<String> {
     Some(format!("{}…", &m[..cut]))
 }
 
-/// Errors before warnings before info; messages shortened.
-fn rank_diagnostics(mut diags: Vec<Value>) -> Vec<Value> {
-    let rank = |d: &Value| match d["severity"].as_str() {
-        Some("error") => 0,
-        Some("warning") => 1,
-        _ => 2,
-    };
-    diags.sort_by_key(rank);
-    for d in &mut diags {
-        if let Some(short) = d["message"].as_str().and_then(truncate_message) {
-            d["message"] = short.into();
-        }
-    }
-    diags
-}
-
 /// Keeps results token-frugal: tasks summarised to counts plus problems, ranked and capped
 /// lists with counts of what was left out (design §9.3).
 pub(super) fn compact(mut doc: Value, max: usize) -> Value {
@@ -403,15 +377,18 @@ pub(super) fn compact(mut doc: Value, max: usize) -> Value {
         }
     }
     if let Some(items) = doc.get_mut("diagnostics").and_then(Value::as_array_mut) {
+        // The reporter already ranked the full diagnostics in the same order as the cache query.
+        let more = items.len().saturating_sub(max);
+        items.truncate(max);
         // Quick-fix actions are bulky; `diagnostics` with `withActions` returns them.
         for d in items.iter_mut() {
             if let Some(o) = d.as_object_mut() {
                 o.remove("actions");
             }
+            if let Some(short) = d["message"].as_str().and_then(truncate_message) {
+                d["message"] = short.into();
+            }
         }
-        let ranked = rank_diagnostics(std::mem::take(items));
-        let more = ranked.len().saturating_sub(max);
-        doc["diagnostics"] = Value::Array(ranked.into_iter().take(max).collect());
         if more > 0 {
             doc["moreDiagnostics"] = more.into();
         }

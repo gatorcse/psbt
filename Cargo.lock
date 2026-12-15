@@ -1622,6 +1622,7 @@ dependencies = [
  "scpm-jvm",
  "scpm-model",
  "scpm-resolve",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

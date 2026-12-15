@@ -1,12 +1,7 @@
 //! Layout of per-workspace and per-variant build outputs under `.scpm/out/`.
 
 use std::ffi::OsStr;
-use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-
-use serde::de::DeserializeOwned;
 
 /// Workspace-level helpers for `.scpm/out/`.
 pub struct OutLayout;
@@ -30,13 +25,6 @@ impl OutLayout {
     pub fn relative_variant_dir(id: &str) -> PathBuf {
         Path::new(Self::SCPM_DIR).join(Self::OUT_DIR).join(id)
     }
-}
-
-/// Outcome of [`VariantOut::clean_target`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CleanOutcome {
-    Done(Vec<String>),
-    Cancelled,
 }
 
 /// Output directory layout for one variant (`.scpm/out/<variant>/`, or an alternative root such
@@ -151,92 +139,5 @@ impl VariantOut {
 
     pub fn is_test_classes_temp(name: &str) -> bool {
         name.starts_with(Self::TEST_CLASSES_TMP_PREFIX) && name.ends_with(Self::TEST_CLASSES_TMP_SUFFIX)
-    }
-
-    /// Reads cached compile diagnostics for this variant's main (`test = false`) or test
-    /// (`test = true`) target; returns empty if missing or unreadable.
-    pub fn read_cached_diagnostics<T: DeserializeOwned>(&self, test: bool) -> Vec<T> {
-        fs::read(self.diagnostics_for(test)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
-    /// Removes all outputs for the main (`test = false`) or test (`test = true`) target, starting
-    /// with the fingerprint so an interrupted clean is never mistaken for a valid build.
-    pub fn clean_target(&self, test: bool, cancelled: Option<&AtomicBool>) -> CleanOutcome {
-        let paths: Vec<PathBuf> = if test {
-            vec![
-                self.test_fingerprint(),
-                self.test_classes_cache(),
-                self.test_analysis(),
-                self.test_classes(),
-                self.test_resources_manifest(),
-                self.test_diagnostics(),
-                self.test_reports(),
-            ]
-        } else {
-            vec![self.fingerprint(), self.analysis(), self.classes(), self.resources_manifest(), self.diagnostics()]
-        };
-        let mut failed = Vec::new();
-        for p in paths {
-            if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                return CleanOutcome::Cancelled;
-            }
-            let removed = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
-            if let Err(e) = removed
-                && e.kind() != io::ErrorKind::NotFound
-            {
-                failed.push(format!("{}: {e}", p.display()));
-            }
-        }
-        CleanOutcome::Done(failed)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn clean_target_removes_only_requested_scope_and_respects_cancel() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = VariantOut::new(dir.path(), "app@jvm-3");
-        fs::create_dir_all(out.classes()).unwrap();
-        fs::write(out.classes().join("A.class"), b"a").unwrap();
-        fs::write(out.fingerprint(), "fp").unwrap();
-        fs::create_dir_all(out.test_classes()).unwrap();
-        fs::write(out.test_classes().join("T.class"), b"t").unwrap();
-        fs::write(out.test_fingerprint(), "tfp").unwrap();
-        fs::write(out.test_classes_cache(), "{}").unwrap();
-        fs::create_dir_all(out.test_reports()).unwrap();
-        fs::write(out.test_reports().join("junit.xml"), "<xml/>").unwrap();
-
-        let cancelled = AtomicBool::new(true);
-        assert_eq!(out.clean_target(true, Some(&cancelled)), CleanOutcome::Cancelled);
-        assert!(out.test_fingerprint().exists());
-
-        assert_eq!(out.clean_target(true, None), CleanOutcome::Done(Vec::new()));
-        assert!(!out.test_classes().exists());
-        assert!(!out.test_fingerprint().exists());
-        assert!(!out.test_classes_cache().exists());
-        assert!(!out.test_reports().exists());
-        assert!(out.classes().exists(), "cleaning test target leaves main classes untouched");
-        assert!(out.fingerprint().exists());
-
-        assert_eq!(out.clean_target(false, None), CleanOutcome::Done(Vec::new()));
-        assert!(!out.classes().exists());
-        assert!(!out.fingerprint().exists());
-    }
-
-    #[test]
-    fn read_cached_diagnostics_handles_missing_and_valid_json() {
-        let dir = tempfile::tempdir().unwrap();
-        let out = VariantOut::new(dir.path(), "app@jvm-3");
-        let empty: Vec<serde_json::Value> = out.read_cached_diagnostics(false);
-        assert!(empty.is_empty());
-
-        fs::create_dir_all(out.dir()).unwrap();
-        fs::write(out.test_diagnostics(), r#"[{"severity":"warning","message":"hi"}]"#).unwrap();
-        let diags: Vec<serde_json::Value> = out.read_cached_diagnostics(true);
-        assert_eq!(diags.len(), 1);
-        assert_eq!(diags[0]["message"], "hi");
     }
 }

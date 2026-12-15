@@ -27,7 +27,7 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 |---|---|---|
 | `compile` | `targets?: string[]`, `tests?: boolean`, `maxItems?: integer` (default `30`) | Compiles selected targets; omits green task lists, truncates long messages (`1500` chars), caps ranked diagnostics at `maxItems` |
 | `test` | `targets?: string[]`, `suites?: string[]`, `tests?: string[]`, `timeoutSeconds?: integer`, `maxItems?: integer` | Compiles and runs tests; returns counts and capped failure details |
-| `diagnostics` | `file?: string`, `offset?: integer`, `withActions?: boolean`, `maxItems?: integer` | Reads persisted diagnostics from `.scpm/out/*/fingerprint.diagnostics.json` without rebuilding (errors first, paged) |
+| `diagnostics` | `file?: string`, `offset?: integer`, `withActions?: boolean`, `maxItems?: integer` | Reads `fingerprint.diagnostics.json` and `test-fingerprint.diagnostics.json` under `.scpm/out/<variant>/` for current variants, including failed compiles. Pages by severity (errors first), file, position, task, code and message without rebuilding. |
 | `ls` | `targets?: string[]` | Lists matching variants and directories |
 | `graph` | `targets?: string[]` | Returns topological `order` and `edges` |
 | `config` | `targets?: string[]` | Returns resolved variant configurations |

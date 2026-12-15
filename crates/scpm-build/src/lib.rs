@@ -6,6 +6,7 @@
 
 pub mod compile;
 pub mod console;
+pub mod output;
 pub mod report;
 pub mod sources;
 pub mod testing;

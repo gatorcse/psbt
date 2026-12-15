@@ -7,13 +7,14 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use scpm_build::compile;
+use scpm_build::output::{self, CleanOutcome};
 use scpm_build::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
 use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
 use scpm_build::toolchain::Toolchain;
 use scpm_build::worker_slot::WorkerHandle;
 use scpm_fs::lock;
 use scpm_fs::uri::{file_uri, uri_or_path};
-use scpm_model::out_layout::{CleanOutcome, VariantOut};
+use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::Variant;
 
 use super::model::{Model, TargetRef};
@@ -252,7 +253,7 @@ impl Tasks {
     /// Diagnostics `scpm compile` saved for an up-to-date task.
     fn persisted(&self, task: &str) -> Vec<Diagnostic> {
         let Some((variant, kind)) = task.rsplit_once('#') else { return Vec::new() };
-        VariantOut::new(&self.model.ws.root, variant).read_cached_diagnostics(kind == "test-compile")
+        output::read_cached_diagnostics(&VariantOut::new(&self.model.ws.root, variant), kind == "test-compile")
     }
 }
 
@@ -663,7 +664,7 @@ impl Server {
         let Some(_ws_lock) = lock_file.map_err(internal)? else { return Ok(json!({"cleaned": false})) };
         let mut failed = Vec::new();
         for r in &refs {
-            match VariantOut::new(&model.ws.root, &r.variant).clean_target(r.test, Some(flag)) {
+            match output::clean_target(&VariantOut::new(&model.ws.root, &r.variant), r.test, Some(flag)) {
                 CleanOutcome::Cancelled => return Ok(json!({"cleaned": false, "message": "cancelled"})),
                 CleanOutcome::Done(errs) => failed.extend(errs),
             }

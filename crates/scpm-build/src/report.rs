@@ -36,6 +36,8 @@ pub enum Severity {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnostic {
+    // Sparse cached diagnostics may omit the task.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub task: String,
     pub severity: Severity,
     /// Workspace-relative, `/`-separated; `None` for global diagnostics.
@@ -50,6 +52,15 @@ pub struct Diagnostic {
     pub rendered: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<serde_json::Value>,
+}
+
+/// Give live summaries and persisted diagnostics the same order before a client pages them.
+pub fn sort_diagnostics(diagnostics: &mut [Diagnostic]) {
+    fn rank(d: &Diagnostic) -> impl Ord + '_ {
+        let location = d.range.as_ref().map(|r| (r.start.line, r.start.col, r.end.line, r.end.col));
+        (d.severity, &d.file, location, &d.task, &d.code, &d.message)
+    }
+    diagnostics.sort_by(|a, b| rank(a).cmp(&rank(b)));
 }
 
 /// One test case result (from the test runner, with the file made workspace-relative).
@@ -493,8 +504,9 @@ fn summary_doc(
         .collect();
     // The compiler's ANSI `rendered` text stays in the event log; JSON output is
     // for machines and agents, so keep it compact.
-    let diagnostics: Vec<Diagnostic> =
+    let mut diagnostics: Vec<Diagnostic> =
         state.diagnostics.iter().cloned().map(|d| Diagnostic { rendered: None, ..d }).collect();
+    sort_diagnostics(&mut diagnostics);
     let mut doc = serde_json::json!({
         "ok": ok, "command": command, "durationMs": duration_ms,
         "tasks": tasks, "diagnostics": diagnostics,
@@ -870,6 +882,23 @@ mod tests {
             rendered: None,
             actions: vec![],
         }
+    }
+
+    #[test]
+    fn json_summary_ranks_diagnostics_without_changing_event_order() {
+        let state = State {
+            diagnostics: vec![diag(Severity::Warning, 1), diag(Severity::Error, 9), diag(Severity::Error, 2)],
+            ..Default::default()
+        };
+        let doc = summary_doc(&state, "compile", false, 0, None);
+        let lines: Vec<_> = doc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["range"]["start"]["line"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lines, [2, 9, 1]);
+        assert_eq!(state.diagnostics[0].severity, Severity::Warning);
     }
 
     #[test]

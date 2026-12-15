@@ -1,10 +1,12 @@
 //! Application operations shared by scpm frontends.
 
+mod diagnostics;
 mod install;
 
 // The reporter is also used by the build engine, below the application layer.
-pub use scpm_build::report::{ErrorKind, RunError as CommandError};
+pub use scpm_build::report::{Diagnostic, ErrorKind, RunError as CommandError};
 
+pub use diagnostics::{DiagnosticsReport, DiagnosticsRequest, diagnostics};
 pub use install::{InstallError, InstallReport, InstallRequest, InstallSystems, install};
 
 // Also used by the CLI until its implicit install paths migrate to this crate.

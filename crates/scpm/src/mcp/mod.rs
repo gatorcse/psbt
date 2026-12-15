@@ -169,11 +169,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn compact_ranks_counts_and_caps() {
+    fn compact_counts_and_caps_ranked_diagnostics() {
         let doc = json!({
             "ok": false,
             "tasks": [{"task": "a", "status": "upToDate"}, {"task": "b", "status": "ok"}, {"task": "c", "status": "failed"}, {"task": "d", "status": "skipped"}],
-            "diagnostics": [{"severity": "warning", "message": "w"}, {"severity": "error", "message": "e"}, {"severity": "warning", "message": "w2"}],
+            "diagnostics": [{"severity": "error", "message": "e", "actions": [{"title":"fix"}]}, {"severity": "warning", "message": "w"}, {"severity": "warning", "message": "w2"}],
         });
         let c = compact(doc, 2);
         assert_eq!(
@@ -181,6 +181,8 @@ mod tests {
             json!({"total": 4, "ok": 1, "upToDate": 1, "skipped": 1, "problems": [{"task": "c", "status": "failed"}]})
         );
         assert_eq!(c["diagnostics"][0]["severity"], "error", "errors first");
+        assert!(c["diagnostics"][0].get("actions").is_none());
+        assert_eq!(c["diagnostics"].as_array().unwrap().len(), 2);
         assert_eq!(c["moreDiagnostics"], 1);
     }
 
