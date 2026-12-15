@@ -332,6 +332,14 @@ pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Re
     out.flush()
 }
 
+fn edit_scope(scope: &str, location: &crate::deps::EditLocation) -> String {
+    let path = match &location.variant {
+        Some(key) => format!("variants.{key}.{scope}"),
+        None => scope.to_string(),
+    };
+    if location.variants.is_empty() { path } else { format!("{path} for {}", location.variants.join(", ")) }
+}
+
 pub(super) fn print_add(report: &crate::deps::AddReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
@@ -340,7 +348,7 @@ pub(super) fn print_add(report: &crate::deps::AddReport) -> io::Result<()> {
     let prefix = if report.dry_run { "Dry run: would add" } else { "Added" };
     for c in &report.changes {
         let ver = c.resolved_version.as_deref().map_or(String::new(), |v| format!(" ({v})"));
-        writeln!(out, "{prefix} {} = {}{ver} in {} ({})", c.coord, c.spec, c.file, c.scope)?;
+        writeln!(out, "{prefix} {} = {}{ver} in {} ({})", c.coord, c.spec, c.file, edit_scope(&c.scope, &c.location))?;
     }
     if let Some(s) = &report.install {
         print_deps_install_line(&mut out, s)?;
@@ -355,7 +363,7 @@ pub(super) fn print_remove(report: &crate::deps::RemoveReport) -> io::Result<()>
     let mut out = io::stdout().lock();
     let prefix = if report.dry_run { "Dry run: would remove" } else { "Removed" };
     for c in &report.changes {
-        writeln!(out, "{prefix} {} from {} ({})", c.coord, c.file, c.scope)?;
+        writeln!(out, "{prefix} {} from {} ({})", c.coord, c.file, edit_scope(&c.scope, &c.location))?;
     }
     if let Some(s) = &report.install {
         print_deps_install_line(&mut out, s)?;

@@ -15,6 +15,18 @@ use crate::support::{Reply, Server};
 
 mod ownership;
 mod transactions;
+mod variants;
+
+fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {
+    json_out(&scpm_cmd(root, cache).arg("--json").args(args).output().unwrap())
+}
+
+fn call(mcp: &mut Mcp, id: u64, name: &str, args: Value) -> Value {
+    mcp.send(
+        serde_json::json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}),
+    );
+    mcp.read_until(id)["result"].clone()
+}
 
 fn scpm_cmd(dir: &Path, cache: &Path) -> Command {
     Command::from_std(scpm_process(dir, cache))

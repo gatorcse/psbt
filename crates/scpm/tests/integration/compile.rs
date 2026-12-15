@@ -269,12 +269,22 @@ fn deleting_every_test_source_clears_old_test_classes() {
     assert!(compile_json(ws.path(), &["--tests", "app"]).0);
     let out = ws.path().join(".scpm/out/app@jvm-3");
     assert!(out.join("test-classes/app/MainSuite.class").is_file());
+    let main = out.join("fingerprint.diagnostics.json");
+    let test = out.join("test-fingerprint.diagnostics.json");
+    let discovery = out.join("test-classes.json");
+    let warning = r#"[{"task":"app@jvm-3#compile","severity":"warning","message":"keep me"}]"#;
+    fs::write(&main, warning).unwrap();
+    fs::write(&test, r#"[{"task":"app@jvm-3#test-compile","severity":"error","message":"obsolete"}]"#).unwrap();
+    fs::write(&discovery, "{}").unwrap();
     fs::remove_file(ws.path().join("modules/app/src/test/scala/app/MainSuite.scala")).unwrap();
     let (ok, doc) = compile_json(ws.path(), &["--tests", "app"]);
     assert!(ok, "{doc:#}");
     assert!(!out.join("test-classes").exists());
     assert!(!out.join("test-analysis.zip").exists());
     assert!(!out.join("test-fingerprint").exists());
+    assert!(!test.exists());
+    assert!(!discovery.exists());
+    assert_eq!(fs::read_to_string(main).unwrap(), warning);
 }
 
 #[test]
@@ -763,6 +773,83 @@ impl Drop for Mcp {
             let _ = self.child.wait();
         }
     }
+}
+
+#[test]
+fn mcp_diagnostics_pages_only_current_variants_without_building() {
+    use serde_json::json;
+
+    let pages = |order: [&str; 2]| {
+        let ws = tempfile::tempdir().unwrap();
+        fs::write(ws.path().join("scpm-workspace.yaml"), "modules: [b, a]\n").unwrap();
+        let out = ws.path().join(".scpm/out");
+        for name in order {
+            let module = ws.path().join(name);
+            fs::create_dir(&module).unwrap();
+            fs::write(module.join("scpm.yaml"), "scala: none\n").unwrap();
+            let variant = out.join(format!("{name}@jvm"));
+            fs::create_dir_all(&variant).unwrap();
+            // Failed compiles persist diagnostics without a successful fingerprint.
+            let errors = json!([{
+                "task": format!("{name}@jvm#compile"), "file": "src/A.java",
+                "severity": "error", "message": name, "actions": [{"title":"fix"}]
+            }]);
+            fs::write(variant.join("fingerprint.diagnostics.json"), errors.to_string()).unwrap();
+        }
+        let tests = json!([
+            {"task":"a@jvm#test-compile","severity":"warning","file":"src/A.java","message":"third"},
+            {"task":"a@jvm#test-compile","severity":"error","file":"src/OtherA.java","message":"other"}
+        ]);
+        let source = ws.path().join("a/src/test/java/T.java");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "class T {}").unwrap();
+        let cache = out.join("a@jvm/test-fingerprint.diagnostics.json");
+        fs::write(&cache, tests.to_string()).unwrap();
+        let removed = out.join("old@jvm");
+        fs::create_dir(&removed).unwrap();
+        let stale = r#"[{"task":"old@jvm#compile","file":"old.java","message":"removed","severity":"error"}]"#;
+        fs::write(removed.join("fingerprint.diagnostics.json"), stale).unwrap();
+
+        let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+        cmd.current_dir(ws.path()).env("SCPM_JAVA", ws.path().join("missing-java"));
+        let mut mcp = Mcp::spawn(cmd);
+        let mut query = |id: u64, args: Value| {
+            mcp.send(
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"diagnostics","arguments":args}}),
+            );
+            let result = mcp.read_until(id).0;
+            assert_eq!(result["result"]["isError"], false, "{result}");
+            result["result"]["structuredContent"].clone()
+        };
+        let all = query(1, json!({}));
+        assert_eq!(all["total"], 4, "{all}");
+        assert_eq!(all["diagnostics"][2]["message"], "other");
+        assert_eq!(all["diagnostics"][3]["message"], "third");
+        let first = query(2, json!({"file":"A.java","maxItems":1}));
+        assert_eq!(first["total"], 3);
+        assert_eq!(first["nextOffset"], 1);
+        assert_eq!(first["diagnostics"][0]["message"], "a");
+        assert!(first["diagnostics"][0].get("actions").is_none());
+        let rest = query(3, json!({"file":"src/A.java","offset":1,"maxItems":2,"withActions":true}));
+        assert_eq!(rest["total"], 3);
+        assert_eq!(rest["nextOffset"], Value::Null);
+        assert_eq!(rest["diagnostics"][0]["message"], "b");
+        assert_eq!(rest["diagnostics"][0]["actions"][0]["title"], "fix");
+        assert_eq!(rest["diagnostics"][1]["message"], "third");
+        // The cache stays on disk until the next build, but the target is already gone.
+        fs::remove_file(source).unwrap();
+        let main = query(4, json!({}));
+        assert_eq!(main["total"], 2, "{main}");
+        assert_eq!(main["diagnostics"][0]["message"], "a");
+        assert_eq!(main["diagnostics"][1]["message"], "b");
+        assert_eq!(fs::read_to_string(&cache).unwrap(), tests.to_string());
+        assert!(mcp.finish().success());
+        assert!(!ws.path().join("scpm-lock.yaml").exists());
+        assert!(!out.join(".lock").exists());
+        assert_eq!(fs::read_to_string(removed.join("fingerprint.diagnostics.json")).unwrap(), stale);
+        [all, first, rest]
+    };
+    assert_eq!(pages(["a", "b"]), pages(["b", "a"]));
 }
 
 #[test]

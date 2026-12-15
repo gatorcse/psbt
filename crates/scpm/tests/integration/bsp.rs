@@ -610,6 +610,37 @@ fn targets_options_and_environments() {
 }
 
 #[test]
+fn clean_cache_reports_cancellation_and_continues_past_failed_targets() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let mut c = Client::start(ws.path(), Daemon::Off);
+    c.ok("workspace/buildTargets", json!({}));
+    let out = ws.path().join(".scpm/out");
+    let good = out.join("javalib@jvm");
+    fs::create_dir_all(&good).unwrap();
+    let fp = good.join("fingerprint");
+    fs::write(&fp, "keep until cleaned").unwrap();
+    let java = c.target("javalib@jvm");
+    let guard = scpm_build::compile::workspace_lock(ws.path()).unwrap();
+    let id = c.send_request("buildTarget/cleanCache", json!({"targets": [java]}));
+    c.notify("$/cancelRequest", json!({"id": id}));
+    assert_eq!(c.response(id)["error"]["code"], -32800);
+    assert!(fp.exists());
+    drop(guard);
+
+    // A file instead of a variant directory makes removal fail even as root.
+    fs::write(out.join("app@jvm-3"), "blocked").unwrap();
+    let app = c.target("app@jvm-3");
+    let partial = c.ok("buildTarget/cleanCache", json!({"targets": [app, java]}));
+    assert_eq!(partial["cleaned"], false, "{partial}");
+    assert!(partial["message"].as_str().unwrap().contains("app@jvm-3"), "{partial}");
+    assert!(!fp.exists());
+    c.shutdown();
+}
+
+#[test]
 fn compile_publishes_and_clears_diagnostics_through_the_daemon() {
     if !prerequisites() {
         return;

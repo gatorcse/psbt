@@ -11,11 +11,11 @@ use scpm_model::diag::rel_slash_path;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
-use scpm_model::workspace::{self, Workspace};
+use scpm_model::workspace::{self, DeclarationOwner, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::InstallSummary;
 
-use super::{DepScope, DepsError, EditPlan, module_edit_path, select_target_modules, settings_manifest_path};
+use super::{DepScope, DepsError, EditLocation, EditPlan, select_edit_targets, settings_manifest_path};
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
@@ -33,7 +33,8 @@ pub struct RemoveOptions {
 #[serde(rename_all = "camelCase")]
 pub struct RemoveChange {
     pub file: String,
-    pub module: Option<String>,
+    #[serde(flatten)]
+    pub location: EditLocation,
     pub scope: String,
     pub coord: String,
 }
@@ -58,7 +59,7 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     }
     let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
-    let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
+    let targets = select_edit_targets(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scopes: Vec<DepScope> = match opts.scope {
         Some(s) => vec![s],
         None => DepScope::ALL.to_vec(),
@@ -68,24 +69,23 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
 
     for dep_name in &opts.dependencies {
         let mut removed_any = false;
-        for m in &targets {
-            let path = ws.root.join(workspace::module_file(m));
+        for target in &targets {
+            let path = ws.root.join(workspace::module_file(target.module));
             let mut text = plan.text(&path)?.to_owned();
             let parsed_mod = ws.parse_module_declarations(&path, &text)?;
             let mut removed_here = false;
             for &sc in &scopes {
-                let yaml_path = module_edit_path(opts.variant.as_deref(), sc.key());
-                let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
+                let yaml_path = target.path(sc);
                 // Check exact match or fallback `org:name` matching `org::name`.
-                let matched_keys = matching_dep_keys(&parsed_mod, opts.variant.as_deref(), sc, dep_name)?;
+                let matched_keys = matching_dep_keys(&parsed_mod, target.selector, sc, dep_name)?;
                 for key in matched_keys {
-                    if let Some(next) = yaml_edit::remove_entry(&text, &refs, &key)? {
+                    if let Some(next) = yaml_edit::remove_entry(&text, &yaml_path, &key)? {
                         text = next;
                         removed_here = true;
                         removed_any = true;
                         changes.push(RemoveChange {
                             file: rel_slash_path(&ws.root, &path),
-                            module: Some(m.name.clone()),
+                            location: target.location(),
                             scope: sc.key().to_string(),
                             coord: key,
                         });
@@ -97,10 +97,11 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
             }
         }
         if !removed_any {
-            let inherited_from_preset = targets.iter().any(|m| {
-                m.variants.iter().any(|v| {
-                    v.dependencies.iter().any(|d| d.coord.to_string() == *dep_name)
-                        || v.compiler_plugins.iter().any(|d| d.coord.to_string() == *dep_name)
+            let inherited_from_preset = targets.iter().flat_map(|t| &t.variants).any(|v| {
+                v.dependencies.iter().chain(&v.compiler_plugins).any(|d| {
+                    matches!(d.declaration.owner, DeclarationOwner::Preset(_))
+                        && scopes.iter().any(|sc| sc.key() == d.declaration.scope)
+                        && d.coord.to_string() == *dep_name
                 })
             });
             let hint = if inherited_from_preset {
@@ -248,7 +249,7 @@ fn prune_unused_catalog_entries(
             changed = true;
             changes.push(RemoveChange {
                 file: rel_slash_path(&ws.root, &settings_path),
-                module: None,
+                location: EditLocation::default(),
                 scope: "catalog".into(),
                 coord: key.clone(),
             });
@@ -265,7 +266,7 @@ fn prune_unused_catalog_entries(
                 changed = true;
                 changes.push(RemoveChange {
                     file: rel_slash_path(&ws.root, &settings_path),
-                    module: None,
+                    location: EditLocation::default(),
                     scope: format!("catalogs.{cat_name}"),
                     coord: key.clone(),
                 });

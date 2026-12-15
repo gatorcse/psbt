@@ -70,6 +70,31 @@ fn roots(ws: &Workspace) -> impl Iterator<Item = (&Variant, &Dependency)> {
     ws.variants().flat_map(|v| v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms).map(move |d| (v, d)))
 }
 
+/// An explicit `add --catalog` pin can change consumers outside the edited
+/// YAML blocks. Reusing the existing version or adding a new key is safe.
+pub(super) fn check_catalog_pin(
+    ws: &Workspace,
+    selected: &BTreeSet<&str>,
+    catalog: &str,
+    coord: &Coord,
+    version: &str,
+) -> Result<(), DepsError> {
+    for (v, dep) in roots(ws) {
+        if &dep.coord == coord
+            && let Some(VersionSource::Catalog { name, declared }) = dep.source.last()
+            && name == catalog
+            && declared != version
+            && !selected.contains(v.id.as_str())
+        {
+            return Err(DepsError::Usage(format!(
+                "changing `{coord}` in catalog `{catalog}` would also affect excluded variant `{}`",
+                v.id
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Gather all consumers before filtering. A single module or even a single
 /// variant may use one catalog entry in several distinct classpaths.
 pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: &[String]) -> Vec<DepGroup> {
