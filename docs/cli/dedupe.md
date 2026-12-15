@@ -2,6 +2,10 @@
 
 Collapse divergent dependency versions across workspace declarations and evicted direct dependencies to a single unified exact version (respecting `versionScheme` compatibility unless `--force` is passed), then re-lock.
 
+With `-F`, only [module-owned versions](/guide/dependencies#which-version-will-change) can change. Omit the filter and use `--dry-run` to preview edits to shared versions and see all affected variants.
+
+When one version covers multiple Scala artifacts, scpm checks repository metadata for the proposed version on every artifact it would change. For a single artifact, scpm checks metadata if dependency resolution did not confirm the proposed version. These checks also run with `--no-install`.
+
 ## Examples
 
 ```bash

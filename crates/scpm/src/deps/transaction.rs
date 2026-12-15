@@ -11,7 +11,8 @@ use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install::{InstallGuard, InstallSummary};
 
-use super::{DepsError, check_cancelled};
+use super::update::UpdateChange;
+use super::{DepsError, check_cancelled, ownership};
 
 pub(super) struct CommitResult {
     pub(super) install: Option<InstallSummary>,
@@ -86,15 +87,35 @@ impl EditPlan {
         Ok(())
     }
 
-    /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
-    /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
-    /// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
-    /// can refresh IDE files outside `deps`.
+    /// Check the same in-memory proposal for dry runs and real writes.
+    pub(super) fn verify_versions(&self, ws: &Workspace, changes: &[UpdateChange]) -> Result<(), DepsError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let proposed =
+            workspace::reload_from(ws, |path| self.text(path).map(str::to_owned).map_err(std::io::Error::other))?;
+        ownership::verify_versions(ws, &proposed, changes)
+    }
+
     pub(super) fn commit(
         self,
         workspace: &Workspace,
         no_install: bool,
         cancel: Option<&AtomicBool>,
+    ) -> Result<CommitResult, DepsError> {
+        self.commit_versions(workspace, no_install, cancel, &[])
+    }
+
+    /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
+    /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
+    /// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
+    /// can refresh IDE files outside `deps`.
+    pub(super) fn commit_versions(
+        self,
+        workspace: &Workspace,
+        no_install: bool,
+        cancel: Option<&AtomicBool>,
+        changes: &[UpdateChange],
     ) -> Result<CommitResult, DepsError> {
         check_cancelled(cancel)?;
         let ws_root = &workspace.root;
@@ -112,6 +133,9 @@ impl EditPlan {
             }
             check_cancelled(cancel)?;
             let ws = workspace::load(ws_root)?;
+            if !changes.is_empty() {
+                ownership::verify_versions(workspace, &ws, changes)?;
+            }
             let graph = Graph::build(&ws)?;
             check_cancelled(cancel)?;
             if no_install {

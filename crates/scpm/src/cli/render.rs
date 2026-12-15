@@ -369,20 +369,21 @@ pub(super) fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()>
     }
     let mut out = io::stdout().lock();
     if report.changes.is_empty() {
-        writeln!(out, "All selected dependencies are up to date")?;
+        writeln!(out, "No dependency versions changed")?;
         return out.flush();
     }
     let prefix = if report.dry_run { "Dry run: would update" } else { "Updated" };
     for c in &report.changes {
         writeln!(
             out,
-            "{prefix} {} {} → {} in {} ({}, {})",
+            "{prefix} {} {} → {} in {} ({}, {}) for {}",
             c.coord,
             c.from,
             c.to,
             c.file,
             c.source,
-            scpm_model::version_scheme::scheme_name(c.version_scheme)
+            scpm_model::version_scheme::scheme_name(c.version_scheme),
+            c.variants.join(", ")
         )?;
     }
     if let Some(s) = &report.install {
@@ -432,12 +433,21 @@ pub(super) fn print_dedupe(report: &crate::deps::DedupeReport) -> io::Result<()>
     }
     let mut out = io::stdout().lock();
     if report.changes.is_empty() && report.conflicts.is_empty() {
-        writeln!(out, "No duplicate or divergent dependency versions found")?;
+        writeln!(out, "No versions to unify within the selection")?;
         return out.flush();
     }
     let prefix = if report.dry_run { "Would unify" } else { "Unified" };
     for c in &report.changes {
-        writeln!(out, "{prefix} {} {} → {} in {} ({})", c.coord, c.from, c.to, c.file, c.source)?;
+        writeln!(
+            out,
+            "{prefix} {} {} → {} in {} ({}) for {}",
+            c.coord,
+            c.from,
+            c.to,
+            c.file,
+            c.source,
+            c.variants.join(", ")
+        )?;
     }
     for c in &report.conflicts {
         writeln!(out, "conflict: {}", c.message)?;
