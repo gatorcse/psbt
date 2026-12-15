@@ -1,0 +1,25 @@
+docs/guide/dependencies.md
+  s_c342b3a1d73b23::t_7476abead694e9 142
+crates/scpm/tests/integration/deps/variants.rs
+  s_c342b3a1d73b23::t_71f18e47aa23e2 160-161
+  s_c342b3a1d73b23::t_7476abead694e9 141-159,162-163
+  s_c342b3a1d73b23::t_c235fcdd27a8a1 140
+crates/scpm/src/deps/add.rs
+  s_c342b3a1d73b23::t_7476abead694e9 83
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "343822ca7c8d8b64e33fadd092a9d61017e5ed2c",
+  "prompts": {},
+  "sessions": {
+    "s_c342b3a1d73b23": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2773c-8675-72c1-a1ce-66554a417116",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
