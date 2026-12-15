@@ -470,7 +470,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
 pub(super) fn bsp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    match scpm_ide::bsp::serve(start, use_daemon) {
+    match scpm_bsp::serve(start, use_daemon) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
         Err(e) => Err(Failure::command(e.to_string())),

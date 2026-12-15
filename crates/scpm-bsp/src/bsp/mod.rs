@@ -32,6 +32,7 @@ use scpm_build::testing::CancelToken;
 use scpm_build::worker_slot::WorkerSlot;
 use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, uri_to_path};
+use scpm_ide::BSP_VERSION;
 use scpm_jvm::rpc::error_reply;
 use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace;
@@ -45,8 +46,6 @@ mod targets;
 use model::{LoadFailure, Model};
 use protocol::read_message;
 use targets::main_classes;
-
-pub use crate::BSP_VERSION;
 
 pub(super) const PARSE_ERROR: i64 = -32700;
 pub(super) const INVALID_REQUEST: i64 = -32600;
@@ -108,7 +107,7 @@ enum Dispatch {
     Exit,
 }
 
-pub struct Server {
+struct Server {
     start: Mutex<PathBuf>,
     client_root: Mutex<Option<PathBuf>>,
     out: Out,
@@ -147,11 +146,12 @@ pub struct Server {
 }
 
 impl Server {
-    pub fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
+    #[cfg(test)]
+    fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
         Self::with_daemon(start, out, scpm_jvm::daemon::enabled())
     }
 
-    pub fn with_daemon(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
+    fn with_daemon(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
         Server {
             start: Mutex::new(start),
             client_root: Mutex::new(None),
@@ -180,7 +180,7 @@ impl Server {
         }
     }
 
-    pub fn serve(self, input: impl Read + Send) -> io::Result<i32> {
+    fn serve(self, input: impl Read + Send) -> io::Result<i32> {
         let server = Arc::new(self);
         let mut reader = BufReader::new(input);
         {

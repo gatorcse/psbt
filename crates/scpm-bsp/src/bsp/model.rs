@@ -6,11 +6,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::ide;
 use scpm_build::toolchain::{Toolchain, compiler_options};
 use scpm_fs::fs_util::sha256_hex;
 use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, file_uri};
+use scpm_ide::ide;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{ClasspathKind, LOCK_FILE, ProjectedLock};
 use scpm_model::workspace::{self, Variant, Workspace};
@@ -314,9 +314,7 @@ fn load_model(
     ws.warnings.iter().for_each(|w| warn(w.clone()));
     summary.warnings.iter().for_each(|w| warn(w.clone()));
     if !scpm_fs::fs_util::in_ci() {
-        // Not the native IntelliJ files: rewriting them while IntelliJ imports over BSP fights it.
-        let what = ide::RefreshOptions { idea: false };
-        ide::refresh_with(&ws, &lock, what).warnings.into_iter().for_each(warn);
+        ide::refresh_during_bsp_import(&ws, &lock).warnings.into_iter().for_each(warn);
     }
     let tc = Toolchain::new(&ws, &lock).map_err(|e| transient(e.to_string()))?;
     let java_home = scpm_jvm::jdk::java_home();

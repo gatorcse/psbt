@@ -72,6 +72,11 @@ pub fn refresh(ws: &Workspace, lock: &ProjectedLock) -> Refreshed {
     refresh_with(ws, lock, RefreshOptions { idea: true })
 }
 
+/// Refresh managed files without rewriting IntelliJ's native project while it imports over BSP.
+pub fn refresh_during_bsp_import(ws: &Workspace, lock: &ProjectedLock) -> Refreshed {
+    refresh_with(ws, lock, RefreshOptions { idea: false })
+}
+
 /// Refreshes IDE files after a dependency command and appends any warnings to `install` and
 /// `warnings`.
 pub fn refresh_for_report(
@@ -91,13 +96,13 @@ pub fn refresh_for_report(
 
 /// Which IDE files [`refresh_with`] may touch.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct RefreshOptions {
+struct RefreshOptions {
     /// The native IntelliJ files (`scpm bsp` leaves them alone: IntelliJ imports over BSP then).
-    pub idea: bool,
+    idea: bool,
 }
 
 /// [`refresh`], optionally leaving the IntelliJ files alone.
-pub(crate) fn refresh_with(ws: &Workspace, lock: &ProjectedLock, what: RefreshOptions) -> Refreshed {
+fn refresh_with(ws: &Workspace, lock: &ProjectedLock, what: RefreshOptions) -> Refreshed {
     let mut out = Refreshed::default();
     match bsp::refresh(&ws.root) {
         Ok(true) => out.written.push(bsp::CONNECTION_FILE.to_string()),
