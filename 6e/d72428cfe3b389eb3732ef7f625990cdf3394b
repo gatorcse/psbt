@@ -1,0 +1,48 @@
+crates/scpm/tests/integration/deps.rs
+  s_c342b3a1d73b23::t_147a02eb4cf71f 18-24,28-29
+  s_c342b3a1d73b23::t_e0970542cfe0d1 25-27
+crates/scpm/src/deps/add.rs
+  s_c342b3a1d73b23::t_75bc4c9f6f43b6 16,21-22,42-43,71,120-121,127,131,140,192,206-207,209,213,255,259-260,264
+  s_c342b3a1d73b23::t_c0c66b0a12d15d 83-92
+crates/scpm/src/mcp/schema.rs
+  s_c342b3a1d73b23::t_c4a21d099eeb0b 57-64,100,103,111,113
+crates/scpm/src/deps/ownership.rs
+  s_c342b3a1d73b23::t_c0c66b0a12d15d 73-97
+docs/cli/remove.md
+  s_c342b3a1d73b23::t_c4a21d099eeb0b 5-6
+crates/scpm/src/cli/render.rs
+  s_c342b3a1d73b23::t_75bc4c9f6f43b6 335-342,351,366
+crates/scpm/src/deps/mod.rs
+  s_c342b3a1d73b23::t_c0c66b0a12d15d 287,300
+  s_c342b3a1d73b23::t_bff7b8d81cbc91 188-224,229-237,239-260,262-264,268-270,273-275,277-283,285,302
+  s_c342b3a1d73b23::t_c04a2a884cc5d8 31,34
+crates/scpm/tests/integration/deps/ownership.rs
+  s_c342b3a1d73b23::t_147a02eb4cf71f 6
+docs/cli/add.md
+  s_c342b3a1d73b23::t_c4a21d099eeb0b 5-6
+crates/scpm/src/deps/remove.rs
+  s_c342b3a1d73b23::t_75bc4c9f6f43b6 14,18,36-37,62,72-73,78,80,82,88,100-104,252,269
+docs/guide/dependencies.md
+  s_c342b3a1d73b23::t_c4a21d099eeb0b 132-135,137-143
+  s_c342b3a1d73b23::t_657b51d2b589ca 136
+crates/scpm/tests/integration/deps/variants.rs
+  s_c342b3a1d73b23::t_e0970542cfe0d1 89-90,165,172-173,177
+  s_c342b3a1d73b23::t_c2771e1ff416dc 108-158
+  s_c342b3a1d73b23::t_147a02eb4cf71f 1-88,91-107,159-164,166-171,174-176,178-181
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6ed72428cfe3b389eb3732ef7f625990cdf3394b",
+  "prompts": {},
+  "sessions": {
+    "s_c342b3a1d73b23": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2773c-8675-72c1-a1ce-66554a417116",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
