@@ -715,7 +715,11 @@ fn mcp_diagnostics_pages_only_current_variants_without_building() {
             {"task":"a@jvm#test-compile","severity":"warning","file":"src/A.java","message":"third"},
             {"task":"a@jvm#test-compile","severity":"error","file":"src/OtherA.java","message":"other"}
         ]);
-        fs::write(out.join("a@jvm/test-fingerprint.diagnostics.json"), tests.to_string()).unwrap();
+        let source = ws.path().join("a/src/test/java/T.java");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(&source, "class T {}").unwrap();
+        let cache = out.join("a@jvm/test-fingerprint.diagnostics.json");
+        fs::write(&cache, tests.to_string()).unwrap();
         let removed = out.join("old@jvm");
         fs::create_dir(&removed).unwrap();
         let stale = r#"[{"task":"old@jvm#compile","file":"old.java","message":"removed","severity":"error"}]"#;
@@ -747,6 +751,13 @@ fn mcp_diagnostics_pages_only_current_variants_without_building() {
         assert_eq!(rest["diagnostics"][0]["message"], "b");
         assert_eq!(rest["diagnostics"][0]["actions"][0]["title"], "fix");
         assert_eq!(rest["diagnostics"][1]["message"], "third");
+        // The cache stays on disk until the next build, but the target is already gone.
+        fs::remove_file(source).unwrap();
+        let main = query(4, json!({}));
+        assert_eq!(main["total"], 2, "{main}");
+        assert_eq!(main["diagnostics"][0]["message"], "a");
+        assert_eq!(main["diagnostics"][1]["message"], "b");
+        assert_eq!(fs::read_to_string(&cache).unwrap(), tests.to_string());
         assert!(mcp.finish().success());
         assert!(!ws.path().join("scpm-lock.yaml").exists());
         assert!(!out.join(".lock").exists());

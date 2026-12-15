@@ -2,10 +2,11 @@
 
 use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use scpm_model::out_layout::VariantOut;
+use scpm_model::workspace::Variant;
 
 use crate::report::Diagnostic;
 
@@ -13,6 +14,21 @@ use crate::report::Diagnostic;
 /// Missing or unreadable caches (including malformed JSON) contribute no diagnostics.
 pub fn read_cached_diagnostics(out: &VariantOut, test: bool) -> Vec<Diagnostic> {
     fs::read(out.diagnostics_for(test)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Read both scopes without waiting for the next compile to clean up orphaned test output.
+pub fn variant_diagnostics(root: &Path, variant: &Variant) -> Vec<Diagnostic> {
+    let out = VariantOut::new(root, &variant.id);
+    let mut diagnostics = read_cached_diagnostics(&out, false);
+    let tests = read_cached_diagnostics(&out, true);
+    // Scan only when there are test diagnostics to show. An unreadable source
+    // directory is not evidence that the last test disappeared.
+    if tests.is_empty() || crate::compile::source_files(root, &variant.test_sources).is_ok_and(|files| files.is_empty())
+    {
+        return diagnostics;
+    }
+    diagnostics.extend(tests);
+    diagnostics
 }
 
 /// Files invalidated when a target is cleaned or loses its last source.
