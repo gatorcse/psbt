@@ -175,7 +175,9 @@ fn remove_hint_only_mentions_inherited_dependencies_in_the_target_scope_and_vari
             .unwrap();
         assert_eq!(out.status.code(), Some(2), "{out:?}");
         let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(error_message(&doc, "usage").contains("inherited from a preset"), hint, "{doc}");
+        let message = error_message(&doc, "usage");
+        assert!(message.contains("`org.fix:lib` is not declared in the selected module"), "{doc}");
+        assert_eq!(message.contains("inherited from a preset"), hint, "{doc}");
     }
 }
 
