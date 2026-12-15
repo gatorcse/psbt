@@ -13,18 +13,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::compile::{self, CompileError};
+use crate::compile;
 use crate::report::{Event, Reporter, TaskStatus, TestCase, TestFailure, plain_text};
-use crate::toolchain::Toolchain;
-use crate::worker_slot::WorkerHandle;
+use crate::session::BuildSession;
+use crate::toolchain::{CompileError, Toolchain, runtime_classpath, runtime_classpath_unchecked};
 use scpm_jvm::rpc::test_runner::{DiscoverParams, DiscoverResult, RunParams, RunResult, RunStatus, TestEvent};
 use scpm_jvm::worker::{self, Worker};
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
 use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::Variant;
-
-pub use crate::toolchain::{runtime_classpath, runtime_classpath_unchecked};
 
 /// Cancellation handle for a single test run: tracks the cancellation flag and the test JVMs
 /// spawned for that run so cancelling kills only that run's workers and prevents starting more.
@@ -126,31 +124,17 @@ pub enum CompileAndTestOutcome {
     NoFilteredMatch,
 }
 
-/// Worker lifetime policy for [`compile_and_test`].
-#[derive(Clone, Copy)]
-pub enum CompileWorker<'a> {
-    /// Reuses an existing shared slot handle across calls (leaves it alive afterwards).
-    Shared(&'a WorkerHandle<'a>),
-    /// Creates a one-shot handle for this compile and shuts it down before running tests.
-    OneShot { use_daemon: bool },
-}
-
 /// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
 ///
 /// Clears stale JUnit reports for `selected` before compiling so any subsequent failure leaves
-/// no passing report from an earlier run. For [`CompileWorker::OneShot`], creates a temporary
-/// [`WorkerHandle`] and shuts it down before running tests; if `ws_lock` is provided and
-/// `opts.debug` is set, releases it before spawning suspended debug JVMs.
-#[allow(clippy::too_many_arguments)]
+/// no passing report from an earlier run. The worker detaches before tests begin.
 pub fn compile_and_test(
     tc: &Toolchain,
     graph: &Graph,
     selected: &BTreeSet<String>,
     opts: &TestOptions,
-    reporter: &Arc<Reporter>,
+    session: &mut BuildSession<'_>,
     cancel: &CancelToken,
-    worker: CompileWorker<'_>,
-    ws_lock: Option<std::fs::File>,
     on_helper: Option<fn(scpm_jvm::helpers::Helper)>,
 ) -> Result<CompileAndTestOutcome, CompileError> {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
@@ -168,29 +152,20 @@ pub fn compile_and_test(
     if let Some(notify) = on_helper {
         notify(scpm_jvm::helpers::Helper::CompileWorker);
     }
-    let compiled = match worker {
-        CompileWorker::Shared(h) => {
-            compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, h)
-        }
-        CompileWorker::OneShot { use_daemon } => {
-            let own = WorkerHandle::with_daemon(tc, reporter.clone(), use_daemon);
-            let res = compile::compile(tc, graph, selected, compile::Scope { tests: true, runtime: true }, &own);
-            // The compile worker isn't needed while tests run.
-            own.shutdown();
-            res
-        }
-    };
-    if !compiled? {
+    let scope = compile::Scope { tests: true, runtime: true };
+    let compiled = compile::compile(tc, graph, selected, scope, &session.worker(tc))?;
+    if !compiled {
         return Ok(CompileAndTestOutcome::Failed);
     }
     // Release the workspace build lock before spawning suspended debug test JVMs so other
     // commands in this workspace are not blocked while waiting for a debugger.
     if opts.debug {
-        drop(ws_lock);
+        session.release_for_debug();
     }
     if variants.is_empty() {
         return Ok(if filtered { CompileAndTestOutcome::NoFilteredMatch } else { CompileAndTestOutcome::NoTests });
     }
+    let reporter = session.reporter();
     let ok = run_tests(tc, &variants, &runner_cp, opts, reporter, cancel);
     if filtered && reporter.tests_run() == 0 {
         return Ok(CompileAndTestOutcome::NoFilteredMatch);

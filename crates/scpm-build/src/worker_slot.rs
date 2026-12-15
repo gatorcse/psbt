@@ -326,33 +326,44 @@ impl WorkerSlot {
 pub struct WorkerHandle<'a> {
     tc: &'a Toolchain<'a>,
     pub(crate) reporter: Arc<Reporter>,
-    slot: Arc<WorkerSlot>,
-    owned: bool,
+    slot: Slot<'a>,
     /// Why the worker couldn't start (not retried within one command).
     failed: Mutex<Option<String>>,
 }
 
+enum Slot<'a> {
+    Owned(Box<WorkerSlot>),
+    Borrowed(&'a WorkerSlot),
+}
+
+impl std::ops::Deref for Slot<'_> {
+    type Target = WorkerSlot;
+
+    fn deref(&self) -> &WorkerSlot {
+        match self {
+            Self::Owned(slot) => slot,
+            Self::Borrowed(slot) => slot,
+        }
+    }
+}
+
 impl<'a> WorkerHandle<'a> {
-    /// A worker that lives only for this command, using [`scpm_jvm::daemon::enabled`].
-    pub fn new(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>) -> Self {
-        Self::with_daemon(tc, reporter, scpm_jvm::daemon::enabled())
+    pub(crate) fn owned(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, use_daemon: bool) -> Self {
+        Self::attach(tc, reporter, Slot::Owned(Box::new(WorkerSlot::new(use_daemon))))
     }
 
-    /// A worker that lives only for this command, using the shared daemon only when `use_daemon` is true.
-    pub fn with_daemon(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, use_daemon: bool) -> Self {
-        Self::shared(tc, reporter, Arc::new(WorkerSlot::new(use_daemon)), true)
+    pub(crate) fn borrowed(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, slot: &'a WorkerSlot) -> Self {
+        Self::attach(tc, reporter, Slot::Borrowed(slot))
     }
 
-    /// Uses `slot`'s worker (starting it if needed); leaves it running afterwards unless
-    /// `owned`.
-    pub fn shared(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, slot: Arc<WorkerSlot>, owned: bool) -> Self {
+    fn attach(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, slot: Slot<'a>) -> Self {
         {
             let mut route = scpm_fs::lock(&slot.route);
             route.reporter = Some(reporter.clone());
             route.root = tc.ws.root.clone();
         }
         slot.begin_command();
-        WorkerHandle { tc, reporter, slot, owned, failed: Mutex::new(None) }
+        WorkerHandle { tc, reporter, slot, failed: Mutex::new(None) }
     }
 
     fn get(&self) -> Result<Arc<Worker>, String> {
@@ -383,10 +394,12 @@ impl<'a> WorkerHandle<'a> {
             reply => reply,
         }
     }
+}
 
-    pub fn shutdown(self) {
+impl Drop for WorkerHandle<'_> {
+    fn drop(&mut self) {
         scpm_fs::lock(&self.slot.route).reporter = None;
-        if self.owned {
+        if matches!(self.slot, Slot::Owned(_)) {
             self.slot.shutdown();
         }
     }
@@ -395,6 +408,34 @@ impl<'a> WorkerHandle<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_exit_detaches_the_reporter_and_reuses_the_slot() {
+        use crate::session::BuildSession;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join("scpm.yaml"), "name: app\nscala: none\n").unwrap();
+        let ws = scpm_model::workspace::load(root).unwrap();
+        let lock = scpm_model::lockfile::Lockfile::default().project("linux-x86_64").unwrap();
+        let tc = Toolchain::with_cache(&ws, &lock, root).unwrap();
+        let slot = WorkerSlot::new(false);
+        let cancel = AtomicBool::new(false);
+        {
+            let mut session = BuildSession::shared(root, "compile", &slot, &cancel).unwrap().unwrap();
+            let _worker = session.worker(&tc);
+            assert!(scpm_fs::lock(&slot.route).reporter.is_some());
+        }
+        assert!(scpm_fs::lock(&slot.route).reporter.is_none());
+        let mut session = BuildSession::shared(root, "test", &slot, &cancel).unwrap().unwrap();
+        let reporter = session.reporter().clone();
+        let worker = session.worker(&tc);
+        assert!(Arc::ptr_eq(scpm_fs::lock(&slot.route).reporter.as_ref().unwrap(), &reporter));
+        drop(worker);
+        cancel.store(true, Ordering::SeqCst);
+        assert!(!session.finish(Ok(true)).ok(), "late success after cancellation");
+        assert!(scpm_fs::lock(&slot.route).reporter.is_none());
+    }
 
     #[test]
     fn a_cancelled_slot_starts_no_worker() {

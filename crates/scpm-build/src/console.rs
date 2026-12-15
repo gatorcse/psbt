@@ -4,9 +4,8 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::compile::CompileError;
 use crate::toolchain::{
-    Toolchain, compiler_options, existing_resource_dirs, push_classpath_entry, verify_required_paths,
+    CompileError, Toolchain, compiler_options, existing_resource_dirs, push_classpath_entry, verify_required_paths,
 };
 use scpm_jvm::worker::{self, Java};
 use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};

@@ -3,15 +3,16 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
 use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
 use scpm_api::{ErrorKind, compile_error};
 use scpm_build::compile;
-use scpm_build::report::{Event, Mode, Reporter, RunError};
+use scpm_build::report::{Mode, RunError};
+use scpm_build::session::{BuildOutcome, BuildSession};
 use scpm_build::testing;
+use scpm_build::toolchain::{Toolchain, runtime_classpath};
 use scpm_ide::ide;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
@@ -38,23 +39,13 @@ pub(super) fn compile(
     selectors.extend(targets);
     let selected = filter::select(&ws, &graph, &selectors, &super::invocation_dir(start)?)?;
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let _guard = compile::workspace_lock(&ws.root)?;
-    let started = std::time::Instant::now();
-    let run_id = super::new_run_id();
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
-    reporter.emit(Event::RunStart { run: run_id, command: "compile".into() });
-    let result = compile::Toolchain::new(&ws, &lock).and_then(|tc| {
+    let mut session = BuildSession::start(&ws.root, "compile", Mode::detect(json), use_daemon)?;
+    let result = Toolchain::new(&ws, &lock).and_then(|tc| {
         report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-        let handle = compile::WorkerHandle::with_daemon(&tc, reporter.clone(), use_daemon);
-        let result = compile::compile(&tc, &graph, &selected, compile::Scope { tests, runtime: false }, &handle);
-        handle.shutdown();
-        result
+        let scope = compile::Scope { tests, runtime: false };
+        compile::compile(&tc, &graph, &selected, scope, &session.worker(&tc))
     });
-    let elapsed = started.elapsed().as_millis() as u64;
-    let ok = matches!(result, Ok(true));
-    let error = result.err().map(compile_error);
-    reporter.finish("compile", ok, elapsed, error.as_ref());
-    reported_outcome(ok, error)
+    reported_outcome(session.finish(result.map_err(compile_error)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -106,11 +97,7 @@ pub(super) fn test(
         );
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let ws_lock = compile::workspace_lock(&ws.root)?;
-    let started = std::time::Instant::now();
-    let run_id = super::new_run_id();
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
-    reporter.emit(Event::RunStart { run: run_id, command: "test".into() });
+    let mut session = BuildSession::start(&ws.root, "test", Mode::detect(json), use_daemon)?;
     let opts = testing::TestOptions {
         filters: suites,
         test_names: tests,
@@ -121,17 +108,16 @@ pub(super) fn test(
         extra_jvm_options,
         debug: debug.is_some(),
     };
-    let (ok, error) = compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, use_daemon, Some(ws_lock));
-    reporter.finish("test", ok, started.elapsed().as_millis() as u64, error.as_ref());
-    reported_outcome(ok, error)
+    let result = compile_and_test(&ws, &graph, &lock, &selected, &opts, &mut session);
+    reported_outcome(session.finish(result))
 }
 
-/// The reporter already emitted the summary. Only the exit status remains.
-fn reported_outcome(ok: bool, error: Option<RunError>) -> Result<(), Failure> {
-    match error {
-        Some(error) => Err(Failure::Exit(super::error_exit(error.kind))),
-        None if !ok => Err(Failure::Silent),
-        None => Ok(()),
+fn reported_outcome(outcome: BuildOutcome) -> Result<(), Failure> {
+    outcome.render();
+    match outcome.result {
+        Err(error) => Err(Failure::Exit(super::error_exit(error.kind))),
+        Ok(false) => Err(Failure::Silent),
+        Ok(true) => Ok(()),
     }
 }
 
@@ -167,25 +153,19 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
             }
         }
     };
-    // Held until the run's log is written, as for `compile` and `test`, so another command in this
-    // checkout never builds or writes `.scpm/runs` at the same time; a failed install's summary is
-    // written under it too.
-    let _guard = compile::workspace_lock(&ws.root)?;
-    let run_id = super::new_run_id();
-    let reporter = Arc::new(Reporter::new(Mode::detect(json), &ws.root, &run_id));
-    reporter.emit(Event::RunStart { run: run_id, command: "ci".into() });
+    let mut session = BuildSession::start(&ws.root, "ci", Mode::detect(json), use_daemon)?;
+    session.include_setup_since(started);
     let opts =
         testing::TestOptions { timeout: (timeout > 0).then(|| Duration::from_secs(timeout)), ..Default::default() };
-    let (ok, error) = match installed {
-        Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &reporter, use_daemon, None),
+    let result = match installed {
+        Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &mut session),
         Err(err) => {
             // As a run that gets as far as testing does: no report is left from before.
             testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-            (false, Some(err))
+            Err(err)
         }
     };
-    reporter.finish("ci", ok, started.elapsed().as_millis() as u64, error.as_ref());
-    reported_outcome(ok, error)
+    reported_outcome(session.finish(result))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,7 +192,7 @@ pub(super) fn run_main(
     } else {
         super::ensure_installed(&ws, &graph, frozen)?.0
     };
-    let tc = compile::Toolchain::new(&ws, &lock)?;
+    let tc = Toolchain::new(&ws, &lock)?;
     let v = ws.variant(&id).expect("selected ids exist");
     compile_variant_for_launch(
         &tc,
@@ -272,22 +252,16 @@ pub(super) fn console(
         return Err(Failure::usage(format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id)));
     }
     let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let tc = compile::Toolchain::new(&ws, &lock)?;
-    {
-        let _guard = compile::workspace_lock(&ws.root)?;
-        // Build output goes to stderr only; stdout and stdin belong to the REPL.
-        report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-        let run_id = super::new_run_id();
-        let reporter = Arc::new(Reporter::new(Mode::Text, &ws.root, &run_id));
-        let handle = compile::WorkerHandle::with_daemon(&tc, reporter.clone(), use_daemon);
-        let target: BTreeSet<String> = [v.id.clone()].into();
-        let compiled = compile::compile(&tc, &graph, &target, compile::Scope { tests, runtime: true }, &handle);
-        // Stop the compile worker before the REPL starts.
-        handle.shutdown();
-        if !compiled? {
-            return Err(Failure::Silent);
-        }
-    }
+    let tc = Toolchain::new(&ws, &lock)?;
+    compile_variant_for_launch(
+        &tc,
+        &graph,
+        &v.id,
+        compile::Scope { tests, runtime: true },
+        "console",
+        false,
+        use_daemon,
+    )?;
     let mut extra_jvm_options = jvm_opts;
     if let Some(port) = debug {
         extra_jvm_options.push(testing::jdwp_option(port));
@@ -305,7 +279,7 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
         IdeTarget::MetalsV2 { output, write_importer, force, sources, frozen } => {
             let (ws, graph) = super::load_quiet(start)?;
             let lock = super::install_quietly(&ws, &graph, frozen)?;
-            let tc = compile::Toolchain::new(&ws, &lock)?;
+            let tc = Toolchain::new(&ws, &lock)?;
             let opts = ide::metals::Options {
                 output: output.map(|o| start.join(o)),
                 sources: sources.options(),
@@ -355,7 +329,7 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
         IdeTarget::Idea(args) => {
             let (ws, graph) = super::load_quiet(start)?;
             let lock = super::install_quietly(&ws, &graph, args.frozen)?;
-            let tc = compile::Toolchain::new(&ws, &lock)?;
+            let tc = Toolchain::new(&ws, &lock)?;
             let mut s =
                 ide::idea::generate(&tc, &ide::idea::Options { sources: args.sources.options(), force: args.force })
                     .map_err(|e| Failure::command(e.to_string()))?;
@@ -540,7 +514,7 @@ fn test_timeout(explicit: Option<u64>, debug: bool) -> Option<Duration> {
 
 #[allow(clippy::too_many_arguments)]
 fn compile_variant_for_launch(
-    tc: &compile::Toolchain,
+    tc: &Toolchain,
     graph: &Graph,
     variant_id: &str,
     scope: compile::Scope,
@@ -548,42 +522,22 @@ fn compile_variant_for_launch(
     json_on_error: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let _guard = compile::workspace_lock(&tc.ws.root)?;
-    let started = std::time::Instant::now();
-    // Build output goes to stderr only; stdout belongs to the launched program or `--print-command`.
-    let run_id = super::new_run_id();
-    let reporter = Arc::new(Reporter::new(Mode::Text, &tc.ws.root, &run_id));
-    if json_on_error {
-        reporter.emit(Event::RunStart { run: run_id, command: command.into() });
-    }
-    let handle = compile::WorkerHandle::with_daemon(tc, reporter.clone(), use_daemon);
+    // Task output goes to stderr. The child or preview owns stdout and must
+    // never be preceded by a build summary, even in GitHub Actions.
+    let mut session = BuildSession::start(&tc.ws.root, command, Mode::Text, use_daemon)?;
     report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
     let target: BTreeSet<String> = [variant_id.to_string()].into();
-    let compiled = compile::compile(tc, graph, &target, scope, &handle);
-    // Stop the compile worker handle before launching or printing the command.
-    handle.shutdown();
-    let elapsed = started.elapsed().as_millis() as u64;
-    match compiled {
-        Ok(true) => {
-            if json_on_error {
-                reporter.finish(command, true, elapsed, None);
-            }
-            Ok(())
-        }
+    let compiled = compile::compile(tc, graph, &target, scope, &session.worker(tc));
+    let outcome = session.finish(compiled.map_err(compile_error));
+    match outcome.result {
+        Ok(true) => Ok(()),
         Ok(false) => {
             if json_on_error {
-                let doc = reporter.finish(command, false, elapsed, None);
-                render::print_json(&doc)?;
+                render::print_json(&outcome.summary())?;
             }
             Err(Failure::Silent)
         }
-        Err(e) => {
-            let err = compile_error(e);
-            if json_on_error {
-                reporter.finish(command, false, elapsed, Some(&err));
-            }
-            Err(Failure::Report(err))
-        }
+        Err(error) => Err(Failure::Report(error)),
     }
 }
 
@@ -602,7 +556,7 @@ fn print_test_command(
     json: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let tc = compile::Toolchain::new(ws, lock)?;
+    let tc = Toolchain::new(ws, lock)?;
     let variants = testing::with_tests(&tc, selected)?;
     let [v] = variants.as_slice() else {
         if variants.is_empty() {
@@ -627,7 +581,7 @@ fn print_test_command(
         use_daemon,
     )?;
     let mut classpath = runner_cp;
-    classpath.extend(testing::runtime_classpath(&tc, v, true)?);
+    classpath.extend(runtime_classpath(&tc, v, true)?);
     let java = scpm_jvm::worker::java().map_err(|e| Failure::command(e.to_string()))?;
     let joined = std::env::join_paths(&classpath).map_err(|e| Failure::command(e.to_string()))?;
     let mut cmd_args = v.jvm_options.clone();
@@ -659,48 +613,34 @@ fn print_test_command(
 /// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the
 /// runtime classpath), then runs the tests of those that have any (JUnit reports included).
 /// Returns whether everything passed, and an error for the summary that isn't a task result.
-#[allow(clippy::too_many_arguments)]
 fn compile_and_test(
     ws: &Workspace,
     graph: &Graph,
     lock: &ProjectedLock,
     selected: &BTreeSet<String>,
     opts: &testing::TestOptions,
-    reporter: &Arc<Reporter>,
-    use_daemon: bool,
-    ws_lock: Option<std::fs::File>,
-) -> (bool, Option<RunError>) {
-    let tc = match compile::Toolchain::new(ws, lock) {
+    session: &mut BuildSession,
+) -> Result<bool, RunError> {
+    let tc = match Toolchain::new(ws, lock) {
         Ok(tc) => tc,
         Err(e) => {
             // Toolchain setup failed (e.g., missing JDK); clear stale reports before returning.
             // On the normal path, `testing::compile_and_test` clears them first.
             testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-            return (false, Some(compile_error(e)));
+            return Err(compile_error(e));
         }
     };
     let cancel = testing::CancelToken::new();
-    match testing::compile_and_test(
-        &tc,
-        graph,
-        selected,
-        opts,
-        reporter,
-        &cancel,
-        testing::CompileWorker::OneShot { use_daemon },
-        ws_lock,
-        Some(report_helper_notice),
-    ) {
-        Ok(testing::CompileAndTestOutcome::Passed) => (true, None),
-        Ok(testing::CompileAndTestOutcome::Failed) => (false, None),
-        Ok(testing::CompileAndTestOutcome::NoTests) => {
+    match testing::compile_and_test(&tc, graph, selected, opts, session, &cancel, Some(report_helper_notice))
+        .map_err(compile_error)?
+    {
+        testing::CompileAndTestOutcome::Passed => Ok(true),
+        testing::CompileAndTestOutcome::Failed => Ok(false),
+        testing::CompileAndTestOutcome::NoTests => {
             eprintln!("no test sources in the selected modules");
-            (true, None)
+            Ok(true)
         }
-        Ok(testing::CompileAndTestOutcome::NoFilteredMatch) => {
-            (false, Some(RunError::new("no tests matched --suite / --test")))
-        }
-        Err(e) => (false, Some(compile_error(e))),
+        testing::CompileAndTestOutcome::NoFilteredMatch => Err(RunError::new("no tests matched --suite / --test")),
     }
 }
 

@@ -7,6 +7,7 @@
 pub mod compile;
 pub mod console;
 pub mod report;
+pub mod session;
 pub mod sources;
 pub mod testing;
 pub mod toolchain;

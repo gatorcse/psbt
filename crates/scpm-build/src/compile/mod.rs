@@ -26,8 +26,8 @@ use scpm_model::lockfile::ClasspathKind;
 use scpm_model::out_layout::{OutLayout, VariantOut};
 use scpm_resolve::install;
 
-pub use crate::toolchain::{CompileError, CompilerOptions, Toolchain, classes_dir, compiler_options};
-pub use crate::worker_slot::{WorkerHandle, WorkerSlot};
+use crate::toolchain::{CompileError, CompilerOptions, Toolchain, compiler_options};
+use crate::worker_slot::WorkerHandle;
 
 /// Holds `.scpm/out/.lock` for the duration of a build so two scpm commands in one workspace
 /// don't compile into the same directories at once.

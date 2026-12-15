@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use scpm_build::compile;
-use scpm_build::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
+use scpm_build::report::{Diagnostic, Event, Reporter, RunError, Severity, TaskStatus};
+use scpm_build::session::BuildSession;
 use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
 use scpm_build::toolchain::Toolchain;
 use scpm_build::worker_slot::WorkerHandle;
@@ -349,11 +350,11 @@ impl Server {
                 return Ok(STATUS_CANCELLED);
             }
             let model = self.model_fresh()?;
-            let Some(_ws_lock) = compile::workspace_lock_unless(&model.ws.root, flag).map_err(internal)? else {
+            let Some(mut session) = BuildSession::shared(&model.ws.root, title, &self.slot, flag).map_err(internal)?
+            else {
                 return Ok(STATUS_CANCELLED);
             };
-            let run = format!("{}-{}-bsp", now_millis(), std::process::id());
-            let reporter = Arc::new(Reporter::new(Mode::Quiet, &model.ws.root, &run));
+            let reporter = session.reporter().clone();
             let tasks = Arc::new(Tasks {
                 server: self.clone(),
                 model: model.clone(),
@@ -365,10 +366,8 @@ impl Server {
                 let tasks = tasks.clone();
                 reporter.set_listener(move |e| tasks.on(e));
             }
-            reporter.emit(Event::RunStart { run, command: title.to_string() });
-            let started = std::time::Instant::now();
             let result = Toolchain::new(&model.ws, &model.lock).map_err(|e| e.to_string()).and_then(|tc| {
-                let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
+                let handle = session.worker(&tc);
                 let build = Build {
                     server: self,
                     model: &model,
@@ -378,25 +377,21 @@ impl Server {
                     flag,
                     cancel: &test_cancel,
                 };
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&build)))
-                    .unwrap_or_else(|_| Err(format!("internal error in {title}")));
-                handle.shutdown();
-                result
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&build)))
+                    .unwrap_or_else(|_| Err(format!("internal error in {title}")))
             });
+            let outcome = session.finish(result.map_err(RunError::new));
             let cancelled = flag.load(Ordering::SeqCst);
-            let (ok, error) = match &result {
-                Ok(ok) => (*ok, None),
-                Err(e) => (false, Some(e.as_str())),
-            };
-            let run_error = error.map(scpm_build::report::RunError::new);
-            reporter.finish(title, ok, started.elapsed().as_millis() as u64, run_error.as_ref());
-            if let Some(e) = error.filter(|_| !cancelled) {
+            if let Err(error) = &outcome.result
+                && !cancelled
+            {
+                let e = &error.message;
                 self.log_message(MSG_ERROR, e.to_string(), Some(origin));
                 self.notify("build/showMessage", json!({"type": MSG_ERROR, "originId": origin, "message": e}));
             }
             let status = if cancelled {
                 STATUS_CANCELLED
-            } else if ok {
+            } else if outcome.ok() {
                 STATUS_OK
             } else {
                 STATUS_ERROR

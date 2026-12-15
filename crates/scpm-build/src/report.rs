@@ -5,9 +5,10 @@
 //! or a final JSON document.
 
 use std::fs::{self, File};
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -208,8 +209,7 @@ impl RunError {
 /// Collects events, writes the event log, and renders output.
 pub struct Reporter {
     mode: Mode,
-    log: Mutex<Option<File>>,
-    log_path: Option<PathBuf>,
+    log: Mutex<Option<RunLog>>,
     state: Mutex<State>,
     color: bool,
     /// Prefix that makes workspace-relative paths repository-relative for annotations.
@@ -232,21 +232,67 @@ struct State {
     compiled_sources: std::collections::HashMap<String, u64>,
 }
 
-impl Reporter {
-    pub fn new(mode: Mode, root: &Path, run: &str) -> Reporter {
+struct RunLog {
+    file: File,
+    dir: PathBuf,
+}
+
+impl RunLog {
+    fn create(root: &Path, id: &mut String) -> io::Result<Self> {
         let dir = root.join(".scpm/runs");
-        let log_path = dir.join(format!("{run}.ndjson"));
-        let log = fs::create_dir_all(&dir).ok().and_then(|()| File::create(&log_path).ok());
-        Reporter {
+        fs::create_dir_all(&dir)?;
+        // Multiple requests in a server can start in the same millisecond.
+        let base = id.len();
+        let mut suffix = 0;
+        loop {
+            let path = dir.join(format!("{id}.ndjson"));
+            match fs::OpenOptions::new().read(true).write(true).create_new(true).open(path) {
+                Ok(file) => return Ok(Self { file, dir }),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    suffix += 1;
+                    id.truncate(base);
+                    id.push_str(&format!("-{suffix}"));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn append(&mut self, event: &Event) -> io::Result<()> {
+        serde_json::to_writer(&mut self.file, event)?;
+        self.file.write_all(b"\n")
+    }
+
+    fn publish(mut self, end: &Event) -> io::Result<()> {
+        self.append(end)?;
+        // Never truncate the file a concurrent scpm://run/latest reader has open.
+        // Stream to a sibling temporary file so large test logs stay bounded.
+        self.file.rewind()?;
+        let mut next = tempfile::NamedTempFile::new_in(&self.dir)?;
+        io::copy(&mut self.file, &mut next)?;
+        // Preserve the run file's umask-derived permissions, as fs::copy did.
+        next.as_file().set_permissions(self.file.metadata()?.permissions())?;
+        next.persist(self.dir.join("latest.ndjson"))?;
+        Ok(())
+    }
+}
+
+impl Reporter {
+    pub(crate) fn start(mode: Mode, root: &Path, command: &str) -> Reporter {
+        let millis = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
+        let mut run = format!("{millis}-{}", std::process::id());
+        let log = RunLog::create(root, &mut run).ok();
+        let reporter = Reporter {
             mode,
             log: Mutex::new(log),
-            log_path: Some(log_path),
             state: Mutex::new(State::default()),
             color: mode == Mode::Text && io::stderr().is_terminal(),
             repo_prefix: repo_prefix(root),
             listener: Mutex::new(None),
             stream_logs: std::sync::atomic::AtomicBool::new(false),
-        }
+        };
+        reporter.emit(Event::RunStart { run, command: command.into() });
+        reporter
     }
 
     /// Text and GitHub modes both print human-readable progress to stderr.
@@ -268,9 +314,14 @@ impl Reporter {
         if let Some(f) = scpm_fs::lock(&self.listener).as_ref() {
             f(&event);
         }
-        if let Some(log) = scpm_fs::lock(&self.log).as_mut() {
-            let _ = serde_json::to_writer(&mut *log, &event);
-            let _ = log.write_all(b"\n");
+        {
+            let mut log = scpm_fs::lock(&self.log);
+            if let Some(active) = log.as_mut()
+                && active.append(&event).is_err()
+            {
+                // Logs are best effort. Never publish a truncated event stream.
+                *log = None;
+            }
         }
         let mut state = scpm_fs::lock(&self.state);
         match &event {
@@ -377,20 +428,37 @@ impl Reporter {
         format!("{loc}{sev}: {code}{}", d.message)
     }
 
-    /// Finishes the run: writes `latest.ndjson`, then the mode-specific summary. An `error`
-    /// (a command failure that isn't a task result) is part of the summary, so JSON output stays
-    /// a single document.
-    pub fn finish(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&RunError>) -> serde_json::Value {
-        self.emit(Event::RunEnd { ok, duration_ms });
-        drop(scpm_fs::lock(&self.log).take());
-        if let Some(path) = &self.log_path {
-            let _ = fs::copy(path, path.with_file_name("latest.ndjson"));
+    pub(crate) fn finish_log(&self, ok: bool, duration_ms: u64) {
+        // Seal the stream before appending its terminal event so a late
+        // observer or worker cannot append anything after run.end.
+        let end = Event::RunEnd { ok, duration_ms };
+        let log = scpm_fs::lock(&self.log).take();
+        if let Some(log) = log {
+            let _ = log.publish(&end);
         }
+        // Drop can be unwinding a failed listener. Never call it again then.
+        if !std::thread::panicking()
+            && let Some(listener) = scpm_fs::lock(&self.listener).as_ref()
+        {
+            listener(&end);
+        }
+    }
+
+    pub(crate) fn summary(
+        &self,
+        command: &str,
+        ok: bool,
+        duration_ms: u64,
+        error: Option<&RunError>,
+    ) -> serde_json::Value {
+        summary_doc(&scpm_fs::lock(&self.state), command, ok, duration_ms, error)
+    }
+
+    pub(crate) fn render_summary(&self, command: &str, ok: bool, duration_ms: u64, error: Option<&RunError>) {
         let state = scpm_fs::lock(&self.state);
         let errors = state.diagnostics.iter().filter(|d| d.severity == Severity::Error).count();
         let warnings = state.diagnostics.iter().filter(|d| d.severity == Severity::Warning).count();
         let tests = TestCounts::of(&state.tests);
-        let doc = summary_doc(&state, command, ok, duration_ms, error);
         match self.mode {
             Mode::Text | Mode::Github => {
                 if let Some(e) = error {
@@ -459,10 +527,12 @@ impl Reporter {
                 });
                 github::emit(&diags, &tests, &state.tasks, command, ok, run_error.as_ref())
             }
-            Mode::Json => println!("{}", serde_json::to_string_pretty(&doc).expect("json")),
+            Mode::Json => println!(
+                "{}",
+                serde_json::to_string_pretty(&summary_doc(&state, command, ok, duration_ms, error)).expect("json")
+            ),
             Mode::Text | Mode::Quiet => {}
         }
-        doc
     }
 }
 

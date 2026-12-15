@@ -111,8 +111,8 @@ impl From<scpm_api::InstallError> for Failure {
     }
 }
 
-impl From<scpm_build::compile::CompileError> for Failure {
-    fn from(e: scpm_build::compile::CompileError) -> Self {
+impl From<scpm_build::toolchain::CompileError> for Failure {
+    fn from(e: scpm_build::toolchain::CompileError) -> Self {
         Self::Report(scpm_api::compile_error(e))
     }
 }
@@ -373,12 +373,6 @@ pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Re
     let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
-}
-
-/// A sortable, unique id for a command run: `<unix millis>-<pid>`.
-pub(super) fn new_run_id() -> String {
-    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-    format!("{millis}-{}", std::process::id())
 }
 
 #[test]
