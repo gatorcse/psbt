@@ -320,8 +320,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
     let v = model.variant(&cfg.target);
     let is_test = cfg.mode == "test" || cfg.target.test;
     let kind = if is_test { ClasspathKind::TestRuntime } else { ClasspathKind::Runtime };
-    let vlock =
-        model.lock.variants.get(&v.id).ok_or_else(|| internal(install::InstallError::Stale(vec![v.id.clone()])))?;
+    let vlock = model.lock.variant(&v.id).ok_or_else(|| internal(install::InstallError::Stale(vec![v.id.clone()])))?;
 
     let mut modules = Vec::new();
     let mut unmanaged_entries = Vec::new();
@@ -389,7 +388,7 @@ fn build_debug_spec(model: &Model, tc: &Toolchain, cfg: &LaunchConfig) -> Rpc<De
         let Some(_org) = parts.next() else { continue };
         let Some(artifact_id) = parts.next() else { continue };
         let Some(version) = parts.next() else { continue };
-        let path = tc.file(key);
+        let path = tc.file(key).map_err(internal)?;
         let source_jar = sources::sources_module(key).and_then(|m| sources_map.get(&m)).map(|p| java_path(p));
         libraries.push(LibrarySpec {
             artifact_id: artifact_id.to_string(),
@@ -492,7 +491,7 @@ impl Server {
         let host = scpm_jvm::jdk::host().system.clone();
         let cache_dir = scpm_fs::cache::cache_dir();
         let results = scpm_resolve::resolver::Resolver::shared()
-            .resolve(machine, &[&req], std::slice::from_ref(&host), &model.lock.jdk, &repos, &cache_dir)
+            .resolve(machine, &[&req], std::slice::from_ref(&host), model.lock.jdk(), &repos, &cache_dir)
             .map_err(|e| e.to_string())?;
         let resolution = results.into_iter().next().ok_or("resolver returned no result")??;
         let mut paths = Vec::new();

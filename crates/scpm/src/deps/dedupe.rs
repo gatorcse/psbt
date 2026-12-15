@@ -1,21 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
 use serde::Serialize;
 
 use scpm_fs::cache;
 use scpm_model::config::{VersionConflictPolicy, VersionScheme};
-use scpm_model::coord::CrossKind;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version_scheme::{self, scheme_name};
 use scpm_model::workspace::Workspace;
 use scpm_resolve::install::{self, InstallSummary};
 
+use super::ownership::{DepGroup, collect_dep_groups};
 use super::update::{UpdateChange, apply_version_update};
-use super::{DeclTarget, DepGroup, DepsError, EditPlan, ResolverCtx, collect_dep_groups, collect_variant_metadata};
+use super::{DepsError, EditPlan, ResolverCtx, collect_variant_metadata, fetch_common_versions};
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupeOptions {
@@ -51,7 +51,35 @@ pub struct DedupeReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
+}
+
+/// Keep disjoint Scala binary lines independent. A shared declaration can
+/// connect several lines, so group by overlap, regardless of artifact order.
+#[derive(Default)]
+struct Bucket<'a> {
+    artifacts: BTreeSet<&'a String>,
+    groups: Vec<&'a DepGroup>,
+}
+
+fn buckets(groups: &[DepGroup]) -> impl Iterator<Item = Bucket<'_>> {
+    let mut by_coord = BTreeMap::<String, Vec<Bucket>>::new();
+    for group in groups {
+        let partitions = by_coord.entry(group.coord.to_string()).or_default();
+        let mut merged = Bucket::default();
+        for i in (0..partitions.len()).rev() {
+            if group.maven_modules.iter().any(|m| partitions[i].artifacts.contains(m)) {
+                let mut existing = partitions.remove(i);
+                existing.artifacts.append(&mut merged.artifacts);
+                existing.groups.append(&mut merged.groups);
+                merged = existing;
+            }
+        }
+        merged.artifacts.extend(&group.maven_modules);
+        merged.groups.push(group);
+        partitions.push(merged);
+    }
+    by_coord.into_values().flatten()
 }
 
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
@@ -59,7 +87,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
-    let groups = collect_dep_groups(&ws, &plan, &selected, &opts.dependencies)?;
+    let groups = collect_dep_groups(&ws, &selected, &opts.dependencies);
     if groups.is_empty() {
         return Ok(DedupeReport {
             ok: true,
@@ -81,28 +109,13 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let resolved_versions = meta.resolved_versions;
     let pom_schemes = meta.pom_schemes;
 
-    // Group by `(coord, scala_binary_bucket)` so Scala 3 (`_3`) and Scala 2.13 (`_2.13`)
-    // catalog/module ecosystems aren't conflated if a named catalog intentionally separates them.
-    let mut buckets: BTreeMap<(String, String), Vec<&DepGroup>> = BTreeMap::new();
-    for g in &groups {
-        let bucket_key = match g.coord.cross {
-            CrossKind::Java => String::new(),
-            CrossKind::Binary | CrossKind::Full => {
-                // Separate by the artifact name(s) in this declaration (e.g. `cats-core_3` vs `cats-core_2.13`).
-                if matches!(g.target, DeclTarget::Catalog(_)) && g.maven_modules.len() > 1 {
-                    "cross".to_string()
-                } else {
-                    g.maven_modules.iter().next().cloned().unwrap_or_default()
-                }
-            }
-        };
-        buckets.entry((g.coord.to_string(), bucket_key)).or_default().push(g);
-    }
-
+    let mut versions_cache = HashMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
     let mut conflicts: Vec<DedupeConflict> = Vec::new();
+    let mut skipped = false;
 
-    for ((coord_str, _), bucket) in buckets {
+    for Bucket { artifacts, groups: bucket } in buckets(&groups) {
+        let coord_str = bucket[0].coord.to_string();
         let mut versions: BTreeSet<String> = bucket.iter().map(|g| g.current.clone()).collect();
         for g in &bucket {
             for mm in &g.maven_modules {
@@ -141,9 +154,25 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         }
 
         for g in bucket {
-            if g.current != target {
-                apply_version_update(&ws, g, &target, scheme, &mut plan, &mut changes)?;
+            if g.current == target {
+                continue;
             }
+            if !opts.filter.is_empty() && !g.editable(&selected, !opts.dependencies.is_empty(), &mut warnings)? {
+                skipped = true;
+                continue;
+            }
+            // A failed graph lookup can leave a declared target unverified. Only
+            // skip metadata for a single artifact already resolved at this version.
+            let needs_metadata = artifacts.len() > 1
+                || g.maven_modules.iter().any(|mm| !resolved_versions.get(mm).is_some_and(|vs| vs.contains(&target)));
+            if needs_metadata && !fetch_common_versions(&rctx, &g.maven_modules, &mut versions_cache)?.contains(&target)
+            {
+                let modules = g.maven_modules.iter().cloned().collect::<Vec<_>>().join(", ");
+                return Err(DepsError::Command(format!(
+                    "cannot dedupe `{coord_str}` to {target}: version must be available for all affected artifacts ({modules})"
+                )));
+            }
+            apply_version_update(&ws, g, &target, scheme, &mut plan, &mut changes)?;
         }
     }
 
@@ -153,8 +182,9 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         return Err(DepsError::Command(format!("cannot dedupe incompatible versions:\n  {}", msgs.join("\n  "))));
     }
 
+    plan.verify_versions(&ws, &changes)?;
     if opts.check {
-        let ok = changes.is_empty() && conflicts.is_empty();
+        let ok = changes.is_empty() && conflicts.is_empty() && !skipped;
         return Ok(DedupeReport { ok, dry_run: true, changes, conflicts, install: None, warnings, refresh: None });
     }
     if opts.dry_run || changes.is_empty() {
@@ -168,7 +198,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
             refresh: None,
         });
     }
-    let committed = plan.commit(&ws, opts.no_install, None)?;
+    let committed = plan.commit_versions(&ws, opts.no_install, None, &changes)?;
     for c in &conflicts {
         warnings.push(c.message.clone());
     }

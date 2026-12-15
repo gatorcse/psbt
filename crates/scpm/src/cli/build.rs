@@ -15,7 +15,7 @@ use scpm_build::testing;
 use scpm_ide::ide;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 
 pub(super) fn compile(
@@ -152,7 +152,7 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
         Err(RunError::new(msg).in_file(ws.settings_file()))
     } else {
         match scpm_build::toolchain::ensure(&ws, &graph, true) {
-            Ok((lock, summary)) => {
+            Ok(scpm_resolve::install::Installed { lock, summary, .. }) => {
                 render::report_ensure(&summary);
                 Ok(lock)
             }
@@ -591,7 +591,7 @@ fn compile_variant_for_launch(
 fn print_test_command(
     ws: &Workspace,
     graph: &Graph,
-    lock: &Lockfile,
+    lock: &ProjectedLock,
     selected: &BTreeSet<String>,
     suites: Vec<String>,
     tests: Vec<String>,
@@ -663,7 +663,7 @@ fn print_test_command(
 fn compile_and_test(
     ws: &Workspace,
     graph: &Graph,
-    lock: &Lockfile,
+    lock: &ProjectedLock,
     selected: &BTreeSet<String>,
     opts: &testing::TestOptions,
     reporter: &Arc<Reporter>,

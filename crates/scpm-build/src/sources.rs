@@ -82,13 +82,22 @@ pub fn sources_jars(
     opts: SourcesOptions,
     warnings: &mut Vec<String>,
 ) -> (BTreeMap<String, PathBuf>, SourcesReport) {
-    let jars: BTreeMap<String, PathBuf> = keys.iter().filter(|k| is_jar(k)).map(|k| (k.clone(), tc.file(k))).collect();
+    let jars: BTreeMap<String, PathBuf> = keys
+        .iter()
+        .filter(|k| is_jar(k))
+        .filter_map(|k| match tc.file(k) {
+            Ok(path) => Some((k.clone(), path)),
+            Err(e) => {
+                warnings.push(e.to_string());
+                None
+            }
+        })
+        .collect();
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = scpm_resolve::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
-        let host = scpm_jvm::jdk::host().system.clone();
         scpm_resolve::resolver::Resolver::shared()
-            .sources(machine, modules, &host, &tc.lock.jdk, &repos, &cache)
+            .sources(machine, modules, tc.lock.system(), tc.lock.jdk(), &repos, &cache)
             .map_err(|e| e.to_string())
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };

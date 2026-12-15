@@ -31,7 +31,7 @@ use crate::version::ScalaVersion;
 use crate::yaml_blocks::{Blocks, parses_to, subset, subset_or_odd};
 
 /// A loaded, fully resolved workspace.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Workspace {
     #[serde(serialize_with = "ser_path")]
@@ -48,7 +48,7 @@ pub struct Workspace {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Module {
     pub name: String,
@@ -67,7 +67,7 @@ impl Module {
 }
 
 /// One buildable unit: a module on one platform with one Scala version.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Variant {
     /// `core@jvm-3`, or `core@jvm` for a Java-only module.
@@ -204,6 +204,40 @@ pub enum VersionSource {
     Catalog { name: String, declared: String },
 }
 
+/// The winning declaration of one external root in a variant. A catalog reference
+/// still belongs to this declaration, but its version belongs to the catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyDeclaration {
+    /// Workspace-relative manifest path.
+    pub file: PathBuf,
+    pub owner: DeclarationOwner,
+    pub selector: Option<String>,
+    /// Manifest map key, distinguishing e.g. plugins from provided dependencies.
+    pub scope: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DeclarationOwner {
+    Module,
+    Preset(String),
+    Workspace,
+}
+
+impl DependencyDeclaration {
+    /// YAML keys leading to the map containing this dependency's coordinate.
+    pub fn path(&self) -> Vec<&str> {
+        let mut keys = Vec::new();
+        if let DeclarationOwner::Preset(name) = &self.owner {
+            keys.extend(["presets", name.as_str()]);
+        }
+        if let Some(selector) = &self.selector {
+            keys.extend(["variants", selector.as_str()]);
+        }
+        keys.push(self.scope);
+        keys
+    }
+}
+
 /// An external (Maven) dependency.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -214,6 +248,8 @@ pub struct Dependency {
     pub version: String,
     /// Provenance chain from manifest declaration to concrete version.
     pub source: Vec<VersionSource>,
+    #[serde(skip)]
+    pub declaration: DependencyDeclaration,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,7 +383,20 @@ pub fn load(start: &Path) -> Result<Workspace, Diagnostics> {
 /// must plan against these bytes, not a second read that may already be a newer version.
 pub fn load_recording(start: &Path, mut record: impl FnMut(&Path, &str)) -> Result<Workspace, Diagnostics> {
     let (root, workspace_file) = find_root(start)?;
-    load_at(&root, workspace_file, &mut record)
+    load_at(&root, workspace_file, None, &mut |path| {
+        let text = fs::read_to_string(path)?;
+        record(path, &text);
+        Ok(text)
+    })
+}
+
+/// Expand proposed version edits with the original module list and buffered
+/// manifests. The writer checks for layout changes separately before commit.
+pub fn reload_from(
+    ws: &Workspace,
+    mut read: impl FnMut(&Path) -> std::io::Result<String>,
+) -> Result<Workspace, Diagnostics> {
+    load_at(&ws.root, ws.workspace_file.clone(), Some(&ws.modules), &mut read)
 }
 
 /// Walks up from `start` to the nearest `scpm-workspace.yaml`; falls back to the nearest
@@ -373,16 +422,17 @@ pub fn find_root(start: &Path) -> Result<(PathBuf, Option<PathBuf>), Diagnostics
 fn load_at(
     root: &Path,
     workspace_file: Option<PathBuf>,
-    record: &mut dyn FnMut(&Path, &str),
+    snapshot: Option<&[Module]>,
+    read: &mut dyn FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Workspace, Diagnostics> {
     let mut diags = Diagnostics::default();
     let (config, raw, root_module) = match &workspace_file {
         Some(path) => {
-            let (config, raw) = parse_file::<WorkspaceFile>(root, path, record)?;
+            let (config, raw) = parse_file::<WorkspaceFile>(root, path, read)?;
             (config, raw, None)
         }
-        None if root.join(MODULE_FILE).is_file() => {
-            let single = split_single(root, record)?;
+        None if snapshot.is_some() || root.join(MODULE_FILE).is_file() => {
+            let single = split_single(root, read)?;
             (single.config, single.raw, Some(single.module))
         }
         None => (WorkspaceFile::default(), Value::Mapping(Default::default()), None),
@@ -410,7 +460,13 @@ fn load_at(
     }
     // Workspace BOMs apply to every module: parse them once.
     for (key, spec) in &config.boms {
-        match bom_dependency(&ctx, key, spec) {
+        let declaration = DependencyDeclaration {
+            file: ctx.ws_file.clone().expect("workspace BOM has a manifest"),
+            owner: DeclarationOwner::Workspace,
+            selector: None,
+            scope: "boms",
+        };
+        match bom_dependency(&ctx, key, spec, declaration) {
             Ok(b) => ctx.boms.push(b),
             Err(e) => diags.push(ctx.in_ws(e.at_key(format!("boms.{key}")))),
         }
@@ -421,8 +477,12 @@ fn load_at(
     // Modules that failed to load: dependents get no extra "unknown workspace module" error.
     let mut failed = BTreeSet::new();
     let mut warnings = Vec::new();
-    for dir in discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags, &mut warnings) {
-        match load_module(&ctx, &dir, record) {
+    let dirs = match snapshot {
+        Some(modules) => modules.iter().map(module_dir).collect(),
+        None => discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags, &mut warnings),
+    };
+    for dir in dirs {
+        match load_module(&ctx, &dir, read) {
             Ok(m) => modules.push(m),
             Err((name, d)) => {
                 failed.insert(name);
@@ -496,11 +556,9 @@ impl RootModule {
 /// Reads a single-module project's `scpm.yaml` (at `root`) as a workspace file holding the
 /// workspace keys and a module file holding the rest, keeping line numbers when the file splits
 /// cleanly by lines.
-fn split_single(root: &Path, record: &mut dyn FnMut(&Path, &str)) -> Result<Single, Diagnostics> {
+fn split_single(root: &Path, read: &mut dyn FnMut(&Path) -> std::io::Result<String>) -> Result<Single, Diagnostics> {
     let path = root.join(MODULE_FILE);
-    let text = fs::read_to_string(&path)
-        .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(MODULE_FILE))?;
-    record(&path, &text);
+    let text = read(&path).map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(MODULE_FILE))?;
     split_single_text(text)
 }
 
@@ -657,12 +715,10 @@ impl Ctx<'_> {
 pub(super) fn parse_file<T: DeserializeOwned>(
     root: &Path,
     path: &Path,
-    record: &mut dyn FnMut(&Path, &str),
+    read: &mut dyn FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<(T, Value), Diagnostics> {
     let display = rel(root, path);
-    let text = fs::read_to_string(path)
-        .map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
-    record(path, &text);
+    let text = read(path).map_err(|e| Diagnostic::new(format!("cannot read file: {e}")).in_file(display.clone()))?;
     parse_text(&display, &text)
 }
 
@@ -765,8 +821,12 @@ pub fn source_suffixes(platform: Platform, scala: Option<&ScalaVersion>) -> Vec<
     out
 }
 
+fn module_dir(module: &Module) -> PathBuf {
+    if module.dir == "." { PathBuf::new() } else { PathBuf::from(&module.dir) }
+}
+
 pub fn module_file(module: &Module) -> PathBuf {
-    if module.dir == "." { PathBuf::from(MODULE_FILE) } else { Path::new(&module.dir).join(MODULE_FILE) }
+    module_dir(module).join(MODULE_FILE)
 }
 
 #[cfg(test)]

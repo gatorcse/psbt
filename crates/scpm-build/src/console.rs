@@ -103,11 +103,11 @@ pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Res
         cp.extend(existing_resource_dirs(&ws.root, &v.resources));
     }
 
-    let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
+    let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
 
     if tests {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
-            push_classpath_entry(tc, entry, &mut cp, &mut required);
+            push_classpath_entry(tc, entry, &mut cp, &mut required)?;
         }
     } else {
         let mut seen_modules = BTreeSet::new();
@@ -121,7 +121,7 @@ pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Res
                     seen_artifacts.insert(artifact_identity(key));
                 }
             }
-            push_classpath_entry(tc, entry, &mut cp, &mut required);
+            push_classpath_entry(tc, entry, &mut cp, &mut required)?;
         }
         for entry in ClasspathKind::Compile.entries(vlock) {
             let fresh = match entry {
@@ -129,7 +129,7 @@ pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Res
                 ClasspathEntry::Artifact(key) => seen_artifacts.insert(artifact_identity(key)),
             };
             if fresh {
-                push_classpath_entry(tc, entry, &mut cp, &mut required);
+                push_classpath_entry(tc, entry, &mut cp, &mut required)?;
             }
         }
     }
@@ -226,10 +226,14 @@ mod tests {
         ArtifactLock { repo: "central".into(), sha256: "0".repeat(64), size: 0 }
     }
 
-    fn seed_toolchain<'a>(ws: &'a scpm_model::workspace::Workspace, lock: &'a Lockfile, cache: &Path) -> Toolchain<'a> {
+    fn seed_toolchain<'a>(
+        ws: &'a scpm_model::workspace::Workspace,
+        lock: &'a scpm_model::lockfile::ProjectedLock,
+        cache: &Path,
+    ) -> Toolchain<'a> {
         let tc = Toolchain::with_cache(ws, lock, cache).unwrap();
         for key in lock.referenced_artifacts() {
-            let path = tc.file(key);
+            let path = tc.file(key).unwrap();
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, b"").unwrap();
         }
@@ -317,6 +321,7 @@ mod tests {
         );
 
         let cache = tempfile::tempdir().unwrap();
+        let lock = lock.project("linux-x86_64").unwrap();
         let tc = seed_toolchain(&ws, &lock, cache.path());
         let app = ws.variant("app@jvm-3").unwrap();
 
@@ -327,10 +332,10 @@ mod tests {
         assert!(main_cp.contains(&root.join("modules/lib/src/main/resources")));
         assert!(main_cp.contains(&VariantOut::new(root, "rt@jvm-3").classes()));
         assert!(main_cp.contains(&VariantOut::new(root, "prov@jvm-3").classes()));
-        assert!(main_cp.contains(&tc.file("com.example:prov-only_3:1.0.0")));
-        assert!(main_cp.contains(&tc.file("com.example:shared_3:2.0.0")));
+        assert!(main_cp.contains(&tc.file("com.example:prov-only_3:1.0.0").unwrap()));
+        assert!(main_cp.contains(&tc.file("com.example:shared_3:2.0.0").unwrap()));
         assert!(
-            !main_cp.contains(&tc.file("com.example:shared_3:1.0.0")),
+            !main_cp.contains(&tc.file("com.example:shared_3:1.0.0").unwrap()),
             "runtime version of shared_3 wins over compile-only version"
         );
         assert_eq!(
@@ -338,12 +343,12 @@ mod tests {
             1,
             "workspace module present in both runtime and compile is not duplicated"
         );
-        assert!(!main_cp.contains(&tc.file("com.example:test-only_3:1.0.0")));
+        assert!(!main_cp.contains(&tc.file("com.example:test-only_3:1.0.0").unwrap()));
 
         // `--tests` works even when `test-classes` does not exist on disk (no test sources).
         let test_cp_no_classes = project_classpath(&tc, app, true).unwrap();
         assert!(test_cp_no_classes.contains(&root.join("modules/app/src/test/resources")));
-        assert!(test_cp_no_classes.contains(&tc.file("com.example:test-only_3:1.0.0")));
+        assert!(test_cp_no_classes.contains(&tc.file("com.example:test-only_3:1.0.0").unwrap()));
         assert!(!test_cp_no_classes.contains(&VariantOut::new(root, "app@jvm-3").test_classes()));
 
         // When `test-classes` exists on disk, it comes first.
@@ -408,15 +413,16 @@ mod tests {
         );
 
         let cache = tempfile::tempdir().unwrap();
+        let lock = lock.project("linux-x86_64").unwrap();
         let tc = seed_toolchain(&ws, &lock, cache.path());
         let app = ws.variant("app@jvm-3").unwrap();
         let boot_cp = repl_boot_classpath(&tc, "3.9.0").unwrap();
         assert_eq!(
             boot_cp,
             vec![
-                tc.file("org.scala-lang:scala3-repl_3:3.9.0"),
-                tc.file("org.scala-lang:scala3-compiler_3:3.9.0"),
-                tc.file("org.scala-lang:scala3-library_3:3.9.0"),
+                tc.file("org.scala-lang:scala3-repl_3:3.9.0").unwrap(),
+                tc.file("org.scala-lang:scala3-compiler_3:3.9.0").unwrap(),
+                tc.file("org.scala-lang:scala3-library_3:3.9.0").unwrap(),
             ],
             "repl_boot_classpath appends missing compiler jars without duplicating shared ones"
         );
@@ -443,7 +449,7 @@ mod tests {
             tail,
             [
                 "-deprecation",
-                &format!("-Xplugin:{}", tc.file("com.example:plugin_3:1.0.0").display()),
+                &format!("-Xplugin:{}", tc.file("com.example:plugin_3:1.0.0").unwrap().display()),
                 "-java-output-version",
                 "21",
                 "-color:never",

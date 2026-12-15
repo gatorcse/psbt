@@ -89,6 +89,23 @@ fn read_frame(r: &mut impl BufRead) -> Option<Vec<u8>> {
     Some(body)
 }
 
+/// Launch a separate server process after a command restored a jar from a fallback repository.
+pub(super) fn assert_cached_classpath(ws: &Path, cache: &Path, jar: &Path) {
+    let mut c = Client::start_configured(&ws.canonicalize().unwrap(), Daemon::Off, "scpm-test", |cmd| {
+        cmd.env("COURSIER_CACHE", cache)
+            .env("SCPM_CONFIG", test_cache::empty_user_config())
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env_remove("COURSIER_CREDENTIALS");
+    });
+    let targets = json!({"targets": [c.target("lib@jvm")]});
+    let expected = scpm_ide::ide::file_uri(jar);
+    let javac = c.ok("buildTarget/javacOptions", targets.clone());
+    assert_eq!(items(&javac)[0]["classpath"], json!([expected]));
+    let modules = c.ok("buildTarget/dependencyModules", targets);
+    assert_eq!(items(&modules)[0]["modules"][0]["data"]["artifacts"][0]["uri"], expected);
+    c.shutdown();
+}
+
 /// A BSP client driving `scpm bsp` in a workspace.
 struct Client {
     child: Child,
@@ -115,6 +132,10 @@ impl Client {
 
     /// Starts the server using `root` verbatim as `rootUri` (preserving symlinks).
     fn start_with_root(root: &Path, daemons: Daemon, name: &str) -> Client {
+        Client::start_configured(root, daemons, name, |_| {})
+    }
+
+    fn start_configured(root: &Path, daemons: Daemon, name: &str, configure: impl FnOnce(&mut StdCommand)) -> Client {
         let root = root.to_path_buf();
         let stderr = root.canonicalize().unwrap_or_else(|_| root.clone()).join(".bsp-test-stderr.log");
         let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
@@ -134,6 +155,7 @@ impl Client {
             Daemon::Shared => cmd.envs(shared_daemon::env()),
             Daemon::Off => cmd.env("SCPM_NO_DAEMON", "1").env("SCPM_WORKER_HEAP", shared_daemon::HEAP),
         };
+        configure(&mut cmd);
         let mut child = cmd.spawn().unwrap();
         let stdin = child.stdin.take();
         let mut stdout = BufReader::new(child.stdout.take().unwrap());

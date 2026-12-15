@@ -1627,6 +1627,33 @@ fn make_unreadable(path: &Path) -> Option<RestoreMode> {
 }
 
 #[test]
+fn classpath_keeps_the_installed_projection_when_another_writer_replaces_the_lock_during_restore() {
+    let ws = tempfile::tempdir().unwrap();
+    let lock_path = ws.path().join("scpm-lock.yaml");
+    let files = hello_repo_files(b"hello jar");
+    let replacement = lock_path.clone();
+    let repo = Server::start(move |req, _| {
+        if req.path == HELLO_JAR_PATH && replacement.with_extension("ready").exists() {
+            // The frozen classpath command is restoring the JAR into the second cache.
+            fs::write(&replacement, "lockfileVersion: 1\nsystems: []\njdk: '25'\n").unwrap();
+        }
+        match files.get(&req.path) {
+            Some(body) => support::Reply::Ok(body.clone()),
+            None => support::Reply::Status(404, vec![]),
+        }
+    });
+    let repos = format!("repositories:\n  - {{id: test, url: '{}'}}\n", repo.url("/maven"));
+    java_workspace(ws.path(), &repos, "dependencies:\n  com.example:hello: '1.0'\n");
+    let first = tempfile::tempdir().unwrap();
+    scpm_no_boot(ws.path(), first.path()).arg("install").assert().success();
+    fs::write(lock_path.with_extension("ready"), "").unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let cp = scpm_no_boot(ws.path(), second.path()).args(["classpath", "lib", "--frozen"]).assert().success();
+    assert!(String::from_utf8_lossy(&cp.get_output().stdout).contains("hello-1.0.jar"));
+    assert!(!fs::read_to_string(lock_path).unwrap().contains("lib@jvm"));
+}
+
+#[test]
 fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
     let main = Server::maven(Default::default(), None);
     let acme = Server::maven(hello_repo_files(b"hello jar"), None);
@@ -1665,7 +1692,8 @@ fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
         "{second}"
     );
     let cp = scpm_no_boot(ws.path(), cache.path()).args(["classpath", "lib", "--frozen"]).assert().success();
-    assert!(String::from_utf8_lossy(&cp.get_output().stdout).contains("hello-1.0.jar"));
+    assert!(String::from_utf8_lossy(&cp.get_output().stdout).contains(jar.to_string_lossy().as_ref()));
+    crate::bsp::assert_cached_classpath(ws.path(), cache.path(), &jar);
     assert_eq!(main.count(HELLO_JAR_PATH), main_reqs);
     assert_eq!(acme.count(HELLO_JAR_PATH), acme_reqs);
     #[cfg(unix)]

@@ -21,7 +21,7 @@ pub struct Edge {
     pub target_test: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Graph {
     /// Variant ids in dependency order: every variant appears after the variants it depends

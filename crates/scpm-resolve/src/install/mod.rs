@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -16,7 +16,7 @@ use scpm_fs::fs_util;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{
     BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile,
-    LockfileChange, VariantLock,
+    LockfileChange, ProjectedLock, VariantLock,
 };
 use scpm_model::platform::Platform;
 use scpm_model::system::Host;
@@ -27,7 +27,7 @@ mod guard;
 mod lock;
 mod plan;
 
-pub use fetch::{classpath_files, fetch_items};
+pub use fetch::{ArtifactPaths, classpath_files, fetch_items};
 pub use guard::{InstallGuard, rollback_lockfile};
 pub use plan::classpath_request;
 pub use plan::{
@@ -35,7 +35,7 @@ pub use plan::{
 };
 pub use scpm_model::lockfile::helper_boot_name;
 
-use fetch::{fetch_items_of, restore_keys};
+use fetch::{RestorePlan, fetch_items_of, restore_plan};
 use lock::{native_notes, record_artifacts, resolve_requests};
 pub use plan::plugin_request;
 use plan::{
@@ -100,7 +100,19 @@ pub enum RestoreSystems {
     Only(String),
     /// Restore no artifact files: only ensure the lockfile is up to date (`scpm why`, which
     /// queries POMs via the resolver's `graph` method and works offline without cached JARs).
-    None,
+    MetadataOnly(String),
+}
+
+/// The exact system view used by this install, for the caller's validated workspace
+/// and graph. A concurrent writer can replace the file during restore.
+#[derive(Debug)]
+pub struct Installed {
+    pub lock: ProjectedLock,
+    pub summary: InstallSummary,
+    /// Metadata-only callers report this in their own notices.
+    pub outside_note: Option<String>,
+    /// Revision for long-lived consumers such as BSP, captured before releasing the guard.
+    pub lock_stamp: Option<(SystemTime, u64)>,
 }
 
 #[derive(Debug, Serialize)]
@@ -326,16 +338,8 @@ pub fn ensure(
     frozen: bool,
     host: &Host,
     boot_specs: &[BootSpec],
-) -> Result<(Lockfile, InstallSummary), InstallError> {
-    let opts = InstallOptions {
-        frozen: frozen || fs_util::in_ci(),
-        restore: RestoreSystems::Host,
-        ..InstallOptions::with_boot_specs(boot_specs.to_vec())
-    };
-    let summary = install(ws, graph, host, opts)?;
-    let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let (lock, _) = host_projection(&lock, &host.system)?;
-    Ok((lock, summary))
+) -> Result<Installed, InstallError> {
+    ensure_for(ws, graph, frozen, None, host, boot_specs)
 }
 
 /// [`ensure`] for `system` instead of the host (`--system`): that system's files are restored
@@ -347,7 +351,7 @@ pub fn ensure_for(
     system: Option<&str>,
     host: &Host,
     boot_specs: &[BootSpec],
-) -> Result<(Lockfile, InstallSummary), InstallError> {
+) -> Result<Installed, InstallError> {
     let restore = match system {
         Some(s) => RestoreSystems::Only(s.to_string()),
         None => RestoreSystems::Host,
@@ -357,11 +361,7 @@ pub fn ensure_for(
         restore,
         ..InstallOptions::with_boot_specs(boot_specs.to_vec())
     };
-    let summary = install(ws, graph, host, opts)?;
-    let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let target = system.unwrap_or(&host.system);
-    let (lock, _) = projection_with_host(&lock, target, Some(&host.system))?;
-    Ok((lock, summary))
+    install(ws, graph, host, opts)
 }
 
 /// Ensures the lockfile is up to date without restoring any artifact files, returning `system`'s
@@ -374,28 +374,24 @@ pub fn ensure_without_restore(
     system: Option<&str>,
     host: &Host,
     boot_specs: &[BootSpec],
-) -> Result<(Lockfile, InstallSummary, Option<String>), InstallError> {
+) -> Result<Installed, InstallError> {
     let opts = InstallOptions {
         frozen: frozen || fs_util::in_ci(),
-        restore: RestoreSystems::None,
+        restore: RestoreSystems::MetadataOnly(system.unwrap_or(&host.system).to_owned()),
         ..InstallOptions::with_boot_specs(boot_specs.to_vec())
     };
-    let summary = install(ws, graph, host, opts)?;
-    let lock = Lockfile::read(&ws.root)?.ok_or_else(|| InstallError::Stale(vec!["(no scpm-lock.yaml)".into()]))?;
-    let target = system.unwrap_or(&host.system);
-    let (lock, note) = projection_with_host(&lock, target, Some(&host.system))?;
-    Ok((lock, summary, note))
+    install(ws, graph, host, opts)
 }
 
 /// The host system's view of a lock ([`projection`]).
-pub fn host_projection(lock: &Lockfile, host: &str) -> Result<(Lockfile, Option<String>), InstallError> {
+pub fn host_projection(lock: &Lockfile, host: &str) -> Result<(ProjectedLock, Option<String>), InstallError> {
     projection_with_host(lock, host, Some(host))
 }
 
 /// `system`'s view of a lock (design §5.4, "Using it"): its projection. A system outside the
 /// lock's set is an error only when the lock has system-specific entries; otherwise it gets the
 /// entries common to every system, with a note (returned). scpm never guesses a nearby system.
-pub fn projection(lock: &Lockfile, system: &str) -> Result<(Lockfile, Option<String>), InstallError> {
+pub fn projection(lock: &Lockfile, system: &str) -> Result<(ProjectedLock, Option<String>), InstallError> {
     projection_with_host(lock, system, None)
 }
 
@@ -403,24 +399,24 @@ pub(super) fn projection_with_host(
     lock: &Lockfile,
     system: &str,
     host_system: Option<&str>,
-) -> Result<(Lockfile, Option<String>), InstallError> {
-    if lock.systems.iter().any(|s| s == system) {
-        return Ok((lock.project(system), None));
-    }
+) -> Result<(ProjectedLock, Option<String>), InstallError> {
     let set = lock.systems.join(", ");
     let host = if host_system == Some(system) { "the host system " } else { "" };
-    if lock.has_system_specific_entries() {
+    let Some(view) = lock.project(system) else {
         return Err(InstallError::Systems(format!(
             "{host}{system} is not one of the lock's systems ({set}), and the lock has entries that differ by system, \
              so its classpaths for {system} are unknown\n  help: add {system} to `lock.systems` and run \
              `scpm install`"
         )));
+    };
+    if lock.systems.iter().any(|s| s == system) {
+        return Ok((view, None));
     }
     let note = format!(
         "{host}{system} is not one of the lock's systems ({set}); no entry differs by system, so {system} uses \
          the classpaths common to all of them"
     );
-    Ok((lock.project(system), Some(note)))
+    Ok((view, Some(note)))
 }
 
 /// Reads the previous lock. A corrupt or merge-conflicted lock is re-built from scratch
@@ -439,13 +435,48 @@ pub(super) fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String
 
 /// Locks stale variants (unless frozen), writes the lockfile, and restores every locked
 /// artifact into the coursier cache.
-pub fn install(
-    ws: &Workspace,
-    graph: &Graph,
+pub fn install(ws: &Workspace, graph: &Graph, host: &Host, opts: InstallOptions) -> Result<Installed, InstallError> {
+    install_tracking_lock(ws, graph, host, opts, None).0
+}
+
+/// An unfiltered caller can use the latest workspace, including edits committed or
+/// rolled back while it waited. Return all three pieces together so it can discard
+/// any earlier derived state.
+#[derive(Debug)]
+pub struct InstalledWorkspace {
+    pub workspace: Workspace,
+    pub graph: Graph,
+    pub installed: Installed,
+}
+
+fn load_under_guard(root: &Path) -> Result<(InstallGuard, Workspace, Graph), InstallError> {
+    let guard = acquire_install_lock(root)?;
+    let workspace = scpm_model::workspace::load(root).map_err(InstallError::Workspace)?;
+    if workspace.root != root {
+        return Err(InstallError::Workspace(
+            scpm_model::diag::Diagnostic::new("workspace root changed while waiting for the install lock")
+                .with_help("retry the command in the updated workspace")
+                .into(),
+        ));
+    }
+    let graph = Graph::build(&workspace).map_err(InstallError::Workspace)?;
+    Ok((guard, workspace, graph))
+}
+
+/// Install the whole workspace without any preselected targets.
+pub fn install_current(
+    workspace: Workspace,
+    graph: Graph,
     host: &Host,
     opts: InstallOptions,
-) -> Result<InstallSummary, InstallError> {
-    install_tracking_lock(ws, graph, host, opts, None).0
+) -> Result<InstalledWorkspace, InstallError> {
+    if opts.frozen {
+        let installed = install(&workspace, &graph, host, opts)?;
+        return Ok(InstalledWorkspace { workspace, graph, installed });
+    }
+    let (guard, workspace, graph) = load_under_guard(&workspace.root)?;
+    let installed = install_prepared(&workspace, &graph, host, opts, Some(guard), None)?;
+    Ok(InstalledWorkspace { workspace, graph, installed })
 }
 
 /// A dependency transaction lends its guard through restore and retains it for rollback.
@@ -456,14 +487,58 @@ pub fn install_tracking_lock(
     host: &Host,
     opts: InstallOptions,
     held: Option<&InstallGuard>,
-) -> (Result<InstallSummary, InstallError>, Option<LockfileChange>) {
-    let mut moved = None;
+) -> (Result<Installed, InstallError>, Option<LockfileChange>) {
     let mut change = None;
-    let res = install_moving(ws, graph, host, opts, held, &mut moved, Some(&mut change)).map_err(|e| match moved {
+    let res = validate_snapshot(ws, graph, opts.frozen, held)
+        .and_then(|guard| install_prepared(ws, graph, host, opts, guard, Some(&mut change)));
+    (res, change)
+}
+
+/// A caller that already selected variants must keep its original workspace and graph.
+/// Compare expanded inputs too. A source directory appearing during the wait can change
+/// what gets compiled, even if dependency hashes and selected variant IDs still match.
+fn validate_snapshot(
+    ws: &Workspace,
+    graph: &Graph,
+    frozen: bool,
+    held: Option<&InstallGuard>,
+) -> Result<Option<InstallGuard>, InstallError> {
+    if held.is_some_and(|guard| guard.root != ws.root) {
+        return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
+    }
+    // Dependency edits reload under their borrowed guard. Frozen installs never wait or write.
+    if frozen || held.is_some() {
+        if &Graph::build(ws).map_err(InstallError::Workspace)? != graph {
+            return Err(InstallError::Workspace(
+                scpm_model::diag::Diagnostic::new("workspace and dependency graph do not match").into(),
+            ));
+        }
+        return Ok(None);
+    }
+    let (guard, current, current_graph) = load_under_guard(&ws.root)?;
+    if &current != ws || &current_graph != graph {
+        return Err(InstallError::Workspace(
+            scpm_model::diag::Diagnostic::new("workspace changed while waiting for the install lock")
+                .with_help("retry the command to select targets from the updated workspace")
+                .into(),
+        ));
+    }
+    Ok(Some(guard))
+}
+
+fn install_prepared(
+    ws: &Workspace,
+    graph: &Graph,
+    host: &Host,
+    opts: InstallOptions,
+    guard: Option<InstallGuard>,
+    change: Option<&mut Option<LockfileChange>>,
+) -> Result<Installed, InstallError> {
+    let mut moved = None;
+    install_moving(ws, graph, host, opts, guard, &mut moved, change).map_err(|e| match moved {
         Some((to, from)) => with_moved_set(e, &to, &from),
         None => e,
-    });
-    (res, change)
+    })
 }
 
 /// A re-lock that moved the default set and then failed (a system that can't resolve, a
@@ -495,6 +570,7 @@ struct InstallEnv<'a> {
     host: &'a Host,
     opts: &'a InstallOptions,
     previous: &'a Lockfile,
+    previous_stamp: Option<(SystemTime, u64)>,
     ctx: &'a LockContext,
     repos: &'a [Repo],
     machine: &'a Machine,
@@ -516,7 +592,16 @@ struct StalePlan {
     relocks: bool,
 }
 
+fn lock_stamp(ws: &Workspace) -> Option<(SystemTime, u64)> {
+    std::fs::metadata(ws.root.join(scpm_model::lockfile::LOCK_FILE))
+        .ok()
+        .map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()))
+}
+
 struct RestoreOutcome {
+    projection: ProjectedLock,
+    outside_note: Option<String>,
+    lock_stamp: Option<(SystemTime, u64)>,
     lockfile_written: bool,
     fetch: FetchReport,
     notices: Vec<String>,
@@ -830,7 +915,8 @@ fn write_and_restore(
 ) -> Result<RestoreOutcome, InstallError> {
     // Restores download only the host system's files (and those of systems asked for).
     msgs.notes.extend(env.host.note.clone());
-    let keys = restore_keys(&lock, &env.host.system, &env.opts.restore, &mut msgs.notes)?;
+    let RestorePlan { lock: projection, keys, outside_note } =
+        restore_plan(&lock, &env.host.system, &env.opts.restore, &mut msgs.notes)?;
     let table = &scpm_model::natives::BUILT_IN;
     // Every install, frozen included: a mapped module on the host's classpaths without its
     // native jar (the repository had none when it was locked) is said each time, not only on
@@ -858,15 +944,23 @@ fn write_and_restore(
     } else {
         lock.write(&env.ws.root)?
     };
+    let lock_stamp = if env.opts.frozen { env.previous_stamp } else { lock_stamp(env.ws) };
     drop(install_lock);
 
     // Re-locking contacted the repositories.
     let resolved_any = plan.relocks;
     let fetch_started = Instant::now();
-    let fetch = if matches!(env.opts.restore, RestoreSystems::None) {
+    let fetch = if matches!(env.opts.restore, RestoreSystems::MetadataOnly(_)) {
         FetchReport::default()
     } else {
-        let items = fetch_items_of(&lock, &keys, env.repos, env.cache, env.opts.verify, &mut msgs.warnings)?;
+        let items = fetch_items_of(
+            |k| lock.artifacts.get(k),
+            &keys,
+            env.repos,
+            env.cache,
+            env.opts.verify,
+            &mut msgs.warnings,
+        )?;
         net_fetch::fetch_all(items, FetchOptions { verify: env.opts.verify, proxy: env.machine.proxy.clone() })
             .map_err(|f| with_notice(InstallError::Fetch(f), env.repos, resolved_any))?
     };
@@ -883,7 +977,15 @@ fn write_and_restore(
         ));
     }
 
-    Ok(RestoreOutcome { lockfile_written, fetch, notices, fetch_ms: fetch_started.elapsed().as_millis() })
+    Ok(RestoreOutcome {
+        projection,
+        outside_note,
+        lock_stamp,
+        lockfile_written,
+        fetch,
+        notices,
+        fetch_ms: fetch_started.elapsed().as_millis(),
+    })
 }
 
 /// [`install`]; `moved_set` gets the systems it moves the lock to, and from, when it does.
@@ -892,30 +994,16 @@ fn install_moving(
     graph: &Graph,
     host: &Host,
     opts: InstallOptions,
-    held: Option<&InstallGuard>,
+    install_lock: Option<InstallGuard>,
     moved_set: &mut Option<(Vec<String>, Vec<String>)>,
     written_lock: Option<&mut Option<LockfileChange>>,
-) -> Result<InstallSummary, InstallError> {
-    if held.is_some_and(|guard| guard.root != ws.root) {
-        return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
-    }
-    // An edit already reloaded the workspace under its guard after publishing the manifests.
-    let install_lock = (!opts.frozen && held.is_none()).then(|| acquire_install_lock(&ws.root)).transpose()?;
-    // Reload under the lock so a caller whose pre-lock snapshot predates another process's edit
-    // never marks the newer entry stale and overwrites it.
-    let (reloaded_ws, reloaded_graph);
-    let (ws, graph) = if install_lock.is_some() {
-        reloaded_ws = scpm_model::workspace::load(&ws.root).map_err(InstallError::Workspace)?;
-        reloaded_graph = Graph::build(&reloaded_ws).map_err(InstallError::Workspace)?;
-        (&reloaded_ws, &reloaded_graph)
-    } else {
-        (ws, graph)
-    };
+) -> Result<Installed, InstallError> {
     reject_unsupported_platforms(ws)?;
 
     let (repos, machine) = repositories(ws)?;
     let cache = cache::cache_dir();
     let mut msgs = InstallMessages { notes: Vec::new(), warnings: machine.warnings.clone() };
+    let previous_stamp = opts.frozen.then(|| lock_stamp(ws)).flatten();
     let previous = read_previous(&ws.root, opts.frozen, &mut msgs.warnings)?;
     let ChosenSystems { ctx, note: systems_note, moved } =
         lock_context(ws, &previous, opts.reset_systems, !opts.frozen && opts.upgrade_systems);
@@ -927,6 +1015,7 @@ fn install_moving(
         host,
         opts: &opts,
         previous: &previous,
+        previous_stamp,
         ctx: &ctx,
         repos: &repos,
         machine,
@@ -935,11 +1024,11 @@ fn install_moving(
     let plan = find_stale(&env, systems_note, moved, &mut msgs)?;
 
     let (lock, resolve_ms) = resolve_and_build_lock(&env, &plan, &mut msgs)?;
-    let RestoreOutcome { lockfile_written, fetch, notices, fetch_ms } =
+    let RestoreOutcome { projection, outside_note, lock_stamp, lockfile_written, fetch, notices, fetch_ms } =
         write_and_restore(&env, &plan, lock, install_lock, written_lock, &mut msgs)?;
 
     let up_to_date = plan.hashes.len() - plan.stale.len();
-    Ok(InstallSummary {
+    let summary = InstallSummary {
         relocked: plan.stale,
         boot_relocked: plan.missing_boot.into_iter().map(|b| b.name).collect(),
         removed: plan.removed,
@@ -951,7 +1040,8 @@ fn install_moving(
         notices,
         resolve_ms,
         fetch_ms,
-    })
+    };
+    Ok(Installed { lock: projection, summary, outside_note, lock_stamp })
 }
 
 /// Adds the notice about ignored settings of other tools to an error from contacting the

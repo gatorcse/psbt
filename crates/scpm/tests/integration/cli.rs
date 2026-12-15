@@ -228,6 +228,19 @@ fn config_preserves_scoped_versions() {
 }
 
 #[test]
+fn why_rejects_invalid_filters_before_install() {
+    let dir = workspace(&[("scpm.yaml", "name: lib\nscala: none\n")]);
+    scpm(dir.path())
+        .args(["why", "com.example:hello", "-F", "nope"])
+        .env_remove("CI")
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("matches nothing"));
+    assert!(!dir.path().join(".scpm/install.lock").exists());
+    assert!(!dir.path().join("scpm-lock.yaml").exists());
+}
+
+#[test]
 fn classpath_targets_respect_the_global_filter() {
     // Both checks fail before anything is installed, so no coursier or network is needed.
     scpm(&fixture("basic"))

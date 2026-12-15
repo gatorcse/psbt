@@ -18,7 +18,7 @@ use scpm_ide::ide;
 use scpm_model::diag::Diagnostics;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install;
 
@@ -349,8 +349,8 @@ pub(super) fn load_quiet(start: &Path) -> Result<(Workspace, Graph), Failure> {
     Ok((ws, graph))
 }
 
-/// Install-before-run (design §5.4): re-lock and fetch as needed (frozen in CI), then read the
-/// lock. Outside frozen mode, IDE files scpm maintains are refreshed too: config edits that
+/// Install-before-run (design §5.4): re-lock and fetch as needed (frozen in CI), returning the
+/// installed projection. Outside frozen mode, IDE files scpm maintains are refreshed too: config edits that
 /// don't re-lock (scalacOptions, sources, `ide.primary`, …) reach them as well. The refresh
 /// uses cached sources jars only (no resolver calls), and returns at once when there are no IDE
 /// files. Warnings and notices are printed on stderr; the notices are returned too, for `--json`
@@ -359,8 +359,8 @@ pub(super) fn ensure_installed(
     ws: &Workspace,
     graph: &Graph,
     frozen: bool,
-) -> Result<(Lockfile, Vec<String>), Failure> {
-    let (lock, summary) = scpm_build::toolchain::ensure(ws, graph, frozen)?;
+) -> Result<(ProjectedLock, Vec<String>), Failure> {
+    let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     if !frozen && !scpm_fs::fs_util::in_ci() {
         render::report_refresh(&ide::refresh(ws, &lock));
@@ -369,8 +369,8 @@ pub(super) fn ensure_installed(
 }
 
 /// Install-before-run without the IDE refresh (for the commands that generate IDE files).
-pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Lockfile, Failure> {
-    let (lock, summary) = scpm_build::toolchain::ensure(ws, graph, frozen)?;
+pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<ProjectedLock, Failure> {
+    let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
 }

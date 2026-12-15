@@ -209,7 +209,7 @@ pub(crate) fn build(
     let mut modules: BTreeMap<String, DependencyModule> = BTreeMap::new();
     let mut namespaces = BTreeMap::new();
     for v in ws.variants() {
-        let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
+        let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
         let scala_version = v.scala.as_ref().map(|s| s.full.clone());
         for test in [false, true] {
             let opts = compiler_options(tc, v, test)?;
@@ -221,11 +221,13 @@ pub(crate) fn build(
             let mut ids = Vec::new();
             for key in artifacts.iter().filter(|k| is_jar(k)) {
                 let id = module_id(key);
-                modules.entry(id.clone()).or_insert_with(|| DependencyModule {
-                    id: id.clone(),
-                    jar: file_uri(&tc.file(key)),
-                    sources: sources_module(key).and_then(|m| sources.get(&m)).map(|p| file_uri(p)),
-                });
+                if let std::collections::btree_map::Entry::Vacant(entry) = modules.entry(id.clone()) {
+                    entry.insert(DependencyModule {
+                        id: id.clone(),
+                        jar: file_uri(&tc.file(key)?),
+                        sources: sources_module(key).and_then(|m| sources.get(&m)).map(|p| file_uri(p)),
+                    });
+                }
                 if !ids.contains(&id) {
                     ids.push(id);
                 }
@@ -281,13 +283,14 @@ pub(crate) fn render(build: &MbtBuild) -> String {
 pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     let ws = tc.ws;
     let mut warnings = Vec::new();
-    let keys: BTreeSet<String> = tc
-        .lock
-        .variants
-        .iter()
-        .filter(|(id, _)| ws.variant(id).is_some())
-        .flat_map(|(_, l)| [&l.compile_classpath, &l.test_compile_classpath, &l.test_runtime_classpath])
-        .flat_map(|c| c.common())
+    let keys: BTreeSet<String> = ws
+        .variants()
+        .filter_map(|v| tc.lock.variant(&v.id))
+        .flat_map(|v| {
+            [ClasspathKind::Compile, ClasspathKind::TestCompile, ClasspathKind::TestRuntime]
+                .into_iter()
+                .flat_map(move |kind| kind.entries(v))
+        })
         .filter_map(|e| match e {
             ClasspathEntry::Artifact(k) => Some(k.clone()),
             ClasspathEntry::Module { .. } => None,

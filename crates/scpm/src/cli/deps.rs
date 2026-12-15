@@ -12,7 +12,6 @@ use super::{Failure, render};
 use scpm_ide::ide;
 use scpm_model::config::{ModuleFile, WorkspaceFile};
 use scpm_model::filter;
-use scpm_model::lockfile::Lockfile;
 use scpm_model::workspace;
 use scpm_resolve::install;
 
@@ -82,7 +81,7 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
                 let install_opts = scpm_build::toolchain::install_options();
                 let (res, written_lock) =
                     scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts, None);
-                let mut summary = match res {
+                let install::Installed { lock, mut summary, .. } = match res {
                     Ok(s) => s,
                     Err(e) => {
                         return Err(crate::deps::DepsError::Install(e)
@@ -91,9 +90,7 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
                     }
                 };
                 staged.report.warnings.extend(summary.warnings.iter().cloned());
-                let refresh_target = Lockfile::read(&loaded.root).ok().flatten().and_then(|lock| {
-                    scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (loaded, proj))
-                });
+                let refresh_target = Some((loaded, lock));
                 ide::refresh_for_report(refresh_target, Some(&mut summary), &mut staged.report.warnings);
                 install_summary = Some(summary);
             }
@@ -224,21 +221,19 @@ pub(super) fn why(
     system: Option<String>,
 ) -> Result<(), Failure> {
     let (ws, graph) = super::load(start)?;
-    let host = scpm_jvm::jdk::host().system.clone();
     if let Some(s) = &system {
         super::check_system_name(s)?;
     }
-    let target = system.unwrap_or_else(|| host.clone());
+    let selected: Vec<String> =
+        filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?.into_iter().collect();
     // Query-only install: re-locks if stale, restores no JARs (graph needs POMs only,
     // so `why --system S` works offline without cached JARs).
-    let (lock, summary, outside_note) =
-        scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, Some(&target))?;
+    let install::Installed { lock, summary, outside_note, .. } =
+        scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, system.as_deref())?;
     render::report_ensure(&summary);
     let install_notices = summary.notices;
     let prior_notice = !install_notices.is_empty();
-    let selected: Vec<String> =
-        filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?.into_iter().collect();
-    let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, &target, prior_notice)?;
+    let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, prior_notice)?;
     report.notices.extend(outside_note);
     if json {
         // The install before `why` may have taken the notice (printed on stderr); keep it here too.
@@ -289,7 +284,8 @@ pub(super) fn classpath(
     let id = super::select_single_variant(&ws, &graph, Some(target), filter, start, "print the classpath of")?;
     let lock = match &system {
         Some(s) => {
-            let (lock, summary) = scpm_build::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
+            let scpm_resolve::install::Installed { lock, summary, .. } =
+                scpm_build::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
             render::report_ensure(&summary);
             lock
         }

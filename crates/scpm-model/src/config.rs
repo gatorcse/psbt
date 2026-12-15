@@ -67,7 +67,7 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
 pub const WORKSPACE_IDE_KEYS: &[&str] = &["metals", "idea", "semanticdb"];
 
 /// `scpm-workspace.yaml`: workspace-wide settings.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(title = "scpm workspace")]
 pub struct WorkspaceFile {
@@ -158,7 +158,7 @@ pub struct ModuleIde {
     pub primary: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LockSettings {
     /// The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every
@@ -185,7 +185,7 @@ pub struct NativeClassifiers {
     pub natives: std::collections::BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Toolchain {
     /// JDK, e.g. `temurin:25`.
@@ -301,7 +301,7 @@ pub struct TaskDef {
     pub concurrency_group: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
     /// Refuse to lock versions younger than this, e.g. `1d`, `12h`.
@@ -365,7 +365,7 @@ impl<'de> Deserialize<'de> for ReleaseAgeExclude {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Versioning {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -381,7 +381,7 @@ pub struct Versioning {
 }
 
 /// `scpm.yaml`: one module. Also the shape of presets and of `variants` overrides.
-#[derive(Debug, Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(title = "scpm module")]
 pub struct ModuleFile {

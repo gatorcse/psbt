@@ -116,7 +116,7 @@ impl Server {
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
-        let (lock, _) = scpm_build::toolchain::ensure(&ws, &graph, false)?;
+        let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
         let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let run = format!("{millis}-{}-mcp", std::process::id());
         let reporter = Arc::new(Reporter::new(Mode::Quiet, &ws.root, &run));
@@ -264,9 +264,9 @@ impl Server {
         let (ws, graph) = self.load()?;
         let artifact = args["artifact"].as_str().unwrap_or_default();
         let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let (lock, _, _) = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
-        let host = &scpm_jvm::jdk::host().system;
-        let mut report = crate::why::why(&ws, &graph, &lock, artifact, &selected, host, false)?;
+        let installed = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
+        let mut report = crate::why::why(&ws, &graph, &installed.lock, artifact, &selected, false)?;
+        report.notices.extend(installed.outside_note);
         report.warnings.splice(0..0, ws.warnings);
         Ok(serde_json::to_value(report)?)
     }
@@ -279,7 +279,7 @@ impl Server {
             return Err(ToolError::usage(format!("`{target}` matches {} variants; name one", selected.len())));
         };
         let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?;
-        let (lock, _) = scpm_build::toolchain::ensure(&ws, &graph, false)?;
+        let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
         let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);

@@ -7,16 +7,17 @@ use std::sync::atomic::AtomicBool;
 
 use scpm_fs::journal::Writer;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install::{InstallGuard, InstallSummary};
 
-use super::{DepsError, check_cancelled};
+use super::update::UpdateChange;
+use super::{DepsError, check_cancelled, ownership};
 
 pub(super) struct CommitResult {
     pub(super) install: Option<InstallSummary>,
     pub(super) warnings: Vec<String>,
-    pub(super) refresh: Option<(Workspace, Lockfile)>,
+    pub(super) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 /// Every read and every proposed edit belongs to one version of the workspace.
@@ -86,15 +87,35 @@ impl EditPlan {
         Ok(())
     }
 
-    /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
-    /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
-    /// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
-    /// can refresh IDE files outside `deps`.
+    /// Check the same in-memory proposal for dry runs and real writes.
+    pub(super) fn verify_versions(&self, ws: &Workspace, changes: &[UpdateChange]) -> Result<(), DepsError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let proposed =
+            workspace::reload_from(ws, |path| self.text(path).map(str::to_owned).map_err(std::io::Error::other))?;
+        ownership::verify_versions(ws, &proposed, changes)
+    }
+
     pub(super) fn commit(
         self,
         workspace: &Workspace,
         no_install: bool,
         cancel: Option<&AtomicBool>,
+    ) -> Result<CommitResult, DepsError> {
+        self.commit_versions(workspace, no_install, cancel, &[])
+    }
+
+    /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
+    /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
+    /// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
+    /// can refresh IDE files outside `deps`.
+    pub(super) fn commit_versions(
+        self,
+        workspace: &Workspace,
+        no_install: bool,
+        cancel: Option<&AtomicBool>,
+        changes: &[UpdateChange],
     ) -> Result<CommitResult, DepsError> {
         check_cancelled(cancel)?;
         let ws_root = &workspace.root;
@@ -112,6 +133,9 @@ impl EditPlan {
             }
             check_cancelled(cancel)?;
             let ws = workspace::load(ws_root)?;
+            if !changes.is_empty() {
+                ownership::verify_versions(workspace, &ws, changes)?;
+            }
             let graph = Graph::build(&ws)?;
             check_cancelled(cancel)?;
             if no_install {
@@ -120,12 +144,12 @@ impl EditPlan {
             let opts = scpm_build::toolchain::install_options();
             let (res, written) = scpm_build::toolchain::install_tracking_lock(&ws, &graph, opts, Some(&guard));
             written_lock = written;
-            let summary = res?;
+            let installed = res?;
             check_cancelled(cancel)?;
-            Ok((ws, Some(summary)))
+            Ok((ws, Some(installed)))
         })();
 
-        let (new_ws, summary) = apply.map_err(|source| {
+        let (new_ws, installed) = apply.map_err(|source| {
             let mut failures = writer.undo_checked();
             if let Some(change) = written_lock
                 && let Err(e) = guard.rollback_lockfile(change)
@@ -134,15 +158,12 @@ impl EditPlan {
             }
             source.with_rollback_failures(failures)
         })?;
-        let Some(mut summary) = summary else {
+        let Some(scpm_resolve::install::Installed { lock, mut summary, .. }) = installed else {
             return Ok(CommitResult { install: None, warnings: new_ws.warnings, refresh: None });
         };
         summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
         let warnings = summary.warnings.clone();
-        let refresh = Lockfile::read(&new_ws.root)
-            .ok()
-            .flatten()
-            .and_then(|lock| scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
+        let refresh = Some((new_ws, lock));
         Ok(CommitResult { install: Some(summary), warnings, refresh })
     }
 }
