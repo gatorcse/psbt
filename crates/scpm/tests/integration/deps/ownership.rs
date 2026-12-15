@@ -173,6 +173,10 @@ fn dedupe_and_outdated_use_the_winning_preset_across_modules() {
     assert!(skipped["warnings"].to_string().contains("presets.shared"), "{skipped}");
     scpm_cmd(ws.path(), cache.path()).args(["dedupe", "-F", "a", "--check"]).assert().code(1);
     scpm_cmd(ws.path(), cache.path()).args(["dedupe", "-F", "a", "org.fix:lib", "--force"]).assert().code(2);
+    assert_eq!(fs::read_to_string(&settings).unwrap(), original);
+    for name in ["a", "b"] {
+        assert_eq!(fs::read_to_string(ws.path().join(name).join("scpm.yaml")).unwrap(), module);
+    }
     let dry = cli(&["dedupe", "--dry-run"]);
     assert_eq!(fs::read_to_string(&settings).unwrap(), original);
     let result = cli(&["dedupe", "--no-install"]);
@@ -234,6 +238,30 @@ variants:
     assert_eq!(fs::read_to_string(&file).unwrap(), manifest.replace("1.0.0", "1.1.0"));
     let noop = cli(&["update", "-F", "core", "--scheme", "early-semver", "org.fix::lib", "--dry-run"]);
     assert_eq!(noop["changes"], json!([]), "{noop}");
+}
+
+#[test]
+fn dedupe_does_not_propagate_an_unavailable_single_artifact_version() {
+    let mut r = Repo::default();
+    r.module("org.fix:lib:1.0.0", &[], Some("early-semver"));
+    let server = Server::maven(r.files, None);
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpm-workspace.yaml"),
+        format!("modules: [a, b]\nrepositories:\n  - id: local\n    url: {}\n", server.url("/maven")),
+    )
+    .unwrap();
+    let original = "scala: none\ndependencies:\n  org.fix:lib: 1.0.0\n";
+    for (name, version) in [("a", "1.0.0"), ("b", "1.1.0")] {
+        let dir = ws.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("scpm.yaml"), original.replace("1.0.0", version)).unwrap();
+    }
+    let result = scpm_cmd(ws.path(), cache.path()).args(["--json", "dedupe", "--no-install"]).output().unwrap();
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stdout).contains("available for all affected artifacts"), "{result:?}");
+    assert_eq!(fs::read_to_string(ws.path().join("a/scpm.yaml")).unwrap(), original);
 }
 
 #[test]

@@ -161,8 +161,11 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
                 skipped = true;
                 continue;
             }
-            if artifacts.len() > 1
-                && !fetch_common_versions(&rctx, &g.maven_modules, &mut versions_cache)?.contains(&target)
+            // A failed graph lookup can leave a declared target unverified. Only
+            // skip metadata for a single artifact already resolved at this version.
+            let needs_metadata = artifacts.len() > 1
+                || g.maven_modules.iter().any(|mm| !resolved_versions.get(mm).is_some_and(|vs| vs.contains(&target)));
+            if needs_metadata && !fetch_common_versions(&rctx, &g.maven_modules, &mut versions_cache)?.contains(&target)
             {
                 let modules = g.maven_modules.iter().cloned().collect::<Vec<_>>().join(", ");
                 return Err(DepsError::Command(format!(
