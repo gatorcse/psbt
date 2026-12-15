@@ -12,7 +12,7 @@ use scpm_fs::fs_util::sha256_hex;
 use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, file_uri};
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{ClasspathKind, LOCK_FILE, Lockfile};
+use scpm_model::lockfile::{ClasspathKind, LOCK_FILE, ProjectedLock};
 use scpm_model::workspace::{self, Variant, Workspace};
 use scpm_resolve::install;
 
@@ -33,7 +33,7 @@ pub(super) struct Model {
     /// symlinks when it canonicalizes to `ws.root`; otherwise `ws.root`.
     pub(super) display_root: PathBuf,
     pub(super) graph: Graph,
-    pub(super) lock: Lockfile,
+    pub(super) lock: ProjectedLock,
     /// Config and lock files with their modification time and size when loaded.
     pub(super) stamp: Stamp,
     /// `BuildTarget`s, in workspace order.
@@ -183,8 +183,8 @@ fn assemble_stamp(mut manifests: Stamp, source_dirs: Stamp) -> Stamp {
 /// differs from what the load saw (`observed`) certainly did: those entries are marked unknown,
 /// so the next request reloads. The lock is exempt: the load itself writes it.
 ///
-/// The lock's entry is the revision the load used: its metadata as stat'ed right after
-/// `install::ensure` wrote it (`lock_seen`), so a lock another process replaces later still
+/// The lock's entry is the revision the load used: its metadata captured before
+/// the installer released its guard (`lock_seen`), so a lock another process replaces later still
 /// differs. Module files the `modules` globs match now but the load didn't load (a module moved
 /// in during the load keeps its old mtime) are marked unknown too.
 fn stamp_after_load(
@@ -297,13 +297,21 @@ fn load_model(
     let transient = |e: String| LoadError { message: e, transient: true };
     let started = SystemTime::now();
     let ws = workspace::load(start).map_err(config)?;
+    // On failure only the initial warnings are available. On success report
+    // just the warnings belonging to the snapshot returned under the guard.
+    let initial_warnings = ws.warnings.clone();
+    let graph = Graph::build(&ws).map_err(|e| {
+        initial_warnings.iter().for_each(|w| warn(w.clone()));
+        config(e)
+    })?;
+    let install::InstalledWorkspace { workspace: ws, graph, installed } =
+        scpm_build::toolchain::ensure_current(ws, graph).map_err(|e| {
+            initial_warnings.into_iter().for_each(warn);
+            transient(e.to_string())
+        })?;
+    let install::Installed { lock, summary, lock_stamp: lock_seen, .. } = installed;
     let display_root = resolve_display_root(&ws.root, client_root);
     ws.warnings.iter().for_each(|w| warn(w.clone()));
-    let graph = Graph::build(&ws).map_err(config)?;
-    let (lock, summary) = scpm_build::toolchain::ensure(&ws, &graph, false).map_err(|e| transient(e.to_string()))?;
-    // The lock revision this model is built from (`ensure` may just have written it).
-    let lock_seen =
-        std::fs::metadata(ws.root.join(LOCK_FILE)).ok().map(|m| (m.modified().unwrap_or(UNIX_EPOCH), m.len()));
     summary.warnings.iter().for_each(|w| warn(w.clone()));
     if !scpm_fs::fs_util::in_ci() {
         // Not the native IntelliJ files: rewriting them while IntelliJ imports over BSP fights it.
@@ -385,7 +393,7 @@ fn load_model(
             "dataKind": data_kind,
             "data": data,
         });
-        let vlock = lock.variants.get(&v.id).map(|l| serde_json::to_string(l).unwrap_or_default());
+        let vlock = lock.variant(&v.id).map(|l| serde_json::to_string(&l).unwrap_or_default());
         // Workspace-level settings (e.g. `ide.semanticdb`) change the options, not the variant.
         let options =
             compiler_options(&tc, v, *test).map(|o| format!("{:?} {:?}", o.scalac, o.javac)).unwrap_or_default();
@@ -575,7 +583,7 @@ pub(super) fn test_model(start: &Path) -> (Model, StampCache) {
     let started = SystemTime::now() + Duration::from_secs(5);
     let ws = workspace::load(start).unwrap();
     let graph = Graph::build(&ws).unwrap();
-    let mut lock = Lockfile::default();
+    let mut lock = scpm_model::lockfile::Lockfile::default();
     let mut targets = Vec::new();
     let mut by_uri = HashMap::new();
     let mut uris = HashMap::new();
@@ -596,6 +604,7 @@ pub(super) fn test_model(start: &Path) -> (Model, StampCache) {
             }
         }
     }
+    let lock = lock.project("linux-x86_64").unwrap();
     let lock_seen = stat_meta(&ws.root.join(LOCK_FILE));
     let (stamp, cache) = stamp_after_load(&ws, started, &observed, lock_seen);
     let display_root = ws.root.clone();

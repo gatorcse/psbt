@@ -5,7 +5,7 @@ use scpm_ide::ide;
 use scpm_jvm::{helpers, jdk};
 use scpm_model::diag::Diagnostics;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{LOCK_FILE, LockError, Lockfile};
+use scpm_model::lockfile::{LOCK_FILE, LockError};
 use scpm_model::{system, workspace};
 use scpm_resolve::install::{InstallError as EngineError, InstallSummary, RestoreSystems};
 use scpm_resolve::repo::RepoError;
@@ -108,7 +108,9 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
     let ws = workspace::load(start)?;
     let graph = Graph::build(&ws)?;
     let frozen = request.frozen || scpm_fs::fs_util::in_ci();
-    let jdk_warning = check_project_jdk(&ws, frozen)?;
+    if frozen {
+        check_project_jdk(&ws, true)?;
+    }
 
     let mut opts = toolchain::install_options();
     opts.frozen = frozen;
@@ -128,7 +130,9 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
     opts.upgrade_systems = true;
 
     let repaired = if request.verify { helpers::verify_cached()?.repaired } else { 0 };
-    let mut summary = toolchain::install(&ws, &graph, opts)?;
+    let current = toolchain::install_current(ws, graph, opts)?;
+    let ws = current.workspace;
+    let scpm_resolve::install::Installed { lock, mut summary, .. } = current.installed;
     summary.warnings.splice(0..0, ws.warnings.iter().cloned());
     if repaired > 0 {
         let (suffix, verb) = if repaired == 1 { ("", "was") } else { ("s", "were") };
@@ -136,30 +140,18 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
             "{repaired} cached helper jar{suffix} did not match the built-in list and {verb} downloaded again"
         ));
     }
-    summary.warnings.extend(jdk_warning);
+    if !frozen {
+        summary.warnings.extend(check_project_jdk(&ws, false)?);
+    }
     summary.notes.extend(workspace::test_dep_notice(&ws));
 
     let mut report = InstallReport { summary, refreshed: Vec::new() };
     if !frozen {
-        match refresh_managed_files(&ws) {
-            Ok(result) => {
-                report.summary.warnings.extend(result.warnings);
-                report.refreshed = result.written;
-            }
-            Err(e) => report.summary.warnings.push(format!("could not update IDE files: {e}")),
-        }
+        let result = ide::refresh(&ws, &lock);
+        report.summary.warnings.extend(result.warnings);
+        report.refreshed = result.written;
     }
     Ok(report)
-}
-
-// IDE generation is best effort, including reading the installed lock for host projection.
-// Once installation returns the projected snapshot (#185), the extra read can go away.
-fn refresh_managed_files(ws: &workspace::Workspace) -> Result<ide::Refreshed, InstallError> {
-    let Some(lock) = Lockfile::read(&ws.root).map_err(EngineError::from)? else {
-        return Ok(ide::Refreshed::default());
-    };
-    let (lock, _) = toolchain::host_projection(&lock)?;
-    Ok(ide::refresh(ws, &lock))
 }
 
 #[cfg(test)]

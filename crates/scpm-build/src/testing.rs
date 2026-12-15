@@ -701,14 +701,14 @@ struct CachedTestClasses {
     suites: Vec<(String, Vec<String>)>,
 }
 
-fn test_runtime_hash(root: &Path, lock: &scpm_model::lockfile::Lockfile, v: &Variant) -> String {
+fn test_runtime_hash(root: &Path, lock: &scpm_model::lockfile::ProjectedLock, v: &Variant) -> String {
     let mut h = Sha256::new();
     h.update(v.jvm_options.join("\0").as_bytes());
     h.update(match v.test_working_dir {
         scpm_model::config::TestWorkingDir::Module => b"\0cwd:module\n".as_slice(),
         scpm_model::config::TestWorkingDir::Workspace => b"\0cwd:workspace\n".as_slice(),
     });
-    if let Some(vlock) = lock.variants.get(&v.id) {
+    if let Some(vlock) = lock.variant(&v.id) {
         for entry in ClasspathKind::TestRuntime.entries(vlock) {
             match entry {
                 ClasspathEntry::Module { module, test: true } => {
@@ -782,7 +782,7 @@ pub fn discover_tests_cached(
 /// the current `.scpm/out/<id>/test-fingerprint` and test runtime classpath. Never spawns a JVM.
 pub fn read_cached_discovered_tests(
     root: &Path,
-    lock: &scpm_model::lockfile::Lockfile,
+    lock: &scpm_model::lockfile::ProjectedLock,
     v: &Variant,
 ) -> Vec<(String, Vec<String>)> {
     let out = VariantOut::new(root, &v.id);
@@ -896,6 +896,7 @@ mod tests {
                 ..Default::default()
             },
         );
+        let lock = lock.project("linux-x86_64").unwrap();
         let before = test_runtime_hash(root, &lock, v);
         fs::create_dir_all(root.join(".scpm/out/rtlib@jvm")).unwrap();
         fs::write(root.join(".scpm/out/rtlib@jvm/fingerprint"), "fp-v1").unwrap();

@@ -13,7 +13,7 @@ use serde::Serialize;
 
 use scpm_fs::cache;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, Lockfile};
+use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, ProjectedLock};
 use scpm_model::workspace::{Dependency, Variant, Workspace};
 use scpm_resolve::install::{InstallError, classpath_request, collapsed_upstream_variants};
 
@@ -168,18 +168,18 @@ fn artifact_name(variant: &Variant, dep: &Dependency) -> String {
 pub fn why(
     ws: &Workspace,
     graph: &Graph,
-    lock: &Lockfile,
+    lock: &ProjectedLock,
     pattern: &str,
     selected: &[String],
-    system: &str,
     prior_notice: bool,
 ) -> Result<WhyReport, InstallError> {
+    let system = lock.system();
     let (repos, machine) = scpm_resolve::install::repositories(ws)?;
     let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
     let mut ran_resolver = false;
     for id in selected {
-        let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variants.get(id)) else { continue };
+        let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variant(id)) else { continue };
         let found: Vec<&str> = ClasspathKind::TestRuntime
             .entries(vlock)
             .iter()
@@ -191,7 +191,7 @@ pub fn why(
         if found.is_empty() {
             continue;
         }
-        let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, &lock.jdk);
+        let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, lock.jdk());
         let modules: BTreeSet<String> =
             found.iter().map(|k| k.split(':').take(2).collect::<Vec<_>>().join(":")).collect();
         let mut owners: Vec<(String, bool)> = vec![(id.clone(), true)];
@@ -199,7 +199,7 @@ pub fn why(
         let mut unexplained: Vec<String> = Vec::new();
         ran_resolver = true;
         let dependency_graph = scpm_resolve::resolver::Resolver::shared()
-            .graph(machine, &req, system, &lock.jdk, &repos, &cache)
+            .graph(machine, &req, system, lock.jdk(), &repos, &cache)
             .map_err(|e| {
                 if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), &repos, true) }
             })?;

@@ -481,7 +481,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
     // Every artifact any primary variant uses, for sources jars and library files.
     let mut keys: BTreeSet<String> = BTreeSet::new();
     for v in primaries.values() {
-        let vlock = tc.lock.variants.get(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
+        let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
         for kind in ClasspathKind::ALL {
             for e in kind.entries(vlock) {
                 if let ClasspathEntry::Artifact(k) = e
@@ -503,7 +503,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
         let src = sources_module(key).and_then(|m| sources.get(&m)).map(|p| paths.jar_url(p));
         files.insert(
             format!(".idea/libraries/{}.xml", library_files.file_for(&name)),
-            library_xml(&name, &paths.jar_url(&tc.file(key)), src.as_deref()),
+            library_xml(&name, &paths.jar_url(&tc.file(key)?), src.as_deref()),
         );
     }
     summary.libraries = keys.len();
@@ -556,7 +556,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
                 }
             }
         }
-        let vlock = &tc.lock.variants[&v.id];
+        let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
         let lists: Vec<HashSet<&ClasspathEntry>> =
             ClasspathKind::ALL.iter().map(|k| k.entries(vlock).into_iter().collect()).collect();
         let entry_scope = |e: &ClasspathEntry| scope(lists[0].contains(e), lists[1].contains(e));

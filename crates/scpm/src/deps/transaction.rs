@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 
 use scpm_fs::journal::Writer;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install::{InstallGuard, InstallSummary};
 
@@ -16,7 +16,7 @@ use super::{DepsError, check_cancelled};
 pub(super) struct CommitResult {
     pub(super) install: Option<InstallSummary>,
     pub(super) warnings: Vec<String>,
-    pub(super) refresh: Option<(Workspace, Lockfile)>,
+    pub(super) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 /// Every read and every proposed edit belongs to one version of the workspace.
@@ -120,12 +120,12 @@ impl EditPlan {
             let opts = scpm_build::toolchain::install_options();
             let (res, written) = scpm_build::toolchain::install_tracking_lock(&ws, &graph, opts, Some(&guard));
             written_lock = written;
-            let summary = res?;
+            let installed = res?;
             check_cancelled(cancel)?;
-            Ok((ws, Some(summary)))
+            Ok((ws, Some(installed)))
         })();
 
-        let (new_ws, summary) = apply.map_err(|source| {
+        let (new_ws, installed) = apply.map_err(|source| {
             let mut failures = writer.undo_checked();
             if let Some(change) = written_lock
                 && let Err(e) = guard.rollback_lockfile(change)
@@ -134,15 +134,12 @@ impl EditPlan {
             }
             source.with_rollback_failures(failures)
         })?;
-        let Some(mut summary) = summary else {
+        let Some(scpm_resolve::install::Installed { lock, mut summary, .. }) = installed else {
             return Ok(CommitResult { install: None, warnings: new_ws.warnings, refresh: None });
         };
         summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
         let warnings = summary.warnings.clone();
-        let refresh = Lockfile::read(&new_ws.root)
-            .ok()
-            .flatten()
-            .and_then(|lock| scpm_build::toolchain::host_projection(&lock).ok().map(|(proj, _)| (new_ws, proj)));
+        let refresh = Some((new_ws, lock));
         Ok(CommitResult { install: Some(summary), warnings, refresh })
     }
 }

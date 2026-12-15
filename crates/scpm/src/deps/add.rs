@@ -9,7 +9,7 @@ use scpm_fs::cache;
 use scpm_model::coord::{Coord, CrossKind};
 use scpm_model::diag::rel_slash_path;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
@@ -58,7 +58,7 @@ pub struct AddReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {

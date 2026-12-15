@@ -9,7 +9,7 @@ use scpm_model::config::ModuleFile;
 use scpm_model::coord::Coord;
 use scpm_model::diag::rel_slash_path;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
 use scpm_model::workspace::{self, Workspace};
 use scpm_model::yaml_edit;
@@ -49,7 +49,7 @@ pub struct RemoveReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, Lockfile)>,
+    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsError> {

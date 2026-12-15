@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use scpm_build::compile::CompileError;
 use scpm_build::toolchain::Toolchain;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::Workspace;
 use scpm_resolve::install::InstallError;
 
@@ -68,14 +68,14 @@ pub struct Refreshed {
 ///
 /// Only cached sources jars are used, so no resolver starts; failures become warnings and
 /// never fail the command. With no file in play, it returns after a few small reads.
-pub fn refresh(ws: &Workspace, lock: &Lockfile) -> Refreshed {
+pub fn refresh(ws: &Workspace, lock: &ProjectedLock) -> Refreshed {
     refresh_with(ws, lock, RefreshOptions { idea: true })
 }
 
 /// Refreshes IDE files after a dependency command and appends any warnings to `install` and
 /// `warnings`.
 pub fn refresh_for_report(
-    target: Option<(Workspace, Lockfile)>,
+    target: Option<(Workspace, ProjectedLock)>,
     install: Option<&mut scpm_resolve::install::InstallSummary>,
     warnings: &mut Vec<String>,
 ) {
@@ -97,7 +97,7 @@ pub(crate) struct RefreshOptions {
 }
 
 /// [`refresh`], optionally leaving the IntelliJ files alone.
-pub(crate) fn refresh_with(ws: &Workspace, lock: &Lockfile, what: RefreshOptions) -> Refreshed {
+pub(crate) fn refresh_with(ws: &Workspace, lock: &ProjectedLock, what: RefreshOptions) -> Refreshed {
     let mut out = Refreshed::default();
     match bsp::refresh(&ws.root) {
         Ok(true) => out.written.push(bsp::CONNECTION_FILE.to_string()),

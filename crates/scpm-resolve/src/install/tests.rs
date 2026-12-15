@@ -205,9 +205,9 @@ fn a_system_outside_the_set_needs_a_lock_without_system_specific_entries() {
     let mut lock = header(&["linux-aarch64", "linux-x86_64"], None);
     lock.boot.insert("b".into(), boot_list(&["g:a:1"]));
     let (view, note) = projection(&lock, "linux-x86_64").unwrap();
-    assert_eq!((view.boot, note), (lock.boot.clone(), None));
+    assert_eq!((view.boot("b"), note), (lock.boot.get("b"), None));
     let (view, note) = projection(&lock, "windows-x86_64").unwrap();
-    assert_eq!(view.boot["b"], boot_list(&["g:a:1"]), "the common projection");
+    assert_eq!(*view.boot("b").unwrap(), boot_list(&["g:a:1"]), "the common projection");
     assert!(note.unwrap().contains("windows-x86_64 is not one of the lock's systems (linux-aarch64, linux-x86_64)"));
     let Some(Classpath::List(l)) = lock.boot.get_mut("b") else { unreachable!() };
     l.push(LockEntry {
@@ -217,8 +217,11 @@ fn a_system_outside_the_set_needs_a_lock_without_system_specific_entries() {
     let err = projection(&lock, "windows-x86_64").unwrap_err().to_string();
     assert!(err.contains("add windows-x86_64 to `lock.systems`"), "{err}");
     // A system in the set gets exactly its own entries.
-    assert_eq!(projection(&lock, "linux-aarch64").unwrap().0.boot["b"], boot_list(&["g:a:1"]));
-    assert_eq!(projection(&lock, "linux-x86_64").unwrap().0.boot["b"], boot_list(&["g:a:1", "g:n:1:linux-x86_64"]));
+    assert_eq!(*projection(&lock, "linux-aarch64").unwrap().0.boot("b").unwrap(), boot_list(&["g:a:1"]));
+    assert_eq!(
+        *projection(&lock, "linux-x86_64").unwrap().0.boot("b").unwrap(),
+        boot_list(&["g:a:1", "g:n:1:linux-x86_64"])
+    );
 }
 
 #[test]
@@ -247,7 +250,7 @@ fn restores_download_only_the_host_systems_files() {
     );
     lock.boot.insert("b".into(), Classpath::List(vec![plain("g:c:1"), scoped("g:bn:1:linux-x86_64", "linux-x86_64")]));
     let keys = |host: &str, restore: RestoreSystems| -> Vec<String> {
-        restore_keys(&lock, host, &restore, &mut Vec::new()).unwrap().into_iter().collect()
+        restore_plan(&lock, host, &restore, &mut Vec::new()).unwrap().keys.into_iter().collect()
     };
     assert_eq!(keys("macos-aarch64", RestoreSystems::Host), ["g:a:1", "g:c:1", "g:n:1:osx", "g:t:2"]);
     assert_eq!(
@@ -257,13 +260,48 @@ fn restores_download_only_the_host_systems_files() {
     assert_eq!(keys("macos-aarch64", RestoreSystems::All).len(), 7);
     assert_eq!(keys("macos-aarch64", RestoreSystems::Also(vec!["linux-x86_64".into()])).len(), 7);
     // A host outside the set is refused before anything is downloaded.
-    let err = restore_keys(&lock, "windows-x86_64", &RestoreSystems::Host, &mut Vec::new()).unwrap_err();
+    let err = restore_plan(&lock, "windows-x86_64", &RestoreSystems::Host, &mut Vec::new()).unwrap_err();
     assert!(err.to_string().contains("the lock has entries that differ by system"), "{err}");
     // Unless only another system is asked for (`classpath --system`, packaging for Linux).
     assert_eq!(
         keys("windows-x86_64", RestoreSystems::Only("linux-x86_64".into())),
         keys("linux-x86_64", RestoreSystems::Host)
     );
+}
+
+#[test]
+fn selected_paths_preserve_order_and_exclude_other_systems_natives() {
+    let (dir, ws, _) = workspace(&[("a", "scala: none\n")]);
+    let linux = "linux-x86_64";
+    let mac = "macos-aarch64";
+    let mut lock = header(&[linux, mac], None);
+    let entries = |keys: &[&str]| keys.iter().map(|k| ClasspathEntry::Artifact(k.to_string())).collect();
+    let a = "g:a:1";
+    let b = "g:b:1";
+    let native = "g:n:1:linux-x86_64";
+    lock.variants.insert(
+        "a@jvm".into(),
+        VariantLock {
+            compile_classpath: Classpath::BySystem(
+                [(linux.into(), entries(&[a, b, native])), (mac.into(), entries(&[b, a]))].into(),
+            ),
+            ..Default::default()
+        },
+    );
+    for key in [a, b, native] {
+        lock.artifacts.insert(key.into(), ArtifactLock { repo: "central".into(), sha256: "0".repeat(64), size: 0 });
+    }
+    for (target, expected) in [(linux, vec![a, b, native]), (mac, vec![b, a])] {
+        let plan =
+            restore_plan(&lock, "windows-x86_64", &RestoreSystems::Only(target.into()), &mut Vec::new()).unwrap();
+        assert_eq!(plan.lock.system(), target);
+        let paths = ArtifactPaths::new(&ws, &plan.lock, dir.path()).unwrap();
+        let cp = paths.classpath("a@jvm", ClasspathKind::Compile).unwrap();
+        let actual: Vec<_> = cp.iter().map(|(k, _)| k.as_deref().unwrap()).collect();
+        assert_eq!(actual, expected);
+        assert_eq!(paths.file(native).is_ok(), target == linux);
+        assert!(matches!(paths.classpath("missing", ClasspathKind::Compile), Err(InstallError::Stale(_))));
+    }
 }
 
 /// An up-to-date lock with several systems resolves nothing, so no resolver is asked and
@@ -296,7 +334,7 @@ fn an_up_to_date_lock_with_several_systems_only_restores() {
     let before = std::fs::read_to_string(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap();
     let host = test_host();
     for frozen in [true, false] {
-        let summary = install(&ws, &graph, &host, InstallOptions { frozen, ..Default::default() }).unwrap();
+        let summary = install(&ws, &graph, &host, InstallOptions { frozen, ..Default::default() }).unwrap().summary;
         assert!(summary.relocked.is_empty() && summary.boot_relocked.is_empty(), "{summary:?}");
         assert_eq!(summary.fetch.downloaded, 0);
     }
@@ -629,10 +667,18 @@ fn fallback_verdict_is_cached_and_invalidated_on_change_or_verify() {
     let keys: BTreeSet<String> = lock.referenced_artifacts().into_iter().map(str::to_string).collect();
     let probe = |verify: bool| -> (net_fetch::FetchItem, usize) {
         let calls = Cell::new(0usize);
-        let items = fetch::fetch_items_with_hasher(&lock, &keys, &repos, cache.path(), verify, &mut Vec::new(), |p| {
-            calls.set(calls.get() + 1);
-            fs_util::sha256_file(p)
-        })
+        let items = fetch::fetch_items_with_hasher(
+            |k| lock.artifacts.get(k),
+            &keys,
+            &repos,
+            cache.path(),
+            verify,
+            &mut Vec::new(),
+            |p| {
+                calls.set(calls.get() + 1);
+                fs_util::sha256_file(p)
+            },
+        )
         .unwrap();
         (items.into_iter().next().unwrap(), calls.get())
     };
@@ -1012,7 +1058,7 @@ fn frozen_install_does_not_take_or_block_on_install_lock() {
 }
 
 #[test]
-fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() {
+fn install_rejects_an_old_selection_but_install_current_adopts_the_new_snapshot() {
     let (dir, ws_old, graph_old) = workspace(&[("a", "scala: none\n"), ("b", "scala: none\n")]);
     let (repos, _) = repositories(&ws_old).unwrap();
     let ctx = lock_context(&ws_old, &Lockfile::default(), false, false).ctx;
@@ -1032,7 +1078,8 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     }
     lock.write(dir.path()).unwrap();
 
-    // Install A loaded `(ws_old, graph_old)` before a manifest edit, then waited for `.scpm/install.lock`.
+    // Reproduce the state after a writer publishes its manifest and lock. The CLI
+    // transaction tests separately synchronize an actual caller on guard contention.
     let guard = acquire_install_lock(dir.path()).unwrap();
     std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n").unwrap();
     let ws_new = scpm_model::workspace::load(dir.path()).unwrap();
@@ -1052,23 +1099,22 @@ fn non_frozen_install_reloads_workspace_under_lock_and_keeps_concurrent_edits() 
     );
     lock.write(dir.path()).unwrap();
 
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let handle = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        let res = install(&ws_old, &graph_old, &test_host(), InstallOptions { frozen: false, ..Default::default() });
-        done_tx.send(res).unwrap();
-    });
-    started_rx.recv().unwrap();
-    assert!(
-        done_rx.recv_timeout(std::time::Duration::from_millis(100)).is_err(),
-        "stale-snapshot install must wait on the install lock"
-    );
+    let published = std::fs::read(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap();
     drop(guard);
-
-    let summary = done_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-    handle.join().unwrap();
-    assert!(summary.relocked.is_empty(), "reloaded workspace already matches the lock: {summary:?}");
+    let err = install(&ws_old, &graph_old, &test_host(), InstallOptions::default()).unwrap_err();
+    assert!(matches!(err, InstallError::Workspace(_)));
+    assert!(err.to_string().contains("workspace changed while waiting"), "{err}");
+    assert_eq!(std::fs::read(dir.path().join(scpm_model::lockfile::LOCK_FILE)).unwrap(), published);
+    // An explicit install without selected targets can take the entire updated snapshot.
+    let current = install_current(ws_old, graph_old, &test_host(), InstallOptions::default()).unwrap();
+    assert_eq!(current.workspace, ws_new);
+    assert_eq!(current.graph, graph_new);
+    let installed = current.installed;
+    assert!(installed.summary.relocked.is_empty());
+    assert_eq!(
+        ClasspathKind::Compile.entries(installed.lock.variant("b@jvm").unwrap()),
+        [&ClasspathEntry::Module { module: "a@jvm".into(), test: false }]
+    );
     let final_lock = Lockfile::read(dir.path()).unwrap().unwrap();
     assert_eq!(final_lock.variants["b@jvm"].inputs_hash, new_hash);
     assert_eq!(
