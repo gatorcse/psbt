@@ -176,6 +176,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_latest_replacement_preserves_the_run_and_removes_the_temporary_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let runs = dir.path().join(".scpm/runs");
+        let session = BuildSession::start(dir.path(), "compile", Mode::Quiet, false).unwrap();
+        let latest = runs.join("latest.ndjson");
+        fs::create_dir(&latest).unwrap();
+        assert!(session.finish(Ok(true)).ok());
+        assert!(latest.is_dir());
+        let files: Vec<_> = fs::read_dir(runs).unwrap().map(|e| e.unwrap().path()).filter(|p| p.is_file()).collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let log = fs::read_to_string(&files[0]).unwrap();
+        let end: Event = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert!(matches!(end, Event::RunEnd { ok: true, .. }));
+    }
+
+    #[test]
     fn a_panicking_progress_observer_cannot_prevent_log_completion() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();

@@ -323,6 +323,12 @@ impl WorkerSlot {
 }
 
 /// One command's view of a worker slot: routes the worker's events to this command's reporter.
+///
+/// Use [`BuildSession::start`](crate::session::BuildSession::start) for a standalone command
+/// or [`BuildSession::shared`](crate::session::BuildSession::shared) for a server request.
+/// Obtain the handle from [`BuildSession::worker`](crate::session::BuildSession::worker)
+/// and drop it before finishing the session. Dropping detaches the reporter and stops
+/// only owned workers.
 pub struct WorkerHandle<'a> {
     tc: &'a Toolchain<'a>,
     pub(crate) reporter: Arc<Reporter>,

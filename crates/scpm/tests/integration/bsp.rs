@@ -871,6 +871,15 @@ fn runs_programs_and_cancels_them() {
     let t_app = c.target("app@jvm-3");
 
     // Programs: output as log messages, exit codes as status codes.
+    let compile_log = || {
+        let log = fs::read_to_string(ws.path().join(".scpm/runs/latest.ndjson")).unwrap();
+        let events: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(events[0]["command"], "run", "{log}");
+        assert_eq!(events.last().unwrap()["t"], "run.end", "{log}");
+        assert_eq!(events.last().unwrap()["ok"], true, "{log}");
+        assert!(!log.contains("#run"), "{log}");
+        log
+    };
     let r = c.ok("buildTarget/run", json!({"target": t_app, "originId": "r1", "arguments": ["Ann"]}));
     assert_eq!(r, json!({"originId": "r1", "statusCode": 1}));
     let notes = c.take_notifications();
@@ -878,8 +887,11 @@ fn runs_programs_and_cancels_them() {
         notes.iter().any(|n| n["method"] == "build/logMessage" && n["params"]["message"] == "HELLO, ANN!"),
         "{notes:#?}"
     );
+    let first = compile_log();
+    assert!(!first.contains("HELLO, ANN!"));
     let r = c.ok("buildTarget/run", json!({"target": t_app, "dataKind": "scala-main-class", "data": {"class": "app.Exit", "arguments": [], "jvmOptions": []}}));
     assert_eq!(r["statusCode"], 2);
+    assert_ne!(compile_log(), first, "a nonzero child exit still follows a successful compile");
     // The run ends with the JVM, not with a background process that keeps its pipes open.
     let spawn_at = Instant::now();
     let r = c.ok(
@@ -900,11 +912,19 @@ fn runs_programs_and_cancels_them() {
     assert!(notes.iter().any(|n| n["params"]["message"] == "after bad bytes"), "{notes:#?}");
 
     // Cancelling a running program kills it and answers -32800.
+    let before_sleep = compile_log();
     let id = c.send_request(
         "buildTarget/run",
         json!({"target": t_app, "dataKind": "scala-main-class", "data": {"class": "app.Sleep", "arguments": []}}),
     );
     c.wait_notification(Duration::from_secs(120), |n| n["params"]["message"] == "sleeping");
+    let while_running = compile_log();
+    assert_ne!(while_running, before_sleep);
+    assert!(!while_running.contains("sleeping"));
+    let path = scpm_model::out_layout::OutLayout::lock_file(ws.path());
+    let lock = fs::OpenOptions::new().read(true).write(true).open(path).unwrap();
+    assert!(scpm_fs::fs_util::try_lock(&lock).unwrap(), "child held the build lock");
+    drop(lock);
     // Meanwhile, Metals' empty-compile ping and a reload don't wait for the running build.
     let ping_at = Instant::now();
     assert_eq!(c.ok("buildTarget/compile", json!({"targets": []}))["statusCode"], 1);
@@ -915,6 +935,7 @@ fn runs_programs_and_cancels_them() {
     let r = c.response(id);
     assert_eq!(r["error"]["code"], -32800, "{r}");
     assert!(cancelled_at.elapsed() < Duration::from_secs(15), "took {:?}", cancelled_at.elapsed());
+    assert_eq!(compile_log(), while_running);
     c.shutdown();
 }
 

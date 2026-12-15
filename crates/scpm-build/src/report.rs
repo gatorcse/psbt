@@ -283,8 +283,12 @@ impl RunLog {
         io::copy(&mut self.file, &mut next)?;
         // Preserve the run file's umask-derived permissions, as fs::copy did.
         next.as_file().set_permissions(self.file.metadata()?.permissions())?;
-        next.persist(self.dir.join("latest.ndjson"))?;
-        Ok(())
+        // Clear the temporary attribute before publishing. On Windows std's
+        // rename can fall back to FileRenameInfoEx when a reader has latest open.
+        let path = next.into_temp_path().keep()?;
+        fs::rename(&path, self.dir.join("latest.ndjson")).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })
     }
 }
 
@@ -444,8 +448,11 @@ impl Reporter {
         // observer or worker cannot append anything after run.end.
         let end = Event::RunEnd { ok, duration_ms };
         let log = scpm_fs::lock(&self.log).take();
-        if let Some(log) = log {
-            let _ = log.publish(&end);
+        if let Some(log) = log
+            && let Err(error) = log.publish(&end)
+        {
+            // This can run during unwinding. A broken stderr must not panic.
+            let _ = writeln!(io::stderr().lock(), "warning: could not publish .scpm/runs/latest.ndjson: {error}");
         }
         // Drop can be unwinding a failed listener. Never call it again then.
         if !std::thread::panicking()
