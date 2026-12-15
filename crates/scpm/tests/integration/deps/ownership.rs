@@ -1,19 +1,9 @@
 //! Compare planned version locations with the effective roots in a fresh load.
 use std::fs;
-use std::path::Path;
 
 use serde_json::{Value, json};
 
-use super::{Mcp, Repo, Server, json_out, scpm_cmd, scpm_process};
-
-fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {
-    json_out(&scpm_cmd(root, cache).arg("--json").args(args).output().unwrap())
-}
-
-fn call(mcp: &mut Mcp, id: u64, name: &str, args: Value) -> Value {
-    mcp.send(json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}}));
-    mcp.read_until(id)["result"].clone()
-}
+use super::{Mcp, Repo, Server, call, json_out, run, scpm_cmd, scpm_process};
 
 #[test]
 fn equal_shadowed_base_and_preset_overlay_cli_and_mcp() {

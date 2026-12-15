@@ -28,9 +28,10 @@ use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
 use scpm_model::platform::Platform;
+use scpm_model::selector::VariantSelector;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
-use scpm_model::workspace::{Module, Workspace};
+use scpm_model::workspace::{Module, Variant, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallError, classpath_request};
 use scpm_resolve::machine::Machine;
@@ -184,43 +185,106 @@ pub(super) fn check_resolver_access(
     machine.check_proxies(repos).map_err(|e| DepsError::Install(e.into()))
 }
 
-/// Selects modules targeted by `add`/`remove`, defaulting to the lone module or current directory.
-pub(super) fn select_target_modules<'a>(
+/// A manifest edit applies to the entire YAML block. Never narrow its
+/// consumer list by intersecting it with the filter after choosing the block.
+struct EditTarget<'a> {
+    module: &'a Module,
+    selector: Option<&'a str>,
+    variants: Vec<&'a Variant>,
+}
+
+/// Catalog rows have no module or overlay. Module rows name the exact
+/// selector (when present) and the variants covered by that block.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub(crate) struct EditLocation {
+    pub module: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<String>,
+}
+
+impl EditTarget<'_> {
+    fn location(&self) -> EditLocation {
+        EditLocation {
+            module: Some(self.module.name.clone()),
+            variant: self.selector.map(str::to_owned),
+            variants: self.variants.iter().map(|v| v.id.clone()).collect(),
+        }
+    }
+
+    fn path(&self, scope: DepScope) -> Vec<&str> {
+        match self.selector {
+            Some(sel) => vec!["variants", sel, scope.key()],
+            None => vec![scope.key()],
+        }
+    }
+}
+
+fn select_edit_targets<'a>(
     ws: &'a Workspace,
     graph: &Graph,
     start: &Path,
     filters: &[String],
-    variant: Option<&str>,
-) -> Result<Vec<&'a Module>, DepsError> {
+    variant: Option<&'a str>,
+) -> Result<Vec<EditTarget<'a>>, DepsError> {
+    let selector = variant
+        .map(|key| {
+            VariantSelector::parse(key)
+                .map(|sel| (key, sel))
+                .map_err(|e| DepsError::Usage(format!("invalid variant selector `{key}`: {e}")))
+        })
+        .transpose()?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
-    if !filters.is_empty() {
-        let selected = filter::select(ws, graph, filters, &cwd)?;
-        let mut out = Vec::new();
-        for m in &ws.modules {
-            let count = m.variants.iter().filter(|v| selected.contains(&v.id)).count();
-            if count == 0 {
-                continue;
+    let selected = if filters.is_empty() {
+        default_module(ws, &cwd)?.variants.iter().map(|v| v.id.clone()).collect()
+    } else {
+        filter::select(ws, graph, filters, &cwd)?
+    };
+    let mut targets = Vec::new();
+    for module in &ws.modules {
+        let count = module.variants.iter().filter(|v| selected.contains(&v.id)).count();
+        if count == 0 {
+            continue;
+        }
+        let variants = if let Some((key, sel)) = &selector {
+            let matched: Vec<_> =
+                module.variants.iter().filter(|v| sel.matches(v.platform, v.scala.as_ref())).collect();
+            if matched.is_empty() {
+                return Err(DepsError::Usage(format!("--variant `{key}` matches no variant in `{}`", module.name)));
             }
-            if variant.is_none() && count != m.variants.len() {
+            if let Some(excluded) = matched.iter().find(|v| !selected.contains(&v.id)) {
+                return Err(DepsError::Usage(format!(
+                    "--variant `{key}` would edit `{}`, which is excluded by --filter",
+                    excluded.id
+                )));
+            }
+            matched
+        } else {
+            if count != module.variants.len() {
                 return Err(DepsError::Usage(format!(
                     "filter matches only {} of {} variants in `{}`; select the whole module with `-F {}` or pass `--variant <selector>`",
                     count,
-                    m.variants.len(),
-                    m.name,
-                    m.name
+                    module.variants.len(),
+                    module.name,
+                    module.name
                 )));
             }
-            out.push(m);
-        }
-        if out.is_empty() {
-            return Err(DepsError::Usage("no modules matched --filter".into()));
-        }
-        return Ok(out);
+            module.variants.iter().collect()
+        };
+        targets.push(EditTarget { module, selector: variant, variants });
     }
+    if targets.is_empty() {
+        return Err(DepsError::Usage("no modules matched --filter".into()));
+    }
+    Ok(targets)
+}
+
+fn default_module<'a>(ws: &'a Workspace, cwd: &Path) -> Result<&'a Module, DepsError> {
     if ws.modules.len() == 1 {
-        return Ok(vec![&ws.modules[0]]);
+        return Ok(&ws.modules[0]);
     }
-    // Match the deepest module directory containing `cwd` (excluding root `.` unless exact).
+    // In a multi-module workspace, match the deepest non-root module containing `cwd`.
     let mut best: Option<(usize, &Module)> = None;
     for m in &ws.modules {
         let dir = if m.dir == "." { ws.root.clone() } else { ws.root.join(&m.dir) };
@@ -233,9 +297,9 @@ pub(super) fn select_target_modules<'a>(
         }
     }
     if let Some((depth, m)) = best
-        && (depth > 0 || ws.modules.len() == 1)
+        && depth > 0
     {
-        return Ok(vec![m]);
+        return Ok(m);
     }
     let names: Vec<&str> = ws.modules.iter().map(|m| m.name.as_str()).collect();
     Err(DepsError::Usage(format!(
@@ -247,13 +311,6 @@ pub(super) fn select_target_modules<'a>(
 
 pub(super) fn settings_manifest_path(ws: &Workspace) -> PathBuf {
     ws.workspace_file.clone().unwrap_or_else(|| ws.root.join(MODULE_FILE))
-}
-
-pub(super) fn module_edit_path(variant: Option<&str>, scope_key: &str) -> Vec<String> {
-    match variant {
-        Some(sel) => vec!["variants".to_string(), sel.to_string(), scope_key.to_string()],
-        None => vec![scope_key.to_string()],
-    }
 }
 
 impl DepsError {

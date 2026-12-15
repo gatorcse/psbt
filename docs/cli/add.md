@@ -2,6 +2,8 @@
 
 Add external Maven/Scala dependencies or workspace module links (`workspace:*`) to module manifests—and optionally a workspace catalog—preserving comments and formatting, then update `scpm-lock.yaml` with `versionScheme` conflict checks. If validation or installation fails, scpm attempts to [roll back its edits](/guide/dependencies#rollback) while preserving later saves.
 
+For [variant-specific edits](/guide/dependencies#editing-one-variant), `--variant` must match in every selected module and `-F` must include all matches.
+
 ## Examples
 
 ```bash

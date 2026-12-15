@@ -54,6 +54,14 @@ pub(super) fn tools() -> Value {
         "type": "array", "items": {"type": "string"},
         "description": "Module names, variant ids (core@jvm-3) or pnpm-style selectors; default: everything",
     });
+    let mut edit_targets = targets.clone();
+    edit_targets["description"] = json!(
+        "Module or variant selectors. Defaults to the current or only module. Select whole modules unless specifying a variant block."
+    );
+    let edit_variant = json!({
+        "type": "string",
+        "description": "Edit `variants.<selector>`. Each target module must have a match, and targets must include every match."
+    });
     let max = json!({"type": "integer", "minimum": 1, "description": "Cap on listed items (default 30)"});
     let read_only = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
     let build =
@@ -89,10 +97,10 @@ pub(super) fn tools() -> Value {
         {"name": "add_dependency", "description": "Add dependencies to module manifests (and optionally a workspace catalog) and update the lockfile.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name)"},
-             "targets": targets,
+             "targets": edit_targets,
              "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Target dependency scope (default: compile)"},
              "catalog": {"type": "string", "description": "Add exact version to this catalog (`default` or named) and reference it from the module"},
-             "variant": {"type": "string", "description": "Target `variants.<selector>` instead of top-level scope"},
+             "variant": edit_variant,
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
          }), json!(["dependencies"])),
@@ -100,9 +108,9 @@ pub(super) fn tools() -> Value {
         {"name": "remove_dependency", "description": "Remove dependencies from module manifests and update the lockfile.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates (`org::name`, `org:name`) or workspace module names to remove"},
-             "targets": targets,
+             "targets": edit_targets,
              "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Restrict removal to one scope"},
-             "variant": {"type": "string", "description": "Remove only from `variants.<selector>`"},
+             "variant": edit_variant,
              "pruneCatalog": {"type": "boolean", "description": "Also remove unused workspace catalog entries"},
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}

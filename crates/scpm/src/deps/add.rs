@@ -13,13 +13,13 @@ use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
-use scpm_model::workspace::{self, Module, Workspace};
+use scpm_model::workspace::{self, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
-    DepScope, DepsError, EditPlan, ParsedDepArg, ResolverCtx, fetch_common_versions, module_edit_path, parse_dep_arg,
-    select_target_modules, settings_manifest_path,
+    DepScope, DepsError, EditLocation, EditPlan, EditTarget, ParsedDepArg, ResolverCtx, fetch_common_versions,
+    parse_dep_arg, select_edit_targets, settings_manifest_path,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -39,7 +39,8 @@ pub struct AddOptions {
 #[serde(rename_all = "camelCase")]
 pub struct AddChange {
     pub file: String,
-    pub module: Option<String>,
+    #[serde(flatten)]
+    pub location: EditLocation,
     pub scope: String,
     pub coord: String,
     pub spec: String,
@@ -67,12 +68,8 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     }
     let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
-    let targets = select_target_modules(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
+    let targets = select_edit_targets(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scope = opts.scope.unwrap_or(DepScope::Compile);
-    if let Some(sel) = &opts.variant {
-        scpm_model::selector::VariantSelector::parse(sel)
-            .map_err(|e| DepsError::Usage(format!("invalid variant selector `{sel}`: {e}")))?;
-    }
 
     let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
     let cache = cache::cache_dir();
@@ -82,6 +79,14 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
     for raw in &opts.dependencies {
         parsed_args.push(parse_dep_arg(raw, true)?);
+    }
+    if let Some(catalog) = &opts.catalog {
+        let selected = targets.iter().flat_map(|t| &t.variants).map(|v| v.id.as_str()).collect();
+        for arg in &parsed_args {
+            if let ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } = arg {
+                super::ownership::check_catalog_pin(&ws, &selected, catalog, coord, version)?;
+            }
+        }
     }
 
     let mut changes = Vec::new();
@@ -110,19 +115,18 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                         return Err(DepsError::Usage(format!("unknown workspace module `{dep_mod}`")));
                     }
                     let ver_spec = if target_test { "workspace:test" } else { "workspace:*" };
-                    for m in &targets {
+                    for target in &targets {
+                        let m = target.module;
                         if m.name == dep_mod {
                             return Err(DepsError::Usage(format!("module `{}` cannot depend on itself", m.name)));
                         }
                         let path = ws.root.join(workspace::module_file(m));
                         let text = plan.text(&path)?;
-                        let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
-                        let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
-                        let updated = yaml_edit::set_entry(text, &refs, &dep_mod, ver_spec)?;
+                        let updated = yaml_edit::set_entry(text, &target.path(scope), &dep_mod, ver_spec)?;
                         plan.set(&path, updated)?;
                         changes.push(AddChange {
                             file: rel_slash_path(&ws.root, &path),
-                            module: Some(m.name.clone()),
+                            location: target.location(),
                             scope: scope.key().to_string(),
                             coord: dep_mod.clone(),
                             spec: ver_spec.into(),
@@ -131,7 +135,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                     }
                 }
                 ParsedDepArg::External { coord, spec } => {
-                    if scope == DepScope::Plugin && targets.iter().any(|m| m.variants.iter().all(|v| v.scala.is_none()))
+                    if scope == DepScope::Plugin && targets.iter().any(|t| t.variants.iter().any(|v| v.scala.is_none()))
                     {
                         return Err(DepsError::Usage("Java-only modules cannot have compiler plugins".into()));
                     }
@@ -183,7 +187,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                             plan.set(&ws_settings_path, updated)?;
                             changes.push(AddChange {
                                 file: rel_slash_path(&ws.root, &ws_settings_path),
-                                module: None,
+                                location: EditLocation::default(),
                                 scope: if cat_name == "default" {
                                     "catalog".into()
                                 } else {
@@ -197,16 +201,14 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                         }
                         None => resolve_spec_preview(&ws, &coord_str, &module_spec),
                     };
-                    for m in &targets {
-                        let path = ws.root.join(workspace::module_file(m));
+                    for target in &targets {
+                        let path = ws.root.join(workspace::module_file(target.module));
                         let text = plan.text(&path)?;
-                        let yaml_path = module_edit_path(opts.variant.as_deref(), scope.key());
-                        let refs: Vec<&str> = yaml_path.iter().map(String::as_str).collect();
-                        let updated = yaml_edit::set_entry(text, &refs, &coord_str, &module_spec)?;
+                        let updated = yaml_edit::set_entry(text, &target.path(scope), &coord_str, &module_spec)?;
                         plan.set(&path, updated)?;
                         changes.push(AddChange {
                             file: rel_slash_path(&ws.root, &path),
-                            module: Some(m.name.clone()),
+                            location: target.location(),
                             scope: scope.key().to_string(),
                             coord: coord_str.clone(),
                             spec: module_spec.clone(),
@@ -248,16 +250,16 @@ fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<Strin
 fn resolve_latest_stable(
     ctx: &ResolverCtx<'_>,
     coord: &Coord,
-    targets: &[&Module],
+    targets: &[EditTarget<'_>],
     versions_cache: &mut HashMap<String, Vec<String>>,
 ) -> Result<String, DepsError> {
     let mut maven_modules = BTreeSet::new();
-    for m in targets {
-        for v in &m.variants {
+    for target in targets {
+        for v in &target.variants {
             if v.scala.is_none() && coord.cross != CrossKind::Java {
                 return Err(DepsError::Usage(format!(
                     "`{coord}` needs a Scala version, but `{}` is Java-only (`scala: none`)",
-                    m.name
+                    target.module.name
                 )));
             }
             let art = match &v.scala {

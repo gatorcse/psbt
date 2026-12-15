@@ -2,6 +2,8 @@
 
 Remove dependencies from module manifests, pruning empty scope blocks and preserving comments, then re-lock `scpm-lock.yaml` (with automatic rollback on failure).
 
+For [variant-specific edits](/guide/dependencies#editing-one-variant), `--variant` must match in every selected module and `-F` must include all matches.
+
 ## Examples
 
 ```bash
