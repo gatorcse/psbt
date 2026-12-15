@@ -1,16 +1,15 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use scpm_api::{CommandError, compile_error};
 use scpm_build::compile;
-use scpm_build::report::{Event, Mode, Reporter, TaskStatus};
+use scpm_build::report::{Event, TaskStatus};
+use scpm_build::session::BuildSession;
 use scpm_build::testing::{self, CancelToken};
 use scpm_build::toolchain::Toolchain;
-use scpm_build::worker_slot::WorkerHandle;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
@@ -36,8 +35,8 @@ impl Server {
             "graph" => self.graph(&args),
             "config" => self.config(&args),
             "install" => self.install(&args),
-            "compile" => self.compile(&args, progress),
-            "test" => self.test(&args, progress, test_cancel),
+            "compile" => self.compile(&args, progress, cancelled),
+            "test" => self.test(&args, progress, cancelled, test_cancel),
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
             "classpath" => self.classpath(&args),
@@ -109,16 +108,27 @@ impl Server {
     }
 
     /// Runs `body` with a quiet reporter and the shared worker, returning the compact summary.
-    fn build<F>(&self, args: &Value, command: &str, progress: Progress, body: F) -> Result<Value, ToolError>
+    fn build<F>(
+        &self,
+        args: &Value,
+        command: &str,
+        progress: Progress,
+        cancelled: &AtomicBool,
+        body: F,
+    ) -> Result<Value, ToolError>
     where
-        F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &WorkerHandle, &Arc<Reporter>) -> Result<bool, CommandError>,
+        F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &mut BuildSession) -> Result<bool, CommandError>,
     {
         let (ws, graph) = self.load()?;
         let selected = self.select(&ws, &graph, args)?;
         let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
-        let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
-        let run = format!("{millis}-{}-mcp", std::process::id());
-        let reporter = Arc::new(Reporter::new(Mode::Quiet, &ws.root, &run));
+        let Some(mut session) =
+            BuildSession::shared(&ws.root, command, &self.slot, cancelled).map_err(compile_error)?
+        else {
+            // The protocol suppresses responses to cancelled requests.
+            return Err(CommandError::new("cancelled").into());
+        };
+        let reporter = session.reporter();
         if let Some((token, cancelled)) = progress {
             let out = self.out.clone();
             let done = AtomicU64::new(0);
@@ -137,43 +147,37 @@ impl Server {
                 }
             });
         }
-        reporter.emit(Event::RunStart { run, command: command.into() });
         for w in &ws.warnings {
             reporter.emit(Event::Log { task: "workspace".into(), level: "warn".into(), message: w.clone() });
         }
-        let started = Instant::now();
-        // Like the CLI, hold the workspace lock while building, so another scpm command (or
-        // server) doesn't write the same outputs; released before the next call.
-        let result = compile::workspace_lock(&ws.root).map_err(compile_error).and_then(|_guard| {
-            let tc = Toolchain::new(&ws, &lock).map_err(compile_error)?;
-            let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
-            let result = body(&tc, &graph, &selected, &handle, &reporter);
-            handle.shutdown();
-            result
-        });
-        let ok = matches!(result, Ok(true));
-        let mut doc = compact(
-            reporter.finish(command, ok, started.elapsed().as_millis() as u64, result.as_ref().err()),
-            max_items(args),
-        );
+        let result =
+            Toolchain::new(&ws, &lock).map_err(compile_error).and_then(|tc| body(&tc, &graph, &selected, &mut session));
+        let outcome = session.finish(result);
+        let mut doc = compact(outcome.summary(), max_items(args));
         if !ws.warnings.is_empty() {
             doc["warnings"] = json!(ws.warnings);
         }
-        match result {
+        match outcome.result {
             Ok(_) => Ok(doc),
             Err(error) => Err(ToolError { partial: Some(doc), ..error.into() }),
         }
     }
 
-    fn compile(&self, args: &Value, progress: Progress) -> Result<Value, ToolError> {
+    fn compile(&self, args: &Value, progress: Progress, cancelled: &AtomicBool) -> Result<Value, ToolError> {
         let tests = args["tests"].as_bool().unwrap_or(false);
-        self.build(args, "compile", progress, |tc, graph, selected, handle, _| {
-            compile::compile(tc, graph, selected, compile::Scope { tests, runtime: false }, handle)
+        self.build(args, "compile", progress, cancelled, |tc, graph, selected, session| {
+            compile::compile(tc, graph, selected, compile::Scope { tests, runtime: false }, &session.worker(tc))
                 .map_err(compile_error)
         })
     }
 
-    fn test(&self, args: &Value, progress: Progress, cancel: &CancelToken) -> Result<Value, ToolError> {
+    fn test(
+        &self,
+        args: &Value,
+        progress: Progress,
+        cancelled: &AtomicBool,
+        cancel: &CancelToken,
+    ) -> Result<Value, ToolError> {
         let suites = string_array(args, "suites");
         let tests = string_array(args, "tests");
         let suite_parallelism = match args.get("suiteParallelism").and_then(Value::as_u64) {
@@ -195,20 +199,8 @@ impl Server {
             .filter(|d| !d.is_zero()),
             ..Default::default()
         };
-        self.build(args, "test", progress, |tc, graph, selected, handle, reporter| {
-            match testing::compile_and_test(
-                tc,
-                graph,
-                selected,
-                &opts,
-                reporter,
-                cancel,
-                testing::CompileWorker::Shared(handle),
-                None,
-                None,
-            )
-            .map_err(compile_error)?
-            {
+        self.build(args, "test", progress, cancelled, |tc, graph, selected, session| {
+            match testing::compile_and_test(tc, graph, selected, &opts, session, cancel, None).map_err(compile_error)? {
                 testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
                 testing::CompileAndTestOutcome::Failed => Ok(false),
                 testing::CompileAndTestOutcome::NoFilteredMatch => {

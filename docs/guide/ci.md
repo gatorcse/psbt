@@ -18,7 +18,7 @@ You can narrow a CI run with `-F` (for example `-F '...[origin/main]'`) or adjus
 
 ## Output modes & reporters
 
-Every `compile`, `test`, and `ci` run writes an NDJSON event log to `.scpm/runs/<timestamp>-<pid>.ndjson` and copies it to `.scpm/runs/latest.ndjson`.
+Each build writes an event log to `.scpm/runs/<run-id>.ndjson`. This includes `compile`, `test`, `ci` and the compile phase of `run`, `console` and `--print-command` previews. Once the build finishes, scpm atomically replaces `.scpm/runs/latest.ndjson` with the completed log, including failed builds. For launched programs and REPLs the log records compilation only. The child owns stdout and supplies its own exit status.
 
 | Mode | When active | Behavior |
 |---|---|---|

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use scpm_build::compile;
 use scpm_build::output::{self, CleanOutcome};
-use scpm_build::report::{Diagnostic, Event, Mode, Reporter, Severity, TaskStatus};
+use scpm_build::report::{Diagnostic, Event, Reporter, RunError, Severity, TaskStatus};
+use scpm_build::session::BuildSession;
 use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
 use scpm_build::toolchain::Toolchain;
 use scpm_build::worker_slot::WorkerHandle;
@@ -318,6 +319,13 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
     Ok(RunSpec { variant, main, args, jvm_options, env, cwd })
 }
 
+/// Prepared against the compiled model, launched only after the build log is sealed.
+struct Program {
+    command: std::process::Command,
+    task: String,
+    main: String,
+}
+
 /// What a build body works with.
 pub(super) struct Build<'a> {
     pub(super) server: &'a Arc<Server>,
@@ -327,6 +335,7 @@ pub(super) struct Build<'a> {
     pub(super) reporter: &'a Arc<Reporter>,
     pub(super) flag: &'a Arc<AtomicBool>,
     pub(super) cancel: &'a CancelToken,
+    program: Option<Program>,
 }
 
 impl Server {
@@ -338,7 +347,7 @@ impl Server {
         flag: &Arc<AtomicBool>,
         origin: &Value,
         title: &str,
-        body: impl FnOnce(&Build) -> Result<bool, String>,
+        body: impl FnOnce(&mut Build) -> Result<bool, String>,
     ) -> Rpc<u8> {
         let _guard = lock(&self.build_lock);
         // Reset before publishing `current`: a cancel landing in between must not be undone.
@@ -350,11 +359,11 @@ impl Server {
                 return Ok(STATUS_CANCELLED);
             }
             let model = self.model_fresh()?;
-            let Some(_ws_lock) = compile::workspace_lock_unless(&model.ws.root, flag).map_err(internal)? else {
+            let Some(mut session) = BuildSession::shared(&model.ws.root, title, &self.slot, flag).map_err(internal)?
+            else {
                 return Ok(STATUS_CANCELLED);
             };
-            let run = format!("{}-{}-bsp", now_millis(), std::process::id());
-            let reporter = Arc::new(Reporter::new(Mode::Quiet, &model.ws.root, &run));
+            let reporter = session.reporter().clone();
             let tasks = Arc::new(Tasks {
                 server: self.clone(),
                 model: model.clone(),
@@ -366,11 +375,10 @@ impl Server {
                 let tasks = tasks.clone();
                 reporter.set_listener(move |e| tasks.on(e));
             }
-            reporter.emit(Event::RunStart { run, command: title.to_string() });
-            let started = std::time::Instant::now();
+            let mut program = None;
             let result = Toolchain::new(&model.ws, &model.lock).map_err(|e| e.to_string()).and_then(|tc| {
-                let handle = WorkerHandle::shared(&tc, reporter.clone(), self.slot.clone(), false);
-                let build = Build {
+                let handle = session.worker(&tc);
+                let mut build = Build {
                     server: self,
                     model: &model,
                     tc: &tc,
@@ -378,20 +386,28 @@ impl Server {
                     reporter: &reporter,
                     flag,
                     cancel: &test_cancel,
+                    program: None,
                 };
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&build)))
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut build)))
                     .unwrap_or_else(|_| Err(format!("internal error in {title}")));
-                handle.shutdown();
+                program = build.program;
                 result
             });
+            let outcome = session.finish(result.map_err(RunError::new));
+            // Keep the BSP request registered for cancellation, but release the
+            // workspace lock and finish the compile log before launching the JVM.
+            let mut ok = outcome.ok();
+            if ok
+                && !flag.load(Ordering::SeqCst)
+                && let Some(program) = program
+            {
+                ok = self.launch(program, &tasks);
+            }
             let cancelled = flag.load(Ordering::SeqCst);
-            let (ok, error) = match &result {
-                Ok(ok) => (*ok, None),
-                Err(e) => (false, Some(e.as_str())),
-            };
-            let run_error = error.map(scpm_build::report::RunError::new);
-            reporter.finish(title, ok, started.elapsed().as_millis() as u64, run_error.as_ref());
-            if let Some(e) = error.filter(|_| !cancelled) {
+            if let Err(error) = &outcome.result
+                && !cancelled
+            {
+                let e = &error.message;
                 self.log_message(MSG_ERROR, e.to_string(), Some(origin));
                 self.notify("build/showMessage", json!({"type": MSG_ERROR, "originId": origin, "message": e}));
             }
@@ -558,47 +574,54 @@ impl Server {
             if !compile::compile(b.tc, &b.model.graph, &target_set, scope, b.handle).map_err(|e| e.to_string())? {
                 return Ok(false);
             }
-            let task = format!("{}#run", v.id);
-            b.reporter.emit(Event::TaskStart { task: task.clone() });
-            let started = std::time::Instant::now();
-            let result = b.server.run_program(b, &spec, &task);
-            let (status, message) = match &result {
-                Ok(0) => (TaskStatus::Ok, None),
-                Ok(code) => (TaskStatus::Failed, Some(format!("exited with code {code}"))),
-                Err(e) => (TaskStatus::Crashed, Some(e.clone())),
-            };
-            let status = if b.flag.load(Ordering::SeqCst) { TaskStatus::Cancelled } else { status };
-            if let Some(m) = &message {
-                b.reporter.emit(Event::Log {
-                    task: task.clone(),
-                    level: "error".into(),
-                    message: format!("{} {m}", spec.main),
-                });
-            }
-            b.reporter.emit(Event::TaskEnd {
-                task,
-                status,
-                duration_ms: started.elapsed().as_millis() as u64,
-                message,
-                compiled_sources: None,
-            });
-            Ok(status == TaskStatus::Ok)
+            let mut command =
+                testing::main_command(b.tc, v, &spec.main, &spec.jvm_options, &spec.args).map_err(|e| e.to_string())?;
+            command.envs(spec.env).current_dir(spec.cwd);
+            b.program = Some(Program { command, task: format!("{}#run", v.id), main: spec.main });
+            Ok(true)
         })?;
         Ok(json!({"originId": origin, "statusCode": status}))
+    }
+
+    fn launch(&self, program: Program, tasks: &Arc<Tasks>) -> bool {
+        let Program { command, task, main } = program;
+        tasks.on(&Event::TaskStart { task: task.clone() });
+        let started = std::time::Instant::now();
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_program(command, &main, tasks, &task)))
+                .unwrap_or_else(|_| Err("internal error in run".into()));
+        let (status, message) = match &result {
+            Ok(0) => (TaskStatus::Ok, None),
+            Ok(code) => (TaskStatus::Failed, Some(format!("exited with code {code}"))),
+            Err(e) => (TaskStatus::Crashed, Some(e.clone())),
+        };
+        let status = if tasks.cancelled.load(Ordering::SeqCst) { TaskStatus::Cancelled } else { status };
+        if let Some(m) = &message {
+            tasks.on(&Event::Log { task: task.clone(), level: "error".into(), message: format!("{main} {m}") });
+        }
+        tasks.on(&Event::TaskEnd {
+            task,
+            status,
+            duration_ms: started.elapsed().as_millis() as u64,
+            message,
+            compiled_sources: None,
+        });
+        status == TaskStatus::Ok
     }
 
     /// Runs a program like `scpm run`, its output becoming `build/logMessage`s. Returns its
     /// exit code (-1 if it was killed).
     ///
     /// The run ends when the JVM exits. Background processes it started may keep its output
-    /// open: after a grace period they are stopped with its process group, so the build (and
-    /// its locks) never wait for them.
-    fn run_program(&self, b: &Build, spec: &RunSpec, task: &str) -> Result<i32, String> {
-        let mut cmd = testing::main_command(b.tc, &spec.variant, &spec.main, &spec.jvm_options, &spec.args)
-            .map_err(|e| e.to_string())?;
-        cmd.envs(spec.env.iter().cloned())
-            .current_dir(&spec.cwd)
-            .stdin(std::process::Stdio::null())
+    /// open: after a grace period they are stopped with its process group.
+    fn run_program(
+        &self,
+        mut cmd: std::process::Command,
+        main: &str,
+        tasks: &Arc<Tasks>,
+        task: &str,
+    ) -> Result<i32, String> {
+        cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -609,7 +632,7 @@ impl Server {
         let mut child = cmd.spawn().map_err(|e| format!("cannot start java: {e}"))?;
         *lock(&self.program) = Some(child.id());
         // A cancel that came before the program was registered.
-        if b.flag.load(Ordering::SeqCst) {
+        if tasks.cancelled.load(Ordering::SeqCst) {
             scpm_jvm::worker::kill_process_group(child.id());
         }
         let pipes: Vec<(Box<dyn Read + Send>, &str)> = vec![
@@ -618,14 +641,14 @@ impl Server {
         ];
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         for (pipe, level) in pipes {
-            let (reporter, task, done) = (b.reporter.clone(), task.to_string(), done_tx.clone());
+            let (tasks, task, done) = (tasks.clone(), task.to_string(), done_tx.clone());
             std::thread::spawn(move || {
                 // Byte lines decoded lossily: one invalid UTF-8 line mustn't stop forwarding (and
                 // close the pipe on the program).
                 for line in BufReader::new(pipe).split(b'\n') {
                     let Ok(line) = line else { break };
                     let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
-                    reporter.emit(Event::Log { task: task.clone(), level: level.into(), message: line });
+                    tasks.on(&Event::Log { task: task.clone(), level: level.into(), message: line });
                 }
                 let _ = done.send(());
             });
@@ -640,9 +663,9 @@ impl Server {
         };
         if !drained(OUTPUT_GRACE) {
             scpm_jvm::worker::kill_process_group(child.id());
-            b.server.log_message(
+            self.log_message(
                 MSG_WARNING,
-                format!("{} exited, but a process it started kept its output open; stopped it", spec.main),
+                format!("{main} exited, but a process it started kept its output open; stopped it"),
                 None,
             );
             drained(OUTPUT_GRACE);

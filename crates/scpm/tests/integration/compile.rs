@@ -307,6 +307,91 @@ fn json_output_is_one_document_when_the_worker_cannot_start() {
     );
 }
 
+/// A new, complete log was published, even if the previous command had the same outcome.
+fn assert_latest_build(root: &Path, command: &str, ok: bool, previous: &str) -> String {
+    let dir = root.join(".scpm/runs");
+    let log = fs::read_to_string(dir.join("latest.ndjson")).unwrap();
+    assert_ne!(log, previous);
+    let events: Vec<Value> = log.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(events.first().unwrap()["t"], "run.start", "{log}");
+    assert_eq!(events[0]["command"], command, "{log}");
+    assert_eq!(events.last().unwrap()["t"], "run.end", "{log}");
+    assert_eq!(events.last().unwrap()["ok"], ok, "{log}");
+    for kind in ["run.start", "run.end"] {
+        assert_eq!(events.iter().filter(|e| e["t"] == kind).count(), 1, "{log}");
+    }
+    let id = events[0]["run"].as_str().unwrap();
+    assert_eq!(fs::read_to_string(dir.join(format!("{id}.ndjson"))).unwrap(), log);
+    log
+}
+
+#[test]
+fn launch_builds_publish_complete_logs_independently_of_preview_output() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let root = ws.path();
+    scpm(root).args(["compile", "app"]).assert().success();
+    let mut previous = assert_latest_build(root, "compile", true, "");
+    for ok in [true, false] {
+        if !ok {
+            fs::write(root.join("modules/app/src/main/scala/app/Broken.scala"), "package app\nval x: Int = \"x\"\n")
+                .unwrap();
+        }
+        for (command, preview, json) in [
+            ("run", false, false),
+            ("run", false, true),
+            ("run", true, false),
+            ("run", true, true),
+            ("test", true, false),
+            ("test", true, true),
+        ] {
+            let mut cli = scpm(root);
+            cli.args([command, "app"]);
+            if preview {
+                cli.arg("--print-command");
+            }
+            if json {
+                cli.arg("--json");
+            }
+            if !preview {
+                cli.args(["--", "Ann"]);
+            }
+            let out = cli.output().unwrap();
+            assert_eq!(out.status.code(), Some(if ok { 0 } else { 1 }), "{out:?}");
+            if preview && json {
+                let doc: Value = serde_json::from_slice(&out.stdout).expect("one preview or failure document");
+                assert_eq!(doc["ok"], ok, "{doc}");
+            } else if !preview && ok {
+                assert_eq!(out.stdout, b"HELLO, ANN!\n");
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(!stderr.contains(&format!("{command}: ok in")), "{stderr}");
+            assert!(!stderr.contains(&format!("{command}: FAILED in")), "{stderr}");
+            previous = assert_latest_build(root, command, ok, &previous);
+        }
+    }
+    // Setup fails inside the session before the first task. Only the command
+    // error renderer may print the failure.
+    for json in [false, true] {
+        let mut cli = scpm(root);
+        cli.args(["run", "app", "--print-command"]).env("SCPM_WORKER_JAR", "/nonexistent/worker.jar");
+        if json {
+            cli.arg("--json");
+        }
+        let out = cli.output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches("SCPM_WORKER_JAR points to").count(), usize::from(!json), "{stderr}");
+        if json {
+            let doc = serde_json::from_slice(&out.stdout).unwrap();
+            assert!(support::error_message(&doc, "command").contains("SCPM_WORKER_JAR"));
+        }
+        previous = assert_latest_build(root, "run", false, &previous);
+    }
+}
+
 #[test]
 fn runs_tests_and_mains() {
     if !prerequisites() {
@@ -620,14 +705,14 @@ impl Mcp {
     const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
     fn spawn(mut cmd: StdCommand) -> Mcp {
+        cmd.stderr(std::process::Stdio::null());
+        Self::start(cmd)
+    }
+
+    fn start(mut cmd: StdCommand) -> Mcp {
         use std::io::BufRead;
-        let mut child = cmd
-            .arg("mcp")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let mut child =
+            cmd.arg("mcp").stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
         let stdin = child.stdin.take();
         let stdout = std::io::BufReader::new(child.stdout.take().unwrap());
         let (tx, lines) = std::sync::mpsc::channel();
@@ -995,6 +1080,68 @@ mod explicit_install {
             assert_eq!(fs::read_to_string(&mbt).unwrap(), "unmanaged");
         }
     }
+}
+
+#[test]
+fn mcp_cancel_while_waiting_for_output_lock_leaves_latest_and_frees_the_server() {
+    use serde_json::json;
+    use std::io::{BufRead, BufReader};
+    use std::time::Duration;
+
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let root = ws.path();
+    scpm(root).args(["compile", "app"]).assert().success();
+    let previous = assert_latest_build(root, "compile", true, "");
+    // POSIX record locks are process-wide. Use a separate MCP process to
+    // check contention with a real session, including its publication order.
+    let guard = scpm_build::session::BuildSession::start(root, "test", scpm_build::report::Mode::Quiet, false).unwrap();
+    let runs = root.join(".scpm/runs");
+    let count = fs::read_dir(&runs).unwrap().count();
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+    cmd.arg("-C")
+        .arg(root)
+        .env("COURSIER_CACHE", test_cache::coursier_cache())
+        .env("SCPM_WORKER_JAR", worker_jar())
+        .envs(shared_daemon::env())
+        .env_remove("CI")
+        .stderr(std::process::Stdio::piped());
+    let mut mcp = Mcp::start(cmd);
+    let stderr = mcp.child.stderr.take().unwrap();
+    let (tx, waiting) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.contains("waiting for another scpm command") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let call = |id: u64, name: &str, args: Value| {
+        json!({"jsonrpc":"2.0", "id":id, "method":"tools/call",
+        "params":{"name":name,"arguments":args}})
+    };
+    mcp.send(call(1, "test", json!({"targets":["app"]})));
+    waiting.recv_timeout(Duration::from_secs(60)).expect("no workspace lock contention");
+    mcp.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    // Install needs the same server mutex but no workspace output lock. It
+    // must finish before we release the guard, with no reply to request 1.
+    mcp.send(call(2, "install", json!({"frozen":true})));
+    let reply = mcp.lines.recv_timeout(Duration::from_secs(30)).expect("server still waiting for output lock");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], 2, "{reply}");
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    assert_eq!(fs::read_to_string(root.join(".scpm/runs/latest.ndjson")).unwrap(), previous);
+    assert_eq!(fs::read_dir(&runs).unwrap().count(), count);
+    guard.finish(Ok(true));
+    let previous = assert_latest_build(root, "test", true, &previous);
+    mcp.send(call(3, "compile", json!({"targets":["app"]})));
+    let (response, others) = mcp.read_until(3);
+    assert_eq!(response["result"]["structuredContent"]["ok"], true, "{response}");
+    assert!(others.is_empty(), "{others:?}");
+    assert_latest_build(root, "compile", true, &previous);
+    assert!(mcp.finish().success());
 }
 
 #[test]
@@ -2203,6 +2350,8 @@ fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() 
         return;
     }
     let ws = locked_workspace();
+    scpm(ws.path()).args(["compile", "app"]).assert().success();
+    let previous = assert_latest_build(ws.path(), "compile", true, "");
     let home = tempfile::tempdir().unwrap();
     let home_opt = format!("-Duser.home={}", home.path().display());
 
@@ -2223,16 +2372,26 @@ fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() 
     assert!(stdout.contains("HELLO, REPL! scala 3"), "stdout:\n{stdout}\nstderr:\n{stderr}");
     assert!(!stderr.contains("Use --enable-native-access=ALL-UNNAMED"), "stderr:\n{stderr}");
 
+    assert!(!stderr.contains("console: ok in"), "{stderr}");
+    let mut previous = assert_latest_build(ws.path(), "console", true, &previous);
+
     // A compile error in an upstream module aborts before launching the REPL.
     fs::write(
         ws.path().join("modules/util/src/main/scala-3/util/Broken.scala"),
         "package util\n\nval broken: Int = \"nope\"\n",
     )
     .unwrap();
-    let broken_out =
-        scpm(ws.path()).args(["console", "app", "--jvm-opt", &home_opt]).write_stdin("1 + 1\n").output().unwrap();
-    assert_eq!(broken_out.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&broken_out.stdout).contains("Welcome to Scala"));
+    for json in [false, true] {
+        let mut console = scpm(ws.path());
+        if json {
+            console.arg("--json");
+        }
+        let broken_out =
+            console.args(["console", "app", "--jvm-opt", &home_opt]).write_stdin("1 + 1\n").output().unwrap();
+        assert_eq!(broken_out.status.code(), Some(1));
+        previous = assert_latest_build(ws.path(), "console", false, &previous);
+        assert!(!String::from_utf8_lossy(&broken_out.stdout).contains("Welcome to Scala"));
+    }
 }
 
 #[test]
@@ -2241,11 +2400,13 @@ fn console_runs_scala_2_13_repl() {
         return;
     }
     let ws = locked_workspace();
+    scpm(ws.path()).args(["compile", "util@jvm-2.13"]).assert().success();
+    let previous = assert_latest_build(ws.path(), "compile", true, "");
     let home = tempfile::tempdir().unwrap();
     let home_opt = format!("-Duser.home={}", home.path().display());
 
     let out = scpm(ws.path())
-        .args(["console", "util@jvm-2.13", "--jvm-opt", &home_opt])
+        .args(["--json", "console", "util@jvm-2.13", "--jvm-opt", &home_opt])
         .write_stdin("util.Greeting.hello(List(\"s2\")) + \" \" + util.Greeting.version\n:quit\n")
         .output()
         .unwrap();
@@ -2257,6 +2418,7 @@ fn console_runs_scala_2_13_repl() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("Hello, s2! scala 2.13"), "stdout:\n{stdout}");
+    assert_latest_build(ws.path(), "console", true, &previous);
 }
 
 #[test]

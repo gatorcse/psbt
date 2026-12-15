@@ -18,8 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use scpm_build::compile::CompileError;
-use scpm_build::toolchain::Toolchain;
+use scpm_build::toolchain::{CompileError, Toolchain};
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::Workspace;
 use scpm_resolve::install::InstallError;
