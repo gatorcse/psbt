@@ -1,0 +1,25 @@
+crates/scpm/src/deps/dedupe.rs
+  s_efd70dffe76476::t_0ecd3747a89c29 130-139,142-143,151-152
+  s_efd70dffe76476::t_69953051bd550f 153
+crates/scpm/tests/integration/deps/updates.rs
+  s_efd70dffe76476::t_0ecd3747a89c29 19-22,28-29,34-38,44,50,188-193,195-216
+  s_efd70dffe76476::t_7842f93b25425d 194,217-218
+crates/scpm/src/deps/update.rs
+  s_efd70dffe76476::t_0ecd3747a89c29 122-123,134-135,146,149,154-155
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "160474dd1058a89560cb3d71519afc0507522e17",
+  "prompts": {},
+  "sessions": {
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
