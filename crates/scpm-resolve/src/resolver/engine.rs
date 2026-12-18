@@ -108,11 +108,13 @@ impl RequestResult {
 }
 
 fn to_resolved_artifact(e: &Entry) -> Result<super::ResolvedArtifact, String> {
-    let coord = match &e.classifier {
-        Some(c) => format!("{}:{}:jar:{c}:{}", e.group, e.artifact, e.version),
-        None => format!("{}:{}:{}", e.group, e.artifact, e.version),
-    };
-    let key = scpm_fs::cache::artifact_key(&coord, &e.file).ok_or_else(|| format!("invalid coordinate {coord}"))?;
+    // v1 locks use the downloaded filename extension, even when publication
+    // metadata names a different type. Keep the pre-migration lock bytes.
+    let ext = e.file.extension().and_then(|v| v.to_str()).unwrap_or("jar");
+    let key = super::maven::key(&e.group, &e.artifact, &e.version, e.classifier.as_deref(), ext);
+    if super::maven::parts(&key).is_none() {
+        return Err(format!("invalid coordinate {key}"));
+    }
     Ok(super::ResolvedArtifact { key, file: e.file.clone(), url: e.url.clone() })
 }
 

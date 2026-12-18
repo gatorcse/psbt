@@ -4,6 +4,7 @@
 //! TLS trust, OS/JDK activation, and cache policy are passed explicitly on every request.
 
 mod engine;
+pub(crate) mod maven;
 mod merge;
 pub(crate) mod replay;
 mod routing;
@@ -148,7 +149,7 @@ fn default_true() -> bool {
     true
 }
 
-/// What [`Resolver::sources`] got: sources jars by module, and modules whose request failed for
+/// What [`ResolverContext::sources`] got: sources jars by module, and modules whose request failed for
 /// another reason than there being none.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SourcesFetch {
@@ -314,14 +315,14 @@ impl DependencyGraph {
 
 /// Process-wide in-process `rustier` resolver sharing one async runtime and host throttle.
 #[derive(Debug)]
-pub struct Resolver {
+struct Resolver {
     runtime: tokio::runtime::Runtime,
     throttle: Arc<HostThrottle>,
 }
 
 impl Resolver {
     /// Returns the process-wide resolver instance.
-    pub fn shared() -> &'static Self {
+    fn shared() -> &'static Self {
         static SHARED: OnceLock<Resolver> = OnceLock::new();
         SHARED.get_or_init(|| {
             let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime");
@@ -335,110 +336,85 @@ impl Resolver {
             Self { runtime, throttle }
         })
     }
+}
+
+/// Inputs shared by operations on one ordered repository set. The runtime and
+/// host throttle remain process-wide. Refresh is specific to a version query.
+#[derive(Clone, Copy)]
+pub struct ResolverContext<'a> {
+    pub machine: &'a Machine,
+    pub repos: &'a [Repo],
+    pub cache: &'a Path,
+}
+
+impl<'a> ResolverContext<'a> {
+    pub fn new(machine: &'a Machine, repos: &'a [Repo], cache: &'a Path) -> Self {
+        Self { machine, repos, cache }
+    }
+
+    fn spec(&self, refresh: bool) -> engine::CacheSpec<'a> {
+        engine::CacheSpec {
+            cache_dir: self.cache,
+            repositories: self.repos,
+            machine: self.machine,
+            ttl: None,
+            refresh,
+            offline: false,
+        }
+    }
 
     /// Resolves every request concurrently, returning each request's resolution together with any
     /// dependency evictions observed.
     pub fn resolve_detailed(
         &self,
-        machine: &Machine,
         requests: &[&ResolveRequest],
         systems: &[String],
         jdk: &str,
-        repos: &[Repo],
-        cache: &Path,
     ) -> Result<Vec<Result<ResolveOutcome, String>>, ResolverError> {
-        let spec = engine::CacheSpec {
-            cache_dir: cache,
-            repositories: repos,
-            machine,
-            ttl: None,
-            refresh: false,
-            offline: false,
-        };
-        let results = self.runtime.block_on(engine::resolve_raw(&spec, &self.throttle, requests, systems, jdk))?;
+        let shared = Resolver::shared();
+        let results = shared.runtime.block_on(engine::resolve_raw(
+            &self.spec(false),
+            &shared.throttle,
+            requests,
+            systems,
+            jdk,
+        ))?;
         Ok(results.into_iter().map(engine::RequestResult::into_resolution).collect())
     }
 
     /// Resolves every request concurrently.
     pub fn resolve(
         &self,
-        machine: &Machine,
         requests: &[&ResolveRequest],
         systems: &[String],
         jdk: &str,
-        repos: &[Repo],
-        cache: &Path,
     ) -> Result<Vec<Result<Resolution, String>>, ResolverError> {
-        let detailed = self.resolve_detailed(machine, requests, systems, jdk, repos, cache)?;
+        let detailed = self.resolve_detailed(requests, systems, jdk)?;
         Ok(detailed.into_iter().map(|r| r.map(|(res, _)| res)).collect())
     }
 
     /// The versions of `org:name` in the repositories its group may come from, ascending.
-    pub fn list_versions(
-        &self,
-        machine: &Machine,
-        module: &str,
-        repos: &[Repo],
-        cache: &Path,
-    ) -> Result<Vec<String>, ResolverError> {
-        self.list_versions_with_refresh(machine, module, repos, cache, false)
+    pub fn list_versions(&self, module: &str) -> Result<Vec<String>, ResolverError> {
+        self.list_versions_with_refresh(module, false)
     }
 
     /// Like [`Self::list_versions`], optionally forcing a metadata refresh (`refresh: true`).
-    pub fn list_versions_with_refresh(
-        &self,
-        machine: &Machine,
-        module: &str,
-        repos: &[Repo],
-        cache: &Path,
-        refresh: bool,
-    ) -> Result<Vec<String>, ResolverError> {
-        let spec =
-            engine::CacheSpec { cache_dir: cache, repositories: repos, machine, ttl: None, refresh, offline: false };
-        self.runtime.block_on(engine::list_versions(&spec, &self.throttle, module))
+    pub fn list_versions_with_refresh(&self, module: &str, refresh: bool) -> Result<Vec<String>, ResolverError> {
+        let shared = Resolver::shared();
+        shared.runtime.block_on(engine::list_versions(&self.spec(refresh), &shared.throttle, module))
     }
 
-    /// The dependency graph of `req` on one system (design §5.2.1, `graph`): metadata only.
-    pub fn graph(
-        &self,
-        machine: &Machine,
-        req: &ResolveRequest,
-        system: &str,
-        jdk: &str,
-        repos: &[Repo],
-        cache: &Path,
-    ) -> Result<DependencyGraph, ResolverError> {
-        let spec = engine::CacheSpec {
-            cache_dir: cache,
-            repositories: repos,
-            machine,
-            ttl: None,
-            refresh: false,
-            offline: false,
-        };
-        self.runtime.block_on(engine::graph(&spec, &self.throttle, req, system, jdk))
+    /// The dependency graph of one request on one system, using metadata only.
+    pub fn graph(&self, req: &ResolveRequest, system: &str, jdk: &str) -> Result<DependencyGraph, ResolverError> {
+        let shared = Resolver::shared();
+        shared.runtime.block_on(engine::graph(&self.spec(false), &shared.throttle, req, system, jdk))
     }
 
     /// Sources jars of `modules` (`org:name:version`) for `system`: one intransitive request per
     /// module for its `sources` classifier.
-    pub fn sources(
-        &self,
-        machine: &Machine,
-        modules: &[String],
-        system: &str,
-        jdk: &str,
-        repos: &[Repo],
-        cache: &Path,
-    ) -> Result<SourcesFetch, ResolverError> {
-        let spec = engine::CacheSpec {
-            cache_dir: cache,
-            repositories: repos,
-            machine,
-            ttl: None,
-            refresh: false,
-            offline: false,
-        };
-        self.runtime.block_on(engine::sources(&spec, &self.throttle, modules, system, jdk))
+    pub fn sources(&self, modules: &[String], system: &str, jdk: &str) -> Result<SourcesFetch, ResolverError> {
+        let shared = Resolver::shared();
+        shared.runtime.block_on(engine::sources(&self.spec(false), &shared.throttle, modules, system, jdk))
     }
 }
 
@@ -449,6 +425,30 @@ mod tests {
     use crate::repo;
 
     use super::*;
+
+    #[test]
+    fn request_identity_keeps_root_order_and_publication_details() {
+        let root = RootDependency {
+            exclusions: vec!["g:excluded".into(), "x:other".into()],
+            artifact_type: Some("zip".into()),
+            classifier: Some("docs".into()),
+            ..RootDependency::new("g:lib_3", "1")
+        };
+        let req = ResolveRequest { roots: vec![root, RootDependency::new("g:b", "2")], ..Default::default() };
+        let mut distinct = std::collections::HashSet::from([req.clone()]);
+        assert!(!distinct.insert(req.clone()));
+        for change in [
+            (|r: &mut ResolveRequest| r.roots.reverse()) as fn(&mut ResolveRequest),
+            |r| r.roots[0].exclusions.truncate(1),
+            |r| r.roots[0].classifier = None,
+            |r| r.roots[0].artifact_type = None,
+            |r| r.roots[0].transitive = false,
+        ] {
+            let mut changed = req.clone();
+            change(&mut changed);
+            assert!(distinct.insert(changed));
+        }
+    }
 
     #[test]
     fn why_chains_come_from_the_graph() {

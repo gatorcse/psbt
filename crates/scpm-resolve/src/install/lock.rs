@@ -1,10 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
-use crate::machine::Machine;
 use crate::repo::{self, Repo};
+use crate::resolver::ResolverContext;
 use crate::resolver::{EvictionInfo, Resolution, ResolveRequest, ResolvedArtifact};
-use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_model::lockfile::{ArtifactLock, Lockfile};
 
@@ -119,28 +117,20 @@ pub(super) fn interval_contains(interval: &str, version: &str) -> bool {
 /// Resolves every request in one resolver batch (it runs them concurrently, each for every
 /// system of the lock). `labels` names what each request is for, in errors.
 pub(super) fn resolve_requests<'a>(
-    machine: &Machine,
+    resolver: ResolverContext<'_>,
     requests: &[&'a ResolveRequest],
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
-    repos: &[Repo],
-    cache: &Path,
 ) -> Result<HashMap<&'a ResolveRequest, (Resolution, Vec<EvictionInfo>)>, InstallError> {
-    machine.check_proxies(repos)?;
+    let repos = resolver.repos;
+    resolver.machine.check_proxies(repos)?;
     let mut distinct: Vec<&ResolveRequest> = Vec::new();
     for r in requests {
         if !distinct.contains(r) {
             distinct.push(r);
         }
     }
-    let results = crate::resolver::Resolver::shared().resolve_detailed(
-        machine,
-        &distinct,
-        &ctx.systems,
-        &ctx.jdk,
-        repos,
-        cache,
-    )?;
+    let results = resolver.resolve_detailed(&distinct, &ctx.systems, &ctx.jdk)?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {
@@ -303,7 +293,7 @@ pub(super) fn record_artifacts<'a>(
         }
         let kept = lock.artifacts.get(&a.key).and_then(|e| candidates.iter().find(|r| r.id == e.repo));
         let repo = kept.or(candidates.first()).copied().expect("candidates is not empty");
-        let path = cache::maven_path(&a.key)
+        let path = crate::resolver::maven::path(&a.key)
             .ok_or_else(|| InstallError::Resolve(format!("resolver returned an invalid artifact key `{}`", a.key)))?;
         let expected = format!("{}{path}", source.fetch_url());
         if expected != a.url {

@@ -12,7 +12,7 @@ use scpm_resolve::install;
 
 use super::ownership::collect_dep_groups;
 use super::scheme::{Metadata, Scheme};
-use super::{DepsError, ResolverCtx};
+use super::{DepsError, MetadataContext};
 
 #[derive(Debug, Clone, Default)]
 pub struct OutdatedOptions {
@@ -79,7 +79,10 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
     let mut checked = 0usize;
     let mut up_to_date = 0usize;
 
-    let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+    let rctx = MetadataContext {
+        resolver: scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+        cancel: opts.cancel.as_deref(),
+    };
     let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, true);
     for g in groups {
         checked += g.scopes.len();

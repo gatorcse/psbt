@@ -17,7 +17,7 @@ use scpm_resolve::install::{self, InstallSummary};
 
 use super::ownership::{DepGroup, collect_dep_groups};
 use super::scheme::{Metadata, Scheme};
-use super::{DepsError, EditPlan, ParsedDepArg, ResolverCtx, matches_dep, parse_dep_arg};
+use super::{DepsError, EditPlan, MetadataContext, ParsedDepArg, matches_dep, parse_dep_arg};
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
@@ -156,7 +156,10 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     if !automatic.is_empty() {
         let (repos, machine) = install::repositories(&ws)?;
         let cache = cache::cache_dir();
-        let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+        let rctx = MetadataContext {
+            resolver: scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+            cancel: opts.cancel.as_deref(),
+        };
         let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.latest);
         for (g, proposal) in automatic {
             let (cand, scheme) = metadata.candidates(g, opts.pre, &mut warnings)?;

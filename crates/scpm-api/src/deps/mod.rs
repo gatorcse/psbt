@@ -46,9 +46,7 @@ use scpm_model::version::VersionSpec;
 use scpm_model::workspace::{Module, Variant, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallError, classpath_request};
-use scpm_resolve::machine::Machine;
-use scpm_resolve::repo::Repo;
-use scpm_resolve::resolver::Resolver;
+use scpm_resolve::resolver::ResolverContext;
 
 use transaction::EditPlan;
 
@@ -199,15 +197,6 @@ pub(super) fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), DepsErr
         return Err(DepsError::Command("was stopped (request cancelled)".into()));
     }
     Ok(())
-}
-
-pub(super) fn check_resolver_access(
-    machine: &Machine,
-    repos: &[Repo],
-    cancel: Option<&AtomicBool>,
-) -> Result<(), DepsError> {
-    check_cancelled(cancel)?;
-    machine.check_proxies(repos).map_err(|e| DepsError::from(InstallError::from(e)))
 }
 
 /// A manifest edit applies to the entire YAML block. Never narrow its
@@ -371,11 +360,16 @@ fn matches_dep(coord: &Coord, name: &str) -> bool {
     name == coord.name || name == coord.to_string() || name == format!("{}:{}", coord.org, coord.name)
 }
 
-pub(super) struct ResolverCtx<'a> {
-    pub(super) machine: &'a Machine,
-    pub(super) repos: &'a [Repo],
-    pub(super) cache: &'a Path,
+pub(super) struct MetadataContext<'a> {
+    resolver: ResolverContext<'a>,
     pub(super) cancel: Option<&'a AtomicBool>,
+}
+
+impl MetadataContext<'_> {
+    fn check_access(&self) -> Result<(), DepsError> {
+        check_cancelled(self.cancel)?;
+        self.resolver.machine.check_proxies(self.resolver.repos).map_err(|e| DepsError::from(InstallError::from(e)))
+    }
 }
 
 fn metadata_jdk(ws: &Workspace) -> String {
@@ -394,7 +388,7 @@ fn resolved_versions(
     ws: &Workspace,
     graph: &Graph,
     selected: &BTreeSet<String>,
-    ctx: &ResolverCtx<'_>,
+    ctx: &MetadataContext<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<HashMap<String, BTreeSet<String>>, DepsError> {
     let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
@@ -412,8 +406,8 @@ fn resolved_versions(
             reqs.push(install::plugin_request(ws, v, &jdk));
         }
         for req in reqs {
-            check_resolver_access(ctx.machine, ctx.repos, ctx.cancel)?;
-            match Resolver::shared().graph(ctx.machine, &req, &host, &jdk, ctx.repos, ctx.cache) {
+            ctx.check_access()?;
+            match ctx.resolver.graph(&req, &host, &jdk) {
                 Ok(dg) => {
                     for node in dg.nodes {
                         versions.entry(node.module).or_default().insert(node.version);
@@ -427,7 +421,7 @@ fn resolved_versions(
 }
 
 pub(super) fn fetch_common_versions<'a>(
-    ctx: &ResolverCtx<'_>,
+    ctx: &MetadataContext<'_>,
     maven_modules: impl IntoIterator<Item = &'a String>,
     versions_cache: &mut HashMap<String, Vec<String>>,
 ) -> Result<Vec<String>, DepsError> {
@@ -436,9 +430,10 @@ pub(super) fn fetch_common_versions<'a>(
         let list = match versions_cache.get(mm) {
             Some(v) => v.clone(),
             None => {
-                check_resolver_access(ctx.machine, ctx.repos, ctx.cancel)?;
-                let fetched = Resolver::shared()
-                    .list_versions_with_refresh(ctx.machine, mm, ctx.repos, ctx.cache, true)
+                ctx.check_access()?;
+                let fetched = ctx
+                    .resolver
+                    .list_versions_with_refresh(mm, true)
                     .map_err(|e| DepsError::from(InstallError::from(e)))?;
                 versions_cache.insert(mm.clone(), fetched.clone());
                 fetched

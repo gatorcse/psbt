@@ -13,7 +13,7 @@ use scpm_resolve::install::{self, InstallSummary};
 use super::ownership::{DepGroup, collect_dep_groups};
 use super::scheme::{Metadata, Scheme};
 use super::update::{UpdateChange, apply_version_update};
-use super::{DepsError, EditPlan, ResolverCtx, resolved_versions};
+use super::{DepsError, EditPlan, MetadataContext, resolved_versions};
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupeOptions {
@@ -106,7 +106,10 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
 
-    let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: None };
+    let rctx = MetadataContext {
+        resolver: scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+        cancel: None,
+    };
     let resolved_versions = resolved_versions(&ws, &graph, &selected, &rctx, &mut warnings)?;
     let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.force);
 

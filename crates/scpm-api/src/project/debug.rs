@@ -355,8 +355,8 @@ impl Tools {
         let req = ResolveRequest::helpers(deps, true).map_err(|e| e.to_string())?;
         let host = scpm_jvm::jdk::host().system.clone();
         let cache_dir = scpm_fs::cache::cache_dir();
-        let results = scpm_resolve::resolver::Resolver::shared()
-            .resolve(machine, &[&req], std::slice::from_ref(&host), model.lock.jdk(), &repos, &cache_dir)
+        let results = scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache_dir)
+            .resolve(&[&req], std::slice::from_ref(&host), model.lock.jdk())
             .map_err(|e| e.to_string())?;
         let resolution = results.into_iter().next().ok_or("resolver returned no result")??;
         let mut paths = Vec::new();

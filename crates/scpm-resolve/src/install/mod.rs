@@ -869,7 +869,12 @@ fn resolve_and_build_lock(
     let results = if all.is_empty() {
         Ok(HashMap::new())
     } else {
-        resolve_requests(env.machine, &all, &labels, env.ctx, env.repos, env.cache)
+        resolve_requests(
+            crate::resolver::ResolverContext::new(env.machine, env.repos, env.cache),
+            &all,
+            &labels,
+            env.ctx,
+        )
     }
     .map_err(|e| with_notice(e, env.repos, true))?;
 

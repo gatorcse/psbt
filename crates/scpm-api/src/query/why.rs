@@ -207,6 +207,7 @@ pub(super) fn why(
     let (repos, machine) = scpm_resolve::install::repositories(ws)?;
     let cache = cache::cache_dir();
     let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
+    let resolver = scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache);
     let mut ran_resolver = false;
     for id in selected {
         let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variant(id)) else { continue };
@@ -228,11 +229,9 @@ pub(super) fn why(
         owners.extend(collapsed_upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
         ran_resolver = true;
-        let dependency_graph = scpm_resolve::resolver::Resolver::shared()
-            .graph(machine, &req, system, lock.jdk(), &repos, &cache)
-            .map_err(|e| {
-                if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), &repos, true) }
-            })?;
+        let dependency_graph = resolver.graph(&req, system, lock.jdk()).map_err(|e| {
+            if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), &repos, true) }
+        })?;
         for module in &modules {
             let result = dependency_graph.chains_to(module);
             if result.chains.is_empty() {
