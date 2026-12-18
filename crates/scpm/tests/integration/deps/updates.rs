@@ -16,38 +16,38 @@ fn project(repo: Repo, manifest: &str) -> (Server, tempfile::TempDir, tempfile::
 #[test]
 fn mixed_pins_and_automatic_updates_are_order_independent_on_cli_and_mcp() {
     let mut repo = Repo::default();
-    repo.module("org.fix:two:1.0.0", &[], None)
-        .module("org.fix:two:1.1.0", &[], None)
-        .module("org.fix:two:1.2.0-RC1", &[], None)
-        .module("org.fix:two:2.0.0", &[], None);
+    repo.module("org.fix:one:1.0.0", &[], None)
+        .module("org.fix:one:1.1.0", &[], None)
+        .module("org.fix:one:1.2.0-RC1", &[], None)
+        .module("org.fix:one:2.0.0", &[], None);
     // The pinned dependency's current version is deliberately absent.
     let (server, ws, cache) = project(repo, "scala: none\ndependencies:\n  org.fix:one: 1.0.0\n  org.fix:two: 1.0.0\n");
     let file = ws.path().join("scpm.yaml");
     let before = fs::read_to_string(&file).unwrap();
     let mut mcp = Mcp::spawn(scpm_process(ws.path(), cache.path()));
-    let pin = "org.fix:one:3.0.0";
-    let auto = "org.fix:two";
+    let pin = "org.fix:two:3.0.0";
+    let auto = "org.fix:one";
     for (id, args) in [(1, [pin, auto]), (2, [auto, pin])] {
         let preview = run(ws.path(), cache.path(), &["update", "--dry-run", args[0], args[1], auto, pin]);
         let changes = &preview["changes"];
         assert_eq!(changes.as_array().unwrap().len(), 2, "{preview}");
-        assert_eq!(changes[0]["to"], "3.0.0");
-        assert_eq!(changes[0]["schemeSource"], "pin");
-        assert!(changes[0]["versionScheme"].is_null());
-        assert_eq!(changes[1]["to"], "1.1.0");
-        assert_eq!(changes[1]["schemeSource"], "default");
+        assert_eq!(changes[1]["to"], "3.0.0");
+        assert_eq!(changes[1]["schemeSource"], "pin");
+        assert!(changes[1]["versionScheme"].is_null());
+        assert_eq!(changes[0]["to"], "1.1.0");
+        assert_eq!(changes[0]["schemeSource"], "default");
         let result = call(&mut mcp, id, "update", json!({"dependencies":args,"dryRun":true}));
         assert_eq!(result["structuredContent"]["changes"], *changes, "{result}");
         assert_eq!(fs::read_to_string(&file).unwrap(), before);
     }
     let applied = run(ws.path(), cache.path(), &["update", auto, pin, "--no-install"]);
-    let after = before.replace("one: 1.0.0", "one: 3.0.0").replace("two: 1.0.0", "two: 1.1.0");
+    let after = before.replace("one: 1.0.0", "one: 1.1.0").replace("two: 1.0.0", "two: 3.0.0");
     assert_eq!(fs::read_to_string(&file).unwrap(), after);
     fs::write(&file, before).unwrap();
     let result = call(&mut mcp, 3, "update", json!({"dependencies":[pin,auto],"noInstall":true}));
     assert_eq!(result["structuredContent"]["changes"], applied["changes"], "{result}");
     assert_eq!(fs::read_to_string(file).unwrap(), after);
-    assert_eq!(server.count("/maven/org/fix/one/1.0.0/one-1.0.0.pom"), 0);
+    assert_eq!(server.count("/maven/org/fix/two/1.0.0/two-1.0.0.pom"), 0);
 }
 
 #[test]
@@ -183,6 +183,37 @@ fn dedupe_uses_the_fallback_only_when_the_old_pom_omits_the_scheme() {
     assert_eq!(applied["changes"][0]["schemeSource"], "flag", "{applied}");
     assert_eq!(applied["changes"][0]["versionScheme"], "always");
     assert!(!fs::read_to_string(ws.path().join("scpm.yaml")).unwrap().contains("lib: 1.0.0"));
+}
+
+#[test]
+fn filtered_dedupe_checks_protected_versions_before_editing_other_scopes() {
+    let mut repo = Repo::default();
+    repo.module("org.fix:lib:1.0.0", &[], Some("strict")).module("org.fix:lib:1.1.0", &[], None).module(
+        "org.fix:lib:1.2.0",
+        &[],
+        None,
+    );
+    let (_server, ws, cache) = project(
+        repo,
+        "scala: none\ncatalog:\n  org.fix:lib: 1.0.0\ndependencies:\n  org.fix:lib: catalog\nruntimeDependencies:\n  org.fix:lib: 1.1.0\ntestDependencies:\n  org.fix:lib: 1.2.0\n",
+    );
+    let file = ws.path().join("scpm.yaml");
+    let before = fs::read_to_string(&file).unwrap();
+    let dedupe = || {
+        let mut cmd = scpm_cmd(ws.path(), cache.path());
+        cmd.args(["dedupe", "-F", "app"]);
+        cmd
+    };
+    let output = dedupe().args(["--check", "--json"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["changes"], json!([]), "{report}");
+    assert_eq!(report["conflicts"][0]["versionScheme"], "strict", "{report}");
+    assert_eq!(report["conflicts"][0]["schemeSource"], "pom");
+    dedupe().arg("--no-install").assert().code(1);
+    assert_eq!(fs::read_to_string(&file).unwrap(), before);
+    dedupe().args(["--force", "--no-install"]).assert().success();
+    assert_eq!(fs::read_to_string(file).unwrap(), before.replace("1.1.0", "1.2.0"));
 }
 
 #[test]

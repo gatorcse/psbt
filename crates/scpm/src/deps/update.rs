@@ -119,8 +119,8 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     let requests = requests(&groups, &opts.dependencies)?;
     let mut warnings = ws.warnings.clone();
     let mut automatic = Vec::new();
-    let mut proposals = Vec::new();
-    for g in &groups {
+    let mut proposals = vec![None; groups.len()];
+    for (g, proposal) in groups.iter().zip(&mut proposals) {
         let request = if named {
             let Some(request) = requests.get(&g.coord.to_string()) else { continue };
             request
@@ -131,8 +131,8 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
             &Request::Automatic
         };
         match request {
-            Request::Automatic => automatic.push(g),
-            Request::Pin(version) if version != &g.current => proposals.push((g, version.clone(), Scheme::PIN)),
+            Request::Automatic => automatic.push((g, proposal)),
+            Request::Pin(version) if version != &g.current => *proposal = Some((version.clone(), Scheme::PIN)),
             Request::Pin(_) => {}
         }
     }
@@ -143,15 +143,16 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         let cache = cache::cache_dir();
         let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
         let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.latest);
-        for g in automatic {
+        for (g, proposal) in automatic {
             let (cand, scheme) = metadata.candidates(g, opts.pre, &mut warnings)?;
             if let Some(version) = if opts.latest { cand.latest } else { cand.compatible } {
-                proposals.push((g, version, scheme));
+                *proposal = Some((version, scheme));
             }
         }
     }
     let mut changes = Vec::new();
-    for (g, version, scheme) in proposals {
+    for (g, proposal) in groups.iter().zip(proposals) {
+        let Some((version, scheme)) = proposal else { continue };
         if !opts.filter.is_empty() && named {
             g.editable(&selected, true, &mut warnings)?;
         }

@@ -127,11 +127,20 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         let target = versions.iter().max_by_key(|v| MavenVersion::parse(v)).expect("non-empty").clone();
         // Check each source version, including older declarations that lost
         // reconciliation. The target's own POM cannot relax an older scheme.
+        let mut sources = Vec::new();
+        for &g in bucket.iter().filter(|g| g.current != target) {
+            let editable =
+                opts.filter.is_empty() || g.editable(&selected, !opts.dependencies.is_empty(), &mut warnings)?;
+            skipped |= !editable;
+            sources.push((g, editable));
+        }
+        // Protected sources constrain edits to other declarations, but don't
+        // require POM lookups if there is nothing to edit.
+        let has_edits = sources.iter().any(|(_, editable)| *editable);
         let mut edits = Vec::new();
         let mut conflict = None;
-        for &g in bucket.iter().filter(|g| g.current != target) {
-            if !opts.filter.is_empty() && !g.editable(&selected, !opts.dependencies.is_empty(), &mut warnings)? {
-                skipped = true;
+        for (g, editable) in sources {
+            if !editable && (!has_edits || opts.force) {
                 continue;
             }
             let mut allowed = vec![target.clone()];
@@ -139,7 +148,9 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
             if allowed.is_empty() {
                 conflict.get_or_insert((g.current.clone(), scheme));
             }
-            edits.push((g, scheme));
+            if editable {
+                edits.push((g, scheme));
+            }
         }
         if !opts.force && conflict.is_none() {
             'resolved: for module in &artifacts {
