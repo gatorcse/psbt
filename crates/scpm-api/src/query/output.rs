@@ -13,7 +13,8 @@ pub struct OutputTarget<'a> {
     pub test: bool,
 }
 
-pub fn cached_diagnostics(ws: &Workspace, target: OutputTarget<'_>) -> Vec<Diagnostic> {
+pub fn cached_diagnostics(project: &crate::project::Project, target: OutputTarget<'_>) -> Vec<Diagnostic> {
+    let ws = &project.ws;
     let Some(v) = ws.variant(target.variant) else { return Vec::new() };
     output::read_cached_diagnostics(&VariantOut::new(&ws.root, &v.id), target.test)
 }
@@ -27,7 +28,7 @@ pub enum CleanOutcome {
 
 /// Validate the complete request before removing anything. On I/O errors continue
 /// with other targets, returning all failed paths to the client.
-pub fn clean(
+pub(crate) fn clean(
     ws: &Workspace,
     targets: &[OutputTarget<'_>],
     cancelled: &AtomicBool,

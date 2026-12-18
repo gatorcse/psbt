@@ -10,12 +10,12 @@ use super::protocol::{bsp_diagnostic, internal};
 use super::{INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
 use scpm_api::project::{Compiler, TestSuites};
 use scpm_api::query::OutputTarget;
-use scpm_build::report::{Diagnostic, Severity};
+use scpm_api::{Diagnostic, Severity};
 use scpm_fs::lock;
 use scpm_fs::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
 
 fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String> {
-    if model.display_root == model.root() {
+    if model.display_root == model.project.root() {
         return options;
     }
     let rewrite = |value: &str| model.display_path(Path::new(value)).display().to_string();
@@ -49,7 +49,7 @@ pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
 
 impl Server {
     pub(super) fn semanticdb_hint(&self, model: &Model) {
-        let Some(enabled) = model.semanticdb_enabled() else { return };
+        let Some(enabled) = model.project.semanticdb_enabled() else { return };
         if !self.metals.load(Ordering::SeqCst) {
             return;
         }
@@ -60,7 +60,7 @@ impl Server {
         } else if !self.semanticdb_hinted.swap(true, Ordering::SeqCst) {
             self.notify(
                 "build/showMessage",
-                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.settings_file())}),
+                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.project.settings_file())}),
             );
         }
     }
@@ -105,7 +105,7 @@ impl Server {
 
     pub(super) fn options(&self, params: &Value, scala: bool) -> Rpc<Value> {
         let model = self.model()?;
-        let queries = model.queries().map_err(internal)?;
+        let queries = model.project.queries().map_err(internal)?;
         let compiler = if scala { Compiler::Scala } else { Compiler::Java };
         let mut items = Vec::new();
         for r in Self::refs(&model, &params["targets"], false)? {
@@ -122,7 +122,7 @@ impl Server {
 
     pub(super) fn dependency_sources(&self, params: &Value) -> Rpc<Value> {
         let model = self.model()?;
-        let queries = model.queries().map_err(internal)?;
+        let queries = model.project.queries().map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
         let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
         let mut warnings = Vec::new();
@@ -141,7 +141,7 @@ impl Server {
 
     pub(super) fn dependency_modules(&self, params: &Value) -> Rpc<Value> {
         let model = self.model()?;
-        let queries = model.queries().map_err(internal)?;
+        let queries = model.project.queries().map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
         let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
         let mut items = Vec::new();
@@ -164,7 +164,7 @@ impl Server {
 
     pub(super) fn jvm_environment(&self, params: &Value, tests: bool) -> Rpc<Value> {
         let model = self.model()?;
-        let queries = model.queries().map_err(internal)?;
+        let queries = model.project.queries().map_err(internal)?;
         let mut items = Vec::new();
         for r in Self::refs(&model, &params["targets"], false)? {
             let env = queries.environment(r.output(), tests).map_err(internal)?;
@@ -192,7 +192,7 @@ impl Server {
         if refs.is_empty() {
             return Ok(json!({"items": []}));
         }
-        let queries = model.queries().map_err(internal)?;
+        let queries = model.project.queries().map_err(internal)?;
         let mut items = Vec::new();
         for r in refs {
             match queries.test_suites(r.output(), flag) {

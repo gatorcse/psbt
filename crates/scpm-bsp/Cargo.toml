@@ -12,12 +12,7 @@ doctest = false
 
 [dependencies]
 scpm-api.workspace = true
-scpm-build.workspace = true
 scpm-fs.workspace = true
-scpm-ide.workspace = true
-scpm-jvm.workspace = true
-scpm-model.workspace = true
-scpm-resolve.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,332 @@
+//! Serialized execution against a loaded project. The client refreshes its model
+//! after joining the queue, then submits one operation against that snapshot.
+
+mod program;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::project::Project;
+use scpm_build::compile;
+use scpm_build::session::BuildSession;
+use scpm_build::testing;
+use scpm_build::toolchain::Toolchain;
+use scpm_fs::lock;
+
+use crate::build::{BuildServer, CancelToken, Event, TestRequest};
+use crate::query::{self, CleanOutcome, OutputTarget};
+use crate::{CommandError, compile_error};
+use program::Program;
+
+pub use scpm_build::report::plain_text;
+pub use scpm_jvm::daemon::enabled as daemon_enabled;
+
+/// Each selected case applies to every suite in this invocation. An empty
+/// selection runs all suites or cases, respectively.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TestRun {
+    pub suites: Vec<String>,
+    pub tests: Vec<String>,
+}
+
+pub struct RunSpec {
+    pub variant: String,
+    pub main: String,
+    pub args: Vec<String>,
+    pub jvm_options: Vec<String>,
+    pub env: Vec<(String, String)>,
+    pub cwd: PathBuf,
+}
+
+pub enum Operation {
+    /// Runtime dependencies are needed before a debug launch.
+    Compile {
+        mains: BTreeSet<String>,
+        tests: BTreeSet<String>,
+        runtime: bool,
+    },
+    /// One or more runner invocations per selected variant.
+    Test {
+        runs: BTreeMap<String, Vec<TestRun>>,
+        framework_args: Vec<String>,
+    },
+    Run(RunSpec),
+}
+
+pub enum Outcome {
+    Succeeded,
+    NoTests,
+    Cancelled,
+    /// An ordinary task failure is already described by its events.
+    Failed,
+    /// A build-level failure, also recorded in the completed run.
+    Error(CommandError),
+}
+
+/// One server worker, reused across requests. A queued request can be cancelled
+/// independently of the running one, including while the model is refreshing.
+pub struct Executor {
+    worker: BuildServer,
+    queue: Mutex<()>,
+    state: Mutex<State>,
+}
+
+#[derive(Default)]
+struct State {
+    closed: bool,
+    current: Option<Arc<Active>>,
+}
+
+struct Active {
+    flag: Arc<AtomicBool>,
+    tests: CancelToken,
+    program: Mutex<Option<u32>>,
+}
+
+pub struct Request<'a> {
+    executor: &'a Executor,
+    _guard: MutexGuard<'a, ()>,
+    active: Arc<Active>,
+}
+
+impl Drop for Request<'_> {
+    fn drop(&mut self) {
+        // Unpublish before releasing the queue, even if the client unwinds.
+        lock(&self.executor.state).current = None;
+    }
+}
+
+impl Executor {
+    pub fn new(use_daemon: bool) -> Self {
+        Self { worker: BuildServer::new(use_daemon), queue: Mutex::new(()), state: Mutex::default() }
+    }
+
+    /// Wait for this server's worker. Returns None once the server is closed.
+    /// Each request must have its own flag, including when reusing a client id.
+    pub fn request(&self, flag: &Arc<AtomicBool>) -> Option<Request<'_>> {
+        let guard = lock(&self.queue);
+        let mut state = lock(&self.state);
+        if state.closed {
+            return None;
+        }
+        self.worker.reset_cancel();
+        let active = Arc::new(Active { flag: flag.clone(), tests: CancelToken::new(), program: Mutex::default() });
+        state.current = Some(active.clone());
+        Some(Request { executor: self, _guard: guard, active })
+    }
+
+    /// Hold the registration lock through cancellation: the next request must
+    /// not inherit a late cancellation intended for this one.
+    pub fn cancel(&self, flag: &Arc<AtomicBool>) {
+        flag.store(true, Ordering::SeqCst);
+        if let Some(active) = &lock(&self.state).current
+            && Arc::ptr_eq(&active.flag, flag)
+        {
+            self.stop(active);
+        }
+    }
+
+    fn stop(&self, active: &Active) {
+        const REASON: &str = "was stopped (request cancelled)";
+        self.worker.cancel(REASON);
+        active.tests.cancel(REASON);
+        if let Some(pid) = *lock(&active.program) {
+            scpm_jvm::worker::kill_process_group(pid);
+        }
+    }
+
+    /// Stop the current request and reject queued builds. Queries may finish.
+    pub fn close(&self) {
+        let mut state = lock(&self.state);
+        state.closed = true;
+        if let Some(active) = &state.current {
+            active.flag.store(true, Ordering::SeqCst);
+            self.stop(active);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.close();
+        self.worker.shutdown();
+    }
+}
+
+type Listener = Arc<dyn Fn(&Event) + Send + Sync>;
+
+impl Request<'_> {
+    pub fn clean(self, project: &Project, targets: &[OutputTarget<'_>]) -> Result<CleanOutcome, CommandError> {
+        query::clean(&project.ws, targets, &self.active.flag)
+    }
+
+    /// Lock failures prevent a build from starting. Once started, even a failed
+    /// operation produces a complete log and a typed outcome.
+    pub fn execute(self, project: &Project, operation: Operation, listener: Listener) -> Result<Outcome, CommandError> {
+        let title = match operation {
+            Operation::Compile { .. } => "compile",
+            Operation::Test { .. } => "test",
+            Operation::Run(_) => "run",
+        };
+        let flag = &self.active.flag;
+        let Some(mut session) = self.executor.worker.session(&project.ws.root, title, flag)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let observe = listener.clone();
+        session.reporter().set_listener(move |event| observe(event));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.active.build(project, operation, &mut session)
+        }))
+        .unwrap_or_else(|_| Err(CommandError::new(format!("internal error in {title}"))));
+        session.finish(result.as_ref().map(|next| !matches!(next, Next::Failed)).map_err(Clone::clone));
+        // Program output is live only. Release the workspace lock and seal
+        // the compile log first, but stay registered through the JVM's exit.
+        if flag.load(Ordering::SeqCst) {
+            return Ok(Outcome::Cancelled);
+        }
+        Ok(match result {
+            Err(error) => Outcome::Error(error),
+            Ok(Next::Complete) => Outcome::Succeeded,
+            Ok(Next::NoTests) => Outcome::NoTests,
+            Ok(Next::Failed) => Outcome::Failed,
+            Ok(Next::Launch(program)) => {
+                let ok = self.active.launch(*program, &listener);
+                if flag.load(Ordering::SeqCst) {
+                    Outcome::Cancelled
+                } else if ok {
+                    Outcome::Succeeded
+                } else {
+                    Outcome::Failed
+                }
+            }
+        })
+    }
+}
+
+enum Next {
+    Complete,
+    NoTests,
+    Failed,
+    Launch(Box<Program>),
+}
+
+impl Active {
+    fn build(&self, project: &Project, operation: Operation, session: &mut BuildSession) -> Result<Next, CommandError> {
+        // Validate before preparing tests, which clears previous reports.
+        let validate =
+            |id: &String| project.ws.variant(id).ok_or_else(|| CommandError::usage(format!("unknown target `{id}`")));
+        let tc = Toolchain::new(&project.ws, &project.lock).map_err(compile_error)?;
+        let reporter = session.reporter().clone();
+        let handle = session.worker(&tc);
+        let compile = |targets: &BTreeSet<String>, tests, runtime| {
+            if self.flag.load(Ordering::SeqCst) {
+                return Ok(false);
+            }
+            compile::compile(&tc, &project.graph, targets, compile::Scope { tests, runtime }, &handle)
+                .map_err(compile_error)
+        };
+        match operation {
+            Operation::Compile { mut mains, tests, runtime } => {
+                mains.iter().chain(&tests).try_for_each(|id| validate(id).map(drop))?;
+                mains.retain(|id| !tests.contains(id));
+                let mut ok = true;
+                for (targets, with_tests) in [(tests, true), (mains, false)] {
+                    if !targets.is_empty() {
+                        ok &= compile(&targets, with_tests, runtime)?;
+                    }
+                }
+                Ok(if ok { Next::Complete } else { Next::Failed })
+            }
+            Operation::Test { mut runs, framework_args } => {
+                runs.keys().try_for_each(|id| validate(id).map(drop))?;
+                let selected = runs.keys().cloned().collect();
+                let testing::PreparedTests { variants, runner_cp } =
+                    testing::prepare_tests(&tc, &selected, &reporter, |_| {}).map_err(compile_error)?;
+                if !compile(&selected, true, true)? {
+                    return Ok(Next::Failed);
+                }
+                // Detach the compile worker before invoking the test runner.
+                drop(handle);
+                if variants.is_empty() {
+                    return Ok(Next::NoTests);
+                }
+                let mut ok = true;
+                for v in variants {
+                    for (i, run) in runs.remove(&v.id).unwrap_or_default().into_iter().enumerate() {
+                        if self.flag.load(Ordering::SeqCst) {
+                            return Ok(Next::Failed);
+                        }
+                        let mut opts = TestRequest {
+                            suites: run.suites,
+                            tests: run.tests,
+                            framework_args: framework_args.clone(),
+                            ..Default::default()
+                        }
+                        .options()?;
+                        // Preserve earlier failures across multiple runner invocations.
+                        opts.report_name = (i > 0).then(|| format!("junit-{}.xml", i + 1));
+                        ok &= testing::run_tests(&tc, &[v], &runner_cp, &opts, &reporter, &self.tests);
+                    }
+                }
+                Ok(if ok { Next::Complete } else { Next::Failed })
+            }
+            Operation::Run(spec) => {
+                let v = validate(&spec.variant)?;
+                if !compile(&[v.id.clone()].into(), false, true)? {
+                    return Ok(Next::Failed);
+                }
+                let mut command =
+                    testing::main_command(&tc, v, &spec.main, &spec.jvm_options, &spec.args).map_err(compile_error)?;
+                command.envs(spec.env).current_dir(spec.cwd);
+                Ok(Next::Launch(Box::new(Program { command, task: format!("{}#run", v.id), main: spec.main })))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancellation_is_bound_to_one_registration() {
+        let executor = Executor::new(false);
+        let first = Arc::new(AtomicBool::new(false));
+        let queued = Arc::new(AtomicBool::new(false));
+        let request = executor.request(&first).unwrap();
+        executor.cancel(&queued);
+        assert!(queued.load(Ordering::SeqCst));
+        assert!(!request.active.tests.is_cancelled());
+        executor.cancel(&first);
+        assert!(first.load(Ordering::SeqCst));
+        assert!(request.active.tests.is_cancelled());
+        drop(request);
+
+        let next = Arc::new(AtomicBool::new(false));
+        let request = executor.request(&next).unwrap();
+        executor.cancel(&first);
+        assert!(!request.active.tests.is_cancelled());
+        assert!(!next.load(Ordering::SeqCst));
+        executor.close();
+        assert!(request.active.tests.is_cancelled());
+        assert!(next.load(Ordering::SeqCst));
+        drop(request);
+        assert!(executor.request(&queued).is_none());
+    }
+
+    #[test]
+    fn aborted_model_refresh_releases_the_worker() {
+        let executor = Executor::new(false);
+        let first = Arc::new(AtomicBool::new(false));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _request = executor.request(&first).unwrap();
+            panic!("model unavailable")
+        }));
+        assert!(panic.is_err());
+        assert!(lock(&executor.state).current.is_none());
+        let next = Arc::new(AtomicBool::new(false));
+        let request = executor.request(&next).unwrap();
+        executor.cancel(&first);
+        assert!(!request.active.tests.is_cancelled());
+    }
+}

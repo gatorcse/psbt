@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{ChildStdin, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,7 +16,6 @@ use super::{
     STATUS_CANCELLED, STATUS_OK, Server,
 };
 use scpm_api::project::debug::{self, Launch, LaunchError, Mode, Request};
-use scpm_build::compile;
 use scpm_fs::lock;
 use scpm_fs::uri::uri_or_path;
 
@@ -197,26 +196,14 @@ impl Server {
         flag.load(Ordering::SeqCst) || self.shutdown.load(Ordering::SeqCst) || self.exiting.load(Ordering::SeqCst)
     }
 
-    pub(super) fn debug_session_start(
-        self: &Arc<Self>,
-        params: &Value,
-        key: &str,
-        flag: &Arc<AtomicBool>,
-    ) -> Rpc<Value> {
+    pub(super) fn debug_session_start(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         let initial_model = self.model_fresh()?;
         let initial_cfg = parse_launch_config(&initial_model, params)?;
 
         let model = if initial_cfg.launch.mode != Mode::Attach {
             let is_test = initial_cfg.launch.mode == Mode::Test || initial_cfg.target.test;
-            let mut compiled_model: Option<Arc<Model>> = None;
-            let status = self.build(key, flag, &origin, "compile", |b| {
-                compiled_model = Some(b.model.clone());
-                let mut target_set = BTreeSet::new();
-                target_set.insert(initial_cfg.target.variant.clone());
-                let scope = compile::Scope { tests: is_test, runtime: true };
-                compile::compile(b.tc, &b.model.graph, &target_set, scope, b.handle).map_err(|e| e.to_string())
-            })?;
+            let (status, compiled_model) = self.compile_for_debug(flag, &origin, &initial_cfg.target, is_test)?;
             if flag.load(Ordering::SeqCst) || status == STATUS_CANCELLED {
                 return Err((REQUEST_CANCELLED, "request cancelled".into()));
             }

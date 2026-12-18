@@ -2,10 +2,9 @@
 //!
 //! The subset is what IntelliJ's BSP client (intellij-scala `bsp-builtin`) and Metals v1
 //! (`BuildServerConnection`, `ImportedBuild`) actually use. Every answer comes from the same
-//! code paths as the CLI: targets and options from the workspace, the lock and
-//! [`scpm_build::toolchain::compiler_options`]; builds through [`scpm_build::compile::compile`] on a shared
-//! worker slot (the daemon when available), tests through [`scpm_build::testing::run_tests`], programs
-//! through [`scpm_build::testing::main_command`].
+//! project model and execution operations in scpm-api. The protocol owns
+//! JSON-RPC framing, request validation and rendering progress for the client.
+//! Compilation, tests and program launches use the shared [executor](scpm_api::execution).
 //!
 //! - **Framing:** LSP-style `Content-Length` headers. Only protocol messages go to stdout: on
 //!   Unix the real stdout is moved to a private descriptor and descriptor 1 points at stderr,
@@ -28,12 +27,10 @@ use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
-use scpm_build::testing::CancelToken;
-use scpm_build::worker_slot::WorkerSlot;
+use scpm_api::BSP_VERSION;
+use scpm_api::execution::Executor;
 use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, uri_to_path};
-use scpm_ide::BSP_VERSION;
-use scpm_jvm::rpc::error_reply;
 
 mod debug;
 mod exec;
@@ -42,7 +39,7 @@ mod protocol;
 mod targets;
 
 use model::{LoadFailure, Model};
-use protocol::read_message;
+use protocol::{error_reply, read_message};
 use targets::main_classes;
 
 pub(super) const PARSE_ERROR: i64 = -32700;
@@ -66,9 +63,6 @@ pub(super) const MSG_LOG: u8 = 4;
 
 /// How long `build/exit` (or the end of input) waits for cancelled requests to finish.
 pub(super) const EXIT_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// How long a program's output pipes are read after it exits (see `run_program`).
-pub(super) const OUTPUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The requests served on their own threads (lifecycle requests are answered inline).
 const METHODS: [&str; 19] = [
@@ -109,20 +103,14 @@ struct Server {
     start: Mutex<PathBuf>,
     client_root: Mutex<Option<PathBuf>>,
     out: Out,
-    slot: Arc<WorkerSlot>,
+    executor: Executor,
     model: Mutex<Option<Arc<Model>>>,
     stamp_cache: Mutex<Option<model::StampCache>>,
     #[cfg(test)]
     stamp_stats: Mutex<model::StampStats>,
     load_lock: Mutex<()>,
-    /// Serializes builds.
-    build_lock: Mutex<()>,
     /// Requests in flight: id → cancellation flag.
     requests: Mutex<HashMap<String, Arc<AtomicBool>>>,
-    /// The build request running now and its test cancellation token.
-    current: Mutex<Option<(String, Arc<CancelToken>)>>,
-    /// The process group of a program started by `buildTarget/run`.
-    program: Mutex<Option<u32>>,
     /// The last load failure: the config/lock stamp it happened at (empty without a model) and
     /// the error, so it is reported once and not retried until something changes.
     failed: Mutex<Option<LoadFailure>>,
@@ -146,7 +134,7 @@ struct Server {
 impl Server {
     #[cfg(test)]
     fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
-        Self::with_daemon(start, out, scpm_jvm::daemon::enabled())
+        Self::with_daemon(start, out, scpm_api::execution::daemon_enabled())
     }
 
     fn with_daemon(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
@@ -154,16 +142,13 @@ impl Server {
             start: Mutex::new(start),
             client_root: Mutex::new(None),
             out: Arc::new(Mutex::new(out)),
-            slot: Arc::new(WorkerSlot::new(use_daemon)),
+            executor: Executor::new(use_daemon),
             model: Mutex::new(None),
             stamp_cache: Mutex::new(None),
             #[cfg(test)]
             stamp_stats: Mutex::new(model::StampStats::default()),
             load_lock: Mutex::new(()),
-            build_lock: Mutex::new(()),
             requests: Mutex::new(HashMap::new()),
-            current: Mutex::new(None),
-            program: Mutex::new(None),
             failed: Mutex::new(None),
             metals: AtomicBool::new(false),
             semanticdb_hinted: AtomicBool::new(false),
@@ -218,7 +203,7 @@ impl Server {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        server.slot.shutdown();
+        server.executor.shutdown();
         Ok(if server.shutdown.load(Ordering::SeqCst) { 0 } else { 1 })
     }
 
@@ -261,17 +246,8 @@ impl Server {
                 self.send(&error_reply(id, SERVER_NOT_INITIALIZED, "the server is not initialized yet"));
             }
             "build/shutdown" => {
-                // Set under `current`, which builds register under: a build either sees the
-                // flag and doesn't start, or is registered and gets cancelled here.
-                let running = {
-                    let current = lock(&self.current);
-                    self.shutdown.store(true, Ordering::SeqCst);
-                    current.clone()
-                };
-                // Stop a running build; queries in flight still get their answers.
-                if let Some((key, _)) = running {
-                    self.cancel_key(&key);
-                }
+                self.shutdown.store(true, Ordering::SeqCst);
+                self.executor.close();
                 self.stop_debug_sessions();
                 self.send(&json!({"jsonrpc": "2.0", "id": id, "result": null}));
             }
@@ -328,17 +304,6 @@ impl Server {
         })
     }
 
-    /// Publishes `key` and its test cancellation token as the running build, unless
-    /// `build/shutdown` came first (a build that was queued behind another then doesn't start).
-    fn register(&self, key: &str, tests: Arc<CancelToken>) -> Rpc<()> {
-        let mut current = lock(&self.current);
-        if self.shutdown.load(Ordering::SeqCst) {
-            return Err((INVALID_REQUEST, "the server is shutting down".into()));
-        }
-        *current = Some((key.to_string(), tests));
-        Ok(())
-    }
-
     fn cancel_all(&self) {
         let ids: Vec<String> = lock(&self.requests).keys().cloned().collect();
         for id in ids {
@@ -353,20 +318,7 @@ impl Server {
     /// Flags the request, and stops its work if it is the running build.
     fn cancel_key(&self, key: &str) {
         let Some(flag) = lock(&self.requests).get(key).cloned() else { return };
-        flag.store(true, Ordering::SeqCst);
-        // Hold `current` while stopping the work: the build clears it (under this lock) before
-        // releasing the build lock, so the next build can't start, and be hit, in between.
-        let current = lock(&self.current);
-        if let Some((active_key, tests)) = current.as_ref()
-            && active_key == key
-        {
-            self.slot.cancel("was stopped (request cancelled)");
-            tests.cancel("was stopped (request cancelled)");
-            if let Some(pid) = *lock(&self.program) {
-                scpm_jvm::worker::kill_process_group(pid);
-            }
-        }
-        drop(current);
+        self.executor.cancel(&flag);
     }
 
     fn run_request(self: &Arc<Self>, id: Value, method: &str, params: &Value) {
@@ -377,7 +329,7 @@ impl Server {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             scpm_api::with_lock_wait_listener(
                 move |message| server.log_message(MSG_INFO, message.into(), origin.as_ref()),
-                || self.route(method, params, &key, &flag),
+                || self.route(method, params, &flag),
             )
         }))
         .unwrap_or_else(|_| Err((INTERNAL_ERROR, format!("internal error in `{method}`"))));
@@ -397,7 +349,7 @@ impl Server {
         self.send(&reply);
     }
 
-    fn route(self: &Arc<Self>, method: &str, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+    fn route(self: &Arc<Self>, method: &str, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         match method {
             "workspace/buildTargets" => Ok(json!({"targets": self.model_fresh()?.targets})),
             "workspace/reload" => self.reload(flag),
@@ -438,11 +390,11 @@ impl Server {
                 Ok(json!({"target": {"uri": r.uri}, "classes": classes}))
             }),
             "buildTarget/scalaTestClasses" => self.scala_test_classes(params, flag),
-            "buildTarget/compile" => self.compile(params, key, flag),
-            "buildTarget/test" => self.test(params, key, flag),
-            "buildTarget/run" => self.run(params, key, flag),
-            "debugSession/start" => self.debug_session_start(params, key, flag),
-            "buildTarget/cleanCache" => self.clean_cache(params, key, flag),
+            "buildTarget/compile" => self.compile(params, flag),
+            "buildTarget/test" => self.test(params, flag),
+            "buildTarget/run" => self.run(params, flag),
+            "debugSession/start" => self.debug_session_start(params, flag),
+            "buildTarget/cleanCache" => self.clean_cache(params, flag),
             _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
         }
     }
@@ -451,9 +403,6 @@ impl Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop_debug_sessions();
-        if let Some(pid) = *lock(&self.program) {
-            scpm_jvm::worker::kill_process_group(pid);
-        }
     }
 }
 
@@ -475,7 +424,7 @@ mod tests {
     use super::model::mark_unseen;
     use super::protocol::{bsp_diagnostic, query_escape};
     use super::*;
-    use scpm_build::report::{Diagnostic, Severity};
+    use scpm_api::{Diagnostic, Severity};
     use scpm_fs::uri::file_uri;
 
     #[test]
@@ -552,9 +501,9 @@ mod tests {
             task: "a#compile".into(),
             severity: Severity::Error,
             file: Some("A.scala".into()),
-            range: Some(scpm_build::report::Range {
-                start: scpm_build::report::Position { line: 3, col: 19 },
-                end: scpm_build::report::Position { line: 3, col: 25 },
+            range: Some(scpm_api::Range {
+                start: scpm_api::Position { line: 3, col: 19 },
+                end: scpm_api::Position { line: 3, col: 25 },
             }),
             code: Some("E007".into()),
             message: "Found: String".into(),
@@ -664,8 +613,8 @@ mod tests {
         let sink = Sink::default();
         let server = Arc::new(Server::new(root.to_path_buf(), Box::new(sink)));
         let (initial_model, initial_cache) = model::test_model(root);
-        let ws = Arc::new(initial_model);
-        *lock(&server.model) = Some(ws.clone());
+        let model = Arc::new(initial_model);
+        *lock(&server.model) = Some(model.clone());
         *lock(&server.stamp_cache) = Some(initial_cache);
 
         let flag = Arc::new(AtomicBool::new(false));
@@ -680,7 +629,7 @@ mod tests {
             future,
         );
 
-        let targets = server.route("workspace/buildTargets", &Value::Null, "1", &flag).unwrap();
+        let targets = server.route("workspace/buildTargets", &Value::Null, &flag).unwrap();
         let target_list = targets["targets"].as_array().unwrap();
         assert_eq!(target_list.len(), 2);
         let app_uri = target_list[0]["id"]["uri"].as_str().unwrap().to_string();
@@ -713,14 +662,14 @@ mod tests {
                 json!({"textDocument": {"uri": file_uri(&root.join("modules/app/src/main/java/App.java"))}}),
             ),
         ] {
-            server.route(method, &params, "q", &flag).unwrap();
+            server.route(method, &params, &flag).unwrap();
         }
         assert_eq!(stats(), model::StampStats { module_files_scans: 1, source_dir_scans: 1, load_calls: 0 });
 
         // Creating a new source dir under a watched parent (`src/test/scala`) invalidates `source_dirs`
         // immediately on read-only queries without re-running `module_files`.
         std::fs::create_dir_all(root.join("modules/app/src/test/scala")).unwrap();
-        let stamp_after_dir = server.current_stamp(&ws, model::Freshness::Cached);
+        let stamp_after_dir = server.current_stamp(&model.project, model::Freshness::Cached);
         assert_eq!(stats(), model::StampStats { module_files_scans: 1, source_dir_scans: 2, load_calls: 0 });
         assert_ne!(stamp_after_dir, lock(&server.model).as_ref().unwrap().stamp);
         std::fs::remove_dir(root.join("modules/app/src/test/scala")).unwrap();
@@ -730,7 +679,10 @@ mod tests {
             future,
         );
         // Reset source_dirs back to settled state without `src/test/scala`.
-        assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+        assert_eq!(
+            server.current_stamp(&model.project, model::Freshness::Fresh),
+            lock(&server.model).as_ref().unwrap().stamp
+        );
         lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -745,7 +697,7 @@ mod tests {
             let link_path = root.join("modules/app/src/test/scala");
             std::os::unix::fs::symlink(&target_dir, &link_path).unwrap();
             let before_link = stats();
-            let symlink_stamp = server.current_stamp(&ws, model::Freshness::Fresh);
+            let symlink_stamp = server.current_stamp(&model.project, model::Freshness::Fresh);
             assert_eq!(symlink_stamp, lock(&server.model).as_ref().unwrap().stamp);
             lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
                 std::time::Duration::ZERO,
@@ -753,13 +705,16 @@ mod tests {
                 future,
             );
             std::fs::create_dir_all(&target_dir).unwrap();
-            let after_target = server.current_stamp(&ws, model::Freshness::Cached);
+            let after_target = server.current_stamp(&model.project, model::Freshness::Cached);
             assert_eq!(stats().module_files_scans, before_link.module_files_scans + 1);
             assert_eq!(stats().source_dir_scans, before_link.source_dir_scans + 2);
             assert_ne!(after_target, lock(&server.model).as_ref().unwrap().stamp);
             std::fs::remove_file(&link_path).unwrap();
             std::fs::remove_dir_all(root.join("elsewhere")).unwrap();
-            assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+            assert_eq!(
+                server.current_stamp(&model.project, model::Freshness::Fresh),
+                lock(&server.model).as_ref().unwrap().stamp
+            );
             lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
                 std::time::Duration::ZERO,
                 std::time::Duration::ZERO,
@@ -771,16 +726,19 @@ mod tests {
         // (`workspace/buildTargets` and build commands).
         let before_mod = stats();
         write_settled(&root.join("modules/extra/scpm.yaml"), "scala: none\n");
-        let cached_stamp = server.current_stamp(&ws, model::Freshness::Cached);
+        let cached_stamp = server.current_stamp(&model.project, model::Freshness::Cached);
         assert_eq!(stats(), before_mod);
         assert_eq!(cached_stamp, lock(&server.model).as_ref().unwrap().stamp);
 
-        let fresh_stamp = server.current_stamp(&ws, model::Freshness::Fresh);
+        let fresh_stamp = server.current_stamp(&model.project, model::Freshness::Fresh);
         assert_eq!(stats().module_files_scans, before_mod.module_files_scans + 1);
         assert_eq!(stats().source_dir_scans, before_mod.source_dir_scans + 1);
         assert_ne!(fresh_stamp, lock(&server.model).as_ref().unwrap().stamp);
         std::fs::remove_dir_all(root.join("modules/extra")).unwrap();
-        assert_eq!(server.current_stamp(&ws, model::Freshness::Fresh), lock(&server.model).as_ref().unwrap().stamp);
+        assert_eq!(
+            server.current_stamp(&model.project, model::Freshness::Fresh),
+            lock(&server.model).as_ref().unwrap().stamp
+        );
         lock(&server.stamp_cache).as_mut().unwrap().backdate_for_test(
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -789,8 +747,8 @@ mod tests {
 
         // Empty `buildTarget/compile` and `buildTarget/cleanCache` always perform a fresh check.
         let before_cmds = stats();
-        server.route("buildTarget/compile", &json!({"targets": []}), "c", &flag).unwrap();
-        server.route("buildTarget/cleanCache", &json!({"targets": []}), "cc", &flag).unwrap();
+        server.route("buildTarget/compile", &json!({"targets": []}), &flag).unwrap();
+        server.route("buildTarget/cleanCache", &json!({"targets": []}), &flag).unwrap();
         assert_eq!(stats().module_files_scans, before_cmds.module_files_scans + 2);
         assert_eq!(stats().source_dir_scans, before_cmds.source_dir_scans + 2);
 
@@ -801,7 +759,7 @@ mod tests {
             model::STAMP_TTL + std::time::Duration::from_millis(10),
             future,
         );
-        server.route("buildTarget/sources", &target_params, "q", &flag).unwrap();
+        server.route("buildTarget/sources", &target_params, &flag).unwrap();
         assert_eq!(stats().module_files_scans, before_ttl.module_files_scans + 1);
         assert_eq!(stats().source_dir_scans, before_ttl.source_dir_scans + 1);
 
@@ -810,7 +768,7 @@ mod tests {
         // without invoking the resolver or touching user caches.
         let before_edit = stats();
         std::fs::write(root.join("modules/app/scpm.yaml"), "scala: none\nunknownKey: true\n").unwrap();
-        let _ = server.route("buildTarget/javacOptions", &target_params, "q", &flag);
+        let _ = server.route("buildTarget/javacOptions", &target_params, &flag);
         assert_eq!(stats().load_calls, before_edit.load_calls + 1);
         // `load()` runs `before` and `after` fresh checks on failure (+2).
         assert_eq!(stats().module_files_scans, before_edit.module_files_scans + 2);
