@@ -450,6 +450,50 @@ fn add_and_remove_preserve_comments_catalog_workspace_and_rollback() {
 }
 
 #[test]
+fn failed_testkit_install_restores_staged_files_and_manifests() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let server = Server::maven(HashMap::new(), None);
+    let original = format!("modules: [core]\nrepositories: [{{id: local, url: '{}'}}]\n", server.url("/maven"));
+    let core = "scala: none\ntestDependencies:\n  org.fix:missing: 1.0.0\n";
+    let helper = root.join("core/src/test/java/Helper.java");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(root.join("scpm-workspace.yaml"), &original).unwrap();
+    fs::write(root.join("core/scpm.yaml"), core).unwrap();
+    fs::write(&helper, "class Helper {}\n").unwrap();
+    let out = scpm_cmd(root, cache.path()).args(["--json", "convert", "testkit", "core", "--all"]).output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{doc}");
+    assert!(doc["error"]["message"].as_str().unwrap().contains("missing"), "{doc}");
+    assert_eq!(fs::read_to_string(root.join("scpm-workspace.yaml")).unwrap(), original);
+    assert_eq!(fs::read_to_string(root.join("core/scpm.yaml")).unwrap(), core);
+    assert_eq!(fs::read_to_string(helper).unwrap(), "class Helper {}\n");
+    assert!(!root.join("core-testkit").exists());
+    assert!(!root.join("scpm-lock.yaml").exists());
+}
+
+#[test]
+fn pinned_update_preview_matches_across_api_cli_and_mcp() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let path = ws.path().join("scpm.yaml");
+    let original = "name: app\nscala: none\ndependencies:\n  org.fix:lib: '1.0'\n";
+    fs::write(&path, original).unwrap();
+    let pin = "org.fix:lib@2.0";
+    let request = scpm_api::deps::UpdateOptions { dependencies: vec![pin.into()], dry_run: true, ..Default::default() };
+    let api = serde_json::to_value(scpm_api::deps::update(ws.path(), &request).unwrap()).unwrap();
+    assert_eq!(api["changes"][0]["to"], "2.0");
+    assert_eq!(run(ws.path(), cache.path(), &["update", pin, "--dry-run"]), api);
+    let mut mcp = Mcp::spawn(scpm_process(ws.path(), cache.path()));
+    let response = call(&mut mcp, 1, "update", serde_json::json!({"dependencies":[pin],"dryRun":true}));
+    assert_eq!(response["structuredContent"], api, "{response}");
+    assert!(mcp.finish().success());
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    assert!(!ws.path().join("scpm-lock.yaml").exists());
+}
+
+#[test]
 fn single_module_add_outdated_update_remove() {
     let mut r = Repo::default();
     r.module("org.fix:solo:1.0.0", &[], Some("early-semver"))

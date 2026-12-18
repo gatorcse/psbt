@@ -53,6 +53,7 @@ pub struct OutdatedReport {
     pub warnings: Vec<String>,
 }
 
+/// List compatible and latest versions for selected declarations without modifying the workspace.
 pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, DepsError> {
     let ws = scpm_model::workspace::load(start)?;
     let graph = Graph::build(&ws)?;
@@ -63,7 +64,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
         return Ok(OutdatedReport { ok: true, outdated: Vec::new(), checked: 0, up_to_date: 0, warnings: ws.warnings });
     }
 
-    let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
+    let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
     let mut warnings = ws.warnings.clone();
 

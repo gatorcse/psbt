@@ -9,7 +9,6 @@ use scpm_fs::cache;
 use scpm_model::coord::{Coord, CrossKind};
 use scpm_model::diag::rel_slash_path;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
 use scpm_model::version::VersionSpec;
 use scpm_model::version_scheme;
@@ -58,10 +57,9 @@ pub struct AddReport {
     pub install: Option<InstallSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
+/// Add dependencies to the selected declarations, optionally resolving bare coordinates.
 pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to add".into()));
@@ -71,7 +69,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let targets = select_edit_targets(&ws, &graph, start, &opts.filter, opts.variant.as_deref())?;
     let scope = opts.scope.unwrap_or(DepScope::Compile);
 
-    let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
+    let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
     let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
@@ -223,17 +221,10 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     res?;
 
     if opts.dry_run {
-        return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings, refresh: None });
+        return Ok(AddReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
     let committed = plan.commit(&ws, opts.no_install, opts.cancel.as_deref())?;
-    Ok(AddReport {
-        ok: true,
-        dry_run: false,
-        changes,
-        install: committed.install,
-        warnings: committed.warnings,
-        refresh: committed.refresh,
-    })
+    Ok(AddReport { ok: true, dry_run: false, changes, install: committed.install, warnings: committed.warnings })
 }
 
 fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<String> {
