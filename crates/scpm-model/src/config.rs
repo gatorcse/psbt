@@ -53,6 +53,7 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
     "repositories",
     "catalog",
     "catalogs",
+    "bundles",
     "overrides",
     "presets",
     "pipelines",
@@ -93,6 +94,10 @@ pub struct WorkspaceFile {
     /// Named catalogs, referenced as `catalog:<name>`.
     #[serde(default)]
     pub catalogs: IndexMap<String, IndexMap<String, Ver>>,
+    /// Named external dependency groups. Use a coordinate-to-version map, or a
+    /// list of coordinates to take all versions from the default catalog.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub bundles: IndexMap<String, Bundle>,
     /// BOMs applied to every module: `org:name: <version>`, where the version is exact,
     /// `catalog`, or `catalog:<name>` (looked up by the BOM's coordinate).
     #[serde(default, deserialize_with = "boms")]
@@ -406,16 +411,20 @@ pub struct ModuleFile {
     pub scala: Option<OneOrMany<Ver>>,
     /// Main dependencies (`org::name: <version>` or `<module>: workspace:*`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "dependency_scope_schema")]
     pub dependencies: IndexMap<String, DepSpec>,
     /// Compile-only (Maven `provided`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "dependency_scope_schema")]
     pub provided_dependencies: IndexMap<String, DepSpec>,
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "dependency_scope_schema")]
     pub runtime_dependencies: IndexMap<String, DepSpec>,
     /// Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`
     /// to depend on another module's `test` sources and dependencies; extracting shared helpers
     /// with `scpm convert testkit` is recommended).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "dependency_scope_schema")]
     pub test_dependencies: IndexMap<String, DepSpec>,
     /// Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
@@ -521,6 +530,66 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
     }
 }
 
+/// A group of external coordinates. The consuming map supplies the scope.
+#[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum Bundle {
+    Members(IndexMap<String, Ver>),
+    Catalog(Vec<String>),
+}
+
+// Dispatch on shape before decoding values. Untagged deserialization would
+// replace the member location and version diagnostics with one generic error.
+impl<'de> Deserialize<'de> for Bundle {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> serde::de::Visitor<'de> for Entries {
+            type Value = Bundle;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a map of external coordinates to versions or a list of default catalog coordinates")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, map: A) -> Result<Bundle, A::Error> {
+                IndexMap::deserialize(serde::de::value::MapAccessDeserializer::new(map)).map(Bundle::Members)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, list: A) -> Result<Bundle, A::Error> {
+                Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(list)).map(Bundle::Catalog)
+            }
+        }
+        d.deserialize_any(Entries)
+    }
+}
+
+impl Bundle {
+    /// The shorthand is always a default catalog reference.
+    pub fn members(&self) -> impl Iterator<Item = (&str, &str)> {
+        let (members, catalog) = match self {
+            Self::Members(map) => (Some(map), None),
+            Self::Catalog(list) => (None, Some(list)),
+        };
+        members
+            .into_iter()
+            .flatten()
+            .map(|(key, version)| (key.as_str(), version.as_str()))
+            .chain(catalog.into_iter().flatten().map(|key| (key.as_str(), "catalog")))
+    }
+}
+
+/// Only a sequence on the special key selects bundles. A sibling named
+/// `bundles` still accepts the same version syntax as other modules.
+fn dependency_scope_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let spec = generator.subschema_for::<DepSpec>();
+    schemars::json_schema!({
+        "type": "object",
+        "properties": {
+            "bundles": {
+                "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+                "anyOf": [ { "type": "array", "items": { "type": "string" } }, spec ]
+            }
+        },
+        "additionalProperties": spec
+    })
+}
+
 /// A version spec or a detailed object. Ordinary dependencies can request
 /// a managed version with `bom` when the module or workspace imports a BOM.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
@@ -528,6 +597,9 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
 pub enum DepSpec {
     Version(Ver),
     Detailed(DepDetails),
+    /// Valid only for the bundles key of an ordinary dependency scope.
+    #[schemars(skip)]
+    Bundles(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
@@ -554,10 +626,11 @@ pub struct DepDetails {
 }
 
 impl DepSpec {
-    pub fn version(&self) -> &Ver {
+    pub fn version(&self) -> Option<&Ver> {
         match self {
-            DepSpec::Version(v) => v,
-            DepSpec::Detailed(d) => &d.version,
+            DepSpec::Version(v) => Some(v),
+            DepSpec::Detailed(d) => Some(&d.version),
+            DepSpec::Bundles(_) => None,
         }
     }
 }
@@ -566,6 +639,7 @@ impl<'de> Deserialize<'de> for DepSpec {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = serde_yaml_ng::Value::deserialize(d)?;
         match value {
+            serde_yaml_ng::Value::Sequence(_) => serde_yaml_ng::from_value(value).map(DepSpec::Bundles),
             serde_yaml_ng::Value::Mapping(_) => serde_yaml_ng::from_value(value).map(DepSpec::Detailed),
             other => serde_yaml_ng::from_value(other).map(DepSpec::Version),
         }
@@ -612,7 +686,7 @@ mod tests {
     fn the_single_module_schema_has_both_files_keys() {
         let schema = serde_json::to_value(single_module_schema()).unwrap();
         let props = schema["properties"].as_object().unwrap();
-        for key in ["name", "dependencies", "catalog", "repositories", "toolchain", "lock", "presets"] {
+        for key in ["name", "dependencies", "catalog", "bundles", "repositories", "toolchain", "lock", "presets"] {
             assert!(props.contains_key(key), "{key}");
         }
         assert!(!props.contains_key("modules"));
@@ -626,6 +700,21 @@ mod tests {
         for part in text.split("\"#/$defs/").skip(1) {
             let name = &part[..part.find('"').unwrap()];
             assert!(schema["$defs"].get(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn bundle_lists_are_scoped_to_the_special_key() {
+        let module = serde_json::to_value(schemars::schema_for!(ModuleFile)).unwrap();
+        let props = &module["properties"];
+        assert!(props.get("bundles").is_none());
+        assert!(props["compilerPlugins"].get("properties").is_none());
+        for scope in ["dependencies", "providedDependencies", "runtimeDependencies", "testDependencies"] {
+            let options = &props[scope]["properties"]["bundles"]["anyOf"];
+            assert_eq!(options[0]["type"], "array");
+            assert_eq!(options[0]["items"]["type"], "string");
+            assert_eq!(options[1], props[scope]["additionalProperties"]);
+            assert_eq!(options[1]["$ref"], "#/$defs/DepSpec");
         }
     }
 

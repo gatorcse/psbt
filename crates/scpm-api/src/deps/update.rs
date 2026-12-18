@@ -38,6 +38,8 @@ pub struct UpdateChange {
     pub path: Vec<String>,
     pub variants: Vec<String>,
     pub source: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bundles: Vec<String>,
     pub coord: String,
     pub from: String,
     pub to: String,
@@ -202,6 +204,7 @@ pub(super) fn apply_version_update(
         file: slash_path(&g.target.file),
         path: g.target.path.clone(),
         source: g.target.source.clone(),
+        bundles: g.bundles.iter().cloned().collect(),
         variants: g.variants.iter().cloned().collect(),
         coord,
         from: g.current.clone(),

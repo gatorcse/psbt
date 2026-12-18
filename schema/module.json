@@ -27,6 +27,22 @@
     "dependencies": {
       "description": "Main dependencies (`org::name: <version>` or `<module>: workspace:*`).",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -105,6 +121,22 @@
     "providedDependencies": {
       "description": "Compile-only (Maven `provided`).",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -137,6 +169,22 @@
     },
     "runtimeDependencies": {
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -177,6 +225,22 @@
     "testDependencies": {
       "description": "Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }

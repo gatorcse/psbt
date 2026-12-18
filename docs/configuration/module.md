@@ -19,6 +19,8 @@ variants:
     scalacOptions: [-Xlint:unused]
 ```
 
+Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any of the four dependency scopes, including in a variant overlay.
+
 ## Module keys
 
 <!-- BEGIN:SCHEMA:module-top -->

@@ -169,6 +169,16 @@ impl DepScope {
         }
     }
 
+    pub fn entries(self, module: &ModuleFile) -> &IndexMap<String, crate::config::DepSpec> {
+        match self {
+            Self::Compile => &module.dependencies,
+            Self::Provided => &module.provided_dependencies,
+            Self::Runtime => &module.runtime_dependencies,
+            Self::Test => &module.test_dependencies,
+            Self::Plugin => &module.compiler_plugins,
+        }
+    }
+
     pub fn from_scope(s: Scope) -> Self {
         match s {
             Scope::Compile => DepScope::Compile,
@@ -202,6 +212,8 @@ pub enum VersionSource {
     Bom { declared: String },
     /// Declared directly on the module/variant (or workspace BOM).
     Inline { declared: String },
+    /// Version written on a bundle member, or "catalog" for a coordinate-only list.
+    Bundle { name: String, declared: String },
     /// Resolved from a workspace catalog (`default` or a named catalog).
     Catalog { name: String, declared: String },
 }
@@ -267,6 +279,14 @@ pub struct Dependency {
 impl Dependency {
     pub fn is_bom_managed(&self) -> bool {
         matches!(self.source.last(), Some(VersionSource::Bom { .. }))
+    }
+
+    /// The membership selection is independent of who owns the version.
+    pub fn bundle(&self) -> Option<&str> {
+        match self.source.first() {
+            Some(VersionSource::Bundle { name, .. }) => Some(name),
+            _ => None,
+        }
     }
 }
 
@@ -454,6 +474,7 @@ fn load_at(
             None => root_module.as_ref().map(|_| PathBuf::from(MODULE_FILE)),
         },
         boms: Vec::new(),
+        bundles: IndexMap::new(),
         root_module,
     };
     if let Some(Value::Mapping(m)) = raw.get("presets") {
@@ -479,6 +500,7 @@ fn load_at(
             Err(e) => diags.push(ctx.in_ws(e.at_key(format!("boms.{key}")))),
         }
     }
+    expand::load_bundles(&mut ctx, &mut diags);
     validate_workspace(&ctx, &mut diags);
 
     let mut modules = Vec::new();
@@ -524,6 +546,8 @@ pub(super) struct Ctx<'a> {
     pub(super) ws_file: Option<PathBuf>,
     /// Parsed workspace `boms`.
     pub(super) boms: Vec<Dependency>,
+    /// Parsed once, before applying the consuming scope and declaration.
+    pub(super) bundles: IndexMap<String, Vec<Dependency>>,
     /// A single-module project's module: its `scpm.yaml` without the workspace keys.
     pub(super) root_module: Option<RootModule>,
 }
@@ -865,6 +889,78 @@ mod tests {
         assert_eq!(prefix("**/x"), Some("".into()));
         assert_eq!(prefix("mod{a,b}/*"), Some("".into()));
         assert_eq!(prefix("../x/*"), None);
+    }
+
+    #[test]
+    fn bundle_occurrences_preserve_scope_selector_and_merge_origin() {
+        let (_, ws) = single(
+            "scala: [3.3.4, 2.13.16]
+bundles:
+  base:
+    g::x: 1.0.0
+  extra:
+    g::x: 1.1.0
+  other:
+    g::x: 1.2.0
+presets:
+  p:
+    dependencies:
+      bundles: [base]
+extends: [p]
+dependencies:
+  bundles: [extra]
+variants:
+  3:
+    dependencies:
+      bundles: [other]
+    providedDependencies:
+      bundles: [base]
+    runtimeDependencies:
+      bundles: [extra]
+    testDependencies:
+      bundles: [other]
+  '2.13':
+    dependencies:
+      bundles: !replace [other]
+",
+        );
+        let ws = ws.unwrap();
+        let deps = &ws.variant("app@jvm-3").unwrap().dependencies;
+        assert_eq!(
+            deps.iter().map(|d| d.bundle().unwrap()).collect::<Vec<_>>(),
+            ["base", "extra", "other", "base", "extra", "other"]
+        );
+        assert_eq!(deps[0].declaration.owner, DeclarationOwner::Preset("p".into()));
+        assert_eq!(deps[1].declaration.owner, DeclarationOwner::Module);
+        assert!(deps[1].declaration.selector.is_none());
+        assert_eq!(deps[2].declaration.selector.as_deref(), Some("3"));
+        assert_eq!([deps[3].scope, deps[4].scope, deps[5].scope], [Scope::Provided, Scope::Runtime, Scope::Test]);
+        let deps = &ws.variant("app@jvm-2.13").unwrap().dependencies;
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].bundle(), Some("other"));
+        assert_eq!(deps[0].declaration.selector.as_deref(), Some("2.13"));
+    }
+
+    #[test]
+    fn bundle_errors_name_the_manifest_and_offending_declaration() {
+        for (fragment, key) in [
+            ("dependencies:\n  bundles: [missing]", "dependencies.bundles"),
+            ("presets:\n  p:\n    dependencies:\n      bundles: [missing]", "presets.p.dependencies.bundles"),
+            ("bundles:\n  bad:\n    bundles: [other]", "bundles.bad.bundles"),
+            ("bundles:\n  bad:\n    g:x: 2.10", "bundles.bad.g:x"),
+            ("bundles:\n  bad: [g:missing]\ncatalogs:\n  other:\n    g:missing: 1.0.0", "bundles.bad.g:missing"),
+            ("bundles:\n  bad:\n    g:x: catalog:missing", "bundles.bad.g:x"),
+            ("bundles:\n  bad:\n    g:x: workspace:*", "bundles.bad.g:x"),
+            ("bundles:\n  bad:\n    g:x: '1.+'", "bundles.bad.g:x"),
+            ("bundles:\n  bad:\n    sibling: 1.0.0", "bundles.bad.sibling"),
+            ("compilerPlugins:\n  bundles: [bad]", "compilerPlugins.bundles"),
+            ("dependencies:\n  g:x: [bad]", "dependencies.g:x"),
+            ("bundles:\n  bad:\n    g::x: 1.0.0\ndependencies:\n  bundles: [bad]", "dependencies.bundles"),
+        ] {
+            let (_, result) = single(&format!("scala: none\n{fragment}\n"));
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains(key) && err.contains("scpm.yaml"), "{fragment}: {err}");
+        }
     }
 
     fn single(yaml: &str) -> (tempfile::TempDir, Result<Workspace, Diagnostics>) {

@@ -93,6 +93,46 @@ testDependencies:
 - Catalog entries must be concrete versions (not another `catalog` or `workspace:*` pointer).
 - `toolchain.scala` and module `scala` can also reference `catalog` (looked up under the key `scala`).
 
+## Dependency bundles
+
+Define a family of external dependencies once under `bundles` in `scpm-workspace.yaml`. In a single-module project, put the same key at the top of `scpm.yaml`.
+
+```yaml
+catalog:
+  org.typelevel::cats-core: 2.13.0
+  org.scalameta::munit: 1.2.1
+catalogs:
+  legacy:
+    com.typesafe:config: 1.4.3
+bundles:
+  utilities:
+    org.typelevel::cats-core: catalog
+    com.typesafe:config: catalog:legacy
+    org.slf4j:slf4j-api: 2.0.17
+  tests: [org.scalameta::munit]
+```
+
+Each module selects the bundles it needs in its own `scpm.yaml`. For example, the following module compiles against the three utilities and uses MUnit only for tests.
+
+```yaml
+scala: 3.9.0
+dependencies:
+  bundles: [utilities]
+  core: workspace:*
+testDependencies:
+  bundles: [tests]
+```
+
+You can also select bundles under `providedDependencies`, `runtimeDependencies` and in variant overlays. Lists append across presets and overlays. Use `bundles: !replace [other]` to replace an inherited selection. The scalar `bundles: workspace:*` still names a sibling module called `bundles`.
+
+- A member with an exact version works without a catalog. `catalog` uses the default catalog, and `catalog:legacy` looks only in `catalogs.legacy`. A coordinate-only list such as `tests` above uses the default catalog for every member.
+- To use a version managed by an [imported BOM](#boms-and-overrides), write `bom` on the member, for example `org.junit.jupiter:junit-jupiter: bom`. Each consumer must have an applicable BOM import in its module or workspace. Update the import to change the managed version.
+- Bundles contain external coordinates only. Declare workspace dependencies and compiler plugins separately.
+- If two bundles or a direct dependency request different versions of the same library, scpm keeps every request. The usual classpath resolution, overrides and conflict policy apply. Changing an explicit declaration to an equivalent bundle leaves the lockfile unchanged.
+- Use `scpm config` to inspect declared requests and `scpm why <artifact>` to compare them with the selected version. A bundled request starts with a `bundle` source step containing `name` and `declared`. A catalog lookup adds the usual `catalog` step. A managed member adds a `bom` step, and `why` reports the version supplied by the import. `why --json` includes `rootRequests` for a path whose direct requests include a bundle.
+- Preview shared edits with `scpm update --dry-run` or `scpm dedupe --dry-run`. An exact member belongs to `bundles.<name>`. A catalog member belongs to its catalog. Reports include the affected variants and bundle names. Filtered commands leave those shared versions alone.
+- `scpm remove` operates on direct declarations. To stop using a bundled dependency, remove the bundle selection or edit the shared bundle for all its consumers. `--prune-catalog` keeps references from bundle definitions even when no module currently selects them.
+
 ## BOMs and overrides
 
 ### `boms:`
@@ -160,7 +200,7 @@ An unpinned add looks up versions only for the matching variants, even without `
 
 `update` and `dedupe` edit the declaration that supplies the effective version. For example, if a preset's variant overrides a module dependency, a workspace update changes the preset. A `catalog` reference stays in place when its version changes.
 
-With `-F` (or MCP `targets`), an edit can change only a module's own versions and must leave excluded variants untouched. This also protects a version shared by several variants of one module. Catalogs, presets and workspace BOMs remain workspace-owned even if you select every consumer. A bulk operation skips protected edits with a warning. Naming a dependency that requires a protected edit fails before any files change.
+With `-F` (or MCP `targets`), an edit can change only a module's own versions and must leave excluded variants untouched. This also protects a version shared by several variants of one module. Catalogs, bundles, presets and workspace BOMs remain workspace-owned even if you select every consumer. A bulk operation skips protected edits with a warning. Naming a dependency that requires a protected edit fails before any files change.
 
 Run `scpm update --dry-run` or `scpm dedupe --dry-run` without a filter to see which variants a shared edit would affect. In JSON, each change includes the owning `file`, the YAML mapping `path` above the coordinate, and the affected `variants`. `scpm outdated --json` reports the version's file and path alongside the selected consumers for each scope.
 
@@ -178,7 +218,7 @@ If scpm reports an incomplete rollback, review the listed files, reconcile any d
 
 ## Renovate automation
 
-The repository ships a shareable Renovate JSONata preset (`renovate/default.json`) covering `scpm.yaml` and `scpm-workspace.yaml` catalogs (cross-build `::` / `:::` dependencies declared inside child module manifests need a local `scala:` version or `variants.<scala>` block for single-file matching; workspace catalogs and presets use `scpm-workspace.yaml`), plus a composite lockfile fix-up GitHub Action (`.github/actions/lock-fixup/action.yml`) for free hosted Renovate PRs:
+The shareable Renovate JSONata preset (`renovate/default.json`) finds exact versions in `scpm.yaml` and `scpm-workspace.yaml`, including catalog entries and literal bundle members. Renovate reads each file independently. For cross-built dependencies (`::` or `:::`), keep a Scala version in the same file, such as `toolchain.scala` for workspace bundles or `scala` or `variants.<scala>` for module dependencies. To refresh lockfiles on Renovate PRs, use the composite action in `.github/actions/lock-fixup/action.yml`.
 
 ```json
 {

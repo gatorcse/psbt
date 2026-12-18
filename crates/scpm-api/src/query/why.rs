@@ -15,8 +15,9 @@ use crate::InstallError;
 use scpm_fs::cache;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, ProjectedLock};
-use scpm_model::workspace::{Dependency, Variant, Workspace};
+use scpm_model::workspace::{Dependency, Variant, VersionSource, Workspace};
 use scpm_resolve::install::{classpath_request, collapsed_upstream_variants};
+use scpm_resolve::resolver::DependencyGraph;
 
 /// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -35,12 +36,24 @@ pub struct Eviction {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RootRequest {
+    pub declared_by: String,
+    pub scope: String,
+    pub requested: String,
+    pub source: Vec<VersionSource>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WhyPath {
     pub variant: String,
     /// The workspace variant whose direct dependency starts the chain (itself or upstream).
     pub declared_by: String,
     /// Coordinates from the direct dependency to the match, as the resolver reports them.
     pub chain: Vec<String>,
+    /// When a bundle participates, include every direct request, even if versions agree.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub root_requests: Vec<RootRequest>,
     /// Edges in `chain` whose requested version differed from the resolved version.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub evictions: Vec<Eviction>,
@@ -113,7 +126,19 @@ pub fn format_path(p: &WhyPath) -> String {
             parts.push(coord.clone());
         }
     }
-    format!("{}{via}: {}", p.variant, parts.join(" → "))
+    let mut text = format!("{}{via}: {}", p.variant, parts.join(" → "));
+    for r in &p.root_requests {
+        let bundle = match r.source.first() {
+            Some(VersionSource::Bundle { name, .. }) => format!(" via bundle {name}"),
+            _ => String::new(),
+        };
+        let owner = match r.source.last() {
+            Some(VersionSource::Catalog { name, .. }) => format!(" from catalog {name}"),
+            _ => String::new(),
+        };
+        text.push_str(&format!("\n  {} {}{bundle} requested {}{owner}", r.declared_by, r.scope, r.requested));
+    }
+    text
 }
 
 /// Formats one [`Truncated`] entry for human-readable output.
@@ -211,25 +236,32 @@ pub(super) fn why(
             }
             for chain in result.chains {
                 let root_mod = module_of(&chain[0]);
-                let declared_by = declared_by(ws, id, &owners, &root_mod);
+                let roots = root_requests(ws, id, &owners, &root_mod, &dependency_graph);
+                let declared_by = roots.first().map_or(id, |r| &r.declared_by).clone();
                 let mut evictions: Vec<Eviction> = Vec::new();
                 if let Some(resolved) = version_of(&chain[0]) {
-                    for (owner, include_test) in &owners {
-                        for requested in
-                            root_requested_versions(ws, id, owner, *include_test, &root_mod, &dependency_graph)
+                    let mut seen = IndexSet::new();
+                    for r in &roots {
+                        if r.requested.is_empty()
+                            || r.requested == resolved
+                            || !seen.insert((&r.declared_by, &r.requested))
                         {
-                            if requested.is_empty() || requested == resolved {
-                                continue;
-                            }
-                            evictions.push(Eviction {
-                                from: owner.clone(),
-                                to: root_mod.clone(),
-                                requested: requested.to_string(),
-                                resolved: resolved.to_string(),
-                            });
+                            continue;
                         }
+                        evictions.push(Eviction {
+                            from: r.declared_by.clone(),
+                            to: root_mod.clone(),
+                            requested: r.requested.clone(),
+                            resolved: resolved.to_string(),
+                        });
                     }
                 }
+                let root_requests =
+                    if roots.iter().any(|r| matches!(r.source.first(), Some(VersionSource::Bundle { .. }))) {
+                        roots
+                    } else {
+                        Vec::new()
+                    };
                 evictions.extend(chain.windows(2).filter_map(|w| {
                     let from = module_of(&w[0]);
                     let to = module_of(&w[1]);
@@ -240,7 +272,7 @@ pub(super) fn why(
                         resolved: resolved.to_string(),
                     })
                 }));
-                let path = WhyPath { variant: id.clone(), declared_by, chain, evictions };
+                let path = WhyPath { variant: id.clone(), declared_by, chain, root_requests, evictions };
                 if !report.paths.contains(&path) {
                     report.paths.push(path);
                 }
@@ -265,48 +297,35 @@ pub(super) fn why(
     Ok(report)
 }
 
-/// The first of `owners` (the variant `id`, then its upstream variants) whose declaration of
-/// `root` (`org:name`) is part of `id`'s test runtime request: the variant's own in every scope,
-/// an upstream variant's in `own_scopes` if reached via `workspace:test`, else in `upstream_scopes`.
-fn declared_by(ws: &Workspace, id: &str, owners: &[(String, bool)], root: &str) -> String {
-    owners
-        .iter()
-        .find(|(o, include_test)| {
-            let scopes = if o.as_str() == id || *include_test {
-                ClasspathKind::TestRuntime.own_scopes()
-            } else {
-                ClasspathKind::TestRuntime.upstream_scopes()
-            };
-            ws.variant(o).is_some_and(|ov| {
-                ov.dependencies
-                    .iter()
-                    .any(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)
-            })
-        })
-        .map_or(id, |(o, _)| o.as_str())
-        .to_string()
-}
-
-/// Distinct requests for a direct dependency in the owner's scope order.
-fn root_requested_versions<'a>(
-    ws: &'a Workspace,
+/// Direct roots in scope order, including upstream test requests only for
+/// test edges. Each occurrence is retained separately from Maven reconciliation.
+fn root_requests(
+    ws: &Workspace,
     id: &str,
-    owner: &str,
-    include_test: bool,
+    owners: &[(String, bool)],
     root: &str,
-    graph: &'a scpm_resolve::resolver::DependencyGraph,
-) -> IndexSet<&'a str> {
-    let scopes = if owner == id || include_test {
-        ClasspathKind::TestRuntime.own_scopes()
-    } else {
-        ClasspathKind::TestRuntime.upstream_scopes()
-    };
-    let Some(ov) = ws.variant(owner) else { return IndexSet::new() };
-    ov.dependencies
-        .iter()
-        .filter(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)
-        .map(|d| graph.requested_version(root, d))
-        .collect()
+    graph: &DependencyGraph,
+) -> Vec<RootRequest> {
+    let mut result = Vec::new();
+    for (owner, include_test) in owners {
+        let scopes = if owner == id || *include_test {
+            ClasspathKind::TestRuntime.own_scopes()
+        } else {
+            ClasspathKind::TestRuntime.upstream_scopes()
+        };
+        let Some(v) = ws.variant(owner) else { continue };
+        for dep in &v.dependencies {
+            if scopes.contains(&dep.scope) && format!("{}:{}", dep.coord.org, artifact_name(v, dep)) == root {
+                result.push(RootRequest {
+                    declared_by: owner.clone(),
+                    scope: dep.scope.key().into(),
+                    requested: graph.requested_version(root, dep).to_string(),
+                    source: dep.source.clone(),
+                });
+            }
+        }
+    }
+    result
 }
 
 /// `org:name` of a key or coordinate (`org:name:version…`).
@@ -337,6 +356,9 @@ mod tests {
             std::fs::write(dir.path().join("modules").join(name).join("scpm.yaml"), manifest).unwrap();
         }
         let ws = scpm_model::workspace::load(dir.path()).unwrap();
+        let declared_by = |ws: &Workspace, id: &str, owners: &[(String, bool)], root: &str| {
+            root_requests(ws, id, owners, root, &DependencyGraph::default())[0].declared_by.clone()
+        };
         let owners = [("c@jvm-3".to_string(), true), ("a@jvm-3".into(), false), ("b@jvm-3".into(), false)];
         // a's provided and test dependencies never reach c's classpath with `workspace:*`; b's do.
         assert_eq!(declared_by(&ws, "c@jvm-3", &owners, "g:x"), "b@jvm-3");
@@ -364,6 +386,7 @@ mod tests {
         let p = WhyPath {
             variant: "core@jvm-3".into(),
             declared_by: "util@jvm-3".into(),
+            root_requests: vec![],
             chain: vec![
                 "io.circe:circe-core_3:0.14.14".into(),
                 "org.typelevel:cats-core_3:2.13.0".into(),
@@ -383,6 +406,7 @@ mod tests {
         let direct = WhyPath {
             variant: "app@jvm".into(),
             declared_by: "app@jvm".into(),
+            root_requests: vec![],
             chain: vec!["org.fix:base:1.0".into()],
             evictions: vec![Eviction {
                 from: "app@jvm".into(),
@@ -395,6 +419,7 @@ mod tests {
         let upstream = WhyPath {
             variant: "app@jvm".into(),
             declared_by: "app@jvm".into(),
+            root_requests: vec![],
             chain: vec!["org.fix:base:2.0".into()],
             evictions: vec![Eviction {
                 from: "util@jvm".into(),

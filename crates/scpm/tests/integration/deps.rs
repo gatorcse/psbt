@@ -17,6 +17,7 @@ mod ownership;
 mod transactions;
 mod updates;
 mod variants;
+mod workspace_bundles;
 
 fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {
     json_out(&scpm_cmd(root, cache).arg("--json").args(args).output().unwrap())
@@ -791,6 +792,7 @@ fn renovate_preset_and_lock_fixup_action_parse() {
     assert!(!managers.is_empty(), "{renovate}");
     assert_eq!(managers[0]["customType"], "jsonata");
     let extract = managers[0]["matchStrings"][0].as_str().unwrap();
+    assert!(extract.contains("$each(bundles,") && extract.contains("$extract($members,"));
     for marker in ["bom", "catalog"] {
         assert!(extract.contains(&format!(r#"$verStr != "{marker}""#)), "Renovate must skip {marker}");
     }

@@ -277,6 +277,10 @@ fn render_dep_map(key: &str, map: &IndexMap<String, DepSpec>, indent: usize) -> 
     let mut s = format!("{pad}{key}:\n");
     for (coord, spec) in map {
         match spec {
+            DepSpec::Bundles(names) if names.is_empty() => {
+                let _ = writeln!(s, "{pad}  bundles: []");
+            }
+            DepSpec::Bundles(names) => s.push_str(&render_string_list("bundles", names, indent + 2)),
             DepSpec::Version(v) => {
                 let _ = writeln!(s, "{pad}  {}: {}", yaml_key(coord), yaml_ver(v));
             }

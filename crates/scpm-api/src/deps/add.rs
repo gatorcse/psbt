@@ -120,6 +120,22 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                         }
                         let path = ws.root.join(workspace::module_file(m));
                         let text = plan.text(&path)?;
+                        if dep_mod == "bundles" {
+                            let raw = ws.parse_module_declarations(&path, text)?;
+                            let local = target.selector.map_or(Some(&raw), |s| raw.variants.get(s));
+                            let has_list = local
+                                .and_then(|t| scope.entries(t).get("bundles"))
+                                .is_some_and(|s| s.version().is_none());
+                            let inherited = target.variants.iter().any(|v| {
+                                v.dependencies.iter().any(|d| d.bundle().is_some() && d.scope.key() == scope.key())
+                            });
+                            if has_list || inherited {
+                                return Err(DepsError::Usage(format!(
+                                    "cannot replace `{}.bundles` with a sibling dependency while it selects workspace bundles",
+                                    scope.key()
+                                )));
+                            }
+                        }
                         let updated = yaml_edit::set_entry(text, &target.path(scope), &dep_mod, ver_spec)?;
                         plan.set(&path, updated)?;
                         changes.push(AddChange {
@@ -183,6 +199,11 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                     };
 
                     let resolved_ver = match catalog_write {
+                        Some((_, ver))
+                            if resolve_spec_preview(&ws, &coord_str, &module_spec).as_ref() == Some(&ver) =>
+                        {
+                            Some(ver)
+                        }
                         Some((cat_name, ver)) => {
                             let text = plan.text(&ws_settings_path)?;
                             let updated = if cat_name == "default" {
