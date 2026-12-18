@@ -39,3 +39,36 @@ fn unmanaged_connection_files_are_protected_and_ide_errors_keep_their_kind() {
     assert_eq!(failure.kind, ErrorKind::Config);
     assert!(failure.diagnostics.is_some());
 }
+
+#[test]
+fn idea_publishes_one_install_result() {
+    // Isolate the process-wide Maven and CI configuration from parallel tests.
+    const CHILD: &str = "SCPM_TEST_IDEA_API_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.yaml");
+        fs::write(&config, "").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "idea_publishes_one_install_result", "--nocapture"])
+            .env(CHILD, "1")
+            .env_remove("CI")
+            .env("SCPM_CONFIG", config)
+            .env("SCPM_TEST_SKIP_BOOT", "1")
+            .env("COURSIER_CACHE", temp.path().join("cache"))
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("scpm.yaml"), "name: hello\nscala: none\n").unwrap();
+    let mut calls = 0;
+    let report = ide::idea(root, ide::IdeaRequest::default(), |summary| {
+        assert!(summary.lockfile_written);
+        calls += 1;
+    })
+    .unwrap();
+    assert_eq!(calls, 1);
+    assert!(!report.written.is_empty());
+}

@@ -363,11 +363,20 @@ fn check_daemons(checks: &mut Vec<Check>) {
 }
 
 fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
-    if workspace::find_root(start).is_err() {
+    // An accessible directory outside a workspace is fine. A missing path,
+    // non-directory or inaccessible directory is a failed health check.
+    let root = match start.canonicalize().and_then(|path| fs::read_dir(&path).map(|_| path)) {
+        Ok(path) => path,
+        Err(error) => {
+            checks.push(Check::error("workspace", "workspace", format!("cannot access {}: {error}", start.display())));
+            return;
+        }
+    };
+    if workspace::find_root(&root).is_err() {
         checks.push(Check::ok("workspace", "workspace", "no workspace found; skipping workspace checks"));
         return;
     }
-    let ws = match workspace::load(start) {
+    let ws = match workspace::load(&root) {
         Ok(ws) => ws,
         Err(diags) => {
             checks.push(
@@ -582,6 +591,23 @@ pub(crate) fn below_metals_v2_floor(version: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn doctor_distinguishes_missing_paths_from_an_empty_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut checks = Vec::new();
+        check_workspace(dir.path(), &mut checks);
+        assert_eq!(checks[0].status, CheckStatus::Ok);
+        let missing = dir.path().join("missing");
+        checks.clear();
+        check_workspace(&missing, &mut checks);
+        assert_eq!(checks[0].status, CheckStatus::Error);
+        assert!(checks[0].message.contains("missing"));
+        fs::write(&missing, "file").unwrap();
+        checks.clear();
+        check_workspace(&missing, &mut checks);
+        assert_eq!(checks[0].status, CheckStatus::Error);
+    }
 
     #[test]
     fn metals_v2_floor_versions() {
