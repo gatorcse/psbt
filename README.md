@@ -51,9 +51,9 @@ Milestones land as a stack of PRs; see [internal-docs/roadmap.md](internal-docs/
   one summary (text, GitHub or `--json`) and JUnit XML. It covers the whole workspace
   unless `-F` narrows it, and leaves IDE files alone. With an up-to-date lock it needs only
   a JDK: it never runs the resolver.
-- **M5:** `scpm mcp` serves the Model Context Protocol on stdio. Its tools are `compile`,
-  `test`, `diagnostics`, `ls`, `graph`, `config`, `install`, `why` and `classpath`, and
-  its resources are `scpm://workspace` and `scpm://run/latest`. Results are compact: a
+- **M5:** `scpm mcp` serves the Model Context Protocol on stdio. Its [tools](docs/ide/mcp.md#tools)
+  cover builds, tests, diagnostics and dependency management, including `add_dependency`,
+  `remove_dependency`, `eject`, `update` and `outdated`. Its resources are `scpm://workspace` and `scpm://run/latest`. Results are compact: a
   green compile lists no tasks, and lists are capped with `more` counts. One compile
   worker stays warm across calls.
 - **M6:** a shared compile daemon. Outside CI, compiles go to one warm worker JVM per

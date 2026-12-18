@@ -21,12 +21,12 @@ Point your MCP-capable editor or agent harness at `scpm mcp` inside your workspa
 
 Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`.
 
-## Tools (13 available)
+## Tools
 
 | Tool | Inputs | Behavior |
 |---|---|---|
-| `compile` | `targets?: string[]`, `tests?: boolean`, `maxItems?: integer` (default `30`) | Compiles selected targets; omits green task lists, truncates long messages (`1500` chars), caps ranked diagnostics at `maxItems` |
-| `test` | `targets?: string[]`, `suites?: string[]`, `tests?: string[]`, `timeoutSeconds?: integer`, `maxItems?: integer` | Compiles and runs tests; returns counts and capped failure details |
+| `compile` | `targets?: string[]`, `tests?: boolean`, `maxItems?: integer` | Compiles selected targets; omits green task lists, truncates long messages (`1500` chars), caps ranked diagnostics at `maxItems` |
+| `test` | `targets?: string[]`, `suites?: string[]`, `tests?: string[]`, `frameworkArgs?: string[]`, `suiteParallelism?: integer` (1–2147483647), `timeoutSeconds?: integer`, `maxItems?: integer` | Compiles and runs tests; returns counts and capped failure details |
 | `diagnostics` | `file?: string`, `offset?: integer`, `withActions?: boolean`, `maxItems?: integer` | Reads `fingerprint.diagnostics.json` and `test-fingerprint.diagnostics.json` under `.scpm/out/<variant>/` for current variants, including failed compiles. Hides cached test diagnostics as soon as the last test source is removed. Pages by severity (errors first), file, position, task, code and message without rebuilding. |
 | `ls` | `targets?: string[]` | Lists matching variants and directories |
 | `graph` | `targets?: string[]` | Returns topological `order` and `edges` |
@@ -39,6 +39,8 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `eject` | `dependencies: string[]` (required), `targets?: string[]`, `scope?: compile\|provided\|runtime\|test\|plugin`, `noInstall?: boolean`, `dryRun?: boolean` | [Pins direct catalog references locally](/cli/eject). Supply `targets` for a multi-module workspace and `scope` when ambiguous. |
 | `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions (compatible by default; `latest` may cross `versionScheme` bounds) and re-locks unless `noInstall` or `dryRun` |
 | `outdated` | `dependencies?: string[]`, `targets?: string[]`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always` | Lists outdated dependencies with compatible (`versionScheme`) and latest versions |
+
+`maxItems` defaults to 30. Pass `frameworkArgs` to `test` as an array of strings, one per framework argument. For example, `{"frameworkArgs":["-o","*pattern*"],"suiteParallelism":2}` passes two arguments to the framework and runs up to two suites concurrently per test JVM. Omit `suiteParallelism` to keep the module’s `testParallelism`.
 
 The `update` tool accepts automatic coordinates and exact pins together, for example `["org.typelevel::cats-core:2.13.0", "io.circe::circe-core"]`. Both `update` and `outdated` follow the [CLI compatibility rules](/cli/update#compatibility). The published POM scheme wins, followed by `scheme`, then `early-semver`. Check `schemeSource` in each result. Failed POM lookups block compatible updates and leave compatibility unavailable in `outdated`.
 
