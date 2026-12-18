@@ -46,6 +46,50 @@ fn locked_workspace() -> tempfile::TempDir {
     dir
 }
 
+/// A private copy of the compiled Scala 3 app, its dependencies and its tests. Use only
+/// when the initial build is setup. No runner, discovery cache, reports or run logs.
+pub(super) fn compiled_app() -> tempfile::TempDir {
+    use scpm_build::worktree::seed_out_dir;
+    use scpm_model::out_layout::OutLayout;
+
+    let ws = locked_workspace();
+    let build = || {
+        let project = locked_workspace();
+        scpm(project.path()).args(["compile", "--frozen", "--tests", "app"]).assert().success();
+        project
+    };
+    let dest = OutLayout::root(ws.path());
+    let Ok(run) = std::env::var("NEXTEST_RUN_ID") else {
+        // Without a shared run identity, keep the build local to this test.
+        let project = build();
+        seed_out_dir(&OutLayout::root(project.path()), &dest).unwrap();
+        return ws;
+    };
+
+    // Keep just one snapshot per checkout. Even overlapping nextest runs can replace
+    // it safely: the lock covers publication and cloning, never the test itself.
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compiled-app");
+    fs::create_dir_all(&cache).unwrap();
+    let lock =
+        fs::File::options().create(true).truncate(false).read(true).write(true).open(cache.join("lock")).unwrap();
+    lock.lock().unwrap();
+    let stamp = cache.join("run");
+    let out = cache.join("out");
+    if fs::read_to_string(&stamp).ok().as_ref() != Some(&run) || !out.is_dir() {
+        let project = build();
+        // Invalidate before replacing the old output, even if interrupted mid-copy.
+        fs::write(&stamp, "").unwrap();
+        if out.exists() {
+            fs::remove_dir_all(&out).unwrap();
+        }
+        seed_out_dir(&OutLayout::root(project.path()), &out).unwrap();
+        fs::write(stamp, run).unwrap();
+    }
+    // As in scpm worktree add, preserve Zinc product mtimes and never hardlink.
+    seed_out_dir(&out, &dest).unwrap();
+    ws
+}
+
 fn copy_dir(from: &Path, to: &Path) {
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
@@ -108,6 +152,29 @@ fn statuses(doc: &Value) -> Vec<(String, String)> {
         .iter()
         .map(|t| (t["task"].as_str().unwrap().to_string(), t["status"].as_str().unwrap().to_string()))
         .collect()
+}
+
+#[test]
+fn compiled_app_copies_are_private_and_up_to_date() {
+    if !prerequisites() {
+        return;
+    }
+    let first = compiled_app();
+    let variant = ".scpm/out/app@jvm-3";
+    let fingerprint = first.path().join(variant).join("test-fingerprint");
+    // Overwrite in place to catch hard links, which deleting a file wouldn't detect.
+    fs::write(fingerprint, "changed").unwrap();
+    stale_junit_report(first.path());
+
+    let second = compiled_app();
+    let out = second.path().join(variant);
+    assert!(out.join("analysis.zip").is_file() && out.join("test-analysis.zip").is_file());
+    assert!(!out.join("test-reports").exists());
+    assert!(!out.join("test-classes.json").exists());
+    assert!(!second.path().join(".scpm/runs").exists());
+    let (ok, doc) = compile_json(second.path(), &["--tests", "app"]);
+    let tasks = statuses(&doc);
+    assert!(ok && tasks.len() == 4 && tasks.iter().all(|(_, s)| s == "upToDate"), "{doc:#}");
 }
 
 #[test]
@@ -252,8 +319,8 @@ fn deleting_every_source_clears_old_classes() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
-    assert!(compile_json(ws.path(), &["app"]).0);
+    let ws = compiled_app();
+    assert!(ws.path().join(".scpm/out/javalib@jvm/classes/javalib/Shout.class").is_file());
     fs::remove_file(ws.path().join("modules/javalib/src/main/java/javalib/Shout.java")).unwrap();
     let (ok, doc) = compile_json(ws.path(), &["app"]);
     assert!(!ok, "app uses javalib.Shout, which no longer exists: {doc:#}");
@@ -265,8 +332,7 @@ fn deleting_every_test_source_clears_old_test_classes() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
-    assert!(compile_json(ws.path(), &["--tests", "app"]).0);
+    let ws = compiled_app();
     let out = ws.path().join(".scpm/out/app@jvm-3");
     assert!(out.join("test-classes/app/MainSuite.class").is_file());
     let main = out.join("fingerprint.diagnostics.json");
@@ -330,7 +396,7 @@ fn launch_builds_publish_complete_logs_independently_of_preview_output() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let root = ws.path();
     scpm(root).args(["compile", "app"]).assert().success();
     let mut previous = assert_latest_build(root, "compile", true, "");
@@ -592,7 +658,7 @@ fn test_failures_crashes_and_timeouts_are_reported() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let tests = ws.path().join("modules/app/src/test/scala/app");
     // A filter that matches nothing is an error, not a silent pass.
     let out = scpm(ws.path()).args(["--json", "test", "app", "--suite", "app.NoSuch*"]).output().unwrap();
@@ -636,7 +702,7 @@ fn hung_test_suite_times_out_and_is_reported() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let tests = ws.path().join("modules/app/src/test/scala/app");
     // A hanging test whose grandchild keeps stdout open is killed at the timeout, grandchild too.
     let pid_file = ws.path().join("sleep.pid");
@@ -670,15 +736,23 @@ fn hung_test_suite_times_out_and_is_reported() {
     }
 }
 
+// Cleanup only needs a previous report on disk. The MCP test also exercises the
+// transition from a real runner-produced report to a failed test compile.
+fn stale_junit_report(root: &Path) -> PathBuf {
+    let reports = root.join(".scpm/out/app@jvm-3/test-reports");
+    fs::create_dir(&reports).unwrap();
+    let junit = reports.join("junit.xml");
+    fs::write(&junit, r#"<testsuite name="app.MainSuite" tests="2" failures="0"/>"#).unwrap();
+    junit
+}
+
 #[test]
 fn a_test_compile_failure_leaves_no_stale_junit_report() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
-    let junit = ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
-    assert!(scpm(ws.path()).args(["test", "app"]).output().unwrap().status.success());
-    assert!(junit.is_file());
+    let ws = compiled_app();
+    let junit = stale_junit_report(ws.path());
     fs::write(ws.path().join("modules/app/src/test/scala/app/Bad.scala"), "package app\n\nval bad: Int = \"x\"\n")
         .unwrap();
     let out = scpm(ws.path()).args(["test", "app"]).output().unwrap();
@@ -857,10 +931,8 @@ fn removing_every_test_clears_the_report_and_filters_still_must_match() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
-    let junit = ws.path().join(".scpm/out/app@jvm-3/test-reports/junit.xml");
-    assert!(scpm(ws.path()).args(["test", "app"]).output().unwrap().status.success());
-    assert!(junit.is_file());
+    let ws = compiled_app();
+    let junit = stale_junit_report(ws.path());
     fs::remove_dir_all(ws.path().join("modules/app/src/test")).unwrap();
     let out = scpm(ws.path()).args(["test", "app"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -2349,7 +2421,7 @@ fn console_runs_scala_3_repl_with_upstream_modules_and_fails_on_compile_error() 
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     scpm(ws.path()).args(["compile", "app"]).assert().success();
     let previous = assert_latest_build(ws.path(), "compile", true, "");
     let home = tempfile::tempdir().unwrap();
@@ -2512,7 +2584,7 @@ fn test_get_resource_root_resolves_test_resources_and_updates_incrementally() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let app_dir = ws.path().join("modules/app");
     let mut app_yaml = fs::read_to_string(app_dir.join("scpm.yaml")).unwrap();
     app_yaml.push_str("testResources:\n  - src/test/resources\n  - src/test/extra-resources\n");
@@ -2559,7 +2631,7 @@ fn test_working_dir_defaults_to_module_and_supports_workspace_root() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let app_dir = ws.path().join("modules/app");
     fs::write(ws.path().join("ws-marker.txt"), "root").unwrap();
     fs::write(app_dir.join("mod-marker.txt"), "module").unwrap();
@@ -2745,7 +2817,7 @@ fn parallel_hung_suite_flushes_buffered_logs_on_timeout() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace();
+    let ws = compiled_app();
     let tests = ws.path().join("modules/app/src/test/scala/app");
     fs::write(
         tests.join("HungBufferedSuite.scala"),

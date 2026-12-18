@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::{fixture_lock, shared_daemon, support, test_cache};
+use crate::{compile::compiled_app, fixture_lock, shared_daemon, support, test_cache};
 
 /// Which compile daemon a test's server uses.
 #[derive(Clone, Copy)]
@@ -753,7 +753,7 @@ fn runs_tests_and_cancels_them() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
+    let ws = compiled_app();
     let tests_dir = ws.path().join("modules/app/src/test/scala/app");
     fs::write(
         tests_dir.join("FailSuite.scala"),
@@ -845,7 +845,7 @@ fn runs_programs_and_cancels_them() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
+    let ws = compiled_app();
     let main_dir = ws.path().join("modules/app/src/main/scala/app");
     fs::write(main_dir.join("Exit.scala"), "package app\n\n@main def Exit(): Unit = sys.exit(7)\n").unwrap();
     fs::write(
@@ -1367,15 +1367,10 @@ fn debug_session_main_class_breakpoints_variables_and_output() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
-    let main_file = ws.path().join("modules/app/src/main/scala/app/Main.scala");
-    fs::write(
-        &main_file,
-        "package app\n\n@main def Main(args: String*): Unit =\n  val greeting = javalib.Shout.shout(util.Greeting.hello(args.toList))\n  println(greeting)\n",
-    )
-    .unwrap();
-    let main_canon = main_file.canonicalize().unwrap();
-
+    // Keep the dependencies, but require debugSession/start to compile Main.scala itself.
+    let ws = compiled_app();
+    fs::remove_dir_all(ws.path().join(".scpm/out/app@jvm-3")).unwrap();
+    let main_canon = ws.path().join("modules/app/src/main/scala/app/Main.scala").canonicalize().unwrap();
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let t_app = c.target("app@jvm-3");
     let res = c.ok(
@@ -1453,7 +1448,7 @@ fn debug_session_test_suites_selection_and_multi_suite_results() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
+    let ws = compiled_app();
     let suite_file = ws.path().join("modules/app/src/test/scala/app/MainSuite.scala").canonicalize().unwrap();
     let extra_suite = ws.path().join("modules/app/src/test/scala/app/ExtraSuite.scala");
     fs::write(
@@ -1465,6 +1460,7 @@ fn debug_session_test_suites_selection_and_multi_suite_results() {
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let t_main = c.target("app@jvm-3");
     let t_test = c.target("app@jvm-3:test");
+    // Discovery reads existing classes, so compile the newly added suite first.
     assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_test.clone()]}))["statusCode"], 1);
 
     let discovered = c.ok("buildTarget/scalaTestClasses", json!({"targets": [t_main, t_test.clone()]}));
@@ -1593,17 +1589,11 @@ fn debug_session_attach_remote() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
-    let main_file = ws.path().join("modules/app/src/main/scala/app/Main.scala");
-    fs::write(
-        &main_file,
-        "package app\n\n@main def Main(args: String*): Unit =\n  val greeting = javalib.Shout.shout(util.Greeting.hello(args.toList))\n  println(greeting)\n",
-    )
-    .unwrap();
-    let main_file = main_file.canonicalize().unwrap();
+    // Attach starts no build. Launch the external JVM from this copy's compiled classes.
+    let ws = compiled_app();
+    let main_file = ws.path().join("modules/app/src/main/scala/app/Main.scala").canonicalize().unwrap();
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let t_app = c.target("app@jvm-3");
-    assert_eq!(c.ok("buildTarget/compile", json!({"targets": [t_app.clone()]}))["statusCode"], 1);
     let env_res = c.ok("buildTarget/jvmRunEnvironment", json!({"targets": [t_app.clone()]}));
     let item = &items(&env_res)[0];
     let sep = if cfg!(windows) { ";" } else { ":" };
@@ -1779,7 +1769,7 @@ fn debug_session_cleaned_up_on_abnormal_eof() {
     if !prerequisites() {
         return;
     }
-    let ws = locked_workspace("app");
+    let ws = compiled_app();
     let ws_canon = ws.path().canonicalize().unwrap();
     let mut c = Client::start(ws.path(), Daemon::Shared);
     let t_app = c.target("app@jvm-3");
