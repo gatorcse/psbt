@@ -374,8 +374,15 @@ impl Server {
     fn run_request(self: &Arc<Self>, id: Value, method: &str, params: &Value) {
         let key = id.to_string();
         let flag = lock(&self.requests).get(&key).cloned().unwrap_or_default();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.route(method, params, &key, &flag)))
-            .unwrap_or_else(|_| Err((INTERNAL_ERROR, format!("internal error in `{method}`"))));
+        let server = self.clone();
+        let origin = params.get("originId").cloned();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scpm_api::with_lock_wait_listener(
+                move |message| server.log_message(MSG_INFO, message.into(), origin.as_ref()),
+                || self.route(method, params, &key, &flag),
+            )
+        }))
+        .unwrap_or_else(|_| Err((INTERNAL_ERROR, format!("internal error in `{method}`"))));
         lock(&self.requests).remove(&key);
         let reply = if flag.load(Ordering::SeqCst) {
             self.stop_debug_sessions_for_request(&flag);
