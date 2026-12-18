@@ -231,8 +231,7 @@ fn ci_repo_prefix(dir: Option<&Path>) -> String {
         Some(d) => cwd.join(d),
         None => cwd,
     };
-    let root = workspace::find_root(&start).map(|(r, _)| r).unwrap_or_else(|_| start.canonicalize().unwrap_or(start));
-    scpm_build::report::repo_prefix(&root)
+    scpm_api::build::ci_repo_prefix(&start)
 }
 
 pub(super) fn reject_filter(filter: &[String], command: &str) -> Result<(), Failure> {

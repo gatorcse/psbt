@@ -19,6 +19,15 @@ pub use scpm_build::report::{Event, Mode, TaskStatus};
 pub use scpm_build::session::BuildOutcome;
 pub use scpm_build::testing::{CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
 
+/// Repository-relative path for CI annotations when workspace loading failed
+/// before a build session could provide its own prefix.
+pub fn ci_repo_prefix(start: &Path) -> String {
+    let root = scpm_model::workspace::find_root(start)
+        .map(|(root, _)| root)
+        .unwrap_or_else(|_| start.canonicalize().unwrap_or_else(|_| start.to_owned()));
+    scpm_build::report::repo_prefix(&root)
+}
+
 #[derive(Debug, Default)]
 pub struct TestRequest {
     pub frozen: bool,
