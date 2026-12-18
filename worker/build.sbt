@@ -1,5 +1,5 @@
 // The runtime dependencies of each helper live in deps/<helper>.txt so that the scpm CLI can
-// resolve exactly the same classpath through coursier. This build reads them from there.
+// resolve exactly the same classpath through Rustier. This build reads them from there.
 def runtimeDeps(helper: String): Seq[ModuleID] =
   IO.readLines(file(s"deps/$helper.txt")).map(_.trim).filter(_.nonEmpty).map { line =>
     line.split(':') match
@@ -43,6 +43,7 @@ lazy val compileWorker = project
   .in(file("compile-worker"))
   .settings(
     name := "scpm-compile-worker",
+    Test / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "protocol-fixtures",
     Compile / mainClass := Some("scpm.worker.Main"),
     libraryDependencies ++= workerDeps ++ Seq(
       "ch.epfl.scala" %% "scala-debug-adapter" % "4.2.13" % "provided",
@@ -58,6 +59,7 @@ lazy val testRunner = project
   .in(file("test-runner"))
   .settings(
     name := "scpm-test-runner",
+    Test / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "protocol-fixtures",
     crossPaths := false,
     autoScalaLibrary := false,
     javacOptions ++= Seq("--release", "17", "-Xlint:all", "-Werror"),

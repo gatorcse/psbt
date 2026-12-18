@@ -1,6 +1,6 @@
 //! Typed JSON-line RPC contracts between scpm and its JVM helpers and compile daemon.
 //!
-//! Each submodule mirrors one protocol boundary (`compile-worker`, `resolver`, `daemon`,
+//! Each submodule mirrors one protocol boundary (`compile-worker`, `daemon`,
 //! `test-runner`) so wire field names, optionality, and tagged event enums are checked at compile
 //! time and exercised by golden JSON round-trip contract tests.
 
@@ -395,6 +395,88 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::*;
+
+    // The same JSON lines are test resources for ProtocolSuite and RunParamsTest.
+    macro_rules! fixture {
+        ($name:literal) => {
+            serde_json::from_str::<Value>(include_str!(concat!("../../../worker/protocol-fixtures/", $name, ".json")))
+                .unwrap()
+        };
+    }
+
+    #[test]
+    fn shared_compile_worker_messages() {
+        let init = compile::InitializeParams { protocol_version: crate::worker::PROTOCOL_VERSION };
+        let request = envelope::Request { id: 1, method: "initialize", params: &init };
+        assert_eq!(serde_json::to_value(&request).unwrap(), fixture!("initialize"));
+        let response: envelope::ResultResponse<compile::InitializeResult> =
+            serde_json::from_value(fixture!("initialized")).unwrap();
+        assert_eq!(response.id, request.id);
+        assert_eq!(response.result.protocol_version, init.protocol_version);
+        assert_eq!(response.result.pid, 12345);
+
+        let params = compile::CompileParams {
+            target: "core@jvm-3".into(),
+            scala_version: "3.9.0".into(),
+            scala_compiler_classpath: vec!["c.jar".into()],
+            scala_library_classpath: vec!["l.jar".into()],
+            compiler_bridge: "b.jar".into(),
+            sources: vec!["/a.scala".into()],
+            classpath: vec![],
+            classes_dir: "/out".into(),
+            analysis_file: "/out.zip".into(),
+            scalac_options: vec!["-Werror".into()],
+            javac_options: vec![],
+            java_home: None,
+            root_paths: BTreeMap::new(),
+            upstream_analyses: vec![],
+        };
+        let request = envelope::Request { id: 2, method: "compile", params: &params };
+        assert_eq!(serde_json::to_value(&request).unwrap(), fixture!("compile"));
+        let event: envelope::Notification<compile::CompileEvent> =
+            serde_json::from_value(fixture!("diagnostic")).unwrap();
+        assert_eq!(event.method, "event");
+        let compile::CompileEvent::Diagnostic { request_id, target, message, actions, .. } = event.params else {
+            panic!("expected a diagnostic");
+        };
+        assert_eq!(request_id, request.id);
+        assert_eq!(target, params.target);
+        assert_eq!(message, "boom");
+        assert!(actions.is_empty());
+    }
+
+    #[test]
+    fn shared_runner_messages() {
+        let params = test_runner::RunParams {
+            target: "core@jvm-3".into(),
+            test_classes_dirs: vec!["/tests".into()],
+            frameworks: vec![],
+            filters: vec!["*Suite".into()],
+            test_names: vec!["adds numbers".into()],
+            framework_args: vec!["-o".into(), "*fast*".into()],
+            parallelism: Some(i32::MAX as u32),
+        };
+        let run = envelope::Request { id: 3, method: "run", params: &params };
+        assert_eq!(serde_json::to_value(run).unwrap(), fixture!("run"));
+
+        let params = test_runner::DiscoverParams { target: params.target, test_classes_dirs: vec![] };
+        let discover = envelope::Request { id: 4, method: "discover", params: &params };
+        assert_eq!(serde_json::to_value(&discover).unwrap(), fixture!("discover"));
+        let response: envelope::ResultResponse<test_runner::DiscoverResult> =
+            serde_json::from_value(fixture!("discovered")).unwrap();
+        assert_eq!(response.id, discover.id);
+        assert_eq!(response.result.status, "ok");
+        assert!(response.result.suites.is_empty());
+
+        // Deliberately malformed at the wire boundary. Normal callers reject zero before launch.
+        let bad = fixture!("invalid");
+        let params: test_runner::RunParams = serde_json::from_value(bad["params"].clone()).unwrap();
+        assert_eq!(params.parallelism, Some(0));
+        let reply: envelope::ErrorResponse = serde_json::from_value(fixture!("error")).unwrap();
+        assert_eq!(reply.id, bad["id"].as_u64());
+        assert_eq!(reply.error.code, "bad_request");
+        assert!(reply.error.message.contains("parallelism"));
+    }
 
     #[test]
     fn compile_params_and_result_golden_contract() {
