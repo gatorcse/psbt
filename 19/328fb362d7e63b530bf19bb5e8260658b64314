@@ -1,0 +1,19 @@
+crates/scpm/tests/integration/compile.rs
+  s_f99b23086ca38a::t_ffc4b2f83f2f33 55-58,60-66,70-80,82-83,87
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "19328fb362d7e63b530bf19bb5e8260658b64314",
+  "prompts": {},
+  "sessions": {
+    "s_f99b23086ca38a": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a27b43-3b53-71a3-a27c-b8de6c205184",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
