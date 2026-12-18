@@ -699,7 +699,7 @@ artifacts:                           # every system's files, one entry each, all
 
 - **Projection.** A system's classpath is the list filtered to the entries without `systems` or listing that system, in list order. It equals the resolver's order for that system.
 - **Canonical merge.** scpm merges the per-system orders deterministically, so every machine writes the same bytes:
-  - Entries are identified by `(group, artifact, version, classifier, extension)`, the fields `artifact_key` uses.
+  - The Maven lock key identifies an entry by `(group, artifact, version, classifier, extension)`.
   - The merge is a Kahn topological sort over the union of the per-system orders, with an edge from each entry to the next one in every system's list.
   - Among the entries ready at each step, the one earliest in the first system of the sorted header goes first (entries absent there come after those present), then the smallest key.
   - Each system's projection is then exactly its own order.
