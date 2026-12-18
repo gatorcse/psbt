@@ -10,7 +10,6 @@ use scpm_model::config::VersionScheme;
 use scpm_model::diag::slash_path;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
 use scpm_model::workspace::Workspace;
 use scpm_model::yaml_edit;
@@ -56,8 +55,6 @@ pub struct UpdateReport {
     pub install: Option<InstallSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -108,6 +105,7 @@ fn requests(groups: &[DepGroup], args: &[String]) -> Result<BTreeMap<String, Req
     Ok(requests)
 }
 
+/// Apply explicit pins and compatible updates, preserving ownership of shared declarations.
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
     let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
@@ -139,7 +137,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
 
     // Fully pinned --no-install edits do not need repository access.
     if !automatic.is_empty() {
-        let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
+        let (repos, machine) = install::repositories(&ws)?;
         let cache = cache::cache_dir();
         let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
         let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.latest);
@@ -160,7 +158,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     }
     plan.verify_versions(&ws, &changes)?;
     if changes.is_empty() || opts.dry_run {
-        return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings, refresh: None });
+        return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings });
     }
     let committed = plan.commit_versions(&ws, opts.no_install, opts.cancel.as_deref(), &changes)?;
     let mut commit_warnings = committed.warnings;
@@ -169,14 +167,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
             commit_warnings.insert(0, w);
         }
     }
-    Ok(UpdateReport {
-        ok: true,
-        dry_run: false,
-        changes,
-        install: committed.install,
-        warnings: commit_warnings,
-        refresh: committed.refresh,
-    })
+    Ok(UpdateReport { ok: true, dry_run: false, changes, install: committed.install, warnings: commit_warnings })
 }
 
 pub(super) fn apply_version_update(

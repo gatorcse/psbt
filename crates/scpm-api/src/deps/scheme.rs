@@ -15,7 +15,7 @@ use super::{DepsError, ResolverCtx, check_resolver_access, fetch_common_versions
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub(crate) struct Scheme {
+pub struct Scheme {
     pub version_scheme: Option<VersionScheme>,
     pub scheme_source: &'static str,
 }
@@ -83,7 +83,7 @@ impl<'a> Metadata<'a> {
         let ctx = self.ctx;
         let graph = Resolver::shared()
             .graph(ctx.machine, &request, &scpm_jvm::jdk::host().system, &self.jdk, ctx.repos, ctx.cache)
-            .map_err(|e| DepsError::Install(e.into()))?;
+            .map_err(|e| DepsError::from(scpm_resolve::install::InstallError::from(e)))?;
         let node = graph.nodes.iter().find(|n| n.module == module && n.version == version).ok_or_else(|| {
             let resolved = graph.nodes.iter().map(|n| format!("{}:{}", n.module, n.version)).collect::<Vec<_>>();
             let detail = if resolved.is_empty() { "no artifacts".to_string() } else { resolved.join(", ") };

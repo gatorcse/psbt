@@ -1620,6 +1620,7 @@ dependencies = [
  "scpm-build",
  "scpm-fs",
  "scpm-ide",
+ "scpm-import",
  "scpm-jvm",
  "scpm-model",
  "scpm-resolve",

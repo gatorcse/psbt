@@ -2,21 +2,9 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
 use super::args::{ConvertTarget, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg};
 use super::{Failure, render};
-use scpm_ide::ide;
 use scpm_model::config::{ModuleFile, WorkspaceFile};
-use scpm_resolve::install;
-
-#[derive(Serialize)]
-struct TestkitJsonReport<'a> {
-    #[serde(flatten)]
-    report: &'a scpm_import::testkit::ExtractTestkitReport,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    install: Option<install::InstallSummary>,
-}
 
 pub(super) fn init(
     start: &Path,
@@ -50,8 +38,8 @@ pub(super) fn init(
 pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTarget) -> Result<(), Failure> {
     match to {
         ConvertTarget::Workspace { module_dir } => {
-            let opts = scpm_import::convert::ConvertOptions { module_dir };
-            let report = scpm_import::convert::to_workspace(start, &opts).map_err(Failure::from)?;
+            let opts = scpm_api::deps::ConvertOptions { module_dir };
+            let report = scpm_api::deps::convert_workspace(start, &opts)?;
             if json {
                 render::print_json(&report)?;
             } else {
@@ -61,32 +49,14 @@ pub(super) fn convert(start: &Path, filter: &[String], json: bool, to: ConvertTa
         }
         ConvertTarget::Testkit { module, name, module_dir, files, all, dry_run, no_install } => {
             super::reject_filter(filter, "convert testkit")?;
-            let opts =
-                scpm_import::testkit::ExtractTestkitOptions { module, name, dir: module_dir, files, all, dry_run };
-            let mut staged = scpm_import::testkit::extract_testkit_staged(start, &opts).map_err(Failure::from)?;
-            let mut install_summary = None;
-            if !no_install && let Some((loaded, loaded_graph)) = staged.workspace.take() {
-                let install_opts = scpm_build::toolchain::install_options();
-                let (res, written_lock) =
-                    scpm_build::toolchain::install_tracking_lock(&loaded, &loaded_graph, install_opts, None);
-                let install::Installed { lock, mut summary, .. } = match res {
-                    Ok(s) => s,
-                    Err(e) => {
-                        return Err(crate::deps::DepsError::Install(e)
-                            .with_rollback(&loaded.root, staged.rollback(), written_lock)
-                            .into());
-                    }
-                };
-                staged.report.warnings.extend(summary.warnings.iter().cloned());
-                let refresh_target = Some((loaded, lock));
-                ide::refresh_for_report(refresh_target, Some(&mut summary), &mut staged.report.warnings);
-                install_summary = Some(summary);
-            }
-            let report = staged.finish();
+            let extraction =
+                scpm_api::deps::ExtractTestkitOptions { module, name, dir: module_dir, files, all, dry_run };
+            let request = scpm_api::deps::TestkitRequest { extraction, no_install };
+            let report = scpm_api::deps::convert_testkit(start, &request)?;
             if json {
-                render::print_json(&TestkitJsonReport { report: &report, install: install_summary })?;
+                render::print_json(&report)?;
             } else {
-                render::print_extract_testkit(&report)?;
+                render::print_extract_testkit(&report.extraction)?;
             }
             Ok(())
         }
@@ -152,7 +122,7 @@ pub(super) fn add(
     no_install: bool,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let opts = crate::deps::AddOptions {
+    let opts = scpm_api::deps::AddOptions {
         dependencies,
         filter,
         scope: scope.into_scope(),
@@ -162,8 +132,7 @@ pub(super) fn add(
         dry_run,
         cancel: None,
     };
-    let mut report = crate::deps::add(start, &opts)?;
-    ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+    let report = scpm_api::deps::add(start, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
@@ -184,7 +153,7 @@ pub(super) fn remove(
     no_install: bool,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let opts = crate::deps::RemoveOptions {
+    let opts = scpm_api::deps::RemoveOptions {
         dependencies,
         filter,
         scope: scope.into_scope(),
@@ -194,8 +163,7 @@ pub(super) fn remove(
         dry_run,
         cancel: None,
     };
-    let mut report = crate::deps::remove(start, &opts)?;
-    ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+    let report = scpm_api::deps::remove(start, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
@@ -216,7 +184,7 @@ pub(super) fn update(
     no_install: bool,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let opts = crate::deps::UpdateOptions {
+    let opts = scpm_api::deps::UpdateOptions {
         dependencies,
         filter,
         latest,
@@ -226,8 +194,7 @@ pub(super) fn update(
         dry_run,
         cancel: None,
     };
-    let mut report = crate::deps::update(start, &opts)?;
-    ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+    let report = scpm_api::deps::update(start, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
@@ -244,8 +211,9 @@ pub(super) fn outdated(
     pre: bool,
     scheme: Option<VersionSchemeArg>,
 ) -> Result<(), Failure> {
-    let opts = crate::deps::OutdatedOptions { dependencies, filter, pre, scheme: scheme.map(Into::into), cancel: None };
-    let report = crate::deps::outdated(start, &opts)?;
+    let opts =
+        scpm_api::deps::OutdatedOptions { dependencies, filter, pre, scheme: scheme.map(Into::into), cancel: None };
+    let report = scpm_api::deps::outdated(start, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
@@ -266,7 +234,7 @@ pub(super) fn dedupe(
     no_install: bool,
     dry_run: bool,
 ) -> Result<(), Failure> {
-    let opts = crate::deps::DedupeOptions {
+    let opts = scpm_api::deps::DedupeOptions {
         dependencies,
         filter,
         force,
@@ -275,8 +243,7 @@ pub(super) fn dedupe(
         no_install,
         dry_run,
     };
-    let mut report = crate::deps::dedupe(start, &opts)?;
-    ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+    let report = scpm_api::deps::dedupe(start, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
