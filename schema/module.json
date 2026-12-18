@@ -25,8 +25,24 @@
       }
     },
     "dependencies": {
-      "description": "Main dependencies (`org::name: <version>` or `<module>: workspace:*`).",
+      "description": "Main dependencies (`org::name: <version>`, `<module>: workspace:*` or `bundles: [name]`).",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -103,8 +119,24 @@
       }
     },
     "providedDependencies": {
-      "description": "Compile-only (Maven `provided`).",
+      "description": "Compile-only dependencies (Maven `provided`), including `bundles: [name]`.",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -136,7 +168,24 @@
       }
     },
     "runtimeDependencies": {
+      "description": "Runtime-only dependencies, including `bundles: [name]`.",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }
@@ -175,8 +224,24 @@
       }
     },
     "testDependencies": {
-      "description": "Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
+      "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
       "type": "object",
+      "properties": {
+        "bundles": {
+          "description": "Names of workspace bundles to request in this scope, or a sibling named bundles.",
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            {
+              "$ref": "#/$defs/DepSpec"
+            }
+          ]
+        }
+      },
       "additionalProperties": {
         "$ref": "#/$defs/DepSpec"
       }

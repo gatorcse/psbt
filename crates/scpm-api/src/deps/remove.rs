@@ -95,6 +95,16 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
             }
         }
         if !removed_any {
+            if let Some(bundle) = targets.iter().flat_map(|t| &t.variants).flat_map(|v| &v.dependencies).find_map(|d| {
+                let name = d.bundle()?;
+                (scopes.iter().any(|sc| sc.key() == d.declaration.scope) && super::matches_dep(&d.coord, dep_name))
+                    .then_some(name)
+            }) {
+                return Err(DepsError::Usage(format!(
+                    "`{dep_name}` comes from workspace bundle `{bundle}` in {}; remove the bundle selection or edit the shared bundle",
+                    ws.settings_file()
+                )));
+            }
             let inherited_from_preset = targets.iter().flat_map(|t| &t.variants).any(|v| {
                 v.dependencies.iter().chain(&v.compiler_plugins).any(|d| {
                     matches!(d.declaration.owner, DeclarationOwner::Preset(_))
@@ -133,13 +143,7 @@ fn matching_dep_keys(
         None => Some(m),
     };
     let Some(target) = target else { return Ok(Vec::new()) };
-    let keys: Vec<&String> = match scope {
-        DepScope::Compile => target.dependencies.keys().collect(),
-        DepScope::Provided => target.provided_dependencies.keys().collect(),
-        DepScope::Runtime => target.runtime_dependencies.keys().collect(),
-        DepScope::Test => target.test_dependencies.keys().collect(),
-        DepScope::Plugin => target.compiler_plugins.keys().collect(),
-    };
+    let keys: Vec<_> = scope.entries(target).iter().filter_map(|(key, spec)| spec.version().map(|_| key)).collect();
     let exact: Vec<String> = keys.iter().filter(|k| ***k == query).map(|k| (*k).clone()).collect();
     if !exact.is_empty() {
         return Ok(exact);
@@ -179,7 +183,7 @@ fn prune_unused_catalog_entries(
                 .chain(&mf.runtime_dependencies)
                 .chain(&mf.test_dependencies)
                 .chain(&mf.compiler_plugins)
-                .map(|(k, v)| (k, v.version()))
+                .filter_map(|(k, v)| Some((k, v.version()?)))
                 .chain(mf.boms.iter())
             {
                 if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str.as_str()) {
@@ -209,14 +213,16 @@ fn prune_unused_catalog_entries(
             collect_from_module(v, &mut used_default, &mut used_named);
         }
     }
-    for (coord, ver_str) in &ws.config.boms {
-        if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str.as_str()) {
+    // Bundle definitions remain valid even when no module currently selects them.
+    let members = ws.config.bundles.values().flat_map(|bundle| bundle.members());
+    for (coord, ver_str) in ws.config.boms.iter().map(|(k, v)| (k.as_str(), v.as_str())).chain(members) {
+        if let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str) {
             match catalog {
                 None => {
-                    used_default.insert(coord.clone());
+                    used_default.insert(coord.to_owned());
                 }
                 Some(name) => {
-                    used_named.entry(name).or_default().insert(coord.clone());
+                    used_named.entry(name).or_default().insert(coord.to_owned());
                 }
             }
         }

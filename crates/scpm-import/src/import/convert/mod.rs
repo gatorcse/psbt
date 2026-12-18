@@ -502,7 +502,7 @@ fn build_workspace_catalog(
         for snap in &m.snapshots {
             for map in snap.all_dep_maps() {
                 for (coord, spec) in map {
-                    let v = spec.version().as_str();
+                    let Some(v) = spec.version().map(Ver::as_str) else { continue };
                     if !v.starts_with("workspace:") && !v.starts_with("catalog") {
                         per_module.entry(coord.clone()).or_default().insert(v.to_string());
                     }
@@ -565,7 +565,7 @@ fn finalize_module_plans(
                 for map in snap.all_dep_maps_mut() {
                     for (coord, spec) in map.iter_mut() {
                         if let Some(cat_ver) = catalog.get(coord)
-                            && spec.version().as_str() == cat_ver.as_str()
+                            && spec.version() == Some(cat_ver)
                         {
                             set_dep_version(spec, Ver("catalog".into()));
                         }

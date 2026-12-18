@@ -205,3 +205,30 @@ fn a_valid_first_module_cannot_hide_a_disjoint_second_module() {
         }
     }
 }
+
+#[test]
+fn repeated_catalog_args_have_one_unambiguous_planned_pin() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let file = root.join("scpm.yaml");
+    let original = "name: app\nscala: none\ncatalog:\n  org.fix:lib: 1.0.0\n";
+    fs::write(&file, original).unwrap();
+    let pin = "org.fix:lib:1.1.0";
+    for args in [[pin, "org.fix:lib"], ["org.fix:lib", pin], [pin, pin]] {
+        let preview =
+            super::run(root, cache.path(), &["add", "--catalog", args[0], args[1], "--no-install", "--dry-run"]);
+        let rows = preview["changes"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "{preview}");
+        assert!(rows.iter().all(|r| r["resolvedVersion"] == "1.1.0"), "{preview}");
+    }
+    for args in [[pin, "org.fix:lib:bom"], ["org.fix:lib:bom", pin]] {
+        let err =
+            scpm_cmd(root, cache.path()).args(["add", "--catalog", args[0], args[1], "--no-install"]).assert().code(2);
+        assert!(String::from_utf8_lossy(&err.get_output().stderr).contains("cannot use `bom` with `--catalog`"));
+    }
+    scpm_cmd(root, cache.path()).args(["add", "--catalog", pin, "org.fix:lib:1.0.0", "--no-install"]).assert().code(2);
+    assert_eq!(fs::read_to_string(&file).unwrap(), original);
+    super::run(root, cache.path(), &["add", "--catalog", pin, "org.fix:lib", "--no-install"]);
+    assert_eq!(super::run(root, cache.path(), &["config"])[0]["dependencies"][0]["version"], "1.1.0");
+}

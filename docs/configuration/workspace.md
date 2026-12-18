@@ -33,6 +33,7 @@ ide:
 |---|---|---|---|
 | `$schema` | string | — | — |
 | `boms` | map&lt;string, string \| integer&gt; | `{}` | BOMs applied to every module: `org:name: <version>`, where the version is exact, `catalog`, or `catalog:<name>` (looked up by the BOM's coordinate). |
+| `bundles` | map&lt;string, Bundle&gt; | — | Named external dependency groups. Use a coordinate-to-version map, or a list of coordinates to take all versions from the default catalog. |
 | `catalog` | map&lt;string, string \| integer&gt; | `{}` | The default catalog, referenced as `catalog:`. |
 | `catalogs` | map&lt;string, map&lt;string, string \| integer&gt;&gt; | `{}` | Named catalogs, referenced as `catalog:<name>`. |
 | `ide` | WorkspaceIde | — | IDE project files that a non-frozen `scpm install` keeps up to date (design §10). |

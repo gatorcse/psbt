@@ -49,6 +49,7 @@ pub(super) fn set_dep_version(spec: &mut DepSpec, v: Ver) {
     match spec {
         DepSpec::Version(old) => *old = v,
         DepSpec::Detailed(d) => d.version = v,
+        DepSpec::Bundles(_) => {}
     }
 }
 

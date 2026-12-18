@@ -25,7 +25,7 @@ pub use output::{CleanOutcome, OutputTarget, cached_diagnostics};
 pub use scpm_jvm::jdk::join_classpath;
 pub use scpm_model::lockfile::ClasspathKind;
 pub use scpm_model::workspace::Scope;
-pub use why::{Eviction, Truncated, Unexplained, WhyPath, WhyReport, format_path, format_truncated};
+pub use why::{Eviction, RootRequest, Truncated, Unexplained, WhyPath, WhyReport, format_path, format_truncated};
 
 /// Retain messages even if selection or a post-install query fails.
 #[derive(Debug, Default)]

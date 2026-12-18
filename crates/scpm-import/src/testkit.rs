@@ -16,7 +16,7 @@ use scpm_model::config::{DepSpec, MODULE_FILE, ModuleFile, WORKSPACE_FILE};
 use scpm_model::diag::slash_path;
 use scpm_model::graph::Graph;
 use scpm_model::version::{Ver, VersionSpec};
-use scpm_model::workspace::{self, Module, Workspace, valid_module_name};
+use scpm_model::workspace::{self, Module, Scope, Workspace, valid_module_name};
 use scpm_model::yaml_edit;
 
 #[derive(Debug, Default, Clone)]
@@ -194,7 +194,7 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
     let kept_sources_exist = moved_src_count < total_src_count;
 
     // Build `<testkit_dir>/scpm.yaml`.
-    let testkit_module_file = build_testkit_module_file(&ws, source_mod, &source_raw, &testkit_name, &testkit_dir);
+    let testkit_module_file = build_testkit_module_file(&ws, source_mod, &source_raw, &testkit_name, &testkit_dir)?;
     let testkit_yaml = render_module_yaml_with_header(&testkit_module_file, None);
     let testkit_manifest_rel = slash_path(&Path::new(&testkit_dir).join(MODULE_FILE));
 
@@ -220,6 +220,17 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
     let mut dependent_edits: Vec<(PathBuf, String, String)> = Vec::new();
     let mut rewritten_dependents: Vec<String> = Vec::new();
     for (dep_mod, rel, text, parsed) in &dependents {
+        if testkit_name == "bundles"
+            && dep_mod.variants.iter().any(|v| {
+                v.workspace_dependencies.iter().any(|edge| edge.test && edge.module == source_mod.name)
+                    && v.bundle_selections.contains_key(&Scope::Test)
+            })
+        {
+            return Err(ConvertError::Usage(format!(
+                "cannot replace `testDependencies.bundles` in {} with a testkit dependency. Choose a different --name",
+                rel.display()
+            )));
+        }
         let updated = rewrite_dependent_manifest(text, parsed, &source_mod.name, &testkit_name)
             .map_err(|e| ConvertError::Io(format!("cannot update {}: {e}", rel.display())))?;
         if updated != *text {
@@ -314,7 +325,7 @@ pub fn extract_testkit_staged(start: &Path, opts: &ExtractTestkitOptions) -> Res
 fn first_workspace_test_dep(mf: &ModuleFile) -> Option<String> {
     let check_map = |map: &IndexMap<String, DepSpec>| {
         map.iter().find_map(|(k, spec)| {
-            matches!(VersionSpec::parse(spec.version().as_str()), Ok(VersionSpec::Workspace { range }) if range == "test")
+            matches!(spec.version().and_then(|v| VersionSpec::parse(v.as_str()).ok()), Some(VersionSpec::Workspace { range }) if range == "test")
                 .then(|| k.clone())
         })
     };
@@ -324,7 +335,7 @@ fn first_workspace_test_dep(mf: &ModuleFile) -> Option<String> {
 fn has_workspace_test_dep(mf: &ModuleFile, target: &str) -> bool {
     let has_in = |map: &IndexMap<String, DepSpec>| {
         map.get(target).is_some_and(|spec| {
-            matches!(VersionSpec::parse(spec.version().as_str()), Ok(VersionSpec::Workspace { range }) if range == "test")
+            matches!(spec.version().and_then(|v| VersionSpec::parse(v.as_str()).ok()), Some(VersionSpec::Workspace { range }) if range == "test")
         })
     };
     has_in(&mf.test_dependencies) || mf.variants.values().any(|v| has_in(&v.test_dependencies))
@@ -816,32 +827,69 @@ fn contains_ident(haystack: &str, ident: &str) -> bool {
     false
 }
 
+fn promote_dependencies(out: &mut IndexMap<String, DepSpec>, layer: &ModuleFile) {
+    for (test, entries) in [(false, &layer.provided_dependencies), (true, &layer.test_dependencies)] {
+        for (key, spec) in entries {
+            if !matches!(spec, DepSpec::Bundles(_)) && (test || !out.contains_key(key)) {
+                out.insert(key.clone(), spec.clone());
+            }
+        }
+    }
+}
+
+/// Promote effective selections, since the raw typed layers have already
+/// discarded `!replace`. Keep cross-built modules' different lists separate.
+fn promote_bundles(
+    source: &Module,
+    dependencies: &mut IndexMap<String, DepSpec>,
+    variants: &mut IndexMap<String, ModuleFile>,
+) -> Result<(), ConvertError> {
+    for v in &source.variants {
+        let names: Vec<_> = [Scope::Provided, Scope::Test]
+            .into_iter()
+            .filter_map(|scope| v.bundle_selections.get(&scope))
+            .flatten()
+            .cloned()
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        if source.name == "bundles"
+            || v.workspace_dependencies.iter().any(|edge| {
+                edge.module == "bundles" && matches!(edge.scope, Scope::Compile | Scope::Provided | Scope::Test)
+            })
+        {
+            return Err(ConvertError::Usage(
+                "cannot combine a sibling named `bundles` and a bundle selection in testkit dependencies".into(),
+            ));
+        }
+        let target = if source.variants.len() == 1 {
+            &mut *dependencies
+        } else {
+            let (_, selector) = v.id.split_once('@').expect("variant id has a module prefix");
+            &mut variants.entry(selector.into()).or_default().dependencies
+        };
+        target.insert("bundles".into(), DepSpec::Bundles(names));
+    }
+    Ok(())
+}
+
 fn build_testkit_module_file(
     ws: &Workspace,
     source_mod: &Module,
     source_raw: &ModuleFile,
     testkit_name: &str,
     testkit_dir: &str,
-) -> ModuleFile {
+) -> Result<ModuleFile, ConvertError> {
     let dir_name = Path::new(testkit_dir).file_name().and_then(|n| n.to_str()).unwrap_or(testkit_name);
     let mut dependencies = IndexMap::new();
     dependencies.insert(source_mod.name.clone(), DepSpec::Version(Ver("workspace:*".into())));
     for preset_name in &source_raw.extends {
         if let Some(preset) = ws.config.presets.get(preset_name) {
-            for (k, v) in &preset.provided_dependencies {
-                dependencies.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            for (k, v) in &preset.test_dependencies {
-                dependencies.insert(k.clone(), v.clone());
-            }
+            promote_dependencies(&mut dependencies, preset);
         }
     }
-    for (k, v) in &source_raw.provided_dependencies {
-        dependencies.entry(k.clone()).or_insert_with(|| v.clone());
-    }
-    for (k, v) in &source_raw.test_dependencies {
-        dependencies.insert(k.clone(), v.clone());
-    }
+    promote_dependencies(&mut dependencies, source_raw);
 
     let mut variants = IndexMap::new();
     let mut preset_variant_keys: BTreeSet<String> = BTreeSet::new();
@@ -855,12 +903,7 @@ fn build_testkit_module_file(
         let mut out_ov = ModuleFile::default();
         for preset_name in &source_raw.extends {
             if let Some(preset_ov) = ws.config.presets.get(preset_name).and_then(|p| p.variants.get(&sel)) {
-                for (k, v) in &preset_ov.provided_dependencies {
-                    out_ov.dependencies.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                for (k, v) in &preset_ov.test_dependencies {
-                    out_ov.dependencies.insert(k.clone(), v.clone());
-                }
+                promote_dependencies(&mut out_ov.dependencies, preset_ov);
             }
         }
         if let Some(overlay) = source_raw.variants.get(&sel) {
@@ -869,12 +912,7 @@ fn build_testkit_module_file(
             out_ov.scalac_options = overlay.scalac_options.clone();
             out_ov.javac_options = overlay.javac_options.clone();
             out_ov.compiler_plugins = overlay.compiler_plugins.clone();
-            for (k, v) in &overlay.provided_dependencies {
-                out_ov.dependencies.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            for (k, v) in &overlay.test_dependencies {
-                out_ov.dependencies.insert(k.clone(), v.clone());
-            }
+            promote_dependencies(&mut out_ov.dependencies, overlay);
         }
         if !(out_ov.release.is_none()
             && out_ov.boms.is_empty()
@@ -887,7 +925,8 @@ fn build_testkit_module_file(
         }
     }
 
-    ModuleFile {
+    promote_bundles(source_mod, &mut dependencies, &mut variants)?;
+    Ok(ModuleFile {
         name: (dir_name != testkit_name).then(|| testkit_name.to_string()),
         organization: source_raw.organization.clone(),
         extends: source_raw.extends.clone(),
@@ -902,7 +941,7 @@ fn build_testkit_module_file(
         publish: Some(false),
         variants,
         ..Default::default()
-    }
+    })
 }
 
 fn plan_source_manifest_edit(
@@ -937,7 +976,7 @@ fn rewrite_dependent_manifest(
     testkit_name: &str,
 ) -> Result<String, yaml_edit::EditError> {
     let mut text = original.to_string();
-    let is_test_ref = |spec: &DepSpec| matches!(VersionSpec::parse(spec.version().as_str()), Ok(VersionSpec::Workspace { range }) if range == "test");
+    let is_test_ref = |spec: &DepSpec| matches!(spec.version().and_then(|v| VersionSpec::parse(v.as_str()).ok()), Some(VersionSpec::Workspace { range }) if range == "test");
     if parsed.test_dependencies.get(source_name).is_some_and(is_test_ref) {
         if let Some(next) = yaml_edit::remove_entry(&text, &["testDependencies"], source_name)? {
             text = next;
@@ -979,6 +1018,67 @@ mod tests {
     }
 
     #[test]
+    fn testkit_promotion_uses_effective_bundle_lists_in_each_variant() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("scpm-workspace.yaml"),
+            "modules: [core]
+bundles:
+  inherited:
+    g:old: 1
+  provided:
+    g:p: 1
+  test:
+    g:t: 1
+  other:
+    g:x: 1
+presets:
+  base:
+    testDependencies:
+      bundles: [inherited]
+",
+        )
+        .unwrap();
+        fs::create_dir(root.join("core")).unwrap();
+        let text = "scala: [3.9.0, 2.13.18]
+extends: [base]
+providedDependencies:
+  bundles: [provided]
+testDependencies:
+  bundles: !replace [test]
+variants:
+  3:
+    testDependencies:
+      bundles: !replace [other]
+";
+        fs::write(root.join("core/scpm.yaml"), text).unwrap();
+        let ws = workspace::load(root).unwrap();
+        let source = ws.module("core").unwrap();
+        let raw = ws.parse_module_declarations(Path::new("core/scpm.yaml"), text).unwrap();
+        let testkit = build_testkit_module_file(&ws, source, &raw, "testkit", "testkit").unwrap();
+        let rendered = render_module_yaml_with_header(&testkit, None);
+        let reparsed: ModuleFile = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert!(!reparsed.dependencies.contains_key("bundles"));
+        let edited = plan_source_manifest_edit(text, &raw, "testkit", true).unwrap();
+        fs::write(root.join("core/scpm.yaml"), &edited).unwrap();
+        fs::create_dir(root.join("testkit")).unwrap();
+        fs::write(root.join("testkit/scpm.yaml"), rendered).unwrap();
+        let settings = root.join("scpm-workspace.yaml");
+        fs::write(&settings, fs::read_to_string(&settings).unwrap().replace("[core]", "[core, testkit]")).unwrap();
+        let after = workspace::load(root).unwrap();
+        for v in &after.module("core").unwrap().variants {
+            assert!(!v.dependencies.iter().any(|d| d.bundle() == Some("inherited")), "{edited}");
+        }
+        for (selector, name) in [("jvm-3", "other"), ("jvm-2.13", "test")] {
+            assert_eq!(
+                reparsed.variants[selector].dependencies["bundles"],
+                DepSpec::Bundles(vec!["provided".into(), name.into()])
+            );
+        }
+    }
+
+    #[test]
     fn analyzes_helpers_vs_concrete_suites() {
         let helper = analyze_source(
             "modules/core/src/test/scala/BaseSuite.scala",
@@ -1003,6 +1103,38 @@ mod tests {
         assert!(matches_module_globs(&patterns, "modules/core-testkit"));
         assert!(!matches_module_globs(&patterns, "modules/ignored"));
         assert!(!matches_module_globs(&patterns, "other/core-testkit"));
+    }
+
+    #[test]
+    fn testkit_named_bundles_cannot_replace_a_dependents_selection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(
+            root.join("scpm-workspace.yaml"),
+            "modules: [core, app]\ntoolchain:\n  scala: 3.9.0\nbundles:\n  tests:\n    org.example:test: 1.0.0\n",
+        )
+        .unwrap();
+        fs::create_dir_all(root.join("core/src/test/scala")).unwrap();
+        fs::write(root.join("core/scpm.yaml"), "name: core\n").unwrap();
+        fs::write(root.join("core/src/test/scala/Helper.scala"), "object Helper\n").unwrap();
+        fs::create_dir_all(root.join("app")).unwrap();
+        let manifest = "testDependencies:\n  core: workspace:test\n  bundles: [tests]\n";
+        fs::write(root.join("app/scpm.yaml"), manifest).unwrap();
+        let opts = ExtractTestkitOptions {
+            module: "core".into(),
+            name: Some("bundles".into()),
+            all: true,
+            ..Default::default()
+        };
+        let error = extract_testkit(root, &opts).unwrap_err();
+        assert!(error.to_string().contains("testDependencies.bundles"), "{error}");
+        assert_eq!(fs::read_to_string(root.join("app/scpm.yaml")).unwrap(), manifest);
+        assert!(!root.join("bundles").exists());
+
+        fs::write(root.join("app/scpm.yaml"), "scala: [3.9.0, 2.13.18]\nvariants:\n  3:\n    testDependencies:\n      core: workspace:test\n  '2.13':\n    testDependencies:\n      bundles: [tests]\n").unwrap();
+        extract_testkit(root, &opts).unwrap();
+        let app = fs::read_to_string(root.join("app/scpm.yaml")).unwrap();
+        assert!(app.contains("bundles: workspace:*") && app.contains("bundles: [tests]"), "{app}");
     }
 
     #[test]

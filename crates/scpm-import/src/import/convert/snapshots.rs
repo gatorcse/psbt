@@ -369,9 +369,9 @@ fn collect_external_deps(
             let deps = out.scope_map_mut(sc);
             if sc != DepScope::Plugin
                 && let Some(prev) = deps.get(&coord_str)
-                && prev.version().as_str() != rev
+                && let Some(kept) = prev.version()
+                && kept.as_str() != rev
             {
-                let kept = prev.version().as_str();
                 warnings.push(ImportWarning {
                     scope: proj.id.clone(),
                     message: format!(

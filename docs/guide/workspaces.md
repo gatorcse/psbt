@@ -6,7 +6,7 @@
 
 If `scpm` walks up from the working directory (or `-C <DIR>`) and finds no `scpm-workspace.yaml`, the nearest `scpm.yaml` defines a single-module project.
 
-A single-module `scpm.yaml` accepts both module keys (`dependencies`, `scala`, `mainClass`, `scalacOptions`) and workspace-level settings (`catalog`, `repositories`, `toolchain`, `lock`, `presets`, `ide`), **except** `modules:`.
+A single-module `scpm.yaml` accepts both module keys (`dependencies`, `scala`, `mainClass`, `scalacOptions`) and workspace-level settings (`catalog`, `bundles`, `repositories`, `toolchain`, `lock`, `presets`, `ide`), **except** `modules:`.
 
 ```yaml
 # scpm.yaml

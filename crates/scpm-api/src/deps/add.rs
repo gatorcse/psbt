@@ -74,9 +74,34 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
     // Pre-parse all arguments and resolve bare versions before touching files.
-    let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
+    let mut parsed_args: Vec<ParsedDepArg> = Vec::with_capacity(opts.dependencies.len());
+    let mut catalog_args = HashMap::new();
     for raw in &opts.dependencies {
-        parsed_args.push(parse_dep_arg(raw, true)?);
+        let arg = parse_dep_arg(raw, true)?;
+        // One catalog key can only have one planned version. A bare coordinate
+        // reuses a pin from the same command, regardless of argument order.
+        if opts.catalog.is_some()
+            && let ParsedDepArg::External { coord, spec } = &arg
+        {
+            if let Some(other) = spec
+                && !matches!(other, VersionSpec::Exact { .. })
+            {
+                return Err(DepsError::Usage(format!(
+                    "cannot use `{other}` with `--catalog`; pass an exact version or omit it"
+                )));
+            }
+            let index = *catalog_args.entry(coord.clone()).or_insert(parsed_args.len());
+            if let Some(ParsedDepArg::External { spec: prior, .. }) = parsed_args.get_mut(index) {
+                if prior.is_some() && spec.is_some() && prior != spec {
+                    return Err(DepsError::Usage(format!("conflicting catalog versions for `{coord}`")));
+                }
+                if prior.is_none() {
+                    prior.clone_from(spec);
+                }
+                continue;
+            }
+        }
+        parsed_args.push(arg);
     }
     if let Some(catalog) = &opts.catalog {
         let selected = targets.iter().flat_map(|t| &t.variants).map(|v| v.id.as_str()).collect();
@@ -120,6 +145,23 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                         }
                         let path = ws.root.join(workspace::module_file(m));
                         let text = plan.text(&path)?;
+                        if dep_mod == "bundles" {
+                            let raw = ws.parse_module_declarations(&path, text)?;
+                            let local = target.selector.map_or(Some(&raw), |s| raw.variants.get(s));
+                            let has_list = local
+                                .and_then(|t| scope.entries(t).get("bundles"))
+                                .is_some_and(|s| s.version().is_none());
+                            let inherited = target
+                                .variants
+                                .iter()
+                                .any(|v| v.bundle_selections.keys().any(|s| s.key() == scope.key()));
+                            if has_list || inherited {
+                                return Err(DepsError::Usage(format!(
+                                    "cannot replace `{}.bundles` with a sibling dependency while it selects workspace bundles",
+                                    scope.key()
+                                )));
+                            }
+                        }
                         let updated = yaml_edit::set_entry(text, &target.path(scope), &dep_mod, ver_spec)?;
                         plan.set(&path, updated)?;
                         changes.push(AddChange {
@@ -152,11 +194,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                                 if cat == "default" { "catalog".to_string() } else { format!("catalog:{cat}") };
                             (cat_ref, Some((cat.clone(), version)))
                         }
-                        (Some(_), Some(other)) => {
-                            return Err(DepsError::Usage(format!(
-                                "cannot use `{other}` with `--catalog`; pass an exact version or omit it"
-                            )));
-                        }
+                        (Some(_), Some(_)) => unreachable!("catalog arguments were validated before planning"),
                         (Some(cat), None) => {
                             let existing = if cat == "default" {
                                 ws.config.catalog.get(&coord_str)
@@ -183,6 +221,11 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                     };
 
                     let resolved_ver = match catalog_write {
+                        Some((_, ver))
+                            if resolve_spec_preview(&ws, &coord_str, &module_spec).as_ref() == Some(&ver) =>
+                        {
+                            Some(ver)
+                        }
                         Some((cat_name, ver)) => {
                             let text = plan.text(&ws_settings_path)?;
                             let updated = if cat_name == "default" {

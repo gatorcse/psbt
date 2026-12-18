@@ -210,7 +210,7 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
     let names: Vec<&str> = config.presets.keys().map(String::as_str).collect();
     for (name, preset) in &config.presets {
         let prefix = format!("presets.{name}.");
-        for d in module_checks(preset, &prefix, Kind::Preset, None) {
+        for d in module_checks(ctx, preset, &prefix, Kind::Preset, None) {
             diags.push(ctx.in_ws(d));
         }
         let others: Vec<&str> = names.iter().copied().filter(|n| n != name).collect();
@@ -284,9 +284,31 @@ pub(super) enum Kind {
 /// Checks on a module file, a preset, or a `variants` entry, as written. Keys are prefixed with
 /// `prefix` (e.g. `presets.library.`); the caller sets the file. `depth` is the number of
 /// directories between the workspace root and the module (unknown for presets).
-pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Option<usize>) -> Vec<Diagnostic> {
+pub(super) fn module_checks(
+    ctx: &Ctx,
+    m: &ModuleFile,
+    prefix: &str,
+    kind: Kind,
+    depth: Option<usize>,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let at = |key: &str| format!("{prefix}{key}");
+    for section in super::DepScope::ALL {
+        let scope = section.key();
+        for (key, spec) in section.entries(m) {
+            let crate::config::DepSpec::Bundles(names) = spec else { continue };
+            let location = at(&format!("{scope}.{key}"));
+            if key != "bundles" || scope == "compilerPlugins" {
+                out.push(Diagnostic::new("only `bundles` in a dependency scope accepts a list").at_key(location));
+            } else {
+                for name in names {
+                    if !ctx.config.bundles.contains_key(name) {
+                        out.push(Diagnostic::new(format!("unknown bundle `{name}`")).at_key(&location));
+                    }
+                }
+            }
+        }
+    }
     if kind == Kind::Preset && m.name.is_some() {
         out.push(Diagnostic::new("presets cannot set `name`").at_key(at("name")));
     }
@@ -352,7 +374,7 @@ pub(super) fn module_checks(m: &ModuleFile, prefix: &str, kind: Kind, depth: Opt
                     None => d,
                 });
             }
-            out.extend(module_checks(entry, &format!("{prefix}variants.{selector}."), Kind::Variant, depth));
+            out.extend(module_checks(ctx, entry, &format!("{prefix}variants.{selector}."), Kind::Variant, depth));
         }
     }
     out

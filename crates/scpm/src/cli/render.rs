@@ -414,7 +414,7 @@ pub(super) fn print_update(report: &scpm_api::deps::UpdateReport) -> io::Result<
             c.from,
             c.to,
             c.file,
-            c.source,
+            version_source(&c.source, &c.bundles),
             c.scheme,
             c.variants.join(", ")
         )?;
@@ -423,6 +423,14 @@ pub(super) fn print_update(report: &scpm_api::deps::UpdateReport) -> io::Result<
         print_deps_install_line(&mut out, s)?;
     }
     out.flush()
+}
+
+fn version_source(source: &str, bundles: &[String]) -> String {
+    if bundles.is_empty() || source.starts_with("bundles.") {
+        source.to_owned()
+    } else {
+        format!("{source} via bundles [{}]", bundles.join(", "))
+    }
 }
 
 pub(super) fn print_outdated(report: &scpm_api::deps::OutdatedReport) -> io::Result<()> {
@@ -453,7 +461,7 @@ pub(super) fn print_outdated(report: &scpm_api::deps::OutdatedReport) -> io::Res
             e.compatible.as_deref().unwrap_or("-"),
             e.latest.as_deref().unwrap_or("-"),
             e.scheme.to_string(),
-            e.source,
+            version_source(&e.source, &e.bundles),
             e.scope
         )?;
     }
@@ -478,7 +486,7 @@ pub(super) fn print_dedupe(report: &scpm_api::deps::DedupeReport) -> io::Result<
             c.from,
             c.to,
             c.file,
-            c.source,
+            version_source(&c.source, &c.bundles),
             c.scheme,
             c.variants.join(", ")
         )?;

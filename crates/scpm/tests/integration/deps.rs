@@ -18,6 +18,7 @@ mod ownership;
 mod transactions;
 mod updates;
 mod variants;
+mod workspace_bundles;
 
 fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {
     json_out(&scpm_cmd(root, cache).arg("--json").args(args).output().unwrap())

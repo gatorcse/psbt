@@ -35,6 +35,8 @@ enum ScalaOrigin {
 struct Effective {
     value: Value,
     origins: HashMap<&'static str, HashMap<String, DependencyDeclaration>>,
+    /// Lists append across overlays. Track each occurrence rather than just the last list.
+    bundle_origins: HashMap<&'static str, Vec<DependencyDeclaration>>,
 }
 
 impl Effective {
@@ -47,25 +49,80 @@ impl Effective {
             "compilerPlugins",
             "boms",
         ] {
-            let Some(entries) = overlay.get(scope).and_then(Value::as_mapping) else { continue };
+            let Some(layer) = overlay.get(scope) else { continue };
+            let declaration = DependencyDeclaration {
+                file: file.to_owned(),
+                owner: owner.clone(),
+                selector: selector.map(str::to_owned),
+                scope,
+            };
+            let bundles = layer.get("bundles");
+            if matches!(layer, Value::Tagged(_))
+                || bundles.is_some_and(|v| !matches!(v, Value::Sequence(_) | Value::Null))
+            {
+                self.bundle_origins.remove(scope);
+            }
+            // !replace discards preceding origins, then contributes its own list.
+            let bundles = bundles.map(|v| match v {
+                Value::Tagged(tag) => &tag.value,
+                value => value,
+            });
+            if let Some(Value::Sequence(names)) = bundles {
+                self.bundle_origins
+                    .entry(scope)
+                    .or_default()
+                    .extend(std::iter::repeat_n(declaration.clone(), names.len()));
+            }
+            let Some(entries) = layer.as_mapping() else { continue };
             for (key, spec) in entries {
                 let Some(key) = key.as_str() else { continue };
                 let version = spec.get("version").unwrap_or(spec);
                 if version.is_null() || version.is_mapping() {
                     continue;
                 }
-                self.origins.entry(scope).or_default().insert(
-                    key.to_owned(),
-                    DependencyDeclaration {
-                        file: file.to_owned(),
-                        owner: owner.clone(),
-                        selector: selector.map(str::to_owned),
-                        scope,
-                    },
-                );
+                if !version.is_sequence() {
+                    self.origins.entry(scope).or_default().insert(key.to_owned(), declaration.clone());
+                }
             }
         }
         merge_module(&mut self.value, overlay);
+    }
+
+    fn expand_bundles(
+        &self,
+        ctx: &Ctx,
+        scope: Scope,
+        names: &[String],
+        is_scala: bool,
+        diags: &mut Diagnostics,
+    ) -> Vec<Dependency> {
+        let mut roots = Vec::new();
+        for (index, name) in names.iter().enumerate() {
+            let Some(origin) = self.bundle_origins.get(scope.key()).and_then(|entries| entries.get(index)) else {
+                diags
+                    .push(Diagnostic::new("cannot locate bundle selection").at_key(format!("{}.bundles", scope.key())));
+                continue;
+            };
+            // The raw declaration check reports unknown names once per manifest.
+            let Some(members) = ctx.bundles.get(name) else { continue };
+            for dep in members {
+                if !is_scala && dep.coord.cross != CrossKind::Java {
+                    diags.push(Diagnostic::new(format!(
+                        "`{}` in bundle `{name}` needs a Scala version, but this module is Java-only (`scala: none`)",
+                        dep.coord
+                    )).in_file(&origin.file).at_key(format!("{}.bundles", origin.path().join("."))));
+                    continue;
+                }
+                let declaration = DependencyDeclaration {
+                    file: dep.declaration.file.clone(),
+                    owner: DeclarationOwner::Bundle { name: name.clone(), selection: Box::new(origin.clone()) },
+                    selector: None,
+                    scope: scope.key(),
+                };
+                roots.push(Dependency { scope, declaration, ..dep.clone() });
+            }
+        }
+        roots
     }
 
     fn declaration(&self, scope: &str, key: &str) -> Result<DependencyDeclaration, Diagnostic> {
@@ -195,7 +252,7 @@ fn expand_module(
         _ => parse_file(ctx.root, &ctx.root.join(&file), read).map_err(workspace_key_help)?,
     };
     let mut diags = Diagnostics::default();
-    let checks = module_checks(&typed, "", Kind::Module, Some(depth_of(rel_dir)));
+    let checks = module_checks(ctx, &typed, "", Kind::Module, Some(depth_of(rel_dir)));
     for d in normalize_variant_keys(&mut raw, "").into_iter().chain(checks) {
         diags.push(d.in_file(&file));
     }
@@ -433,6 +490,7 @@ fn build_variant(
     let mut diags = Diagnostics::default();
     let mut dependencies = Vec::new();
     let mut workspace_dependencies = Vec::new();
+    let mut bundle_selections = indexmap::IndexMap::new();
     let scoped = [
         (Scope::Compile, &cfg.dependencies),
         (Scope::Provided, &cfg.provided_dependencies),
@@ -442,7 +500,14 @@ fn build_variant(
     for (scope, deps) in scoped {
         for (key, spec) in deps {
             let at = format!("{}.{key}", scope.key());
-            let written = VersionSpec::parse(spec.version().as_str());
+            let Some(version) = spec.version() else {
+                if let DepSpec::Bundles(names) = spec {
+                    bundle_selections.insert(scope, names.clone());
+                    dependencies.extend(effective.expand_bundles(ctx, scope, names, scala.is_some(), &mut diags));
+                }
+                continue;
+            };
+            let written = VersionSpec::parse(version.as_str());
             if !key.contains(':') {
                 match written {
                     _ if key == name => diags.push(
@@ -621,6 +686,7 @@ fn build_variant(
         organization: cfg.organization.clone().or_else(|| ctx.config.organization.clone()),
         version: cfg.version.as_ref().map(|v| v.0.clone()),
         dependencies,
+        bundle_selections,
         workspace_dependencies,
         compiler_plugins,
         boms,
@@ -645,6 +711,39 @@ fn build_variant(
     diags.into_result(variant)
 }
 
+/// Check even unused bundles once in their defining manifest. Workspace roots
+/// are templates; the consuming dependency map supplies scope and selection.
+pub(super) fn load_bundles(ctx: &mut Ctx, diags: &mut Diagnostics) {
+    for (name, bundle) in &ctx.config.bundles {
+        let mut members = Vec::new();
+        if name.trim().is_empty() {
+            diags.push(ctx.in_ws(Diagnostic::new("bundle names cannot be empty").at_key("bundles")));
+        }
+        for (key, declared) in bundle.members() {
+            let declaration = DependencyDeclaration {
+                file: ctx.ws_file.clone().expect("bundle has a manifest"),
+                owner: DeclarationOwner::Workspace,
+                selector: None,
+                scope: "bundles",
+            };
+            let spec = DepSpec::Version(Ver(declared.into()));
+            match external_dependency(ctx, Scope::Compile, key, &spec, true, declaration) {
+                Ok(mut dep) => {
+                    let selection = VersionSource::Bundle { name: name.clone(), declared: declared.into() };
+                    if let Some(step @ VersionSource::Inline { .. }) = dep.source.first_mut() {
+                        *step = selection;
+                    } else {
+                        dep.source.insert(0, selection);
+                    }
+                    members.push(dep);
+                }
+                Err(d) => diags.push(ctx.in_ws(d.at_key(format!("bundles.{name}.{key}")))),
+            }
+        }
+        ctx.bundles.insert(name.clone(), members);
+    }
+}
+
 fn external_dependency(
     ctx: &Ctx,
     scope: Scope,
@@ -660,13 +759,14 @@ fn external_dependency(
         ))
         .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"));
     }
-    let (resolved, mut source) = resolve_catalog(ctx, key, spec.version())?;
+    let version = spec.version().ok_or_else(|| Diagnostic::new("expected a dependency version"))?;
+    let (resolved, mut source) = resolve_catalog(ctx, key, version)?;
     let version = match resolved {
         VersionSpec::Bom => {
             if declaration.scope == "compilerPlugins" {
                 return Err(Diagnostic::new("compiler plugins cannot use a BOM-managed version"));
             }
-            source = vec![VersionSource::Bom { declared: spec.version().as_str().to_owned() }];
+            source = vec![VersionSource::Bom { declared: version.as_str().to_owned() }];
             resolved.to_string()
         }
         VersionSpec::Exact { version } => version,
@@ -679,6 +779,7 @@ fn external_dependency(
     };
     let (exclude, classifier, kind, transitive, natives) = match spec {
         DepSpec::Version(_) => (Vec::new(), None, None, true, None),
+        DepSpec::Bundles(_) => return Err(Diagnostic::new("expected a dependency version")),
         DepSpec::Detailed(d) => {
             (d.exclude.clone(), d.classifier.clone(), d.kind.clone(), d.transitive.unwrap_or(true), d.natives.clone())
         }
