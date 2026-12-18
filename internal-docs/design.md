@@ -156,7 +156,7 @@ This is the Pants/Bazel shape: a native orchestrator with persistent JVM workers
 
 **Resolver.** In-process pure-Rust [`rustier`](https://github.com/gatorcse/rustier) with Coursier-compatible semantics (see [§5](#5-dependencies-and-coursier)). A frozen install skips resolution. For direct anonymous HTTP(S) repositories, scpm supplies Rustier's replay API with the selected lock entries, byte lengths, SHA-256 digests and repository hints. Each replay checks current group routing. New downloads must verify before publication. A size mismatch on a complete response terminates the transfer immediately. Cache-only lookup reconstructs classpaths without downloading, including from a new BSP process.
 
-When any repository needs credentials or a mirror, a proxy is configured, or the projection includes a snapshot without a concrete version, the existing scpm fetcher handles the entire projection. Choose the implementation before starting a transfer. A failed transfer never switches implementations. Both paths leave lock parsing, system selection, workspace outputs and rollback in scpm.
+The existing scpm fetcher handles the entire projection if a repository needs credentials or a mirror, a proxy is configured, a repository URL is outside replay’s supported HTTP(S) roots, or a v1 key names a snapshot (including a timestamped snapshot). Choose the implementation before starting a transfer. A failed transfer never switches implementations. Both paths leave lock parsing, system selection, workspace outputs and rollback in scpm.
 
 ### 3.2 Hot paths, and which ones touch the JVM
 

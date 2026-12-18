@@ -28,7 +28,12 @@ pub(crate) enum Mode {
 /// before any transfers. A failed verification must never retry via another engine.
 pub(crate) fn supported(machine: &Machine, repos: &[Repo], keys: &BTreeSet<String>) -> bool {
     // A v1 lock does not record the concrete snapshot required by replay.
-    if keys.iter().any(|key| cache::maven_parts(key).is_some_and(|parts| parts.version.ends_with("SNAPSHOT"))) {
+    if keys.iter().any(|key| {
+        cache::maven_parts(key).is_some_and(|parts| {
+            parts.version.ends_with("SNAPSHOT")
+                || rustier::core::maven::to_base_version(&Version::new(parts.version)) != parts.version
+        })
+    }) {
         return false;
     }
     machine.proxy.is_none()
@@ -36,6 +41,8 @@ pub(crate) fn supported(machine: &Machine, repos: &[Repo], keys: &BTreeSet<Strin
         && repos.iter().all(|repo| {
             repo.credentials.is_none()
                 && repo.mirror.is_none()
+                && !repo.url.contains(['?', '#', '%', '\\', '\r', '\n', '\t', ' '])
+                && !repo.url.split('/').any(|part| matches!(part, "." | ".."))
                 && (repo.url.starts_with("https://") || repo.url.starts_with("http://"))
         })
 }
@@ -184,6 +191,18 @@ mod tests {
 
     fn locked() -> ArtifactLock {
         ArtifactLock { repo: "first".into(), size: 3, sha256: fs_util::sha256_hex(b"jar") }
+    }
+
+    #[test]
+    fn v1_snapshots_and_nonstandard_repository_roots_use_the_existing_fetcher() {
+        let machine = Machine::none();
+        let mut repos = [Repo::central()];
+        let keys = |version: &str| BTreeSet::from([format!("org.example:lib:{version}")]);
+        assert!(supported(&machine, &repos, &keys("1.0")));
+        assert!(!supported(&machine, &repos, &keys("1.0-SNAPSHOT")));
+        assert!(!supported(&machine, &repos, &keys("1.0-20261130.120102-1")));
+        repos[0].url = "https://repo.example/internal%20libs/".into();
+        assert!(!supported(&machine, &repos, &keys("1.0")));
     }
 
     #[test]
