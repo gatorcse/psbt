@@ -1,0 +1,208 @@
+//! Cold workspaces exercise preparation without inheriting a lock or build outputs.
+
+use super::{Mcp, Path, StdCommand, Value, fs, test_cache};
+use crate::support;
+use scpm_api::{BuildPlan, BuildRequest, InstallError};
+use serde_json::json;
+
+fn command(root: &Path, ci: bool) -> StdCommand {
+    let mut cmd = StdCommand::new(assert_cmd::cargo::cargo_bin("scpm"));
+    cmd.arg("-C")
+        .arg(root)
+        .env("SCPM_CONFIG", test_cache::empty_user_config())
+        .env("CI", ci.to_string())
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("SCPM_NO_TESTKIT_NOTICE");
+    if root.join("scpm-workspace.yaml").exists() {
+        // Even an empty Java compile needs the compiler boot entries.
+        cmd.env_remove("SCPM_TEST_SKIP_BOOT")
+            .env("COURSIER_CACHE", test_cache::coursier_cache())
+            .env("SCPM_WORKER_JAR", super::worker_jar())
+            .envs(crate::shared_daemon::env());
+    } else {
+        cmd.env("SCPM_TEST_SKIP_BOOT", "1").env("COURSIER_CACHE", root.join("cache"));
+    }
+    cmd
+}
+
+fn cli(root: &Path, args: &[&str], code: i32) -> (Value, String) {
+    let out = command(root, false).arg("--json").args(args).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(out.status.code(), Some(code), "{doc:#} {stderr}");
+    (doc, stderr)
+}
+
+fn mcp(root: &Path, ci: bool, tool: &str, args: Value, error: bool) -> Value {
+    let mut server = Mcp::spawn(command(root, ci));
+    server.send(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":tool,"arguments":args}}));
+    let (reply, _) = server.read_until(1);
+    assert!(server.finish().success());
+    assert_eq!(reply["result"]["isError"], error, "{reply:#}");
+    reply["result"]["structuredContent"].clone()
+}
+
+#[test]
+fn cancelling_a_queued_build_releases_the_mcp_server_without_installing() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("scpm.yaml"), "name: core\nscala: none\nide: {metals: true}\n").unwrap();
+    let _guard = scpm_resolve::install::InstallGuard::acquire(root, None).unwrap();
+    let mut cmd = command(root, false);
+    cmd.stderr(Stdio::piped());
+    let mut server = Mcp::start(cmd);
+    let stderr = server.child.stderr.take().unwrap();
+    let (tx, waiting) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if line.contains("waiting for another scpm install") {
+                let _ = tx.send(());
+            }
+        }
+    });
+    server.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"compile","arguments":{}}}));
+    waiting.recv_timeout(Duration::from_secs(30)).expect("expected install contention");
+    server.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    // A second build must be able to select targets while we still hold the install lock.
+    server.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"test","arguments":{"targets":["absent"]}}}));
+    let line = server.lines.recv_timeout(Duration::from_secs(30)).expect("server still waiting for install");
+    let reply: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(reply["id"], 2, "{reply}");
+    support::error_message(&reply["result"]["structuredContent"], "usage");
+    assert!(server.finish().success());
+    assert!(!root.join("scpm-lock.yaml").exists());
+    assert!(!root.join(".metals").exists());
+    assert!(!root.join(".scpm/runs").exists());
+}
+
+#[test]
+fn setup_failure_keeps_local_project_warning() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("scpm.yaml"), "name: core\nscala: none\ntoolchain: {jdk: '99'}\n").unwrap();
+    // A directory where the writer lock file belongs reliably fails even with elevated privileges.
+    fs::create_dir_all(root.join(".scpm").join("install.lock")).unwrap();
+    let message = "toolchain.jdk in scpm.yaml requires JDK 99";
+    for tool in ["compile", "test"] {
+        let (doc, stderr) = cli(root, &[tool], 1);
+        assert_eq!(stderr.matches(message).count(), 1, "{stderr}");
+        let server = mcp(root, false, tool, json!({}), true);
+        assert_eq!(server["warnings"].to_string().matches(message).count(), 1, "{server:#}");
+        assert_eq!(server["error"], doc["error"]);
+        assert!(support::error_message(&doc, "command").contains("install.lock"), "{doc:#}");
+    }
+}
+
+#[test]
+fn mismatched_jdk_precedes_missing_current_and_stale_lock_checks() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = root.join("scpm.yaml");
+    let lock = root.join("scpm-lock.yaml");
+    let yaml = "name: core\nscala: none\ntoolchain: {jdk: '99'}\nlock: {jdk: '25'}\n";
+    fs::write(&manifest, yaml).unwrap();
+    for state in ["missing", "current", "stale"] {
+        match state {
+            "current" => {
+                cli(root, &["install"], 0);
+                assert!(lock.exists());
+            }
+            "stale" => fs::write(&manifest, yaml.replace("name: core", "name: renamed")).unwrap(),
+            _ => assert!(!lock.exists()),
+        }
+        let before = fs::read(&lock).ok();
+        let plan = BuildPlan::select(root, &[], BuildRequest::Ci).unwrap();
+        let error = plan.prepare(None).unwrap_err().error;
+        assert!(matches!(error, InstallError::ProjectJdk { file: "scpm.yaml", .. }));
+        for tool in ["compile", "test"] {
+            let (doc, _) = cli(root, &[tool, "--frozen"], 1);
+            let server = mcp(root, true, tool, json!({}), true);
+            for result in [doc, server] {
+                assert_eq!(support::error_message(&result, "command"), error.to_string(), "{state}: {result:#}");
+            }
+        }
+        assert_eq!(fs::read(&lock).ok(), before);
+    }
+    // The previous lock really is stale once the project check passes.
+    fs::write(&manifest, "name: renamed\nscala: none\nlock: {jdk: '25'}\n").unwrap();
+    let doc = mcp(root, true, "compile", json!({}), true);
+    assert!(support::error_message(&doc, "command").contains("out of date"), "{doc:#}");
+}
+
+#[test]
+fn local_warnings_test_notices_and_managed_refresh() {
+    if !super::prerequisites() {
+        return;
+    }
+    let Ok(java) = scpm_jvm::jdk::java() else {
+        support::skip("matching project JDK requires Java");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (module, deps) in [("core", ""), ("app", "testDependencies: {core: 'workspace:test'}\n")] {
+        let path = root.join(module);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("scpm.yaml"), format!("scala: none\nrelease: 17\n{deps}")).unwrap();
+    }
+    let settings = root.join("scpm-workspace.yaml");
+    let workspace = |major| {
+        format!(
+            "modules: [core, app]\ntoolchain: {{jdk: 'temurin:{major}.0.1'}}\nlock: {{jdk: '25'}}\nide: {{metals: true}}\n"
+        )
+    };
+    fs::write(&settings, workspace(99)).unwrap();
+    let mbt = root.join(".metals").join("mbt.json");
+    let mismatch = "toolchain.jdk in scpm-workspace.yaml requires JDK 99";
+    let bad = mcp(root, false, "compile", json!({"targets":["typo"]}), true);
+    assert!(support::error_message(&bad, "usage").contains("typo"));
+    assert!(bad["notes"].is_null(), "{bad:#}");
+    let bad_test = mcp(root, false, "test", json!({"targets":["typo"]}), true);
+    assert!(bad_test["notes"].to_string().contains("workspace:test"), "{bad_test:#}");
+    for (args, expected) in [
+        (&["compile", "--tests"][..], 1),
+        (&["test"], 1),
+        (&["ci"], 1),
+        (&["compile"], 0),
+        (&["test", "--print-command"], 0),
+        (&["--json", "test"], 0),
+    ] {
+        let out = command(root, false).args(["-F", "typo"]).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches("scpm convert testkit").count(), expected, "{args:?}: {stderr}");
+    }
+    assert!(!root.join("scpm-lock.yaml").exists());
+    let strict = mcp(root, true, "test", json!({}), true);
+    assert!(support::error_message(&strict, "command").contains(mismatch));
+    assert!(!mbt.exists());
+    for tool in ["compile", "test"] {
+        let doc = mcp(root, false, tool, json!({}), false);
+        assert_eq!(doc["warnings"].to_string().matches(mismatch).count(), 1, "{doc:#}");
+        assert_eq!(doc["notes"].is_array(), tool == "test", "{doc:#}");
+        assert!(mbt.is_file(), "{doc:#}");
+        let (_, stderr) = cli(root, &[tool], 0);
+        assert_eq!(stderr.matches(mismatch).count(), 1, "{stderr}");
+        fs::remove_file(&mbt).unwrap();
+    }
+    fs::write(&settings, workspace(java.major)).unwrap();
+    let (preview, _) = cli(root, &["test", "--print-command"], 1);
+    assert!(support::error_message(&preview, "command").contains("no test sources"), "{preview:#}");
+    assert!(!mbt.exists());
+    for tool in ["compile", "test"] {
+        let doc = mcp(root, true, tool, json!({}), false);
+        assert!(!doc["warnings"].to_string().contains("toolchain.jdk"), "{doc:#}");
+        let (_, stderr) = cli(root, &[tool, "--frozen"], 0);
+        assert!(!stderr.contains("toolchain.jdk"), "{stderr}");
+        assert!(!mbt.exists());
+    }
+    fs::write(root.join("scpm.mbt.sh"), "").unwrap();
+    let doc = mcp(root, false, "compile", json!({"tests":true}), false);
+    assert_eq!(doc["warnings"].to_string().matches("Metals runs the importer").count(), 1, "{doc:#}");
+    assert_eq!(doc["notes"].to_string().matches("workspace:test").count(), 1, "{doc:#}");
+    assert!(!mbt.exists());
+}

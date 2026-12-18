@@ -5,7 +5,7 @@ use scpm_ide::ide;
 use scpm_jvm::{helpers, jdk};
 use scpm_model::diag::Diagnostics;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::{LOCK_FILE, LockError};
+use scpm_model::lockfile::{LOCK_FILE, LockError, ProjectedLock};
 use scpm_model::{system, workspace};
 use scpm_resolve::install::{InstallError as EngineError, InstallSummary, RestoreSystems};
 use scpm_resolve::repo::RepoError;
@@ -145,13 +145,24 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
     }
     summary.notes.extend(workspace::test_dep_notice(&ws));
 
-    let mut report = InstallReport { summary, refreshed: Vec::new() };
-    if !frozen {
-        let result = ide::refresh(&ws, &lock);
-        report.summary.warnings.extend(result.warnings);
-        report.refreshed = result.written;
+    Ok(InstallReport::finish(&ws, &lock, summary, !frozen))
+}
+
+impl InstallReport {
+    pub(super) fn finish(
+        ws: &workspace::Workspace,
+        lock: &ProjectedLock,
+        mut summary: InstallSummary,
+        refresh: bool,
+    ) -> Self {
+        let mut refreshed = Vec::new();
+        if refresh {
+            let result = ide::refresh(ws, lock);
+            summary.warnings.extend(result.warnings);
+            refreshed = result.written;
+        }
+        Self { summary, refreshed }
     }
-    Ok(report)
 }
 
 #[cfg(test)]

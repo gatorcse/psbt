@@ -31,6 +31,8 @@ It is also enforced against your active JDK:
 - **Locally** (`scpm install`, `compile`, `test`, `run`): mismatches emit a warning pointing you to `mise` or `SCPM_JAVA_HOME` / `SCPM_JAVA`.
 - **In CI / frozen mode** (`scpm install --frozen`, `compile --frozen`, `test --frozen`, `run --frozen`, and `scpm ci`): mismatches fail the command (and emit file-anchored GitHub Actions `::error` annotations under `scpm ci`).
 
+The MCP `install`, `compile` and `test` tools apply the same major-version check. They return local warnings and fail on a mismatch when `CI=true`. The MCP `install` tool also enforces the requirement with `frozen: true`.
+
 Installing the JDK itself is delegated to your toolchain manager (`mise`, SDKMAN!, Homebrew, etc.). Run `scpm doctor` to inspect your detected JDK, architecture parity, `toolchain.jdk` match, and Project Leyden AOT readiness.
 
 ## Targeting an older Java release (`release:`)

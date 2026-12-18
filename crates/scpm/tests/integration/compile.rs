@@ -996,6 +996,8 @@ fn cli_and_mcp_decode_the_same_non_task_errors() {
     assert!(mcp.finish().success());
 }
 
+mod preparation;
+
 mod explicit_install {
     use super::{Mcp as McpServer, Path, StdCommand, Value, fs, test_cache};
     use Client::{Cli, Mcp};

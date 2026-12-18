@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -436,7 +437,19 @@ pub(super) fn read_previous(root: &Path, frozen: bool, warnings: &mut Vec<String
 /// Locks stale variants (unless frozen), writes the lockfile, and restores every locked
 /// artifact into the coursier cache.
 pub fn install(ws: &Workspace, graph: &Graph, host: &Host, opts: InstallOptions) -> Result<Installed, InstallError> {
-    install_tracking_lock(ws, graph, host, opts, None).0
+    install_with_cancel(ws, graph, host, opts, None)
+}
+
+/// A server can stop waiting for the writer lock. Once acquired, the install runs to completion.
+pub fn install_with_cancel(
+    ws: &Workspace,
+    graph: &Graph,
+    host: &Host,
+    opts: InstallOptions,
+    cancelled: Option<&AtomicBool>,
+) -> Result<Installed, InstallError> {
+    let guard = validate_snapshot(ws, graph, opts.frozen, None, cancelled)?;
+    install_prepared(ws, graph, host, opts, guard, None)
 }
 
 /// An unfiltered caller can use the latest workspace, including edits committed or
@@ -449,8 +462,11 @@ pub struct InstalledWorkspace {
     pub installed: Installed,
 }
 
-fn load_under_guard(root: &Path) -> Result<(InstallGuard, Workspace, Graph), InstallError> {
-    let guard = acquire_install_lock(root)?;
+fn load_under_guard(
+    root: &Path,
+    cancelled: Option<&AtomicBool>,
+) -> Result<(InstallGuard, Workspace, Graph), InstallError> {
+    let guard = InstallGuard::acquire(root, cancelled)?;
     let workspace = scpm_model::workspace::load(root).map_err(InstallError::Workspace)?;
     if workspace.root != root {
         return Err(InstallError::Workspace(
@@ -474,7 +490,7 @@ pub fn install_current(
         let installed = install(&workspace, &graph, host, opts)?;
         return Ok(InstalledWorkspace { workspace, graph, installed });
     }
-    let (guard, workspace, graph) = load_under_guard(&workspace.root)?;
+    let (guard, workspace, graph) = load_under_guard(&workspace.root, None)?;
     let installed = install_prepared(&workspace, &graph, host, opts, Some(guard), None)?;
     Ok(InstalledWorkspace { workspace, graph, installed })
 }
@@ -489,7 +505,7 @@ pub fn install_tracking_lock(
     held: Option<&InstallGuard>,
 ) -> (Result<Installed, InstallError>, Option<LockfileChange>) {
     let mut change = None;
-    let res = validate_snapshot(ws, graph, opts.frozen, held)
+    let res = validate_snapshot(ws, graph, opts.frozen, held, None)
         .and_then(|guard| install_prepared(ws, graph, host, opts, guard, Some(&mut change)));
     (res, change)
 }
@@ -502,6 +518,7 @@ fn validate_snapshot(
     graph: &Graph,
     frozen: bool,
     held: Option<&InstallGuard>,
+    cancelled: Option<&AtomicBool>,
 ) -> Result<Option<InstallGuard>, InstallError> {
     if held.is_some_and(|guard| guard.root != ws.root) {
         return Err(InstallError::Unsupported("workspace root changed during dependency edit".into()));
@@ -515,7 +532,7 @@ fn validate_snapshot(
         }
         return Ok(None);
     }
-    let (guard, current, current_graph) = load_under_guard(&ws.root)?;
+    let (guard, current, current_graph) = load_under_guard(&ws.root, cancelled)?;
     if &current != ws || &current_graph != graph {
         return Err(InstallError::Workspace(
             scpm_model::diag::Diagnostic::new("workspace changed while waiting for the install lock")
@@ -558,10 +575,6 @@ fn with_moved_set(e: InstallError, to: &[String], from: &[String]) -> InstallErr
         }
         e => e,
     }
-}
-
-fn acquire_install_lock(root: &Path) -> Result<InstallGuard, InstallError> {
-    InstallGuard::acquire(root, None)
 }
 
 struct InstallEnv<'a> {

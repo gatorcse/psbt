@@ -41,11 +41,11 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 
 ### JDK checks and IDE updates
 
-By default, `install` can update `scpm-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning.
+By default, `install`, `compile` and `test` can update `scpm-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning. Tasks that need Java still require a working JDK.
 
-After a successful non-frozen install, scpm refreshes IDE files it manages, including `.metals/mbt.json`, IntelliJ project files under `.idea/` and `.bsp/scpm.json`. Refresh failures appear in `InstallSummary.warnings`.
+After a successful non-frozen install, including the one that prepares a build, scpm refreshes IDE files it manages, including `.metals/mbt.json`, IntelliJ project files under `.idea/` and `.bsp/scpm.json`. The tool result includes JDK and refresh warnings in `warnings`, repository notices in `notices` and test dependency guidance in `notes` when applicable.
 
-With `frozen: true` or `CI=true`, `install` fails if the configured JDK requirement is unmet or the lockfile is missing or stale. It leaves the lockfile and IDE files unchanged.
+With `CI=true`, all three tools check the configured JDK major before checking for a missing or stale lockfile. Either problem fails the operation. The lockfile and IDE files stay unchanged. The `install` tool also supports `frozen: true` for this behavior outside CI.
 
 ## Tool errors
 

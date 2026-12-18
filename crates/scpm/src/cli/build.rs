@@ -7,17 +7,48 @@ use std::time::Duration;
 
 use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
-use scpm_api::{ErrorKind, compile_error};
+use scpm_api::{BuildPlan, BuildRequest, ErrorKind, PreparedBuild, compile_error};
 use scpm_build::compile;
 use scpm_build::report::{Mode, RunError};
 use scpm_build::session::{BuildOutcome, BuildSession};
 use scpm_build::testing;
 use scpm_build::toolchain::Toolchain;
 use scpm_ide::ide;
-use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
+
+fn preparation_error(failure: scpm_api::PreparationError, json: bool) -> RunError {
+    if !json && let Some(notice) = failure.test_dep_notice {
+        eprintln!("note: {notice}");
+    }
+    for warning in failure.warnings {
+        eprintln!("warning: {warning}");
+    }
+    RunError::from(failure.error)
+}
+
+fn build_plan(
+    start: &Path,
+    filter: &[String],
+    targets: Vec<String>,
+    request: BuildRequest,
+    json: bool,
+) -> Result<BuildPlan, Failure> {
+    let mut selectors = filter.to_vec();
+    selectors.extend(targets);
+    BuildPlan::select(start, &selectors, request).map_err(|err| Failure::Report(preparation_error(err, json)))
+}
+
+fn prepare(plan: &BuildPlan, json: bool) -> Result<PreparedBuild<'_>, RunError> {
+    let build = plan.prepare(None).map_err(|err| preparation_error(err, json))?;
+    if !json && let Some(notice) = &build.test_dep_notice {
+        eprintln!("note: {notice}");
+    }
+    render::report_ensure(&build.install.summary);
+    render::report_updated(&build.install.refreshed);
+    Ok(build)
+}
 
 pub(super) fn compile(
     start: &Path,
@@ -28,22 +59,14 @@ pub(super) fn compile(
     frozen: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
-        eprintln!("warning: {warning}");
-    }
-    if tests {
-        super::maybe_print_test_dep_notice(&ws, json);
-    }
-    let mut selectors = filter.to_vec();
-    selectors.extend(targets);
-    let selected = filter::select(&ws, &graph, &selectors, &super::invocation_dir(start)?)?;
-    let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
+    let plan = build_plan(start, filter, targets, BuildRequest::Compile { tests, frozen }, json)?;
+    let build = prepare(&plan, json).map_err(Failure::Report)?;
+    let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
     let mut session = BuildSession::start(&ws.root, "compile", Mode::detect(json), use_daemon)?;
-    let result = Toolchain::new(&ws, &lock).and_then(|tc| {
+    let result = Toolchain::new(ws, &lock).and_then(|tc| {
         report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
         let scope = compile::Scope { tests, runtime: false };
-        compile::compile(&tc, &graph, &selected, scope, &session.worker(&tc))
+        compile::compile(&tc, graph, selected, scope, &session.worker(&tc))
     });
     reported_outcome(session.finish(result.map_err(compile_error)))
 }
@@ -65,16 +88,9 @@ pub(super) fn test(
     framework_args: Vec<String>,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
-        eprintln!("warning: {warning}");
-    }
-    if !print_command {
-        super::maybe_print_test_dep_notice(&ws, json);
-    }
-    let mut selectors = filter.to_vec();
-    selectors.extend(targets);
-    let selected = filter::select(&ws, &graph, &selectors, &super::invocation_dir(start)?)?;
+    let plan = build_plan(start, filter, targets, BuildRequest::Test { preview: print_command, frozen }, json)?;
+    let build = prepare(&plan, json).map_err(Failure::Report)?;
+    let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
     let mut extra_jvm_options = jvm_opts;
     if let Some(port) = debug {
         extra_jvm_options.push(testing::jdwp_option(port));
@@ -90,12 +106,10 @@ pub(super) fn test(
         debug: debug.is_some(),
     };
     if print_command {
-        let lock = super::install_quietly(&ws, &graph, frozen)?;
-        return print_test_command(&ws, &graph, &lock, &selected, &opts, json, use_daemon);
+        return print_test_command(ws, graph, &lock, selected, &opts, json, use_daemon);
     }
-    let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
     let mut session = BuildSession::start(&ws.root, "test", Mode::detect(json), use_daemon)?;
-    let result = compile_and_test(&ws, &graph, &lock, &selected, &opts, &mut session);
+    let result = compile_and_test(ws, graph, &lock, selected, &opts, &mut session);
     reported_outcome(session.finish(result))
 }
 
@@ -113,42 +127,22 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would idle on
     // after the build.
     let use_daemon = false;
-    let (ws, graph) = super::load(start)?;
-    super::maybe_print_test_dep_notice(&ws, json);
-    let selected = filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?;
+    let plan = build_plan(start, filter, Vec::new(), BuildRequest::Ci, json)?;
     let started = std::time::Instant::now();
-    // Always frozen, in CI or not: CI builds what was committed. With an up-to-date lock this only
-    // restores from the lock, so it never runs the resolver. Frozen also leaves IDE files alone.
-    let installed = if let Some(msg) =
-        scpm_jvm::jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref()).message(ws.settings_file())
-    {
-        Err(RunError::new(msg).in_file(ws.settings_file()))
-    } else {
-        match scpm_build::toolchain::ensure(&ws, &graph, true) {
-            Ok(scpm_resolve::install::Installed { lock, summary, .. }) => {
-                render::report_ensure(&summary);
-                Ok(lock)
-            }
-            // Config / credential errors exit 2 directly; a stale lock or failed download goes into
-            // the run's single summary.
-            Err(e) => {
-                let error = RunError::from(scpm_api::InstallError::from(e));
-                if error.kind == ErrorKind::Config {
-                    return Err(Failure::Report(error));
-                }
-                Err(error)
-            }
-        }
+    // Config / credential errors exit 2 directly. Other failures belong to the run's single summary.
+    let installed = match prepare(&plan, json) {
+        Err(error) if error.kind == ErrorKind::Config => return Err(Failure::Report(error)),
+        result => result,
     };
-    let mut session = BuildSession::start(&ws.root, "ci", Mode::detect(json), use_daemon)?;
+    let mut session = BuildSession::start(plan.root(), "ci", Mode::detect(json), use_daemon)?;
     session.include_setup_since(started);
     let opts =
         testing::TestOptions { timeout: (timeout > 0).then(|| Duration::from_secs(timeout)), ..Default::default() };
     let result = match installed {
-        Ok(lock) => compile_and_test(&ws, &graph, &lock, &selected, &opts, &mut session),
+        Ok(build) => compile_and_test(build.workspace, build.graph, &build.lock, build.selected, &opts, &mut session),
         Err(err) => {
             // As a run that gets as far as testing does: no report is left from before.
-            testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
+            testing::clear_reports_of(plan.root(), plan.selected().iter().map(String::as_str));
             Err(err)
         }
     };

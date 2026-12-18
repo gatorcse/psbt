@@ -329,12 +329,6 @@ pub(super) fn reject_filter(filter: &[String], command: &str) -> Result<(), Fail
     }
 }
 
-pub(super) fn maybe_print_test_dep_notice(ws: &Workspace, json: bool) {
-    if !json && let Some(notice) = workspace::test_dep_notice(ws) {
-        eprintln!("note: {notice}");
-    }
-}
-
 pub(super) fn load(start: &Path) -> Result<(Workspace, Graph), Failure> {
     let (ws, graph) = load_quiet(start)?;
     for w in &ws.warnings {
