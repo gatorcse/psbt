@@ -874,6 +874,17 @@ fn promote_bundles(
     Ok(())
 }
 
+// Preserve selections for the compiler settings copied by testkit extraction.
+// Layout and test-only options still belong to the original module.
+fn compiler_uses(module: &ModuleFile) -> scpm_model::config::SettingsUse {
+    let mut uses = module.uses.clone();
+    uses.retain(|_, keys| {
+        keys.retain(|k| matches!(k.as_str(), "release" | "scalacOptions" | "javacOptions"));
+        !keys.is_empty()
+    });
+    uses
+}
+
 fn build_testkit_module_file(
     ws: &Workspace,
     source_mod: &Module,
@@ -907,6 +918,7 @@ fn build_testkit_module_file(
             }
         }
         if let Some(overlay) = source_raw.variants.get(&sel) {
+            out_ov.uses = compiler_uses(overlay);
             out_ov.release = overlay.release.clone();
             out_ov.boms = overlay.boms.clone();
             out_ov.scalac_options = overlay.scalac_options.clone();
@@ -914,7 +926,8 @@ fn build_testkit_module_file(
             out_ov.compiler_plugins = overlay.compiler_plugins.clone();
             promote_dependencies(&mut out_ov.dependencies, overlay);
         }
-        if !(out_ov.release.is_none()
+        if !(out_ov.uses.is_empty()
+            && out_ov.release.is_none()
             && out_ov.boms.is_empty()
             && out_ov.dependencies.is_empty()
             && out_ov.scalac_options.is_empty()
@@ -930,6 +943,7 @@ fn build_testkit_module_file(
         name: (dir_name != testkit_name).then(|| testkit_name.to_string()),
         organization: source_raw.organization.clone(),
         extends: source_raw.extends.clone(),
+        uses: compiler_uses(source_raw),
         platforms: source_raw.platforms.clone(),
         scala: source_raw.scala.clone(),
         dependencies,
@@ -1015,6 +1029,37 @@ mod tests {
 
     fn extract_testkit(start: &Path, opts: &ExtractTestkitOptions) -> Result<ExtractTestkitReport, ConvertError> {
         extract_testkit_staged(start, opts).map(StagedTestkit::finish)
+    }
+
+    #[test]
+    fn testkit_carries_only_compiler_settings_into_the_matching_variants() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let manifest = root.join("scpm-workspace.yaml");
+        let config = "modules: [core]\nsettings: {java: {release: 17, testParallelism: 2}, strict: {scalacOptions: [-Werror]}}\n";
+        fs::write(&manifest, config).unwrap();
+        fs::create_dir(root.join("core")).unwrap();
+        let text = "scala: [3.9.0, 2.13.18]\nuse: {java: [release, testParallelism]}\nvariants:\n  '3':\n    use: {strict: [scalacOptions]}\n";
+        fs::write(root.join("core/scpm.yaml"), text).unwrap();
+        let ws = workspace::load(root).unwrap();
+        let source = ws.module("core").unwrap();
+        let raw = ws.parse_module_declarations(Path::new("core/scpm.yaml"), text).unwrap();
+        let testkit = build_testkit_module_file(&ws, source, &raw, "testkit", "testkit").unwrap();
+        let rendered = render_module_yaml_with_header(&testkit, None);
+        let reparsed: ModuleFile = serde_yaml_ng::from_str(&rendered).unwrap();
+        assert_eq!(reparsed.uses["java"], ["release"]);
+        assert_eq!(reparsed.variants["3"].uses["strict"], ["scalacOptions"]);
+        fs::create_dir(root.join("testkit")).unwrap();
+        fs::write(root.join("testkit/scpm.yaml"), rendered).unwrap();
+        fs::write(&manifest, config.replace("[core]", "[core, testkit]")).unwrap();
+        let after = workspace::load(root).unwrap();
+        let variants = &after.module("testkit").unwrap().variants;
+        assert_eq!(variants.len(), 2);
+        for v in variants {
+            assert_eq!(v.release.as_deref(), Some("17"));
+            assert!(!v.setting_sources.contains_key("testParallelism"));
+            assert_eq!(v.scalac_options.contains(&"-Werror".to_owned()), v.id.ends_with("jvm-3"));
+        }
     }
 
     #[test]

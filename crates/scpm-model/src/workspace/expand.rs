@@ -19,6 +19,7 @@ use super::{
     Ctx, DeclarationOwner, Dependency, DependencyDeclaration, Module, Scope, Variant, VersionSource,
     WorkspaceDependency, from_value, parse_file, source_suffixes, valid_module_name, variant_id, workspace_key_help,
 };
+use super::{SettingSource, settings};
 
 /// Where a module's effective `scala` came from, so errors point at the right file.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,13 +35,30 @@ enum ScalaOrigin {
 #[derive(Clone, Default)]
 struct Effective {
     value: Value,
+    /// Only consumers of named settings need ordinary key locations.
+    local_settings: Option<HashMap<String, SettingSource>>,
+    imports: settings::Values,
     origins: HashMap<&'static str, HashMap<String, DependencyDeclaration>>,
     /// Lists append across overlays. Track each occurrence rather than just the last list.
     bundle_origins: HashMap<&'static str, Vec<DependencyDeclaration>>,
 }
 
 impl Effective {
-    fn merge(&mut self, overlay: Value, file: &Path, owner: &DeclarationOwner, selector: Option<&str>) {
+    fn merge(&mut self, mut overlay: Value, file: &Path, owner: &DeclarationOwner, selector: Option<&str>) {
+        if let Some(map) = overlay.as_mapping_mut() {
+            // Select from the original declarations, never the merged lists.
+            map.remove("use");
+            if let Some(local) = &mut self.local_settings {
+                for &key in crate::config::SETTING_KEYS {
+                    // As in merge_module, plain null inherits. A tagged
+                    // !replace null explicitly clears the key.
+                    if !matches!(map.get(key), None | Some(Value::Null)) {
+                        let path = owner.key_path(selector, key).join(".");
+                        local.insert(key.into(), SettingSource { file: file.to_owned(), key: path });
+                    }
+                }
+            }
+        }
         for scope in [
             "dependencies",
             "providedDependencies",
@@ -259,7 +277,12 @@ fn expand_module(
 
     // Resolution order (design §4.4): toolchain defaults → presets → module → variants.
     let mut exp = Expansion {
-        effective: Effective { value: Value::Mapping(Default::default()), ..Default::default() },
+        effective: Effective {
+            value: Value::Mapping(Default::default()),
+            local_settings: (!typed.uses.is_empty() || typed.variants.values().any(|v| !v.uses.is_empty()))
+                .then(HashMap::new),
+            ..Default::default()
+        },
         applied: HashSet::new(),
         variants: Vec::new(),
         scala_origin: None,
@@ -282,6 +305,9 @@ fn expand_module(
     }
     exp.effective.merge(own, &file, &DeclarationOwner::Module, None);
     exp.add_variants(own_variants, DeclarationOwner::Module);
+    if let Err(d) = settings::select(&ctx.settings, &typed.uses, &file, "", &mut exp.effective.imports) {
+        diags.push(d);
+    }
     if !diags.is_empty() {
         diags.dedup();
         return Err(diags);
@@ -346,6 +372,18 @@ fn expand_module(
             for entry in &mut exp.variants {
                 if entry.selector.matches(platform, scala.as_ref()) {
                     entry.matched = true;
+                    if let Some(variant) = typed.variants.get(&entry.key)
+                        && !variant.uses.is_empty()
+                        && let Err(d) = settings::select(
+                            &ctx.settings,
+                            &variant.uses,
+                            &file,
+                            &format!("variants.{}.", entry.key),
+                            &mut effective.imports,
+                        )
+                    {
+                        diags.push(d);
+                    }
                     for (owner, overlay) in &entry.overlays {
                         let source = match owner {
                             DeclarationOwner::Preset(name) => ctx.setting_path(&format!("presets.{name}")),
@@ -354,6 +392,19 @@ fn expand_module(
                         effective.merge(overlay.clone(), source, owner, Some(&entry.key));
                     }
                 }
+            }
+            // Apply imports after every matching selector has contributed its
+            // declarations, so no overlay can shadow or append to a selection.
+            for (key, imported) in &effective.imports {
+                if let Some(local) = effective.local_settings.as_ref().and_then(|map| map.get(key)) {
+                    diags.push(settings::conflict(key, local, &imported.source));
+                    continue;
+                }
+                effective
+                    .value
+                    .as_mapping_mut()
+                    .expect("module mapping")
+                    .insert(key.as_str().into(), (*imported.value).clone());
             }
             match from_value::<ModuleFile>(&effective.value, &file)
                 .and_then(|cfg| build_variant(ctx, &name, rel_dir, &file, id, platform, scala.clone(), cfg, &effective))
@@ -634,8 +685,9 @@ fn build_variant(
             );
         }
     }
-    // The module's own directories were checked as written; any that leave the workspace here
-    // came from a preset, which can't know the module's depth.
+    let setting_sources: indexmap::IndexMap<_, _> =
+        effective.imports.iter().map(|(key, value)| (key.clone(), value.chain(key, &ctx.settings))).collect();
+    // Presets and shared settings only know their path depth at the consumer.
     let depth = depth_of(rel_dir);
     let dir_lists = [
         ("sources", &cfg.sources),
@@ -645,6 +697,15 @@ fn build_variant(
     ];
     for (key, list) in dir_lists {
         for dir in list.iter().flatten().filter(|d| !is_absolute(d) && leaves_root(d, depth)) {
+            if let Some(source) = setting_sources.get(key).and_then(|chain| chain.last()) {
+                diags.push(
+                    Diagnostic::new(format!("`{dir}` is outside the workspace for {id}"))
+                        .in_file(&source.file)
+                        .at_key(&source.key)
+                        .with_help(INSIDE_WORKSPACE),
+                );
+                continue;
+            }
             diags.push(
                 Diagnostic::new(format!("`{dir}` (from a preset) is outside the workspace for this module"))
                     .in_file(file)
@@ -679,6 +740,7 @@ fn build_variant(
     let mut tasks = ctx.config.tasks.clone();
     tasks.extend(cfg.tasks.clone());
     let variant = Variant {
+        setting_sources,
         id,
         module: name.to_string(),
         platform,

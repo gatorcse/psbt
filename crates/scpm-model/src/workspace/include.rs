@@ -209,6 +209,7 @@ fn assign(dst: &mut WorkspaceFile, src: &mut WorkspaceFile, key: &str) {
         "catalogs" => dst.catalogs.append(&mut src.catalogs),
         "bundles" => dst.bundles.append(&mut src.bundles),
         "presets" => dst.presets.append(&mut src.presets),
+        "settings" => dst.settings.append(&mut src.settings),
         "tasks" => dst.tasks.append(&mut src.tasks),
         "pipelines" => dst.pipelines.append(&mut src.pipelines),
         "organization" => dst.organization = src.organization.take(),

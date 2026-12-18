@@ -130,12 +130,13 @@
                 "catalogs",
                 "bundles",
                 "presets",
+                "settings",
                 "tasks",
                 "pipelines"
               ]
             },
             {
-              "pattern": "^(catalogs|bundles|presets|tasks|pipelines)\\.[^.*?\\[\\]]+$"
+              "pattern": "^(catalogs|bundles|presets|settings|tasks|pipelines)\\.[^.*?\\[\\]]+$"
             }
           ]
         },
@@ -330,6 +331,13 @@
         }
       ]
     },
+    "settings": {
+      "description": "Named settings. Consumers request individual keys with `use`.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Settings"
+      }
+    },
     "sources": {
       "description": "Source directories relative to the module. Default `src/main/scala`, `src/main/java`\nplus version- and platform-specific `src/main/scala-<x>` directories that exist.",
       "type": [
@@ -411,6 +419,31 @@
     "toolchain": {
       "$ref": "#/$defs/Toolchain",
       "default": {}
+    },
+    "use": {
+      "description": "Named settings and the exact keys to copy from each.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "scalacOptions",
+            "javacOptions",
+            "release",
+            "jvmOptions",
+            "sources",
+            "resources",
+            "testSources",
+            "testResources",
+            "testParallelism",
+            "testWorkingDir",
+            "versionScheme"
+          ]
+        },
+        "minItems": 1,
+        "uniqueItems": true
+      }
     },
     "variants": {
       "description": "Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.",
@@ -876,6 +909,31 @@
             }
           ]
         },
+        "use": {
+          "description": "Named settings and the exact keys to copy from each.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "scalacOptions",
+                "javacOptions",
+                "release",
+                "jvmOptions",
+                "sources",
+                "resources",
+                "testSources",
+                "testResources",
+                "testParallelism",
+                "testWorkingDir",
+                "versionScheme"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
         "variants": {
           "description": "Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.",
           "type": "object",
@@ -1092,6 +1150,140 @@
         "id",
         "url"
       ]
+    },
+    "Settings": {
+      "description": "A closed set of shareable options. An explicit empty list provides a key.\nAn absent key never becomes selectable through a module default.",
+      "type": "object",
+      "properties": {
+        "javacOptions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "jvmOptions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "release": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Ver"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "resources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "scalacOptions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "testParallelism": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "maximum": 2147483647,
+          "minimum": 1
+        },
+        "testResources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "testSources": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "testWorkingDir": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TestWorkingDir"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "use": {
+          "description": "Named settings and the exact keys to copy from each.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": [
+                "scalacOptions",
+                "javacOptions",
+                "release",
+                "jvmOptions",
+                "sources",
+                "resources",
+                "testSources",
+                "testResources",
+                "testParallelism",
+                "testWorkingDir",
+                "versionScheme"
+              ]
+            },
+            "minItems": 1,
+            "uniqueItems": true
+          }
+        },
+        "versionScheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
     },
     "SingleModuleIde": {
       "description": "IDE settings: the workspace's (`metals`, `idea`, `semanticdb`) and the module's (`primary`).",

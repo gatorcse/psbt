@@ -281,6 +281,13 @@ pub(super) enum Kind {
     Variant,
 }
 
+pub(super) fn check_test_parallelism(value: Option<u32>) -> Option<Diagnostic> {
+    value.is_some_and(|n| n == 0 || n > i32::MAX as u32).then(|| {
+        Diagnostic::new(format!("`testParallelism` must be between 1 and {}", i32::MAX))
+            .with_help("use `1` for sequential suites or a higher integer for concurrent suites")
+    })
+}
+
 /// Checks on a module file, a preset, or a `variants` entry, as written. Keys are prefixed with
 /// `prefix` (e.g. `presets.library.`); the caller sets the file. `depth` is the number of
 /// directories between the workspace root and the module (unknown for presets).
@@ -308,6 +315,12 @@ pub(super) fn module_checks(
                 }
             }
         }
+    }
+    if depth.is_none() && !m.uses.is_empty() {
+        out.push(
+            Diagnostic::new("presets cannot select settings. Put `use` on the consuming module or variant")
+                .at_key(at("use")),
+        );
     }
     if kind == Kind::Preset && m.name.is_some() {
         out.push(Diagnostic::new("presets cannot set `name`").at_key(at("name")));
@@ -339,12 +352,8 @@ pub(super) fn module_checks(
     if !m.generated_sources.is_empty() {
         out.push(not_supported(at("generatedSources"), "`generatedSources`", 3));
     }
-    if m.test_parallelism.is_some_and(|n| n == 0 || n > i32::MAX as u32) {
-        out.push(
-            Diagnostic::new(format!("`testParallelism` must be between 1 and {}", i32::MAX))
-                .at_key(at("testParallelism"))
-                .with_help("use `1` for sequential suites or a higher integer for concurrent suites"),
-        );
+    if let Some(d) = check_test_parallelism(m.test_parallelism) {
+        out.push(d.at_key(at("testParallelism")));
     }
     for key in m.boms.keys() {
         if let Err(e) = Coord::parse(key) {
@@ -383,7 +392,7 @@ pub(super) fn module_checks(
 /// Source and resource directories are relative to the module and may point anywhere inside the
 /// workspace (`../shared` is a common sbt layout), but not outside it. With `depth` unknown (a
 /// preset), only absolute paths are rejected.
-fn check_source_dir(dir: &str, depth: Option<usize>) -> Option<Diagnostic> {
+pub(super) fn check_source_dir(dir: &str, depth: Option<usize>) -> Option<Diagnostic> {
     if is_absolute(dir) {
         return Some(
             Diagnostic::new(format!("`{dir}` is an absolute path"))

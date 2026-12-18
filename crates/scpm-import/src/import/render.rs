@@ -98,6 +98,7 @@ fn render_module_sections(m: &ModuleFile, single_ws: Option<&WorkspacePlan>) -> 
     if !m.extends.is_empty() {
         header_lines.push_str(&render_string_list("extends", &m.extends, 0));
     }
+    header_lines.push_str(&render_uses(m, 0));
     if !m.platforms.is_empty() {
         let plats: Vec<String> = m
             .platforms
@@ -215,9 +216,20 @@ fn render_module_sections(m: &ModuleFile, single_ws: Option<&WorkspacePlan>) -> 
     sections
 }
 
+fn render_uses(m: &ModuleFile, indent: usize) -> String {
+    if m.uses.is_empty() {
+        return String::new();
+    }
+    let mut s = format!("{}use:\n", " ".repeat(indent));
+    for (name, keys) in &m.uses {
+        s.push_str(&render_string_list(&yaml_key(name), keys, indent + 2));
+    }
+    s
+}
+
 fn render_variant_overlay(m: &ModuleFile, indent: usize) -> String {
     let pad = " ".repeat(indent);
-    let mut s = String::new();
+    let mut s = render_uses(m, indent);
     if let Some(rel) = &m.release {
         let _ = writeln!(s, "{pad}release: {}", yaml_ver(rel));
     }

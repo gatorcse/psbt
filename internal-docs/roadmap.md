@@ -4,7 +4,7 @@
 > - **`scpm` owns:** workspace & cross-variant dependency graph, universal `scpm-lock.yaml`, dependency management, compilation via the shared Zinc daemon, forked test execution, declarative per-module code `generators:`, publishing/MiMa, IDE/agent bridges (`mbt.json`, `.idea`, BSP, MCP), and stable `--json` metadata.
 > - **`mise` owns:** tool provisioning (JDKs, `scpm`, `scalafmt`, `scalafix`, polyglot tools) and repo-wide multi-tool workflows (`fmt` → `lint` → `scpm ci`).
 
-Workspace configuration ownership is tracked in [#195](https://github.com/gatorcse/psbt/issues/195). [Root file delegation](../docs/configuration/workspace.md#include) covers #197. Named settings composition is a separate step in #198.
+Workspace configuration ownership is tracked in [#195](https://github.com/gatorcse/psbt/issues/195). [Root file delegation](../docs/configuration/workspace.md#include) covers #197. [Named settings](../docs/configuration/workspace.md#settings) and [explicit module and variant selections](../docs/configuration/module.md#use) cover #198.
 
 Each phase must be useful on its own and has an explicit exit criterion. Rough sizes assume
 one to two people.

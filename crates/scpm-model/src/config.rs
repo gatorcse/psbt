@@ -57,6 +57,7 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
     "bundles",
     "overrides",
     "presets",
+    "settings",
     "pipelines",
     "pipelineBase",
     "policy",
@@ -69,7 +70,7 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
 pub const WORKSPACE_IDE_KEYS: &[&str] = &["metals", "idea", "semanticdb"];
 
 /// Complete named entries can also be delegated independently.
-pub(crate) const NAMED_SETTINGS: &[&str] = &["catalogs", "bundles", "presets", "tasks", "pipelines"];
+pub(crate) const NAMED_SETTINGS: &[&str] = &["catalogs", "bundles", "presets", "settings", "tasks", "pipelines"];
 pub(crate) const WHOLE_SETTINGS: &[&str] = &[
     "organization",
     "toolchain",
@@ -143,6 +144,9 @@ pub struct WorkspaceFile {
     /// Named fragments that modules merge in with `extends:`.
     #[serde(default)]
     pub presets: IndexMap<String, ModuleFile>,
+    /// Named settings. Consumers request individual keys with `use`.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub settings: IndexMap<String, Settings>,
     /// Task defaults inherited by every module.
     #[serde(default)]
     pub tasks: IndexMap<String, TaskDef>,
@@ -420,6 +424,67 @@ pub struct Versioning {
     pub max_bump: Option<String>,
 }
 
+/// Explicit selection by settings name, in declaration order.
+pub type SettingsUse = IndexMap<String, Vec<String>>;
+
+pub(crate) const SETTING_KEYS: &[&str] = &[
+    "scalacOptions",
+    "javacOptions",
+    "release",
+    "jvmOptions",
+    "sources",
+    "resources",
+    "testSources",
+    "testResources",
+    "testParallelism",
+    "testWorkingDir",
+    "versionScheme",
+];
+
+fn use_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": { "type": "string", "enum": SETTING_KEYS }
+        }
+    })
+}
+
+/// A closed set of shareable options. An explicit empty list provides a key.
+/// An absent key never becomes selectable through a module default.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Settings {
+    /// Named settings and the exact keys to copy from each.
+    #[serde(default, rename = "use", skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "use_schema")]
+    pub uses: SettingsUse,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scalac_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub javac_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<Ver>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jvm_options: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_sources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_resources: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 1, max = 2_147_483_647))]
+    pub test_parallelism: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_working_dir: Option<TestWorkingDir>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_scheme: Option<VersionScheme>,
+}
+
 /// `scpm.yaml`: one module. Also the shape of presets and of `variants` overrides.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -437,6 +502,10 @@ pub struct ModuleFile {
     /// Presets to merge in, in order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extends: Vec<String>,
+    /// Named settings and the exact keys to copy from each.
+    #[serde(default, rename = "use", skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "use_schema")]
+    pub uses: SettingsUse,
     /// Defaults to `[jvm]`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub platforms: Vec<Platform>,
@@ -720,10 +789,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_selections_offer_exactly_the_shareable_fields() {
+        let schema = serde_json::to_value(schemars::schema_for!(Settings)).unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props.len(), SETTING_KEYS.len() + 1);
+        for key in SETTING_KEYS {
+            assert!(props.contains_key(*key), "{key}");
+        }
+        let keys = &props["use"]["additionalProperties"];
+        assert_eq!(keys["items"]["enum"], serde_json::json!(SETTING_KEYS));
+        assert_eq!(keys["uniqueItems"], true);
+        assert_eq!(keys["minItems"], 1);
+    }
+
+    #[test]
     fn the_single_module_schema_has_both_files_keys() {
         let schema = serde_json::to_value(single_module_schema()).unwrap();
         let props = schema["properties"].as_object().unwrap();
-        for key in ["name", "dependencies", "catalog", "bundles", "repositories", "toolchain", "lock", "presets"] {
+        for key in [
+            "name",
+            "dependencies",
+            "catalog",
+            "bundles",
+            "repositories",
+            "toolchain",
+            "lock",
+            "presets",
+            "settings",
+            "use",
+        ] {
             assert!(props.contains_key(key), "{key}");
         }
         assert!(!props.contains_key("modules"));

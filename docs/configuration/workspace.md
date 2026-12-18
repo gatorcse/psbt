@@ -37,7 +37,7 @@ ide:
 | `catalog` | map&lt;string, string \| integer&gt; | `{}` | The default catalog, referenced as `catalog:`. |
 | `catalogs` | map&lt;string, map&lt;string, string \| integer&gt;&gt; | `{}` | Named catalogs, referenced as `catalog:<name>`. |
 | `ide` | WorkspaceIde | — | IDE project files that a non-frozen `scpm install` keeps up to date (design §10). |
-| `include` | map&lt;string, (`organization` \| `toolchain` \| `repositories` \| `catalog` \| `boms` \| `overrides` \| `pipelineBase` \| `policy` \| `versioning` \| `testWorkingDir` \| `lock` \| `ide` \| `catalogs` \| `bundles` \| `presets` \| `tasks` \| `pipelines` \| any)[]&gt; | — | Local files and the complete workspace keys or named entries they own. Paths are relative to the root manifest. Includes cannot be nested. |
+| `include` | map&lt;string, (`organization` \| `toolchain` \| `repositories` \| `catalog` \| `boms` \| `overrides` \| `pipelineBase` \| `policy` \| `versioning` \| `testWorkingDir` \| `lock` \| `ide` \| `catalogs` \| `bundles` \| `presets` \| `settings` \| `tasks` \| `pipelines` \| any)[]&gt; | — | Local files and the complete workspace keys or named entries they own. Paths are relative to the root manifest. Includes cannot be nested. |
 | `lock` | LockSettings | `{}` | — |
 | `modules` | string[] | `[]` | Globs of module directories (each containing `scpm.yaml`). `!` excludes. |
 | `organization` | string | — | Default organization (groupId) for modules. |
@@ -48,11 +48,42 @@ ide:
 | `presets` | map&lt;string, ModuleFile&gt; | `{}` | Named fragments that modules merge in with `extends:`. |
 | `repositories` | (`central` \| RepositoryDef)[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
 | `scpm` | string \| integer | — | <Badge type="warning" text="Planned (Phase 3)" /> Pinned scpm version. |
+| `settings` | map&lt;string, Settings&gt; | — | Named settings. Consumers request individual keys with `use`. |
 | `tasks` | map&lt;string, TaskDef&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> Task defaults inherited by every module. |
 | `testWorkingDir` | `module` \| `workspace` | — | Default working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). Modules and variants may override. |
 | `toolchain` | Toolchain | `{}` | — |
 | `versioning` | Versioning | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 <!-- END:SCHEMA:workspace-top -->
+
+## `settings`
+
+Define reusable groups of module settings by name. Each [`use`](/configuration/module#use) selects the keys to share. Here `common` tracks the release from `base` and supplies its own Java compiler options. Changing `base.jvmOptions` has no effect on `common`.
+
+```yaml
+# scpm-workspace.yaml
+settings:
+  base:
+    release: 17
+    jvmOptions: [-Xmx1g]
+  common:
+    use:
+      base: [release]
+    javacOptions: [-Xlint]
+  scala2:
+    scalacOptions: [-deprecation, -Xfatal-warnings]
+  scala3:
+    scalacOptions: [-deprecation, -Werror]
+```
+
+A group can provide the following keys.
+
+- Compiler and runtime options include `release`, `scalacOptions`, `javacOptions` and `jvmOptions`.
+- Layout keys include `sources`, `resources`, `testSources` and `testResources`. Paths are relative to each module that uses them.
+- Other supported keys are `testParallelism`, `testWorkingDir` and `versionScheme`.
+
+Keep `mainClass`, module identity and variants on the module. Use [bundles](/guide/dependencies#dependency-bundles) for shared dependencies. scpm validates every group, including unused groups, and rejects cycles and duplicate providers.
+
+To move `scala3` to a separate file, remove its definition from the root and add `include: {./config/compiler.yaml: [settings.scala3]}` there. Put the definition under `settings` in the delegated file. Modules continue to use the name `scala3`.
 
 ## `include`
 
@@ -94,7 +125,7 @@ catalogs:
 
 In a single-module project put `include` in `scpm.yaml`. Paths always start at the root manifest's directory. Use local files with forward slashes. Absolute paths, URLs, `..`, globs, symlinks and nested includes are rejected.
 
-- `$schema`, `scpm`, `modules` and `include` stay in the root. Delegate any other workspace key as a whole. For `catalogs`, `bundles`, `presets`, `tasks` and `pipelines`, you can also delegate one complete named entry. A pin inside a catalog cannot be delegated individually.
+- `$schema`, `scpm`, `modules` and `include` stay in the root. Delegate any other workspace key as a whole. For `catalogs`, `bundles`, `settings`, `presets`, `tasks` and `pipelines`, you can also delegate one complete named entry. A pin inside a catalog cannot be delegated individually.
 - Only the root can declare `$schema`. Included files omit it. A module manifest cannot also serve as an included file.
 - In a single-module project keep `ide.primary` in `scpm.yaml`. A delegated `ide` can supply the workspace options `metals`, `idea` and `semanticdb`.
 - Each declaration has one owner. Delegating `catalogs` and `catalogs.legacy` together is an error. Inline siblings such as `catalogs.current` can coexist with a delegated `catalogs.legacy`.

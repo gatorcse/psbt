@@ -54,10 +54,35 @@ Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
 | `testWorkingDir` | `module` \| `workspace` | — | Working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). |
+| `use` | map&lt;string, (`scalacOptions` \| `javacOptions` \| `release` \| `jvmOptions` \| `sources` \| `resources` \| `testSources` \| `testResources` \| `testParallelism` \| `testWorkingDir` \| `versionScheme`)[]&gt; | — | Named settings and the exact keys to copy from each. |
 | `variants` | map&lt;string, #&gt; | — | Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`. |
 | `version` | string \| integer | — | — |
 | `versionScheme` | `early-semver` \| `semver-spec` \| `pvp` \| `strict` \| `always` | — | <Badge type="warning" text="Planned (Phase 3 / 4)" /> — |
 <!-- END:SCHEMA:module-top -->
+
+## `use`
+
+Choose individual keys from [workspace settings](/configuration/workspace#settings). With the groups defined in the workspace example, this module shares a Java release and selects Scala compiler options independently for each Scala version.
+
+```yaml
+# scpm.yaml
+scala: [2.13.16, 3.9.0]
+use:
+  common: [release, javacOptions]
+variants:
+  '2.13':
+    use:
+      scala2: [scalacOptions]
+  '3':
+    use:
+      scala3: [scalacOptions]
+```
+
+Each selection takes the entire value, including a complete list. Changes to selected values propagate to consumers. Adding another key to `common` requires an explicit selection before it affects this module. Use a group name and a nonempty list of keys. Paths, wildcards, missing keys and unknown names are errors.
+
+For each effective variant, only one provider can supply a selected key. For example, to experiment with local `javacOptions`, remove `javacOptions` from the selection above and declare it locally. The module still tracks `release`. The same rule applies to overlapping variants and to keys supplied by `extends`. Existing presets keep their merge behavior and cannot contain `use`.
+
+In a single-module project, define `settings` and `use` in the same `scpm.yaml`. Run [`scpm config`](/cli/config) to see the source of each selected value.
 
 ## Detailed dependency object (`DepDetails`)
 

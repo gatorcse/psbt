@@ -207,6 +207,8 @@ The explicitness concern ("A depends on B, here are all my projects") is kept tw
 
 **Delegated workspace declarations (#197).** The root `include` map assigns complete keys or named entries to local files. Each declaration has a single owner. Files are independently parsed and validated before expansion. Ownership paths are workspace-relative and appear in `config explain`. The same reads feed transaction snapshots, proposed edits and BSP invalidation. Lock identity depends on effective inputs, independent of file ownership. See [the include reference](../docs/configuration/workspace.md#include) for constraints and examples.
 
+**Named settings (#198).** The workspace loader validates the settings graph once and resolves each explicit `use` selection per variant. It checks for collisions with local and preset declarations before copying complete values. Source chains in `settingSources` record each selection and the definition, including delegated files. Equivalent inline and shared values produce the same lock inputs. See [module selections](../docs/configuration/module.md#use).
+
 **Single-module projects.** A lone `scpm.yaml` with no workspace file is a valid single-module project, just as a lone `package.json` is, with sources in `src/main/scala` and `src/test/scala` as sbt lays out a single project. Its `scpm.yaml` holds the workspace settings too:
 
 - Every workspace key except `modules` may appear in it (`catalog`, `catalogs`, `repositories`, `toolchain`, `lock`, `overrides`, `presets`, `policy`, …). `modules:` there is an error whose help points at `scpm convert workspace`.
