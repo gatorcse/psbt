@@ -151,6 +151,29 @@ pub(super) fn remove(
     Ok(())
 }
 
+pub(super) fn eject(
+    start: &Path,
+    filter: Vec<String>,
+    json: bool,
+    args: super::args::EjectArgs,
+) -> Result<(), Failure> {
+    let opts = scpm_api::deps::EjectOptions {
+        dependencies: args.dependencies,
+        filter,
+        scope: if args.compile { Some(scpm_api::deps::DepScope::Compile) } else { args.scope.into_scope() },
+        no_install: args.no_install,
+        dry_run: args.dry_run,
+        cancel: None,
+    };
+    let report = scpm_api::deps::eject(start, &opts)?;
+    if json {
+        render::print_json(&report)?;
+    } else {
+        render::print_eject(&report)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update(
     start: &Path,

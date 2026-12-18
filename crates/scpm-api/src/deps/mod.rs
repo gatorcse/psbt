@@ -8,6 +8,7 @@
 mod add;
 mod convert;
 mod dedupe;
+mod eject;
 mod outdated;
 mod ownership;
 mod remove;
@@ -17,6 +18,7 @@ mod update;
 
 pub use add::{AddChange, AddOptions, AddReport, add};
 pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
+pub use eject::{EjectChange, EjectOptions, EjectReport, eject};
 pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated};
 pub use remove::{RemoveChange, RemoveOptions, RemoveReport, remove};
 pub use update::{UpdateChange, UpdateOptions, UpdateReport, update};

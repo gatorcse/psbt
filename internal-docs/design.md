@@ -1044,6 +1044,7 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - A corrupt or merge-conflicted lock is re-locked from scratch (with a warning); with `--frozen` (and so in CI) it is an error suggesting to resolve the conflict, or to re-create the lock locally with a non-frozen `scpm install` and commit it.
 - `scpm compile|test|run` — locally, a stale lock is installed first (aube-style install-before-run) and scpm prints what changed. With `CI=true` or `--frozen`, a stale lock is an error.
 - `scpm ci` — `scpm install --frozen`, then `compile` and `test` over the whole workspace (or the `-F` selection), on a foreground worker; from Phase 3, `scpm install --frozen` then `scpm pipeline`.
+- `scpm eject -F <module> <coordinate>[@<version>]` replaces a direct catalog reference with an exact module-local pin. A shared catalog stays unchanged.
 - `scpm update [selector]` — update exact versions in manifests/catalogs (defaulting to binary-compatible bumps per `versionScheme`) and re-lock.
 - `scpm outdated` — list newer versions.
 - `scpm why <coord>` — explain why a coordinate is on the classpath. It queries `rustier` in-process: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and computes the dependency graph on the system explained, printing each chain from a direct dependency (and which variant declared it), plus any evictions. If the artifact is on the classpath but no chain is found, it says so.

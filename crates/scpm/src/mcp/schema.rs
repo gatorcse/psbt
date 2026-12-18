@@ -120,6 +120,15 @@ pub(super) fn tools() -> Value {
              "dryRun": {"type": "boolean", "description": "Preview edits without modifying files"}
          }), json!(["dependencies"])),
          "annotations": write_destructive},
+        {"name": "eject", "description": "Replace direct catalog references with exact module-local pins. Select targets explicitly in multi-module workspaces.",
+         "inputSchema": schema(json!({
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates as declared, optionally followed by @VERSION"},
+             "targets": {"type": "array", "items": {"type": "string"}, "description": "Module or variant selectors. Required in multi-module workspaces."},
+             "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Required for coordinates used in multiple scopes"},
+             "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
+             "dryRun": {"type": "boolean", "description": "Preview ownership changes without writing files"}
+         }), json!(["dependencies"])),
+         "annotations": write_destructive},
         {"name": "update", "description": "Update exact dependency versions within versionScheme compatibility bounds and re-lock.",
          "inputSchema": schema(json!({
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Mix automatic updates (`org::name`) and exact pins (`org::name:version`) for different dependencies. Omit to update all."},

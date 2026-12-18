@@ -367,6 +367,35 @@ pub(super) fn print_remove(report: &scpm_api::deps::RemoveReport) -> io::Result<
     out.flush()
 }
 
+pub(super) fn print_eject(report: &scpm_api::deps::EjectReport) -> io::Result<()> {
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let mut out = io::stdout().lock();
+    if report.changes.is_empty() {
+        writeln!(out, "No catalog references to eject")?;
+    }
+    let prefix = if report.dry_run { "Would eject" } else { "Ejected" };
+    for c in &report.changes {
+        writeln!(
+            out,
+            "{prefix} {} from catalog {} ({}) → local pin {} in {} at {} for {} ({})",
+            c.coord,
+            c.catalog,
+            c.from,
+            c.to,
+            c.file,
+            c.path.join("."),
+            c.module,
+            c.variants.join(", ")
+        )?;
+    }
+    if let Some(s) = &report.install {
+        print_deps_install_line(&mut out, s)?;
+    }
+    out.flush()
+}
+
 pub(super) fn print_update(report: &scpm_api::deps::UpdateReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");

@@ -98,9 +98,11 @@ impl EditPlan {
         if changes.is_empty() {
             return Ok(());
         }
-        let proposed =
-            workspace::reload_from(ws, |path| self.text(path).map(str::to_owned).map_err(std::io::Error::other))?;
-        ownership::verify_versions(ws, &proposed, changes)
+        ownership::verify_versions(ws, &self.proposed(ws)?, changes)
+    }
+
+    pub(super) fn proposed(&self, ws: &Workspace) -> Result<Workspace, DepsError> {
+        Ok(workspace::reload_from(ws, |path| self.text(path).map(str::to_owned).map_err(std::io::Error::other))?)
     }
 
     pub(super) fn commit(
@@ -123,6 +125,19 @@ impl EditPlan {
         cancel: Option<&AtomicBool>,
         changes: &[UpdateChange],
     ) -> Result<CommitResult, DepsError> {
+        self.commit_checked(workspace, no_install, cancel, |ws| {
+            if changes.is_empty() { Ok(()) } else { ownership::verify_versions(workspace, ws, changes) }
+        })
+    }
+
+    /// Check the operation's postcondition again after publication, before installation.
+    pub(super) fn commit_checked(
+        self,
+        workspace: &Workspace,
+        no_install: bool,
+        cancel: Option<&AtomicBool>,
+        verify: impl FnOnce(&Workspace) -> Result<(), DepsError>,
+    ) -> Result<CommitResult, DepsError> {
         check_cancelled(cancel)?;
         let ws_root = &workspace.root;
         let guard = InstallGuard::acquire(ws_root, cancel)?;
@@ -139,9 +154,7 @@ impl EditPlan {
             }
             check_cancelled(cancel)?;
             let ws = workspace::load(ws_root)?;
-            if !changes.is_empty() {
-                ownership::verify_versions(workspace, &ws, changes)?;
-            }
+            verify(&ws)?;
             let graph = Graph::build(&ws)?;
             check_cancelled(cancel)?;
             if no_install {

@@ -63,6 +63,7 @@ export const sidebar: DefaultTheme.Sidebar = [
       { text: 'scpm install', link: '/cli/install' },
       { text: 'scpm add', link: '/cli/add' },
       { text: 'scpm remove', link: '/cli/remove' },
+      { text: 'scpm eject', link: '/cli/eject' },
       { text: 'scpm update', link: '/cli/update' },
       { text: 'scpm outdated', link: '/cli/outdated' },
       { text: 'scpm dedupe', link: '/cli/dedupe' },
