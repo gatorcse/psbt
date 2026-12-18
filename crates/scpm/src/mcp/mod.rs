@@ -91,27 +91,9 @@ impl From<crate::deps::DepsError> for ToolError {
     }
 }
 
-impl From<scpm_model::diag::Diagnostics> for ToolError {
-    fn from(e: scpm_model::diag::Diagnostics) -> Self {
-        CommandError::from(e).into()
-    }
-}
-
-impl From<scpm_model::filter::FilterError> for ToolError {
-    fn from(e: scpm_model::filter::FilterError) -> Self {
-        Self::usage(e.to_string())
-    }
-}
-
 impl From<scpm_api::InstallError> for ToolError {
     fn from(e: scpm_api::InstallError) -> Self {
         CommandError::from(e).into()
-    }
-}
-
-impl From<scpm_resolve::install::InstallError> for ToolError {
-    fn from(e: scpm_resolve::install::InstallError) -> Self {
-        scpm_api::InstallError::from(e).into()
     }
 }
 

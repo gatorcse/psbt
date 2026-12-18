@@ -18,6 +18,8 @@ scpm-jvm.workspace = true
 scpm-model.workspace = true
 scpm-resolve.workspace = true
 
+indexmap.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

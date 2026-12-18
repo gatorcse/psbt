@@ -1,0 +1,78 @@
+//! Output operations on an already loaded workspace (including a BSP server snapshot).
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use scpm_build::{compile, output};
+use scpm_model::out_layout::VariantOut;
+use scpm_model::workspace::Workspace;
+
+use crate::{CommandError, Diagnostic, compile_error};
+
+#[derive(Debug, Clone, Copy)]
+pub struct OutputTarget<'a> {
+    pub variant: &'a str,
+    pub test: bool,
+}
+
+pub fn cached_diagnostics(ws: &Workspace, target: OutputTarget<'_>) -> Vec<Diagnostic> {
+    let Some(v) = ws.variant(target.variant) else { return Vec::new() };
+    output::read_cached_diagnostics(&VariantOut::new(&ws.root, &v.id), target.test)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CleanOutcome {
+    CancelledBeforeStart,
+    Cancelled,
+    Finished { failures: Vec<String> },
+}
+
+/// Validate the complete request before removing anything. On I/O errors continue
+/// with other targets, returning all failed paths to the client.
+pub fn clean(
+    ws: &Workspace,
+    targets: &[OutputTarget<'_>],
+    cancelled: &AtomicBool,
+) -> Result<CleanOutcome, CommandError> {
+    if cancelled.load(Ordering::SeqCst) {
+        return Ok(CleanOutcome::CancelledBeforeStart);
+    }
+    for target in targets {
+        if ws.variant(target.variant).is_none() {
+            return Err(CommandError::usage(format!("unknown target `{}`", target.variant)));
+        }
+    }
+    let Some(_lock) = compile::workspace_lock_unless(&ws.root, cancelled).map_err(compile_error)? else {
+        return Ok(CleanOutcome::CancelledBeforeStart);
+    };
+    let mut failures = Vec::new();
+    for target in targets {
+        let out = VariantOut::new(&ws.root, target.variant);
+        match output::clean_target(&out, target.test, Some(cancelled)) {
+            output::CleanOutcome::Cancelled => return Ok(CleanOutcome::Cancelled),
+            output::CleanOutcome::Done(errors) => failures.extend(errors),
+        }
+    }
+    Ok(CleanOutcome::Finished { failures })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn cleanup_checks_every_target_before_deleting_any_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: none\n").unwrap();
+        let ws = scpm_model::workspace::load(dir.path()).unwrap();
+        let good = OutputTarget { variant: "demo@jvm", test: false };
+        let bad = OutputTarget { variant: "absent@jvm", test: false };
+        let out = VariantOut::new(&ws.root, good.variant);
+        fs::create_dir_all(out.dir()).unwrap();
+        fs::write(out.fingerprint(), "keep").unwrap();
+        assert_eq!(clean(&ws, &[good, bad], &AtomicBool::new(false)).unwrap_err().kind, crate::ErrorKind::Usage);
+        assert_eq!(clean(&ws, &[good], &AtomicBool::new(true)).unwrap(), CleanOutcome::CancelledBeforeStart);
+        assert!(out.fingerprint().exists());
+        assert_eq!(clean(&ws, &[good], &AtomicBool::new(false)).unwrap(), CleanOutcome::Finished { failures: vec![] });
+        assert!(!out.fingerprint().exists());
+    }
+}

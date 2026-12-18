@@ -4,17 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
+use scpm_api::query::{self, ClasspathRequest, IdeRefresh, Selection, WhyRequest};
 use scpm_api::{BuildPlan, BuildRequest, CommandError, compile_error};
 use scpm_build::compile;
 use scpm_build::report::{Event, TaskStatus};
 use scpm_build::session::BuildSession;
 use scpm_build::testing::{self, CancelToken};
 use scpm_build::toolchain::Toolchain;
-use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ClasspathKind;
-use scpm_model::workspace::{self, Workspace};
-use scpm_resolve::install;
 
 use super::protocol::send_message;
 use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError};
@@ -35,6 +32,19 @@ impl From<scpm_api::PreparationError> for ToolError {
         add_build_messages(&mut doc, &failure.warnings, failure.test_dep_notice);
         ToolError { partial: Some(doc), ..error.into() }
     }
+}
+
+impl From<Box<query::QueryFailure>> for ToolError {
+    fn from(failure: Box<query::QueryFailure>) -> Self {
+        failure.error.into()
+    }
+}
+
+fn with_warnings(mut doc: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        doc["warnings"] = json!(warnings);
+    }
+    doc
 }
 
 impl Server {
@@ -66,56 +76,20 @@ impl Server {
         }
     }
 
-    fn load(&self) -> Result<(Workspace, Graph), ToolError> {
-        let ws = workspace::load(&self.start)?;
-        let graph = Graph::build(&ws)?;
-        Ok((ws, graph))
-    }
-
-    fn select(&self, ws: &Workspace, graph: &Graph, args: &Value) -> Result<BTreeSet<String>, ToolError> {
-        let selectors = string_array(args, "targets");
-        let here = self.start.canonicalize()?;
-        Ok(filter::select(ws, graph, &selectors, &here)?)
-    }
-
     pub(super) fn ls(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let variants: Vec<Value> = ws
-            .modules
-            .iter()
-            .flat_map(|m| {
-                m.variants.iter().filter(|v| selected.contains(&v.id)).map(move |v| json!({"id": v.id, "dir": m.dir}))
-            })
-            .collect();
-        let mut doc = json!({ "variants": variants });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::list(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        let variants: Vec<_> = result.value.into_iter().map(|v| json!({"id":v.id,"dir":v.dir})).collect();
+        Ok(with_warnings(json!({"variants":variants}), result.messages.warnings))
     }
 
     fn graph(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let order: Vec<&String> = graph.order.iter().filter(|id| selected.contains(*id)).collect();
-        let edges: Vec<_> =
-            graph.edges.iter().filter(|e| selected.contains(&e.from) && selected.contains(&e.to)).collect();
-        let mut doc = json!({"order": order, "edges": edges});
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::graph(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        Ok(with_warnings(serde_json::to_value(result.value)?, result.messages.warnings))
     }
 
     fn config(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let mut doc = json!({ "variants": ws.variants().filter(|v| selected.contains(&v.id)).collect::<Vec<_>>() });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::config(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        Ok(with_warnings(json!({"variants":result.value}), result.messages.warnings))
     }
 
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
@@ -267,30 +241,25 @@ impl Server {
     }
 
     fn why(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let artifact = args["artifact"].as_str().unwrap_or_default();
-        let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let installed = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
-        let mut report = crate::why::why(&ws, &graph, &installed.lock, artifact, &selected, false)?;
-        report.notices.extend(installed.outside_note);
-        report.warnings.splice(0..0, ws.warnings);
-        Ok(serde_json::to_value(report)?)
+        let request = WhyRequest {
+            artifact: args["artifact"].as_str().unwrap_or_default(),
+            selectors: &string_array(args, "targets"),
+            system: None,
+        };
+        Ok(serde_json::to_value(query::why(&self.start, request)?.value)?)
     }
 
     fn classpath(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let target = args["target"].as_str().unwrap_or_default();
-        let selected = filter::select(&ws, &graph, &[target.to_string()], &self.start.canonicalize()?)?;
-        let [id] = selected.iter().collect::<Vec<_>>()[..] else {
-            return Err(ToolError::usage(format!("`{target}` matches {} variants; name one", selected.len())));
+        let request = ClasspathRequest {
+            target: args["target"].as_str().unwrap_or_default(),
+            kind: args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?,
+            filter: &[],
+            frozen: false,
+            system: None,
+            refresh: IdeRefresh::Skip,
         };
-        let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?;
-        let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
-        let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::classpath(&self.start, request)?;
+        Ok(with_warnings(json!({"paths":result.value}), result.messages.warnings))
     }
 
     fn add_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {

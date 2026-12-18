@@ -97,11 +97,6 @@ pub fn ensure_without_restore(
     install::ensure_without_restore(ws, graph, frozen, system, jdk::host(), &worker::boot_specs())
 }
 
-/// Compatibility wrapper for [`VariantOut::classes`] (`.scpm/out/<id>/classes`).
-pub fn classes_dir(root: &Path, id: &str) -> PathBuf {
-    VariantOut::new(root, id).classes()
-}
-
 pub struct Toolchain<'a> {
     pub ws: &'a Workspace,
     pub lock: &'a ProjectedLock,

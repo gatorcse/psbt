@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use scpm_api::query::{self, CleanOutcome, OutputTarget};
 use scpm_build::compile;
-use scpm_build::output::{self, CleanOutcome};
 use scpm_build::report::{Diagnostic, Event, Reporter, RunError, Severity, TaskStatus};
 use scpm_build::session::BuildSession;
 use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
@@ -15,7 +15,6 @@ use scpm_build::toolchain::Toolchain;
 use scpm_build::worker_slot::WorkerHandle;
 use scpm_fs::lock;
 use scpm_fs::uri::{file_uri, uri_or_path};
-use scpm_model::out_layout::VariantOut;
 use scpm_model::workspace::Variant;
 
 use super::model::{Model, TargetRef};
@@ -254,7 +253,7 @@ impl Tasks {
     /// Diagnostics `scpm compile` saved for an up-to-date task.
     fn persisted(&self, task: &str) -> Vec<Diagnostic> {
         let Some((variant, kind)) = task.rsplit_once('#') else { return Vec::new() };
-        output::read_cached_diagnostics(&VariantOut::new(&self.model.ws.root, variant), kind == "test-compile")
+        query::cached_diagnostics(&self.model.ws, OutputTarget { variant, test: kind == "test-compile" })
     }
 }
 
@@ -682,20 +681,16 @@ impl Server {
             return Ok(json!({"cleaned": false}));
         }
         self.register(key, Arc::new(CancelToken::new()))?;
-        let lock_file = compile::workspace_lock_unless(&model.ws.root, flag);
+        let targets: Vec<_> = refs.iter().map(|r| OutputTarget { variant: &r.variant, test: r.test }).collect();
+        let result = query::clean(&model.ws, &targets, flag);
         *lock(&self.current) = None;
-        let Some(_ws_lock) = lock_file.map_err(internal)? else { return Ok(json!({"cleaned": false})) };
-        let mut failed = Vec::new();
-        for r in &refs {
-            match output::clean_target(&VariantOut::new(&model.ws.root, &r.variant), r.test, Some(flag)) {
-                CleanOutcome::Cancelled => return Ok(json!({"cleaned": false, "message": "cancelled"})),
-                CleanOutcome::Done(errs) => failed.extend(errs),
+        Ok(match result.map_err(|e| internal(e.message))? {
+            CleanOutcome::CancelledBeforeStart => json!({"cleaned":false}),
+            CleanOutcome::Cancelled => json!({"cleaned":false,"message":"cancelled"}),
+            CleanOutcome::Finished { failures } if failures.is_empty() => {
+                json!({"cleaned":true,"message":format!("cleaned {} target(s)",refs.len())})
             }
-        }
-        if failed.is_empty() {
-            Ok(json!({"cleaned": true, "message": format!("cleaned {} target(s)", refs.len())}))
-        } else {
-            Ok(json!({"cleaned": false, "message": failed.join("; ")}))
-        }
+            CleanOutcome::Finished { failures } => json!({"cleaned":false,"message":failures.join("; ")}),
+        })
     }
 }

@@ -243,6 +243,13 @@ struct State {
     compiled_sources: std::collections::HashMap<String, u64>,
 }
 
+const LATEST_RUN: &str = "latest.ndjson";
+
+/// Read the latest completed log. An unreadable or missing run is an empty stream.
+pub fn latest_run(root: &Path) -> String {
+    fs::read_to_string(root.join(".scpm").join("runs").join(LATEST_RUN)).unwrap_or_default()
+}
+
 struct RunLog {
     file: File,
     dir: PathBuf,
@@ -286,7 +293,7 @@ impl RunLog {
         // Clear the temporary attribute before publishing. On Windows std's
         // rename can fall back to FileRenameInfoEx when a reader has latest open.
         let path = next.into_temp_path().keep()?;
-        fs::rename(&path, self.dir.join("latest.ndjson")).inspect_err(|_| {
+        fs::rename(&path, self.dir.join(LATEST_RUN)).inspect_err(|_| {
             let _ = fs::remove_file(&path);
         })
     }

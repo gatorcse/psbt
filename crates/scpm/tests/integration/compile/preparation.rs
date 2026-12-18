@@ -206,3 +206,56 @@ fn local_warnings_test_notices_and_managed_refresh() {
     assert_eq!(doc["notes"].to_string().matches("workspace:test").count(), 1, "{doc:#}");
     assert!(!mbt.exists());
 }
+
+#[test]
+fn query_adapters_share_results_and_honor_refresh_policy() {
+    use scpm_api::query::{self, Selection};
+    if !super::prerequisites() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for (module, deps) in [("core", ""), ("app", "dependencies: {core: 'workspace:*'}\n")] {
+        let path = root.join(module);
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("scpm.yaml"), format!("scala: none\nrelease: 17\n{deps}")).unwrap();
+    }
+    fs::write(root.join("scpm-workspace.yaml"), "modules: [core, app]\nide: {metals: true}\n").unwrap();
+    let selected = ["app".to_owned()];
+    let selection = || Selection { selectors: &selected };
+    let graph = query::graph(root, selection()).unwrap();
+    assert_eq!(graph.value.order, ["app@jvm"]);
+    assert!(graph.value.edges.is_empty());
+    let config = query::config(root, selection()).unwrap();
+    let variants = query::list(root, selection()).unwrap();
+    assert_eq!(variants.value[0].id, config.value[0].id);
+    let targets = json!({"targets":["app"]});
+    assert_eq!(json!(graph.value), cli(root, &["-F", "app", "graph"], 0).0);
+    assert_eq!(json!(graph.value), mcp(root, false, "graph", targets.clone(), false));
+    assert_eq!(json!(config.value), cli(root, &["config", "app"], 0).0);
+    assert_eq!(json!(config.value), mcp(root, false, "config", targets.clone(), false)["variants"]);
+    assert_eq!(json!(variants.value), cli(root, &["-F", "app", "ls"], 0).0);
+    assert_eq!(mcp(root, false, "ls", targets, false)["variants"], json!([{"id":"app@jvm","dir":"app"}]));
+    assert!(!root.join("scpm-lock.yaml").exists());
+
+    let mbt = root.join(".metals").join("mbt.json");
+    assert!(query::latest_run(root).unwrap().is_empty());
+    let log = root.join(".scpm").join("runs").join("latest.ndjson");
+    fs::create_dir_all(log.parent().unwrap()).unwrap();
+    fs::write(log, "{}\n").unwrap();
+    let mut resource = Mcp::spawn(command(root, false));
+    resource.send(json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"scpm://run/latest"}}));
+    let (reply, _) = resource.read_until(1);
+    assert!(resource.finish().success());
+    assert_eq!(reply["result"]["contents"][0]["text"], query::latest_run(root).unwrap());
+    let mcp_paths = mcp(root, false, "classpath", json!({"target":"app"}), false);
+    assert!(!mbt.exists());
+    let frozen = cli(root, &["classpath", "app", "--frozen"], 0).0;
+    assert_eq!(frozen, mcp_paths["paths"]);
+    assert!(!mbt.exists());
+    let why = mcp(root, false, "why", json!({"artifact":"not-present"}), false);
+    assert_eq!(why, cli(root, &["why", "not-present"], 0).0);
+    assert!(!mbt.exists());
+    assert_eq!(frozen, cli(root, &["classpath", "app"], 0).0);
+    assert!(mbt.is_file());
+}

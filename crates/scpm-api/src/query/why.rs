@@ -11,11 +11,12 @@ use std::collections::BTreeSet;
 use indexmap::IndexSet;
 use serde::Serialize;
 
+use crate::InstallError;
 use scpm_fs::cache;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::{ClasspathEntry, ClasspathKind, ProjectedLock};
 use scpm_model::workspace::{Dependency, Variant, Workspace};
-use scpm_resolve::install::{InstallError, classpath_request, collapsed_upstream_variants};
+use scpm_resolve::install::{classpath_request, collapsed_upstream_variants};
 
 /// An edge along a [`WhyPath`] whose requested version differed from the resolved version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -165,7 +166,7 @@ fn artifact_name(variant: &Variant, dep: &Dependency) -> String {
 
 /// Explains `pattern` on `selected` variants' test runtime classpaths in `lock`, which is
 /// `system`'s projection.
-pub fn why(
+pub(super) fn why(
     ws: &Workspace,
     graph: &Graph,
     lock: &ProjectedLock,

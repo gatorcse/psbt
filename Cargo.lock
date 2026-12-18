@@ -1616,12 +1616,14 @@ dependencies = [
 name = "scpm-api"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "scpm-build",
  "scpm-fs",
  "scpm-ide",
  "scpm-jvm",
  "scpm-model",
  "scpm-resolve",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -1631,6 +1633,7 @@ dependencies = [
 name = "scpm-bsp"
 version = "0.1.0"
 dependencies = [
+ "scpm-api",
  "scpm-build",
  "scpm-fs",
  "scpm-ide",

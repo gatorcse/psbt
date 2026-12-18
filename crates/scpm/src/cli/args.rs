@@ -601,7 +601,7 @@ pub(crate) enum ClasspathKindArg {
     TestRuntime,
 }
 
-impl From<ClasspathKindArg> for scpm_model::lockfile::ClasspathKind {
+impl From<ClasspathKindArg> for scpm_api::query::ClasspathKind {
     fn from(k: ClasspathKindArg) -> Self {
         match k {
             ClasspathKindArg::Compile => Self::Compile,
