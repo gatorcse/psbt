@@ -52,41 +52,39 @@ pub(super) fn compiled_app() -> tempfile::TempDir {
     use scpm_build::worktree::seed_out_dir;
     use scpm_model::out_layout::OutLayout;
 
-    let ws = locked_workspace();
-    let build = || {
-        let project = locked_workspace();
-        scpm(project.path()).args(["compile", "--frozen", "--tests", "app"]).assert().success();
-        project
-    };
-    let dest = OutLayout::root(ws.path());
-    let Ok(run) = std::env::var("NEXTEST_RUN_ID") else {
-        // Without a shared run identity, keep the build local to this test.
-        let project = build();
-        seed_out_dir(&OutLayout::root(project.path()), &dest).unwrap();
-        return ws;
-    };
-
-    // Keep just one snapshot per checkout. Even overlapping nextest runs can replace
-    // it safely: the lock covers publication and cloning, never the test itself.
-    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compiled-app");
+    // Nextest gives each process in a run the same ID. Plain Cargo runs the tests
+    // in one process, so one randomly named directory serves the same purpose.
+    static RUN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let cache = Path::new(env!("CARGO_TARGET_TMPDIR")).join("compiled-apps");
     fs::create_dir_all(&cache).unwrap();
+    let run = RUN.get_or_init(|| match std::env::var("NEXTEST_RUN_ID") {
+        Ok(id) => cache.join(format!("run-{}", scpm_fs::fs_util::sha256_hex(id.as_bytes()))),
+        Err(_) => tempfile::Builder::new().prefix("run-").tempdir_in(&cache).unwrap().keep(),
+    });
+
+    let ws = locked_workspace();
+    // Protect publication, pruning and cloning, never the tests themselves.
     let lock =
         fs::File::options().create(true).truncate(false).read(true).write(true).open(cache.join("lock")).unwrap();
     lock.lock().unwrap();
-    let stamp = cache.join("run");
-    let out = cache.join("out");
-    if fs::read_to_string(&stamp).ok().as_ref() != Some(&run) || !out.is_dir() {
-        let project = build();
-        // Invalidate before replacing the old output, even if interrupted mid-copy.
-        fs::write(&stamp, "").unwrap();
-        if out.exists() {
-            fs::remove_dir_all(&out).unwrap();
+    let out = run.join("out");
+    if !out.is_dir() {
+        // Keep overlapping runs independent. Reclaim old snapshots on a later run.
+        for entry in fs::read_dir(&cache).unwrap().flatten() {
+            if entry.file_name().to_string_lossy().starts_with("run-")
+                && entry.path() != *run
+                && let Ok(modified) = entry.metadata().and_then(|m| m.modified())
+                && modified.elapsed().is_ok_and(|age| age > std::time::Duration::from_hours(24))
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
         }
+        let project = locked_workspace();
+        scpm(project.path()).args(["compile", "--frozen", "--tests", "app"]).assert().success();
         seed_out_dir(&OutLayout::root(project.path()), &out).unwrap();
-        fs::write(stamp, run).unwrap();
     }
     // As in scpm worktree add, preserve Zinc product mtimes and never hardlink.
-    seed_out_dir(&out, &dest).unwrap();
+    seed_out_dir(&out, &OutLayout::root(ws.path())).unwrap();
     ws
 }
 
