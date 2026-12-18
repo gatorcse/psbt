@@ -6,9 +6,10 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::InstallError;
 use scpm_model::workspace::Workspace;
 use scpm_resolve::foreign::{self, Locations};
-use scpm_resolve::install::{self, InstallError};
+use scpm_resolve::install;
 use scpm_resolve::machine::{Machine, ProxySettings};
 use scpm_resolve::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 
@@ -110,7 +111,7 @@ pub struct IgnoredSetting {
 /// Explains the workspace's repositories under the current machine settings.
 pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
     let (repos, machine) = install::repositories(ws)?;
-    let declared = repo::repositories(&ws.repositories())?;
+    let declared = repo::repositories(&ws.repositories()).map_err(install::InstallError::from)?;
     let locations = Locations::from_env();
     let mut e = build(
         &repos,

@@ -11,6 +11,7 @@ publish = false
 doctest = false
 
 [dependencies]
+scpm-api.workspace = true
 scpm-build.workspace = true
 scpm-fs.workspace = true
 scpm-ide.workspace = true

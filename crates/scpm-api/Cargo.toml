@@ -14,10 +14,13 @@ doctest = false
 scpm-build.workspace = true
 scpm-fs.workspace = true
 scpm-ide.workspace = true
+scpm-import.workspace = true
 scpm-jvm.workspace = true
 scpm-model.workspace = true
 scpm-resolve.workspace = true
 
+indexmap.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

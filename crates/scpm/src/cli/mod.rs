@@ -3,20 +3,21 @@
 mod args;
 mod build;
 mod deps;
+mod query;
 mod render;
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 
 use args::{Cli, Command};
-use scpm_api::{CommandError, ErrorKind, check_project_jdk as check_toolchain_jdk, check_system_name};
+use scpm_api::query::select_single_variant;
+use scpm_api::{CommandError, ErrorKind, check_project_jdk as check_toolchain_jdk};
 use scpm_build::report::Mode;
 use scpm_ide::ide;
 use scpm_model::diag::Diagnostics;
-use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
@@ -129,12 +130,6 @@ impl From<Diagnostics> for Failure {
     }
 }
 
-impl From<filter::FilterError> for Failure {
-    fn from(e: filter::FilterError) -> Self {
-        Failure::usage(e.to_string())
-    }
-}
-
 impl From<scpm_build::worktree::WorktreeError> for Failure {
     fn from(e: scpm_build::worktree::WorktreeError) -> Self {
         match e {
@@ -144,22 +139,12 @@ impl From<scpm_build::worktree::WorktreeError> for Failure {
     }
 }
 
-impl From<crate::deps::DepsError> for Failure {
-    fn from(e: crate::deps::DepsError) -> Self {
-        Self::Report(e.into())
-    }
-}
-
-impl From<scpm_import::convert::ConvertError> for Failure {
-    fn from(e: scpm_import::convert::ConvertError) -> Self {
-        let message = e.to_string();
-        match e {
-            scpm_import::convert::ConvertError::Project(d) | scpm_import::convert::ConvertError::Invalid(d) => {
-                Failure::config_with_context(message, d)
-            }
-            scpm_import::convert::ConvertError::Io(_) => Failure::command(message),
-            scpm_import::convert::ConvertError::Usage(_) => Failure::usage(message),
+impl From<scpm_api::deps::DepsError> for Failure {
+    fn from(e: scpm_api::deps::DepsError) -> Self {
+        if let scpm_api::deps::DepsError::ConversionConfig { context, .. } = &e {
+            eprintln!("error: {context}");
         }
+        Self::Report(e.into())
     }
 }
 
@@ -176,8 +161,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Convert { to } => deps::convert(&start, &cli.filter, cli.json, to),
         Command::Import { from } => deps::import(&start, &cli.filter, cli.json, from),
         Command::Schema { file } => deps::schema(file),
-        Command::Ls => deps::ls(&start, &cli.filter, cli.json),
-        Command::Config { action, targets } => deps::config(&start, &cli.filter, cli.json, action, targets),
+        Command::Ls => query::ls(&start, &cli.filter, cli.json),
+        Command::Config { action, targets } => query::config(&start, &cli.filter, cli.json, action, targets),
         Command::Install { frozen, verify, systems, all_systems, reset_systems } => {
             let systems = if all_systems {
                 scpm_api::InstallSystems::All
@@ -246,11 +231,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Daemon { action } => build::daemon(cli.json, action),
         Command::Bsp => build::bsp(start, use_daemon),
         Command::Mcp => build::mcp(start, use_daemon),
-        Command::Why { artifact, system } => deps::why(&start, &cli.filter, cli.json, artifact, system),
+        Command::Why { artifact, system } => query::why(&start, &cli.filter, cli.json, artifact, system),
         Command::Classpath { target, kind, frozen, system } => {
-            deps::classpath(&start, &cli.filter, cli.json, target, kind, frozen, system)
+            query::classpath(&start, &cli.filter, cli.json, target, kind, frozen, system)
         }
-        Command::Graph { format } => deps::graph(&start, &cli.filter, cli.json, format),
+        Command::Graph { format } => query::graph(&start, &cli.filter, cli.json, format),
         Command::Doctor => build::doctor(&start, cli.json),
         Command::Worktree { action } => build::worktree(&start, cli.json, action),
         Command::Add { dependencies, scope, catalog, variant, no_install, dry_run } => {
@@ -279,54 +264,6 @@ fn ci_repo_prefix(dir: Option<&Path>) -> String {
     };
     let root = workspace::find_root(&start).map(|(r, _)| r).unwrap_or_else(|_| start.canonicalize().unwrap_or(start));
     scpm_build::report::repo_prefix(&root)
-}
-
-/// Selects the single variant targeted by `scpm run`, `scpm console`, or `scpm classpath`,
-/// intersecting with `-F`.
-pub(super) fn select_single_variant(
-    ws: &Workspace,
-    graph: &Graph,
-    target: Option<String>,
-    global_filter: &[String],
-    start: &Path,
-    verb: &str,
-) -> Result<String, Failure> {
-    let target = match (target, &ws.modules[..]) {
-        (Some(t), _) => t,
-        (None, [only]) => only.name.clone(),
-        (None, []) => return Err(Failure::usage(format!("the workspace has no modules to {verb}"))),
-        (None, modules) => {
-            let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
-            return Err(Failure::usage(format!(
-                "the workspace has {} modules; name the one to {verb}: {}",
-                names.len(),
-                names.join(", ")
-            )));
-        }
-    };
-    let cwd = invocation_dir(start)?;
-    let mut selected = filter::select(ws, graph, std::slice::from_ref(&target), &cwd)?;
-    // The global `-F` selectors narrow what the target may name.
-    if !global_filter.is_empty() {
-        let allowed = filter::select(ws, graph, global_filter, &cwd)?;
-        selected.retain(|id| allowed.contains(id));
-        if selected.is_empty() {
-            return Err(Failure::usage(format!("`{target}` is excluded by --filter")));
-        }
-    }
-    let [id] = selected.iter().collect::<Vec<_>>()[..] else {
-        return Err(Failure::usage(format!(
-            "`{target}` matches {} variants; name one: {}",
-            selected.len(),
-            selected.iter().cloned().collect::<Vec<_>>().join(", ")
-        )));
-    };
-    Ok(id.clone())
-}
-
-/// The canonical directory scpm runs in; path selectors are relative to it.
-pub(super) fn invocation_dir(start: &Path) -> Result<PathBuf, Failure> {
-    start.canonicalize().map_err(|e| Failure::usage(format!("cannot access {}: {e}", start.display())))
 }
 
 pub(super) fn reject_filter(filter: &[String], command: &str) -> Result<(), Failure> {
@@ -375,30 +312,4 @@ pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Re
     let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
-}
-
-#[test]
-fn rollback_keeps_the_original_configuration_diagnostic_and_classification() {
-    use crate::deps::DepsError;
-    use scpm_fs::journal::WriteError;
-    let original = scpm_model::diag::Diagnostic::new("invalid version").in_file("scpm.yaml");
-    for error in [
-        DepsError::Config(original.clone().into()),
-        DepsError::Install(install::InstallError::Workspace(original.clone().into())),
-    ] {
-        let error = error.with_rollback(
-            Path::new("."),
-            vec![WriteError("newer save".into()), WriteError("disk full".into())],
-            None,
-        );
-        let Failure::Report(CommandError { kind: ErrorKind::Config, message, diagnostics: Some(diags), .. }) =
-            Failure::from(error)
-        else {
-            panic!("lost config error")
-        };
-        assert_eq!(message, format!("{}\n{}", original, diags.0[1]));
-        assert_eq!(diags.0[0], original);
-        assert!(diags.0[1].message.contains("newer save"));
-        assert!(diags.0[1].message.contains("disk full"));
-    }
 }

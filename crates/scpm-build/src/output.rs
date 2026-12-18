@@ -43,7 +43,7 @@ pub(crate) fn compiled_files(out: &VariantOut, test: bool) -> impl Iterator<Item
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CleanOutcome {
     Done(Vec<String>),
-    Cancelled,
+    Cancelled(Vec<String>),
 }
 
 /// Remove a target's outputs, including reports, under the caller's workspace lock.
@@ -53,7 +53,7 @@ pub fn clean_target(out: &VariantOut, test: bool, cancelled: Option<&AtomicBool>
     let mut failed = Vec::new();
     for p in paths {
         if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            return CleanOutcome::Cancelled;
+            return CleanOutcome::Cancelled(failed);
         }
         let removed = if p.is_dir() { fs::remove_dir_all(&p) } else { fs::remove_file(&p) };
         if let Err(e) = removed
@@ -84,7 +84,7 @@ mod tests {
         fs::write(out.test_reports().join("junit.xml"), "<xml/>").unwrap();
 
         let cancelled = AtomicBool::new(true);
-        assert_eq!(clean_target(&out, true, Some(&cancelled)), CleanOutcome::Cancelled);
+        assert_eq!(clean_target(&out, true, Some(&cancelled)), CleanOutcome::Cancelled(Vec::new()));
         assert!(out.test_fingerprint().exists());
 
         assert_eq!(clean_target(&out, true, None), CleanOutcome::Done(Vec::new()));

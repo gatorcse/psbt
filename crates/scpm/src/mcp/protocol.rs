@@ -1,5 +1,4 @@
 use std::io::{self, BufRead, Write};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -8,7 +7,6 @@ use serde_json::{Value, json};
 use scpm_api::build::CancelToken;
 use scpm_fs::lock;
 use scpm_jvm::rpc::error_reply;
-use scpm_model::workspace;
 
 use super::schema::{tools, validate};
 use super::{
@@ -254,11 +252,10 @@ impl Server {
         let internal = |e: ToolError| (INTERNAL_ERROR, e.error.message);
         let (text, mime) = match uri {
             "scpm://workspace" => (self.ls(&json!({})).map_err(internal)?.to_string(), "application/json"),
-            "scpm://run/latest" => {
-                let ws = workspace::load(&self.start).map_err(|e| (INTERNAL_ERROR, e.to_string()))?;
-                let log: &Path = &ws.root.join(".scpm/runs/latest.ndjson");
-                (std::fs::read_to_string(log).unwrap_or_default(), "application/x-ndjson")
-            }
+            "scpm://run/latest" => (
+                scpm_api::query::latest_run(&self.start).map_err(|e| (INTERNAL_ERROR, e.to_string()))?,
+                "application/x-ndjson",
+            ),
             other => return Err((RESOURCE_NOT_FOUND, format!("unknown resource `{other}`"))),
         };
         Ok(json!({"contents": [{"uri": uri, "mimeType": mime, "text": text}]}))

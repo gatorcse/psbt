@@ -1,15 +1,10 @@
-use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
 use scpm_api::build::{self, CancelToken, Event, Execution, Operation, TaskStatus, TestRequest};
-use scpm_model::filter;
-use scpm_model::graph::Graph;
-use scpm_model::lockfile::ClasspathKind;
-use scpm_model::workspace::{self, Workspace};
-use scpm_resolve::install;
+use scpm_api::query::{self, ClasspathRequest, IdeRefresh, Selection, WhyRequest};
 
 use super::protocol::send_message;
 use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError};
@@ -30,6 +25,28 @@ impl From<build::Failure> for ToolError {
         add_build_messages(&mut doc, &failure.warnings, failure.test_dep_notice);
         ToolError { partial: Some(doc), ..error.into() }
     }
+}
+
+impl From<Box<query::QueryFailure>> for ToolError {
+    fn from(failure: Box<query::QueryFailure>) -> Self {
+        let query::QueryFailure { error, messages } = *failure;
+        let mut warnings = messages.warnings;
+        let mut partial = json!({"error": error});
+        if let Some(report) = messages.install {
+            warnings.extend(report.summary.warnings);
+            if !report.summary.notices.is_empty() {
+                partial["notices"] = json!(report.summary.notices);
+            }
+        }
+        ToolError { partial: Some(with_warnings(partial, warnings)), ..error.into() }
+    }
+}
+
+fn with_warnings(mut doc: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        doc["warnings"] = json!(warnings);
+    }
+    doc
 }
 
 impl Server {
@@ -84,56 +101,20 @@ impl Server {
         )
     }
 
-    fn load(&self) -> Result<(Workspace, Graph), ToolError> {
-        let ws = workspace::load(&self.start)?;
-        let graph = Graph::build(&ws)?;
-        Ok((ws, graph))
-    }
-
-    fn select(&self, ws: &Workspace, graph: &Graph, args: &Value) -> Result<BTreeSet<String>, ToolError> {
-        let selectors = string_array(args, "targets");
-        let here = self.start.canonicalize()?;
-        Ok(filter::select(ws, graph, &selectors, &here)?)
-    }
-
     pub(super) fn ls(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let variants: Vec<Value> = ws
-            .modules
-            .iter()
-            .flat_map(|m| {
-                m.variants.iter().filter(|v| selected.contains(&v.id)).map(move |v| json!({"id": v.id, "dir": m.dir}))
-            })
-            .collect();
-        let mut doc = json!({ "variants": variants });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::list(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        let variants: Vec<_> = result.value.into_iter().map(|v| json!({"id":v.id,"dir":v.dir})).collect();
+        Ok(with_warnings(json!({"variants":variants}), result.messages.warnings))
     }
 
     fn graph(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let order: Vec<&String> = graph.order.iter().filter(|id| selected.contains(*id)).collect();
-        let edges: Vec<_> =
-            graph.edges.iter().filter(|e| selected.contains(&e.from) && selected.contains(&e.to)).collect();
-        let mut doc = json!({"order": order, "edges": edges});
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::graph(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        Ok(with_warnings(serde_json::to_value(result.value)?, result.messages.warnings))
     }
 
     fn config(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let mut doc = json!({ "variants": ws.variants().filter(|v| selected.contains(&v.id)).collect::<Vec<_>>() });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::config(&self.start, Selection { selectors: &string_array(args, "targets") })?;
+        Ok(with_warnings(json!({"variants":result.value}), result.messages.warnings))
     }
 
     fn install(&self, args: &Value) -> Result<Value, ToolError> {
@@ -245,34 +226,29 @@ impl Server {
     }
 
     fn why(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let artifact = args["artifact"].as_str().unwrap_or_default();
-        let selected: Vec<String> = self.select(&ws, &graph, args)?.into_iter().collect();
-        let installed = scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, None)?;
-        let mut report = crate::why::why(&ws, &graph, &installed.lock, artifact, &selected, false)?;
-        report.notices.extend(installed.outside_note);
-        report.warnings.splice(0..0, ws.warnings);
-        Ok(serde_json::to_value(report)?)
+        let request = WhyRequest {
+            artifact: args["artifact"].as_str().unwrap_or_default(),
+            selectors: &string_array(args, "targets"),
+            system: None,
+        };
+        Ok(serde_json::to_value(query::why(&self.start, request)?.value)?)
     }
 
     fn classpath(&self, args: &Value) -> Result<Value, ToolError> {
-        let (ws, graph) = self.load()?;
-        let target = args["target"].as_str().unwrap_or_default();
-        let selected = filter::select(&ws, &graph, &[target.to_string()], &self.start.canonicalize()?)?;
-        let [id] = selected.iter().collect::<Vec<_>>()[..] else {
-            return Err(ToolError::usage(format!("`{target}` matches {} variants; name one", selected.len())));
+        let request = ClasspathRequest {
+            target: args["target"].as_str().unwrap_or_default(),
+            kind: args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?,
+            filter: &[],
+            frozen: false,
+            system: None,
+            refresh: IdeRefresh::Skip,
         };
-        let kind: ClasspathKind = args["kind"].as_str().unwrap_or("compile").parse().map_err(ToolError::usage)?;
-        let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
-        let mut doc = json!({ "paths": install::classpath_files(&ws, &lock, id, kind)? });
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
-        }
-        Ok(doc)
+        let result = query::classpath(&self.start, request)?;
+        Ok(with_warnings(json!({"paths":result.value}), result.messages.warnings))
     }
 
     fn add_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let opts = crate::deps::AddOptions {
+        let opts = scpm_api::deps::AddOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
@@ -282,13 +258,12 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::add(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::add(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn remove_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let opts = crate::deps::RemoveOptions {
+        let opts = scpm_api::deps::RemoveOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
@@ -298,14 +273,13 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::remove(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::remove(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
-        let opts = crate::deps::UpdateOptions {
+        let scheme = args["scheme"].as_str().and_then(scpm_api::deps::parse_scheme);
+        let opts = scpm_api::deps::UpdateOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             latest: args["latest"].as_bool().unwrap_or(false),
@@ -315,21 +289,20 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::update(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::update(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn outdated(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
-        let opts = crate::deps::OutdatedOptions {
+        let scheme = args["scheme"].as_str().and_then(scpm_api::deps::parse_scheme);
+        let opts = scpm_api::deps::OutdatedOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             pre: args["pre"].as_bool().unwrap_or(false),
             scheme,
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::outdated(&self.start, &opts)?;
+        let report = scpm_api::deps::outdated(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 }

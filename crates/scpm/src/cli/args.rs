@@ -352,8 +352,8 @@ pub(super) struct ScopeArgs {
 }
 
 impl ScopeArgs {
-    pub(super) fn into_scope(self) -> Option<crate::deps::DepScope> {
-        use crate::deps::DepScope;
+    pub(super) fn into_scope(self) -> Option<scpm_api::deps::DepScope> {
+        use scpm_api::deps::DepScope;
         if self.test {
             Some(DepScope::Test)
         } else if self.provided {
@@ -377,7 +377,7 @@ pub(super) enum VersionSchemeArg {
     Always,
 }
 
-impl From<VersionSchemeArg> for scpm_model::config::VersionScheme {
+impl From<VersionSchemeArg> for scpm_api::deps::VersionScheme {
     fn from(v: VersionSchemeArg) -> Self {
         match v {
             VersionSchemeArg::EarlySemver => Self::EarlySemver,
@@ -601,7 +601,7 @@ pub(crate) enum ClasspathKindArg {
     TestRuntime,
 }
 
-impl From<ClasspathKindArg> for scpm_model::lockfile::ClasspathKind {
+impl From<ClasspathKindArg> for scpm_api::query::ClasspathKind {
     fn from(k: ClasspathKindArg) -> Self {
         match k {
             ClasspathKindArg::Compile => Self::Compile,

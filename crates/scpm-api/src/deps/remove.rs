@@ -9,7 +9,6 @@ use scpm_model::config::ModuleFile;
 use scpm_model::coord::Coord;
 use scpm_model::diag::rel_slash_path;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
 use scpm_model::workspace::{self, DeclarationOwner, Workspace};
 use scpm_model::yaml_edit;
@@ -49,10 +48,9 @@ pub struct RemoveReport {
     pub install: Option<InstallSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
+/// Remove matching local declarations, optionally pruning unused catalog entries.
 pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsError> {
     if opts.dependencies.is_empty() {
         return Err(DepsError::Usage("specify at least one dependency to remove".into()));
@@ -118,24 +116,10 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
     }
 
     if opts.dry_run {
-        return Ok(RemoveReport {
-            ok: true,
-            dry_run: true,
-            changes,
-            install: None,
-            warnings: ws.warnings,
-            refresh: None,
-        });
+        return Ok(RemoveReport { ok: true, dry_run: true, changes, install: None, warnings: ws.warnings });
     }
     let committed = plan.commit(&ws, opts.no_install, opts.cancel.as_deref())?;
-    Ok(RemoveReport {
-        ok: true,
-        dry_run: false,
-        changes,
-        install: committed.install,
-        warnings: committed.warnings,
-        refresh: committed.refresh,
-    })
+    Ok(RemoveReport { ok: true, dry_run: false, changes, install: committed.install, warnings: committed.warnings })
 }
 
 fn matching_dep_keys(

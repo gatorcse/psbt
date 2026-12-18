@@ -84,34 +84,16 @@ impl From<CommandError> for ToolError {
     }
 }
 
-impl From<crate::deps::DepsError> for ToolError {
-    fn from(error: crate::deps::DepsError) -> Self {
-        let incomplete_rollback = matches!(error, crate::deps::DepsError::Rollback { .. });
+impl From<scpm_api::deps::DepsError> for ToolError {
+    fn from(error: scpm_api::deps::DepsError) -> Self {
+        let incomplete_rollback = matches!(error, scpm_api::deps::DepsError::Rollback { .. });
         Self { error: error.into(), partial: None, incomplete_rollback }
-    }
-}
-
-impl From<scpm_model::diag::Diagnostics> for ToolError {
-    fn from(e: scpm_model::diag::Diagnostics) -> Self {
-        CommandError::from(e).into()
-    }
-}
-
-impl From<scpm_model::filter::FilterError> for ToolError {
-    fn from(e: scpm_model::filter::FilterError) -> Self {
-        Self::usage(e.to_string())
     }
 }
 
 impl From<scpm_api::InstallError> for ToolError {
     fn from(e: scpm_api::InstallError) -> Self {
         CommandError::from(e).into()
-    }
-}
-
-impl From<scpm_resolve::install::InstallError> for ToolError {
-    fn from(e: scpm_resolve::install::InstallError) -> Self {
-        scpm_api::InstallError::from(e).into()
     }
 }
 

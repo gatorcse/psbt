@@ -6,8 +6,5 @@
 #![allow(clippy::result_large_err)]
 
 pub mod cli;
-pub(crate) mod deps;
 pub(crate) mod doctor;
-pub(crate) mod explain;
 pub(crate) mod mcp;
-pub(crate) mod why;

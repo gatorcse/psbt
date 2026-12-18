@@ -91,6 +91,34 @@ fn selected_classpath_conflicts_if_a_platform_source_directory_appears_while_wai
 }
 
 #[test]
+fn conversions_wait_before_staging_files_even_without_install() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let helper = root.join("src/test/java/Helper.java");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(&helper, "class Helper {}\n").unwrap();
+    fs::write(root.join("scpm.yaml"), "name: core\nscala: none\n").unwrap();
+
+    let guard = hold_lock(root);
+    let cli = queued_cli(root, cache.path(), &["convert", "workspace"]);
+    assert!(helper.is_file());
+    assert!(!root.join("scpm-workspace.yaml").exists());
+    drop(guard);
+    json_out(&cli.wait_with_output().unwrap());
+
+    let helper = root.join("modules/core/src/test/java/Helper.java");
+    let guard = hold_lock(root);
+    let cli = queued_cli(root, cache.path(), &["convert", "testkit", "core", "--all", "--no-install"]);
+    assert!(helper.is_file());
+    assert!(!root.join("modules/core-testkit").exists());
+    drop(guard);
+    json_out(&cli.wait_with_output().unwrap());
+    assert!(!helper.exists());
+    assert!(root.join("modules/core-testkit/src/main/java/Helper.java").is_file());
+}
+
+#[test]
 fn cli_and_mcp_cannot_overwrite_each_others_shared_catalog_edits() {
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();

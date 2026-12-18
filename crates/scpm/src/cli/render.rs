@@ -222,7 +222,7 @@ fn shell_word(s: &str) -> String {
     if s.chars().all(plain) && !s.is_empty() { s.to_string() } else { format!("'{}'", s.replace('\'', r"'\''")) }
 }
 
-pub(super) fn print_convert(report: &scpm_import::convert::ConvertReport) -> io::Result<()> {
+pub(super) fn print_convert(report: &scpm_api::deps::ConvertReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -261,7 +261,7 @@ pub(super) fn print_convert(report: &scpm_import::convert::ConvertReport) -> io:
     Ok(())
 }
 
-pub(super) fn print_extract_testkit(report: &scpm_import::testkit::ExtractTestkitReport) -> io::Result<()> {
+pub(super) fn print_extract_testkit(report: &scpm_api::deps::ExtractTestkitReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -337,7 +337,7 @@ pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Re
     out.flush()
 }
 
-fn edit_scope(scope: &str, location: &crate::deps::EditLocation) -> String {
+fn edit_scope(scope: &str, location: &scpm_api::deps::EditLocation) -> String {
     let path = match &location.variant {
         Some(key) => format!("variants.{key}.{scope}"),
         None => scope.to_string(),
@@ -345,7 +345,7 @@ fn edit_scope(scope: &str, location: &crate::deps::EditLocation) -> String {
     if location.variants.is_empty() { path } else { format!("{path} for {}", location.variants.join(", ")) }
 }
 
-pub(super) fn print_add(report: &crate::deps::AddReport) -> io::Result<()> {
+pub(super) fn print_add(report: &scpm_api::deps::AddReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -361,7 +361,7 @@ pub(super) fn print_add(report: &crate::deps::AddReport) -> io::Result<()> {
     out.flush()
 }
 
-pub(super) fn print_remove(report: &crate::deps::RemoveReport) -> io::Result<()> {
+pub(super) fn print_remove(report: &scpm_api::deps::RemoveReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -376,7 +376,7 @@ pub(super) fn print_remove(report: &crate::deps::RemoveReport) -> io::Result<()>
     out.flush()
 }
 
-pub(super) fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()> {
+pub(super) fn print_update(report: &scpm_api::deps::UpdateReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -405,7 +405,7 @@ pub(super) fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()>
     out.flush()
 }
 
-pub(super) fn print_outdated(report: &crate::deps::OutdatedReport) -> io::Result<()> {
+pub(super) fn print_outdated(report: &scpm_api::deps::OutdatedReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -440,7 +440,7 @@ pub(super) fn print_outdated(report: &crate::deps::OutdatedReport) -> io::Result
     out.flush()
 }
 
-pub(super) fn print_dedupe(report: &crate::deps::DedupeReport) -> io::Result<()> {
+pub(super) fn print_dedupe(report: &scpm_api::deps::DedupeReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
