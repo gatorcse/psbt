@@ -1594,7 +1594,6 @@ dependencies = [
  "insta",
  "libc",
  "predicates",
- "schemars",
  "scpm-api",
  "scpm-bsp",
  "scpm-build",
@@ -1617,6 +1616,8 @@ name = "scpm-api"
 version = "0.1.0"
 dependencies = [
  "indexmap",
+ "libc",
+ "schemars",
  "scpm-build",
  "scpm-fs",
  "scpm-ide",

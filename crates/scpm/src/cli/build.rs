@@ -9,13 +9,12 @@ use super::{Failure, render};
 use scpm_api::build::Mode;
 use scpm_api::build::{self, Execution, Message, Operation, TestPreview, TestRequest};
 use scpm_api::compile_error;
+use scpm_api::{daemon, ide, worktree};
 use scpm_build::compile;
 use scpm_build::session::BuildSession;
 use scpm_build::testing;
 use scpm_build::toolchain::Toolchain;
-use scpm_ide::ide;
 use scpm_model::graph::Graph;
-use scpm_model::workspace;
 
 fn show_messages(json: bool, message: Message<'_>) {
     match message {
@@ -196,17 +195,8 @@ pub(super) fn console(
 pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Failure> {
     match target {
         IdeTarget::MetalsV2 { output, write_importer, force, sources, frozen } => {
-            let (ws, graph) = super::load_quiet(start)?;
-            let lock = super::install_quietly(&ws, &graph, frozen)?;
-            let tc = Toolchain::new(&ws, &lock)?;
-            let opts = ide::metals::Options {
-                output: output.map(|o| start.join(o)),
-                sources: sources.options(),
-                write_importer,
-                force,
-            };
-            let mut s = ide::metals::generate(&tc, &opts).map_err(|e| Failure::command(e.to_string()))?;
-            s.warnings.splice(0..0, ws.warnings);
+            let opts = ide::MetalsRequest { output, write_importer, force, sources: sources.options(), frozen };
+            let s = ide::metals(start, opts, render::report_ensure).map_err(Failure::Report)?;
             if json {
                 render::print_json(&s)?;
             } else {
@@ -230,13 +220,10 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
             Ok(())
         }
         IdeTarget::Bsp { force } => {
-            let (root, _) = workspace::find_root(start)?;
-            let exe = ide::bsp::invoked_exe().map_err(|e| Failure::command(e.to_string()))?;
-            let s = ide::bsp::setup(&root, &exe, force).map_err(|e| Failure::command(e.to_string()))?;
-            if ide::idea::generated_before(&root) {
-                eprintln!(
-                    "warning: this workspace also has IntelliJ project files from `scpm ide idea`; importing it over BSP replaces that setup (open one or the other, and delete `.idea/` before a BSP import)"
-                );
+            let exe = ide::invoked_exe().map_err(Failure::Report)?;
+            let ide::BspReport { setup: s, warning } = ide::setup_bsp(start, &exe, force).map_err(Failure::Report)?;
+            if let Some(warning) = warning {
+                eprintln!("warning: {warning}");
             }
             if json {
                 render::print_json(&s)?;
@@ -246,16 +233,8 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
             Ok(())
         }
         IdeTarget::Idea(args) => {
-            let (ws, graph) = super::load_quiet(start)?;
-            let lock = super::install_quietly(&ws, &graph, args.frozen)?;
-            let tc = Toolchain::new(&ws, &lock)?;
-            let mut s =
-                ide::idea::generate(&tc, &ide::idea::Options { sources: args.sources.options(), force: args.force })
-                    .map_err(|e| Failure::command(e.to_string()))?;
-            if let Some(w) = s.skipped_warning() {
-                s.warnings.insert(0, w);
-            }
-            s.warnings.splice(0..0, ws.warnings);
+            let opts = ide::IdeaRequest { sources: args.sources.options(), force: args.force, frozen: args.frozen };
+            let s = ide::idea(start, opts, render::report_ensure).map_err(Failure::Report)?;
             if json {
                 render::print_json(&s)?;
             } else {
@@ -284,7 +263,7 @@ pub(super) fn ide(start: &Path, json: bool, target: IdeTarget) -> Result<(), Fai
 pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
     match action {
         DaemonAction::Ls => {
-            let daemons = scpm_jvm::daemon::list();
+            let daemons = daemon::list();
             if json {
                 render::print_json(&daemons)?;
             } else if daemons.is_empty() {
@@ -314,29 +293,23 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
             Ok(())
         }
         DaemonAction::Stop { force } => {
-            let (n, failed) = scpm_jvm::daemon::stop_all(force, |msg| eprintln!("{msg}"));
+            let report = daemon::stop(force, |msg| eprintln!("{msg}"));
+            let n = report.stopped;
             if json {
-                render::print_json(&serde_json::json!({"stopped": n, "failed": failed}))?;
+                render::print_json(&report)?;
             } else {
                 println!("stopped {n} daemon{}", if n == 1 { "" } else { "s" });
             }
-            if failed.is_empty() { Ok(()) } else { Err(Failure::Silent) }
+            if report.failed.is_empty() { Ok(()) } else { Err(Failure::Silent) }
         }
         DaemonAction::Logs { tail } => {
-            let Some(log) = scpm_jvm::daemon::logs().into_iter().next() else {
-                return Err(Failure::command("no daemon logs".into()));
-            };
-            let text =
-                std::fs::read_to_string(&log).map_err(|e| Failure::command(format!("{}: {e}", log.display())))?;
-            let lines: Vec<&str> = text.lines().collect();
-            let from = tail.map_or(0, |n| lines.len().saturating_sub(n));
+            let report = daemon::logs(tail).map_err(Failure::Report)?;
             if json {
-                render::print_json(&serde_json::json!({"log": log, "lines": &lines[from..]}))?;
-                return Ok(());
+                return Ok(render::print_json(&report)?);
             }
-            eprintln!("==> {} <==", log.display());
+            eprintln!("==> {} <==", report.log.display());
             let mut out = std::io::stdout().lock();
-            for line in &lines[from..] {
+            for line in report.lines {
                 writeln!(out, "{line}")?;
             }
             out.flush()?;
@@ -347,14 +320,14 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
                 return Err(Failure::usage("--interval must be a positive finite number".into()));
             }
             if json {
-                render::print_json(&scpm_jvm::daemon::top::collect_snapshot())?;
+                render::print_json(&daemon::collect_snapshot())?;
                 Ok(())
             } else {
-                scpm_jvm::daemon::top::run(interval, once).map_err(Failure::Output)
+                daemon::run_monitor(interval, once).map_err(Failure::Output)
             }
         }
         DaemonAction::Serve { key, classpath, jvm_options } => {
-            scpm_jvm::daemon::serve(scpm_jvm::daemon::ServeArgs { key, classpath, jvm_options })
+            daemon::serve(daemon::ServeArgs { key, classpath, jvm_options })
                 .map_err(|e| Failure::command(e.to_string()))
         }
     }
@@ -378,7 +351,7 @@ pub(super) fn mcp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
 }
 
 pub(super) fn doctor(start: &Path, json: bool) -> Result<(), Failure> {
-    let report = crate::doctor::run(start);
+    let report = scpm_api::doctor::run(start);
     if json {
         render::print_json(&report)?;
     } else {
@@ -392,21 +365,22 @@ pub(super) fn doctor(start: &Path, json: bool) -> Result<(), Failure> {
 pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Result<(), Failure> {
     match action {
         WorktreeAction::Add { path, branch, new_branch, force_branch, detach, no_seed, from } => {
-            let report = scpm_build::worktree::add(
+            let report = worktree::add(
                 start,
-                &scpm_build::worktree::AddOptions { path, branch, new_branch, force_branch, detach, no_seed, from },
-            )?;
+                &worktree::AddOptions { path, branch, new_branch, force_branch, detach, no_seed, from },
+            )
+            .map_err(Failure::Report)?;
             if json {
                 render::print_json(&report)?;
             } else {
                 let mut out = std::io::stdout().lock();
-                out.write_all(scpm_build::worktree::render_add(&report).as_bytes())?;
+                out.write_all(worktree::render_add(&report).as_bytes())?;
                 out.flush()?;
             }
             Ok(())
         }
         WorktreeAction::Prune { dry_run } => {
-            let report = scpm_build::worktree::prune(start, scpm_build::worktree::PruneOptions { dry_run })?;
+            let report = worktree::prune(start, worktree::PruneOptions { dry_run }).map_err(Failure::Report)?;
             for w in &report.warnings {
                 eprintln!("warning: {w}");
             }
@@ -414,7 +388,7 @@ pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Resu
                 render::print_json(&report)?;
             } else {
                 let mut out = std::io::stdout().lock();
-                out.write_all(scpm_build::worktree::render_prune(&report).as_bytes())?;
+                out.write_all(worktree::render_prune(&report).as_bytes())?;
                 out.flush()?;
             }
             Ok(())

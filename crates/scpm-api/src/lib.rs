@@ -1,11 +1,16 @@
 //! Application operations shared by scpm frontends.
 
 pub mod build;
+pub mod daemon;
 pub mod deps;
 mod diagnostics;
+pub mod doctor;
+pub mod ide;
 mod install;
 mod prepare;
 pub mod query;
+pub mod workspace;
+pub mod worktree;
 
 // The reporter is also used by the build engine, below the application layer.
 pub use scpm_build::report::{Diagnostic, ErrorKind, RunError as CommandError};
@@ -14,6 +19,7 @@ pub use diagnostics::{DiagnosticsReport, DiagnosticsRequest, diagnostics};
 pub use install::{InstallError, InstallReport, InstallRequest, InstallSystems, install};
 pub use prepare::{BuildPlan, BuildRequest, PreparationError, PreparedBuild};
 pub use scpm_fs::with_lock_wait_listener;
+pub use scpm_resolve::install::InstallSummary;
 
 // Also used by the CLI until its implicit install paths migrate to this crate.
 pub use install::{check_project_jdk, check_system_name};

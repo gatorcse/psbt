@@ -20,6 +20,8 @@ scpm-model.workspace = true
 scpm-resolve.workspace = true
 
 indexmap.workspace = true
+libc.workspace = true
+schemars.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 
