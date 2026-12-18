@@ -246,7 +246,8 @@ impl DependencyDeclaration {
 pub struct Dependency {
     pub scope: Scope,
     pub coord: Coord,
-    /// Exact version, or the explicit "bom" request until classpath resolution.
+    /// The model retains the "bom" marker after resolution. Check
+    /// `is_bom_managed()` before treating this string as an exact version.
     pub version: String,
     /// Provenance chain from manifest declaration to concrete version.
     pub source: Vec<VersionSource>,

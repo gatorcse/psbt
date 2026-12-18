@@ -1769,14 +1769,23 @@ fn config_explain_shows_machine_settings_and_ignored_sources() {
 fn direct_bom_requests_retain_their_source_and_require_an_import() {
     let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\n")]);
     let file = dir.path().join("scpm.yaml");
-    for invalid in [
-        "dependencies:\n  a:lib: bom",
-        "overrides:\n  a:lib: bom",
-        "catalog:\n  a:lib: bom",
-        "boms:\n  a:platform: bom",
+    for (invalid, expected) in [
+        ("dependencies:\n  a:lib: bom", "imports no applicable BOM"),
+        ("overrides:\n  a:lib: bom", "overrides must be exact versions"),
+        ("catalog:\n  a:lib: bom", "catalog entries must be exact versions"),
+        ("boms:\n  a:platform: bom", "a BOM import requires an exact version or catalog reference"),
+        (
+            "boms: {a:platform: 1}\ncatalog: {a:lib: bom}\ndependencies: {a:lib: catalog}",
+            "catalog entries must be exact versions",
+        ),
+        (
+            "boms: {a:platform: 1}\ncatalogs: {legacy: {a:lib: bom}}\ndependencies: {a:lib: catalog:legacy}",
+            "catalog entries must be exact versions",
+        ),
     ] {
         fs::write(&file, format!("name: app\nscala: none\n{invalid}\n")).unwrap();
-        scpm(dir.path()).arg("config").assert().code(2);
+        let error = config_error(dir.path(), &["config"]);
+        assert!(error.contains(expected), "{invalid}: {error}");
     }
     fs::write(&file, "name: app\nscala: none\nboms:\n  a:platform: 1\n").unwrap();
     scpm(dir.path()).args(["add", "a:lib@bom", "--no-install"]).assert().success();

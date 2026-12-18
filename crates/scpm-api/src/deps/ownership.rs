@@ -101,9 +101,6 @@ pub(super) fn managed_members<'a>(
     selected: &BTreeSet<String>,
     filters: &[String],
 ) -> indexmap::IndexSet<&'a Coord> {
-    if filters.is_empty() {
-        return indexmap::IndexSet::new();
-    }
     roots(ws)
         .filter(|(v, dep)| selected.contains(&v.id) && dep.is_bom_managed() && matches_dep_filter(&dep.coord, filters))
         .map(|(_, dep)| &dep.coord)

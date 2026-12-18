@@ -102,19 +102,19 @@ fn requests(
                 )));
             }
         }
-        for coord in super::ownership::managed_members(ws, selected, &[name]) {
+        let managed = super::ownership::managed_members(ws, selected, &[name]);
+        if !matched {
+            let reason = match managed.first() {
+                Some(coord) => super::ownership::managed_warning(coord),
+                None => format!("no matching dependencies found in the selected modules for `{raw}`"),
+            };
+            return Err(DepsError::Usage(reason));
+        }
+        for coord in managed {
             let warning = super::ownership::managed_warning(coord);
-            if !matched {
-                return Err(DepsError::Usage(warning));
-            }
             if !warnings.contains(&warning) {
                 warnings.push(warning);
             }
-        }
-        if !matched {
-            return Err(DepsError::Usage(format!(
-                "no matching dependencies found in the selected modules for `{raw}`"
-            )));
         }
     }
     Ok(requests)

@@ -1454,6 +1454,18 @@ fn direct_bom_managed_dependency_uses_the_imported_version() {
     cmd().arg("install").assert().success();
     let managed = lock(ws.path());
     cmd().args(["install", "--frozen"]).assert().success();
+    for action in ["outdated", "dedupe"] {
+        let output = cmd().args(["--json", action]).assert().success();
+        let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("BOM-managed request for com.example:hello")),
+            "{report}"
+        );
+    }
     let why = cmd().args(["why", "com.example:hello"]).assert().success().get_output().stdout.clone();
     let why = String::from_utf8(why).unwrap();
     assert!(why.contains("com.example:hello:1.0") && !why.contains("requested bom"), "{why}");
