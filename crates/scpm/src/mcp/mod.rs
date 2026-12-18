@@ -61,7 +61,7 @@ pub struct Server {
 }
 
 /// A request's progress token and its cancellation flag.
-pub(super) type Progress = Option<(Value, Arc<AtomicBool>)>;
+pub(super) type Progress = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 
 /// A tool failure, reported as `isError` content (the model can correct it).
 pub(super) struct ToolError {

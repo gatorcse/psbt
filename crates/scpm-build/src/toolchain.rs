@@ -59,7 +59,7 @@ pub fn install_tracking_lock(
 
 /// Check the worker JDK and restore the host projection with JVM helper boot closures.
 pub fn ensure(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<Installed, InstallError> {
-    ensure_with_cancel(ws, graph, frozen, None, scpm_fs::fs_util::print_lock_wait)
+    ensure_with_cancel(ws, graph, frozen, None)
 }
 
 /// Like [`ensure`], but a queued server request can stop waiting for the install lock.
@@ -68,12 +68,11 @@ pub fn ensure_with_cancel(
     graph: &Graph,
     frozen: bool,
     cancelled: Option<&std::sync::atomic::AtomicBool>,
-    waiting: fn(&str),
 ) -> Result<Installed, InstallError> {
     jdk::check_worker().map_err(InstallError::Systems)?;
     let mut opts = install_options();
     opts.frozen = frozen || scpm_fs::fs_util::in_ci();
-    install::install_with_cancel(ws, graph, jdk::host(), opts, cancelled, waiting)
+    install::install_with_cancel(ws, graph, jdk::host(), opts, cancelled)
 }
 
 /// Checks the worker JDK and runs [`install::ensure_for`] with the detected host and JVM helper boot closures.

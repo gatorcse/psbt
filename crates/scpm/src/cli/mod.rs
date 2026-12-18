@@ -29,7 +29,7 @@ pub fn main() -> ExitCode {
     let json = cli.json;
     let is_ci = matches!(cli.command, Command::Ci { .. });
     let dir = cli.dir.clone();
-    match run(cli) {
+    match scpm_api::with_lock_wait_listener(|message| eprintln!("{message}"), || run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Report(error)) => {
             if json {

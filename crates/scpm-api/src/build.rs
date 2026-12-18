@@ -115,7 +115,6 @@ pub struct Execution<'a> {
     shared: Option<Shared<'a>>,
     pub messages: Option<&'a dyn Fn(Message<'_>)>,
     pub progress: Option<Listener>,
-    pub waiting: fn(&str),
     /// Adapters may name their own filter controls in the error.
     pub no_match_message: &'static str,
 }
@@ -128,15 +127,7 @@ impl Default for Execution<'_> {
 
 impl<'a> Execution<'a> {
     pub fn standalone(mode: Mode, use_daemon: bool) -> Self {
-        Self {
-            mode,
-            use_daemon,
-            shared: None,
-            messages: None,
-            progress: None,
-            waiting: |_| {},
-            no_match_message: "no tests matched",
-        }
+        Self { mode, use_daemon, shared: None, messages: None, progress: None, no_match_message: "no tests matched" }
     }
 
     pub fn shared(server: &'a BuildServer, cancelled: &'a AtomicBool, test_cancel: &'a CancelToken) -> Self {
@@ -160,12 +151,10 @@ impl<'a> Execution<'a> {
 
     fn begin(&mut self, root: &Path, command: &'static str, ci: bool) -> Result<BuildSession<'a>, Failure> {
         let session = match &self.shared {
-            Some(shared) if !ci => {
-                BuildSession::shared_with_wait(root, command, &shared.server.0, shared.cancelled, self.waiting)?
-                    .ok_or_else(|| CommandError::new("cancelled"))?
-            }
+            Some(shared) if !ci => BuildSession::shared(root, command, &shared.server.0, shared.cancelled)?
+                .ok_or_else(|| CommandError::new("cancelled"))?,
             // CI must use a foreground worker even on hosts without CI=true.
-            _ => BuildSession::start_with_wait(root, command, self.mode, self.use_daemon && !ci, self.waiting)?,
+            _ => BuildSession::start(root, command, self.mode, self.use_daemon && !ci)?,
         };
         if let Some(listener) = self.progress.take() {
             session.reporter().set_listener(listener);
@@ -234,7 +223,7 @@ pub fn execute<'a>(
     let plan = BuildPlan::select(start, selectors, request)?;
     let started = Instant::now();
     let cancelled = execution.shared.as_ref().map(|s| s.cancelled);
-    let build = match plan.prepare_with_wait(cancelled, execution.waiting).map_err(Failure::from) {
+    let build = match plan.prepare(cancelled).map_err(Failure::from) {
         Ok(build) => build,
         Err(failure) if ci && failure.error.kind != ErrorKind::Config => {
             execution.emit(Message::PreparationFailed {
@@ -316,7 +305,7 @@ pub fn preview_test<'a>(
     let request = BuildRequest::Test { preview: true, frozen: test.frozen };
     let opts = test.options()?;
     let plan = BuildPlan::select(start, selectors, request)?;
-    let build = plan.prepare_with_wait(execution.shared.as_ref().map(|s| s.cancelled), execution.waiting)?;
+    let build = plan.prepare(execution.shared.as_ref().map(|s| s.cancelled))?;
     execution.emit(Message::Prepared { install: &build.install, test_dep_notice: build.test_dep_notice.as_deref() });
     let tc = Toolchain::new(build.workspace, &build.lock)?;
     let variants = testing::with_tests(&tc, build.selected)?;

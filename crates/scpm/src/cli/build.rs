@@ -57,7 +57,6 @@ pub(super) fn execute(
     let show = |message: Message<'_>| show_messages(json, message);
     let mut execution = Execution::standalone(Mode::detect(json), use_daemon);
     execution.messages = Some(&show);
-    execution.waiting = scpm_fs::fs_util::print_lock_wait;
     execution.no_match_message = "no tests matched --suite / --test";
     let report = build::execute(start, selectors, operation, execution).map_err(|e| build_failure(json, e))?;
     report.outcome.render();
@@ -78,7 +77,6 @@ pub(super) fn preview_test(
     let show = |message: Message<'_>| show_messages(json, message);
     let mut execution = Execution::standalone(Mode::Text, use_daemon);
     execution.messages = Some(&show);
-    execution.waiting = scpm_fs::fs_util::print_lock_wait;
     match build::preview_test(start, selectors, test, execution).map_err(|e| build_failure(json, e))? {
         TestPreview::Ready { namespace, command, stdin } => {
             render::print_launch_command(json, &namespace, "test", &command, Some(&stdin))

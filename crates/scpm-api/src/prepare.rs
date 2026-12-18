@@ -100,14 +100,6 @@ impl BuildPlan {
     }
 
     pub fn prepare(&self, cancelled: Option<&AtomicBool>) -> Result<PreparedBuild<'_>, PreparationError> {
-        self.prepare_with_wait(cancelled, |_| {})
-    }
-
-    pub(crate) fn prepare_with_wait(
-        &self,
-        cancelled: Option<&AtomicBool>,
-        waiting: fn(&str),
-    ) -> Result<PreparedBuild<'_>, PreparationError> {
         let request = self.request;
         let ws = &self.workspace;
         let frozen = match request {
@@ -125,7 +117,7 @@ impl BuildPlan {
                 warnings.extend(warning);
                 // Keep the selected snapshot and recorded systems. Worker compatibility is
                 // checked separately. Once the install commits, finish the refresh with it.
-                toolchain::ensure_with_cancel(ws, &self.graph, frozen, cancelled, waiting).map_err(InstallError::from)
+                toolchain::ensure_with_cancel(ws, &self.graph, frozen, cancelled).map_err(InstallError::from)
             })
         };
         let Installed { lock, mut summary, .. } = match installed {

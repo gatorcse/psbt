@@ -18,12 +18,6 @@ pub use verdict::{
     take_verdict_flag, verdict_path, verify_cached_sha256_with, write_verdict, write_verdict_if_unchanged,
 };
 
-/// Opt-in lock contention reporting for legacy commands and terminal adapters.
-/// Library operations without an explicit consumer stay silent.
-pub fn print_lock_wait(message: &str) {
-    eprintln!("{message}");
-}
-
 /// `canonicalize` on Windows returns `\\?\C:\…`; the plain `C:\…` form is what the JVM, git,
 /// error messages, and string joins expect. UNC and other verbatim forms are kept as they are.
 pub fn without_verbatim_prefix(path: PathBuf) -> PathBuf {

@@ -42,23 +42,46 @@ impl Server {
         test_cancel: &CancelToken,
     ) -> Result<Value, ToolError> {
         let args = args.clone();
-        let progress = progress.filter(|_| !cancelled.load(Ordering::SeqCst)).map(|t| (t, cancelled.clone()));
-        match name {
-            "ls" => self.ls(&args),
-            "graph" => self.graph(&args),
-            "config" => self.config(&args),
-            "install" => self.install(&args),
-            "compile" => self.compile(&args, progress, cancelled, test_cancel),
-            "test" => self.test(&args, progress, cancelled, test_cancel),
-            "diagnostics" => self.diagnostics(&args),
-            "why" => self.why(&args),
-            "classpath" => self.classpath(&args),
-            "add_dependency" => self.add_dependency(&args, cancelled),
-            "remove_dependency" => self.remove_dependency(&args, cancelled),
-            "update" => self.update(&args, cancelled),
-            "outdated" => self.outdated(&args, cancelled),
-            _ => Err(ToolError::usage(format!("unknown tool `{name}`"))),
-        }
+        let progress: Progress = progress.map(|token| {
+            let out = self.out.clone();
+            let cancelled = cancelled.clone();
+            let done = AtomicU64::new(0);
+            Arc::new(move |message: &str| {
+                if cancelled.load(Ordering::SeqCst) {
+                    return;
+                }
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                    "progressToken": token, "progress": n, "message": message,
+                }});
+                send_message(&out, &msg);
+            }) as Arc<dyn Fn(&str) + Send + Sync>
+        });
+        let waiting = progress.clone();
+        scpm_api::with_lock_wait_listener(
+            move |message| {
+                eprintln!("{message}");
+                if let Some(send) = &waiting {
+                    send(message);
+                }
+            },
+            || match name {
+                "ls" => self.ls(&args),
+                "graph" => self.graph(&args),
+                "config" => self.config(&args),
+                "install" => self.install(&args),
+                "compile" => self.compile(&args, progress, cancelled, test_cancel),
+                "test" => self.test(&args, progress, cancelled, test_cancel),
+                "diagnostics" => self.diagnostics(&args),
+                "why" => self.why(&args),
+                "classpath" => self.classpath(&args),
+                "add_dependency" => self.add_dependency(&args, cancelled),
+                "remove_dependency" => self.remove_dependency(&args, cancelled),
+                "update" => self.update(&args, cancelled),
+                "outdated" => self.outdated(&args, cancelled),
+                _ => Err(ToolError::usage(format!("unknown tool `{name}`"))),
+            },
+        )
     }
 
     fn load(&self) -> Result<(Workspace, Graph), ToolError> {
@@ -129,10 +152,7 @@ impl Server {
         cancel: &CancelToken,
     ) -> Result<Value, ToolError> {
         let mut execution = Execution::shared(&self.slot, cancelled, cancel);
-        execution.waiting = scpm_fs::fs_util::print_lock_wait;
         execution.no_match_message = "no tests matched `suites` / `tests`";
-        let out = self.out.clone();
-        let done = AtomicU64::new(0);
         execution.progress = Some(Box::new(move |event| {
             // Server warnings must reach stderr even without a client progress token.
             if let Event::Log { task, level, message } = event
@@ -141,17 +161,11 @@ impl Server {
             {
                 eprintln!("warning: {message}");
             }
-            let Some((token, cancelled)) = &progress else { return };
-            if cancelled.load(Ordering::SeqCst) {
-                return;
-            }
-            if let Event::TaskEnd { task, status, .. } = event {
-                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+            if let Some(send) = &progress
+                && let Event::TaskEnd { task, status, .. } = event
+            {
                 let status = serde_json::to_value(status).unwrap_or_default();
-                let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
-                    "progressToken": token, "progress": n, "message": format!("{task}: {}", status.as_str().unwrap_or("")),
-                }});
-                send_message(&out, &msg);
+                send(&format!("{task}: {}", status.as_str().unwrap_or("")));
             }
         }));
         let report = build::execute(&self.start, &string_array(args, "targets"), operation, execution)?;
