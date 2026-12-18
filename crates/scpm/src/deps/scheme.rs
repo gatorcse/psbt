@@ -7,7 +7,7 @@ use std::fmt;
 use scpm_model::config::VersionScheme;
 use scpm_model::version_scheme::{self, CandidateVersions};
 use scpm_model::workspace::Workspace;
-use scpm_resolve::resolver::{ResolveRequest, Resolver};
+use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
 use serde::Serialize;
 
 use super::ownership::DepGroup;
@@ -76,7 +76,10 @@ impl<'a> Metadata<'a> {
 
     fn lookup(&self, module: &str, version: &str) -> Result<Scheme, DepsError> {
         let root = format!("{module}:{version}");
-        let request = ResolveRequest { intransitive: vec![root.clone()], ..Default::default() };
+        let request = ResolveRequest {
+            roots: vec![RootDependency { transitive: false, ..RootDependency::new(module, version) }],
+            ..Default::default()
+        };
         let ctx = self.ctx;
         let graph = Resolver::shared()
             .graph(ctx.machine, &request, &scpm_jvm::jdk::host().system, &self.jdk, ctx.repos, ctx.cache)

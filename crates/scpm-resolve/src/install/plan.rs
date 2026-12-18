@@ -4,7 +4,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::repo::Repo;
-use crate::resolver::ResolveRequest;
+use crate::resolver::{ResolveRequest, RootDependency};
 use scpm_fs::fs_util;
 use scpm_model::coord::Coord;
 use scpm_model::graph::Graph;
@@ -218,33 +218,19 @@ pub(super) fn artifact_name(variant: &Variant, coord: &Coord) -> String {
 
 /// Adds a dependency to a request.
 pub(super) fn add_dependency(req: &mut ResolveRequest, variant: &Variant, dep: &Dependency) {
-    let s = cs_dependency(variant, dep);
-    if dep.transitive { req.dependencies.push(s) } else { req.intransitive.push(s) }
+    req.roots.push(RootDependency {
+        module: format!("{}:{}", dep.coord.org, artifact_name(variant, &dep.coord)),
+        version: dep.version.clone(),
+        transitive: dep.transitive,
+        exclusions: dep.exclude.clone(),
+        classifier: dep.classifier.clone(),
+        artifact_type: dep.kind.clone(),
+    });
 }
 
-/// The coursier dependency string for a dependency.
-fn cs_dependency(variant: &Variant, dep: &Dependency) -> String {
-    let mut s = format!("{}:{}:{}", dep.coord.org, artifact_name(variant, &dep.coord), dep.version);
-    for ex in &dep.exclude {
-        s.push_str(&format!(",exclude={}", ex.replacen(':', "%", 1)));
-    }
-    if let Some(c) = &dep.classifier {
-        s.push_str(&format!(",classifier={c}"));
-    }
-    if let Some(t) = &dep.kind {
-        s.push_str(&format!(",type={t}"));
-    }
-    s
-}
-
-/// The Scala library a variant compiles against; it is forced to the variant's version.
-pub(super) fn scala_library(variant: &Variant) -> Option<String> {
-    let s = variant.scala.as_ref()?;
-    Some(if s.binary == "3" {
-        format!("org.scala-lang:scala3-library_3:{}", s.full)
-    } else {
-        format!("org.scala-lang:scala-library:{}", s.full)
-    })
+/// Preserve the historical classpath order within each transitivity group.
+fn order_roots(req: &mut ResolveRequest) {
+    req.roots.sort_by_key(|dep| !dep.transitive);
 }
 
 fn workspace_forced_overrides(ws: &Workspace, v: &Variant) -> Vec<String> {
@@ -266,6 +252,7 @@ pub fn plugin_request(ws: &Workspace, v: &Variant, jdk: &str) -> ResolveRequest 
             req.boms.push(bom_string(v, bom));
         }
     }
+    order_roots(&mut req);
     req.forced = workspace_forced_overrides(ws, v);
     req
 }
@@ -298,10 +285,13 @@ pub fn classpath_request(ws: &Workspace, graph: &Graph, v: &Variant, kind: Class
         }
     }
     let mut forced = workspace_forced_overrides(ws, v);
-    if let Some(lib) = scala_library(v) {
-        req.dependencies.insert(0, lib.clone());
-        forced.push(lib);
+    if let Some(scala) = &v.scala {
+        let module =
+            if scala.binary == "3" { "org.scala-lang:scala3-library_3" } else { "org.scala-lang:scala-library" };
+        req.roots.insert(0, RootDependency::new(module, &scala.full));
+        forced.push(format!("{module}:{}", scala.full));
     }
+    order_roots(&mut req);
     req.boms = boms;
     req.forced = forced;
     req.natives = native_specs(ws, graph, v, kind);

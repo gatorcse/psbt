@@ -857,16 +857,12 @@ fn resolve_and_build_lock(
         .missing_boot
         .iter()
         .map(|b| {
-            let mut req = ResolveRequest { jdk_version: Some(env.ctx.jdk.clone()), ..Default::default() };
-            if b.transitive {
-                req.dependencies.extend(b.roots.iter().cloned())
-            } else {
-                req.intransitive.extend(b.roots.iter().cloned())
-            }
+            let mut req = ResolveRequest::helpers(&b.roots, b.transitive)?;
+            req.jdk_version = Some(env.ctx.jdk.clone());
             labels.push((req.clone(), format!("boot entry {}", b.name)));
-            (b.name.clone(), req)
+            Ok((b.name.clone(), req))
         })
-        .collect();
+        .collect::<Result<_, crate::resolver::ResolverError>>()?;
 
     let all: Vec<&ResolveRequest> =
         requests.values().chain(plugin_requests.values()).chain(boot_requests.values()).collect();

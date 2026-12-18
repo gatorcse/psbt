@@ -487,7 +487,7 @@ impl Server {
                 ..Default::default()
             }]));
         }
-        let req = ResolveRequest { dependencies: deps.to_vec(), ..Default::default() };
+        let req = ResolveRequest::helpers(deps, true).map_err(|e| e.to_string())?;
         let host = scpm_jvm::jdk::host().system.clone();
         let cache_dir = scpm_fs::cache::cache_dir();
         let results = scpm_resolve::resolver::Resolver::shared()
