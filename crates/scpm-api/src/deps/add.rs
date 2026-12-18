@@ -137,6 +137,14 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                     {
                         return Err(DepsError::Usage("Java-only modules cannot have compiler plugins".into()));
                     }
+                    if matches!(spec, Some(VersionSpec::Bom)) {
+                        if scope == DepScope::Plugin {
+                            return Err(DepsError::Usage("compiler plugins cannot use a BOM-managed version".into()));
+                        }
+                        if let Some(v) = targets.iter().flat_map(|t| &t.variants).find(|v| v.boms.is_empty()) {
+                            return Err(DepsError::Usage(format!("{} imports no applicable BOM for {coord}", v.id)));
+                        }
+                    }
                     let coord_str = coord.to_string();
                     let (module_spec, catalog_write) = match (&opts.catalog, spec) {
                         (Some(cat), Some(VersionSpec::Exact { version })) => {
@@ -234,7 +242,7 @@ fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<Strin
         VersionSpec::Catalog { catalog: Some(name) } => {
             ws.config.catalogs.get(&name).and_then(|c| c.get(coord)).map(|v| v.0.clone())
         }
-        VersionSpec::Workspace { .. } => None,
+        VersionSpec::Bom | VersionSpec::Workspace { .. } => None,
     }
 }
 

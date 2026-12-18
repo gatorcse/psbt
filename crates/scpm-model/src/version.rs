@@ -101,6 +101,8 @@ pub(crate) fn looks_like_range(s: &str) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VersionSpec {
+    /// Use dependency management from the imported BOMs for this classpath.
+    Bom,
     /// An exact version, e.g. `2.13.0`.
     Exact { version: String },
     /// `catalog` (default catalog; also `catalog:default`) or `catalog:<name>`.
@@ -112,6 +114,9 @@ pub enum VersionSpec {
 impl VersionSpec {
     pub fn parse(s: &str) -> Result<VersionSpec, RangeRejected> {
         let s = s.trim();
+        if s == "bom" {
+            return Ok(VersionSpec::Bom);
+        }
         // `catalog` (bare, because a trailing `:` is not valid in a YAML value), `catalog:` and
         // `catalog:default` all mean the default catalog.
         if s == "catalog" {
@@ -136,6 +141,7 @@ impl VersionSpec {
 impl fmt::Display for VersionSpec {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            VersionSpec::Bom => f.write_str("bom"),
             VersionSpec::Exact { version } => f.write_str(version),
             VersionSpec::Catalog { catalog: None } => f.write_str("catalog"),
             VersionSpec::Catalog { catalog: Some(c) } => write!(f, "catalog:{c}"),

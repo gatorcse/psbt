@@ -65,7 +65,13 @@ enum Request {
 
 /// Bind arguments to actual declaration coordinates before looking up any
 /// metadata. A short name can select a cross-built coordinate as well.
-fn requests(groups: &[DepGroup], args: &[String]) -> Result<BTreeMap<String, Request>, DepsError> {
+fn requests(
+    groups: &[DepGroup],
+    args: &[String],
+    ws: &scpm_model::workspace::Workspace,
+    selected: &std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<String, Request>, DepsError> {
     let mut requests = BTreeMap::new();
     for raw in args {
         let (name, request) = match parse_dep_arg(raw, true)? {
@@ -96,6 +102,15 @@ fn requests(groups: &[DepGroup], args: &[String]) -> Result<BTreeMap<String, Req
                 )));
             }
         }
+        for coord in super::ownership::managed_members(ws, selected, &[name]) {
+            let warning = super::ownership::managed_warning(coord);
+            if !matched {
+                return Err(DepsError::Usage(warning));
+            }
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
+        }
         if !matched {
             return Err(DepsError::Usage(format!(
                 "no matching dependencies found in the selected modules for `{raw}`"
@@ -114,8 +129,8 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
 
     let groups = collect_dep_groups(&ws, &selected, &[]);
     let named = !opts.dependencies.is_empty();
-    let requests = requests(&groups, &opts.dependencies)?;
     let mut warnings = ws.warnings.clone();
+    let requests = requests(&groups, &opts.dependencies, &ws, &selected, &mut warnings)?;
     let mut automatic = Vec::new();
     let mut proposals = vec![None; groups.len()];
     for (g, proposal) in groups.iter().zip(&mut proposals) {

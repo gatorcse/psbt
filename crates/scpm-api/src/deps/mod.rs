@@ -135,7 +135,7 @@ pub(super) fn parse_dep_arg(raw: &str, allow_bare: bool) -> Result<ParsedDepArg,
             return parse_workspace_arg(coord_part, ver_part);
         }
         let coord = Coord::parse(coord_part).map_err(|e| DepsError::Usage(e.to_string()))?;
-        let spec = parse_exact_or_catalog(ver_part)?;
+        let spec = parse_external_version(ver_part)?;
         return Ok(ParsedDepArg::External { coord, spec: Some(spec) });
     }
     if !raw.contains(':') {
@@ -146,7 +146,7 @@ pub(super) fn parse_dep_arg(raw: &str, allow_bare: bool) -> Result<ParsedDepArg,
     }
     if let Some((coord_part, rest)) = raw.rsplit_once(":catalog:") {
         let coord = Coord::parse(coord_part).map_err(|e| DepsError::Usage(e.to_string()))?;
-        let spec = parse_exact_or_catalog(&format!("catalog:{rest}"))?;
+        let spec = parse_external_version(&format!("catalog:{rest}"))?;
         return Ok(ParsedDepArg::External { coord, spec: Some(spec) });
     }
     if let Some(coord_part) = raw.strip_suffix(":catalog") {
@@ -166,7 +166,7 @@ pub(super) fn parse_dep_arg(raw: &str, allow_bare: bool) -> Result<ParsedDepArg,
         return Err(DepsError::Usage(format!("invalid dependency `{raw}`")));
     }
     let coord = Coord::parse(coord_part).map_err(|e| DepsError::Usage(e.to_string()))?;
-    let spec = parse_exact_or_catalog(ver_part)?;
+    let spec = parse_external_version(ver_part)?;
     Ok(ParsedDepArg::External { coord, spec: Some(spec) })
 }
 
@@ -185,7 +185,7 @@ fn parse_workspace_arg(module: &str, ver: &str) -> Result<ParsedDepArg, DepsErro
     }
 }
 
-fn parse_exact_or_catalog(ver: &str) -> Result<VersionSpec, DepsError> {
+fn parse_external_version(ver: &str) -> Result<VersionSpec, DepsError> {
     let spec = VersionSpec::parse(ver).map_err(|e| DepsError::Usage(format!("{e}\n  help: {}", e.help())))?;
     if matches!(spec, VersionSpec::Workspace { .. }) {
         return Err(DepsError::Usage("`workspace:*` only applies to workspace module names without `:`".into()));

@@ -51,6 +51,7 @@ You can request different versions of the same library in different scopes. scpm
 
 - **Exact**: `'3.9.0'`, `'1.2.1'`, `'4.1.115.Final'`
 - **Catalog references**: `catalog`, `'catalog:'`, `catalog:<name>`
+- **BOM-managed dependencies** use `bom` to request a version from an explicitly imported BOM.
 - **Workspace links**: `workspace:*` (or `workspace:test` inside `testDependencies` to expose upstream test classes and dependencies; prefer `scpm convert testkit`)
 
 ::: tip Quote Dot-Separated Versions in YAML
@@ -105,6 +106,20 @@ boms:
 ```
 
 Module-level BOMs override workspace BOMs for the same coordinate, and the nearest BOM wins across upstream workspace dependencies. Scala-suffixed BOMs are skipped on Java-only (`scala: none`) modules.
+
+Use `bom` on an external dependency to request the managed version for each classpath.
+
+```yaml
+boms:
+  com.fasterxml.jackson:jackson-bom: 2.18.2
+
+dependencies:
+  com.fasterxml.jackson.core:jackson-databind: bom
+```
+
+The module or workspace must explicitly import a BOM. Resolution fails if no applicable BOM manages the requested artifact, even if another declaration supplies an exact version. The same form works in provided, runtime and test dependencies. Compiler plugins and BOM imports require exact versions or catalog references.
+
+`scpm config` shows the declared `bom` source. The lock records the selected artifact versions. To upgrade a managed version, update the BOM import or its catalog entry. Dependency maintenance commands leave the member's `bom` reference intact.
 
 ### `overrides:`
 

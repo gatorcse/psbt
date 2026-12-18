@@ -215,7 +215,9 @@ pub(super) fn why(
                 let mut evictions: Vec<Eviction> = Vec::new();
                 if let Some(resolved) = version_of(&chain[0]) {
                     for (owner, include_test) in &owners {
-                        for requested in root_requested_versions(ws, id, owner, *include_test, &root_mod) {
+                        for requested in
+                            root_requested_versions(ws, id, owner, *include_test, &root_mod, &dependency_graph)
+                        {
                             if requested.is_empty() || requested == resolved {
                                 continue;
                             }
@@ -292,6 +294,7 @@ fn root_requested_versions<'a>(
     owner: &str,
     include_test: bool,
     root: &str,
+    graph: &'a scpm_resolve::resolver::DependencyGraph,
 ) -> IndexSet<&'a str> {
     let scopes = if owner == id || include_test {
         ClasspathKind::TestRuntime.own_scopes()
@@ -302,7 +305,7 @@ fn root_requested_versions<'a>(
     ov.dependencies
         .iter()
         .filter(|d| scopes.contains(&d.scope) && format!("{}:{}", d.coord.org, artifact_name(ov, d)) == root)
-        .map(|d| d.version.as_str())
+        .map(|d| graph.requested_version(root, d))
         .collect()
 }
 

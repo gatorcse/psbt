@@ -100,7 +100,7 @@ pub(super) fn tools() -> Value {
          "annotations": build},
         {"name": "add_dependency", "description": "Add dependencies to module manifests (and optionally a workspace catalog) and update the lockfile.",
          "inputSchema": schema(json!({
-             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name)"},
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, `org::name@bom`, or workspace module name)"},
              "targets": edit_targets,
              "scope": {"type": "string", "enum": ["compile", "provided", "runtime", "test", "plugin"], "description": "Target dependency scope (default: compile)"},
              "catalog": {"type": "string", "description": "Add exact version to this catalog (`default` or named) and reference it from the module"},

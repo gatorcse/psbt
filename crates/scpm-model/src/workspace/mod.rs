@@ -198,6 +198,8 @@ impl FromStr for DepScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VersionSource {
+    /// The applicable BOM supplies this version during resolution.
+    Bom { declared: String },
     /// Declared directly on the module/variant (or workspace BOM).
     Inline { declared: String },
     /// Resolved from a workspace catalog (`default` or a named catalog).
@@ -244,7 +246,7 @@ impl DependencyDeclaration {
 pub struct Dependency {
     pub scope: Scope,
     pub coord: Coord,
-    /// Exact resolved version.
+    /// Exact version, or the explicit "bom" request until classpath resolution.
     pub version: String,
     /// Provenance chain from manifest declaration to concrete version.
     pub source: Vec<VersionSource>,
@@ -260,6 +262,12 @@ pub struct Dependency {
     /// `natives:`: system → classifier, replacing the built-in mapping (design §5.4).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub natives: Option<std::collections::BTreeMap<String, String>>,
+}
+
+impl Dependency {
+    pub fn is_bom_managed(&self) -> bool {
+        matches!(self.source.last(), Some(VersionSource::Bom { .. }))
+    }
 }
 
 /// A dependency on another module in the workspace (`util: workspace:*` or `util: workspace:test`).

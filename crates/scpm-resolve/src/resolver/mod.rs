@@ -23,6 +23,7 @@ use crate::repo::Repo;
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RootDependency {
     pub module: String,
+    /// Empty for an explicit request for a BOM-managed version.
     pub version: String,
     pub transitive: bool,
     pub classifier: Option<String>,
@@ -161,6 +162,15 @@ pub struct SourcesFetch {
 pub struct DependencyGraph {
     pub nodes: Vec<GraphNode>,
     contexts: Vec<PathNode>,
+    managed: Vec<ManagedRequest>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct ManagedRequest {
+    module: String,
+    classifier: String,
+    kind: String,
+    version: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -195,6 +205,21 @@ pub struct Chains {
 }
 
 impl DependencyGraph {
+    /// The direct request after BOM management, before reconciliation and overrides.
+    pub fn requested_version<'a>(&'a self, module: &str, dep: &'a scpm_model::workspace::Dependency) -> &'a str {
+        if !dep.is_bom_managed() {
+            return &dep.version;
+        }
+        self.managed
+            .iter()
+            .find(|request| {
+                request.module == module
+                    && request.classifier == dep.classifier.as_deref().unwrap_or_default()
+                    && request.kind == dep.kind.as_deref().unwrap_or("jar")
+            })
+            .map_or("", |request| request.version.as_str())
+    }
+
     /// The most chains [`Self::chains_to`] returns: a module many paths reach is explained by
     /// the first of them.
     pub const MAX_CHAINS: usize = 50;
@@ -437,7 +462,7 @@ mod tests {
             for (from, to, requested) in edges {
                 contexts[id(&to)].parents.push((id(&from), requested));
             }
-            DependencyGraph { nodes, contexts }
+            DependencyGraph { nodes, contexts, ..Default::default() }
         }
         let edge = |f: &str, t: &str, r: &str| (f.to_string(), t.to_string(), r.to_string());
         let g = graph(

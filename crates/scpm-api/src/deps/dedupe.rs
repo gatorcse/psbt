@@ -86,6 +86,12 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
     let groups = collect_dep_groups(&ws, &selected, &opts.dependencies);
+    let mut warnings = ws.warnings.clone();
+    warnings.extend(
+        super::ownership::managed_members(&ws, &selected, &opts.dependencies)
+            .iter()
+            .map(|coord| super::ownership::managed_warning(coord)),
+    );
     if groups.is_empty() {
         return Ok(DedupeReport {
             ok: true,
@@ -93,13 +99,12 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
             changes: Vec::new(),
             conflicts: Vec::new(),
             install: None,
-            warnings: ws.warnings,
+            warnings,
         });
     }
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
-    let mut warnings = ws.warnings.clone();
 
     let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: None };
     let resolved_versions = resolved_versions(&ws, &graph, &selected, &rctx, &mut warnings)?;

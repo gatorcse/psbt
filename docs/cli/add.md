@@ -10,6 +10,8 @@ For [variant-specific edits](/guide/dependencies#editing-one-variant), `--varian
 scpm add org.typelevel::cats-core:2.13.0
 scpm add org.scalameta::munit:1.2.1 --test -F core
 scpm add org.typelevel::cats-effect --catalog
+# If the workspace imports jackson-bom
+scpm add com.fasterxml.jackson.core:jackson-databind@bom
 scpm add util -F app
 ```
 
@@ -22,7 +24,7 @@ Add dependencies to a module (and optionally a workspace catalog) and update the
 Usage: scpm add [OPTIONS] <DEP>...
 
 Arguments:
-  <DEP>...  Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name)
+  <DEP>...  Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, `org::name@bom`, or workspace module name)
 
 Options:
   -C, --dir <DIR>           Run as if started in this directory
