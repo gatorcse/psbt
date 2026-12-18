@@ -18,6 +18,7 @@ scpm test --timeout 120 --frozen
 - JUnit XML reports are written to `.scpm/out/<variant>/test-reports/junit.xml`.
 - If `--suite` or `-t/--test` is passed and matches zero executed tests, `scpm test` exits with a failure.
 - `--print-command` requires narrowing to a single test variant, skips automatic IDE file refresh, and ignores `--timeout` since no test JVM is spawned.
+- With `--print-command --json`, launch `program` with `args` from `cwd`, applying `env` over the inherited environment. The arguments include the helper JVM flags and an absolute classpath. Write `stdin` exactly as supplied (including its final newline) and keep the pipe open until the runner replies. Closing it early stops the tests.
 
 ## Reference
 
