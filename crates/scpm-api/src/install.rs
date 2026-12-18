@@ -45,7 +45,7 @@ pub enum InstallError {
     #[error("{0}")]
     Usage(String),
     #[error("{message}")]
-    ProjectJdk { file: &'static str, message: String },
+    ProjectJdk { file: String, message: String },
     #[error(transparent)]
     Helper(#[from] helpers::HelperError),
     #[error(transparent)]
@@ -95,10 +95,10 @@ pub fn check_system_name(name: &str) -> Result<(), InstallError> {
 
 /// Check the project's declared JDK major. Worker architecture is checked separately by the build layer.
 pub fn check_project_jdk(ws: &workspace::Workspace, strict: bool) -> Result<Option<String>, InstallError> {
-    let file = ws.settings_file();
+    let file = ws.setting_file("toolchain");
     let check = jdk::check_toolchain_jdk(ws.config.toolchain.jdk.as_deref());
     match check.message(file) {
-        Some(message) if strict => Err(InstallError::ProjectJdk { file, message }),
+        Some(message) if strict => Err(InstallError::ProjectJdk { file: file.to_owned(), message }),
         warning => Ok(warning),
     }
 }

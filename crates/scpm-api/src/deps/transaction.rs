@@ -69,6 +69,7 @@ impl EditPlan {
                 path.display()
             ))
         };
+        ws.validate_includes()?;
         for (path, file) in &self.files {
             let current = fs::read(path).map_err(|e| {
                 DepsError::Command(format!(

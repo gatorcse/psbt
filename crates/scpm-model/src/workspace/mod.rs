@@ -8,6 +8,7 @@ use std::str::FromStr;
 
 mod discover;
 mod expand;
+mod include;
 mod validate;
 
 use discover::discover_modules;
@@ -467,7 +468,7 @@ fn load_at(
     read: &mut dyn FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<Workspace, Diagnostics> {
     let mut diags = Diagnostics::default();
-    let (config, raw, root_module) = match &workspace_file {
+    let (mut config, mut raw, root_module) = match &workspace_file {
         Some(path) => {
             let (config, raw) = parse_file::<WorkspaceFile>(root, path, read)?;
             (config, raw, None)
@@ -478,14 +479,25 @@ fn load_at(
         }
         None => (WorkspaceFile::default(), Value::Mapping(Default::default()), None),
     };
+    // Module membership is always declared in the root. Discover it before
+    // reading includes so a module cannot also be parsed as workspace settings.
+    let ws_file = match &workspace_file {
+        Some(p) => Some(rel(root, p)),
+        None => root_module.as_ref().map(|_| PathBuf::from(MODULE_FILE)),
+    };
+    let mut warnings = Vec::new();
+    let dirs = match snapshot {
+        Some(modules) => modules.iter().map(module_dir).collect(),
+        None => discover_modules(root, &config, ws_file.as_deref(), &mut diags, &mut warnings),
+    };
+    if !config.include.is_empty() {
+        include::load(root, &mut config, &mut raw, root_module.as_ref(), &dirs, read)?;
+    }
     let mut ctx = Ctx {
         root,
         config: &config,
         presets: IndexMap::new(),
-        ws_file: match &workspace_file {
-            Some(p) => Some(rel(root, p)),
-            None => root_module.as_ref().map(|_| PathBuf::from(MODULE_FILE)),
-        },
+        ws_file,
         boms: Vec::new(),
         bundles: IndexMap::new(),
         root_module,
@@ -503,7 +515,7 @@ fn load_at(
     // Workspace BOMs apply to every module: parse them once.
     for (key, spec) in &config.boms {
         let declaration = DependencyDeclaration {
-            file: ctx.ws_file.clone().expect("workspace BOM has a manifest"),
+            file: ctx.setting_path("boms").to_owned(),
             owner: DeclarationOwner::Workspace,
             selector: None,
             scope: "boms",
@@ -519,11 +531,6 @@ fn load_at(
     let mut modules = Vec::new();
     // Modules that failed to load: dependents get no extra "unknown workspace module" error.
     let mut failed = BTreeSet::new();
-    let mut warnings = Vec::new();
-    let dirs = match snapshot {
-        Some(modules) => modules.iter().map(module_dir).collect(),
-        None => discover_modules(root, &config, ctx.ws_file.as_deref(), &mut diags, &mut warnings),
-    };
     for dir in dirs {
         match load_module(&ctx, &dir, read) {
             Ok(m) => modules.push(m),
@@ -747,8 +754,15 @@ fn positions(mut diags: Diagnostics, keep: bool) -> Diagnostics {
 }
 
 impl Ctx<'_> {
-    /// Points `d` at the workspace file.
+    fn setting_path(&self, key: &str) -> &Path {
+        self.config.delegated_file(key).map(Path::new).or(self.ws_file.as_deref()).expect("setting has a manifest")
+    }
+
+    /// Point diagnostics at the owner of the offending key.
     pub(super) fn in_ws(&self, d: Diagnostic) -> Diagnostic {
+        if let Some(file) = d.key.as_deref().and_then(|key| self.config.diagnostic_file(key)) {
+            return d.in_file(file);
+        }
         match &self.ws_file {
             Some(f) => d.in_file(f.clone()),
             None => d,

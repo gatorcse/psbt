@@ -14,7 +14,7 @@ use scpm_model::workspace::{self, DeclarationOwner, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::InstallSummary;
 
-use super::{DepScope, DepsError, EditLocation, EditPlan, select_edit_targets, settings_manifest_path};
+use super::{DepScope, DepsError, EditLocation, EditPlan, select_edit_targets};
 
 #[derive(Debug, Clone, Default)]
 pub struct RemoveOptions {
@@ -102,21 +102,25 @@ pub fn remove(start: &Path, opts: &RemoveOptions) -> Result<RemoveReport, DepsEr
             }) {
                 return Err(DepsError::Usage(format!(
                     "`{dep_name}` comes from workspace bundle `{bundle}` in {}; remove the bundle selection or edit the shared bundle",
-                    ws.settings_file()
+                    ws.setting_file(&format!("bundles.{bundle}"))
                 )));
             }
-            let inherited_from_preset = targets.iter().flat_map(|t| &t.variants).any(|v| {
-                v.dependencies.iter().chain(&v.compiler_plugins).any(|d| {
+            let preset = targets
+                .iter()
+                .flat_map(|t| &t.variants)
+                .flat_map(|v| v.dependencies.iter().chain(&v.compiler_plugins))
+                .find(|d| {
                     matches!(d.declaration.owner, DeclarationOwner::Preset(_))
                         && scopes.iter().any(|sc| sc.key() == d.declaration.scope)
-                        && d.coord.to_string() == *dep_name
-                })
+                        && super::matches_dep(&d.coord, dep_name)
+                });
+            let hint = preset.map_or_else(String::new, |d| {
+                format!(
+                    " (inherited from a preset in {} at `{}`)",
+                    scpm_model::diag::slash_path(&d.declaration.file),
+                    d.declaration.path().join(".")
+                )
             });
-            let hint = if inherited_from_preset {
-                " (it is inherited from a preset in the workspace config; remove it from `presets:` directly)"
-            } else {
-                ""
-            };
             return Err(DepsError::Usage(format!("`{dep_name}` is not declared in the selected module(s){hint}")));
         }
     }
@@ -227,44 +231,33 @@ fn prune_unused_catalog_entries(
             }
         }
     }
-    let settings_path = settings_manifest_path(ws);
-    let mut text = plan.text(&settings_path)?.to_owned();
-    let mut changed = false;
-    for key in ws.config.catalog.keys() {
-        if key != "scala"
-            && !used_default.contains(key)
-            && let Some(next) = yaml_edit::remove_entry(&text, &["catalog"], key)?
-        {
-            text = next;
-            changed = true;
-            changes.push(RemoveChange {
-                file: rel_slash_path(&ws.root, &settings_path),
-                location: EditLocation::default(),
-                scope: "catalog".into(),
-                coord: key.clone(),
-            });
-        }
-    }
-    for (cat_name, entries) in &ws.config.catalogs {
-        let used = used_named.get(cat_name);
+    let catalogs = std::iter::once(("default", &ws.config.catalog, Some(&used_default)))
+        .chain(ws.config.catalogs.iter().map(|(name, entries)| (name.as_str(), entries, used_named.get(name))));
+    for (name, entries, used) in catalogs {
+        let scope = super::catalog_key(name);
+        let file = ws.setting_file(&scope);
+        let settings_path = ws.root.join(file);
+        let path: &[&str] = if name == "default" { &["catalog"] } else { &["catalogs", name] };
         for key in entries.keys() {
-            if key != "scala"
-                && !used.is_some_and(|u| u.contains(key))
-                && let Some(next) = yaml_edit::remove_entry(&text, &["catalogs", cat_name], key)?
-            {
-                text = next;
-                changed = true;
+            if key == "scala" || used.is_some_and(|u| u.contains(key)) {
+                continue;
+            }
+            let text = plan.text(&settings_path)?;
+            let next = if ws.config.delegated_file(&scope).is_some() {
+                yaml_edit::remove_entry_keep_map(text, path, key)?
+            } else {
+                yaml_edit::remove_entry(text, path, key)?
+            };
+            if let Some(next) = next {
+                plan.set(&settings_path, next)?;
                 changes.push(RemoveChange {
-                    file: rel_slash_path(&ws.root, &settings_path),
+                    file: file.to_owned(),
                     location: EditLocation::default(),
-                    scope: format!("catalogs.{cat_name}"),
+                    scope: scope.clone(),
                     coord: key.clone(),
                 });
             }
         }
-    }
-    if changed {
-        plan.set(&settings_path, text)?;
     }
     Ok(())
 }

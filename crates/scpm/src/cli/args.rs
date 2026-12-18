@@ -571,8 +571,8 @@ pub(super) struct IdeaArgs {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum ConfigCommand {
-    /// Show where each repository's credentials, mirror and proxy come from (machine-local
-    /// settings), and which settings of other tools are ignored.
+    /// Show delegated workspace files and keys, the source of each repository's credentials,
+    /// mirror and proxy, and which settings of other tools are ignored.
     Explain,
 }
 

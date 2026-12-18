@@ -35,7 +35,12 @@ impl VersionTarget {
             } else {
                 (vec!["catalogs".into(), name.clone()], format!("catalog:{name}"))
             };
-            return Self { file: ws.settings_file().into(), path, source, owner: VersionOwner::Catalog };
+            return Self {
+                file: ws.setting_file(&super::catalog_key(name)).into(),
+                path,
+                source,
+                owner: VersionOwner::Catalog,
+            };
         }
         let decl = &dep.declaration;
         let source = match &decl.owner {

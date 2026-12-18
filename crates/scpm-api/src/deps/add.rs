@@ -17,8 +17,8 @@ use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
-    DepScope, DepsError, EditLocation, EditPlan, EditTarget, ParsedDepArg, ResolverCtx, fetch_common_versions,
-    parse_dep_arg, select_edit_targets, settings_manifest_path,
+    DepScope, DepsError, EditLocation, EditPlan, EditTarget, ParsedDepArg, ResolverCtx, catalog_key,
+    fetch_common_versions, parse_dep_arg, select_edit_targets,
 };
 
 #[derive(Debug, Clone, Default)]
@@ -113,7 +113,6 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     }
 
     let mut changes = Vec::new();
-    let ws_settings_path = settings_manifest_path(&ws);
 
     let res: Result<(), DepsError> = (|| {
         for arg in parsed_args {
@@ -227,6 +226,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                             Some(ver)
                         }
                         Some((cat_name, ver)) => {
+                            let ws_settings_path = ws.root.join(ws.setting_file(&catalog_key(&cat_name)));
                             let text = plan.text(&ws_settings_path)?;
                             let updated = if cat_name == "default" {
                                 yaml_edit::set_entry(text, &["catalog"], &coord_str, &ver)?

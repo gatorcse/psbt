@@ -105,6 +105,44 @@
         }
       ]
     },
+    "include": {
+      "description": "Local files and the complete workspace keys or named entries they own.\nPaths are relative to the root manifest. Includes cannot be nested.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "anyOf": [
+            {
+              "enum": [
+                "organization",
+                "toolchain",
+                "repositories",
+                "catalog",
+                "boms",
+                "overrides",
+                "pipelineBase",
+                "policy",
+                "versioning",
+                "testWorkingDir",
+                "lock",
+                "ide",
+                "catalogs",
+                "bundles",
+                "presets",
+                "tasks",
+                "pipelines"
+              ]
+            },
+            {
+              "pattern": "^(catalogs|bundles|presets|tasks|pipelines)\\.[^.*?\\[\\]]+$"
+            }
+          ]
+        },
+        "minItems": 1,
+        "uniqueItems": true
+      }
+    },
     "javacOptions": {
       "type": "array",
       "items": {

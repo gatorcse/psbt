@@ -418,3 +418,24 @@ fn eject_rechecks_the_catalog_after_waiting_and_honors_mcp_cancellation() {
     assert_eq!(fs::read_to_string(manifest).unwrap(), original);
     assert_eq!(fs::read_to_string(settings).unwrap(), changed);
 }
+
+#[test]
+fn include_conflicts_on_stale_input_even_when_only_another_file_would_change() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let module = root.join("scpm.yaml");
+    let input = root.join("policy.yaml");
+    let original = "name: core\nscala: none\ninclude: {policy.yaml: [policy]}\n";
+    fs::write(&module, original).unwrap();
+    fs::write(&input, "policy: {}\n").unwrap();
+    let guard = hold_lock(root);
+    let child = queued_cli(root, cache.path(), &["add", "org.fix:lib:1.0.0", "--no-install"]);
+    fs::write(&input, "policy: {} # changed\n").unwrap();
+    drop(guard);
+    let out = child.wait_with_output().unwrap();
+    let message = String::from_utf8(out.stdout).unwrap();
+    assert!(!out.status.success() && message.contains("edit conflict") && message.contains("policy.yaml"), "{message}");
+    assert_eq!(fs::read_to_string(module).unwrap(), original);
+    assert_eq!(fs::read_to_string(input).unwrap(), "policy: {} # changed\n");
+}

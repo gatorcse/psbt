@@ -37,6 +37,7 @@ ide:
 | `catalog` | map&lt;string, string \| integer&gt; | `{}` | The default catalog, referenced as `catalog:`. |
 | `catalogs` | map&lt;string, map&lt;string, string \| integer&gt;&gt; | `{}` | Named catalogs, referenced as `catalog:<name>`. |
 | `ide` | WorkspaceIde | — | IDE project files that a non-frozen `scpm install` keeps up to date (design §10). |
+| `include` | map&lt;string, (`organization` \| `toolchain` \| `repositories` \| `catalog` \| `boms` \| `overrides` \| `pipelineBase` \| `policy` \| `versioning` \| `testWorkingDir` \| `lock` \| `ide` \| `catalogs` \| `bundles` \| `presets` \| `tasks` \| `pipelines` \| any)[]&gt; | — | Local files and the complete workspace keys or named entries they own. Paths are relative to the root manifest. Includes cannot be nested. |
 | `lock` | LockSettings | `{}` | — |
 | `modules` | string[] | `[]` | Globs of module directories (each containing `scpm.yaml`). `!` excludes. |
 | `organization` | string | — | Default organization (groupId) for modules. |
@@ -52,6 +53,64 @@ ide:
 | `toolchain` | Toolchain | `{}` | — |
 | `versioning` | Versioning | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 <!-- END:SCHEMA:workspace-top -->
+
+## `include`
+
+The root manifest can give a local file ownership of complete workspace keys or named entries. For example, keep repository rules separate from dependency pins.
+
+```yaml
+# scpm-workspace.yaml
+modules: [modules/*]
+include:
+  ./config/security.yaml: [repositories, policy]
+  ./config/deps.yaml: [catalog, bundles]
+  ./config/legacy.yaml: [catalogs.legacy]
+catalogs:
+  current:
+    org.example:lib: 2.0.0
+```
+
+```yaml
+# config/security.yaml
+repositories: [central]
+policy: {}
+```
+
+```yaml
+# config/deps.yaml
+catalog:
+  org.example:lib: 2.0.0
+bundles:
+  core:
+    org.example:lib: catalog
+```
+
+```yaml
+# config/legacy.yaml
+catalogs:
+  legacy:
+    org.example:lib: 1.0.0
+```
+
+In a single-module project put `include` in `scpm.yaml`. Paths always start at the root manifest's directory. Use local files with forward slashes. Absolute paths, URLs, `..`, globs, symlinks and nested includes are rejected.
+
+- `$schema`, `scpm`, `modules` and `include` stay in the root. Delegate any other workspace key as a whole. For `catalogs`, `bundles`, `presets`, `tasks` and `pipelines`, you can also delegate one complete named entry. A pin inside a catalog cannot be delegated individually.
+- Only the root can declare `$schema`. Included files omit it. A module manifest cannot also serve as an included file.
+- In a single-module project keep `ide.primary` in `scpm.yaml`. A delegated `ide` can supply the workspace options `metals`, `idea` and `semanticdb`.
+- Each declaration has one owner. Delegating `catalogs` and `catalogs.legacy` together is an error. Inline siblings such as `catalogs.current` can coexist with a delegated `catalogs.legacy`.
+- Each file must supply exactly its delegated keys with the usual workspace YAML structure. To start an empty catalog, write `catalog: {}`. The loader checks every included file, even when no module uses its settings.
+
+Run `scpm config explain` to see file ownership. Workspace dependency edits go to the owner automatically. For example, `scpm add --catalog -F app org.example:other@1.0.0` writes the pin to `config/deps.yaml` and the reference to the app's manifest. Moving an unchanged declaration between files leaves dependency resolution and the lockfile unchanged.
+
+To require reviews from the teams that maintain each file, protect the delegation itself and the rules file in `.github/CODEOWNERS` as well. Replace these example teams and enable required code owner reviews on the branch.
+
+```text
+/.github/CODEOWNERS    @example/platform
+/scpm-workspace.yaml   @example/platform
+/config/security.yaml  @example/security
+/config/deps.yaml      @example/dependencies
+/config/legacy.yaml    @example/dependencies
+```
 
 ## `toolchain`
 

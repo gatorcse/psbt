@@ -60,7 +60,7 @@ impl Server {
         } else if !self.semanticdb_hinted.swap(true, Ordering::SeqCst) {
             self.notify(
                 "build/showMessage",
-                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.project.settings_file())}),
+                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.project.setting_file("ide"))}),
             );
         }
     }

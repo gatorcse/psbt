@@ -106,6 +106,15 @@ pub fn set_entry(text: &str, path: &[&str], key: &str, value: &str) -> Result<St
 /// empty mapping headers are removed too so `scpm.yaml` does not end up with `dependencies:`
 /// parsing as `null`. Empty `!replace` mappings and sequences must remain to suppress inherited entries.
 pub fn remove_entry(text: &str, path: &[&str], key: &str) -> Result<Option<String>, EditError> {
+    remove(text, path, key, false)
+}
+
+/// A delegated map must stay present even when its last pin is pruned.
+pub fn remove_entry_keep_map(text: &str, path: &[&str], key: &str) -> Result<Option<String>, EditError> {
+    remove(text, path, key, true)
+}
+
+fn remove(text: &str, path: &[&str], key: &str, keep_map: bool) -> Result<Option<String>, EditError> {
     let raw = parse_root_mapping(text)?;
     let Some(parent) = lookup_value(&raw, path) else { return Ok(None) };
     if lookup_key(parent, key).is_none() {
@@ -118,6 +127,13 @@ pub fn remove_entry(text: &str, path: &[&str], key: &str) -> Result<Option<Strin
     let changed = remove_with_prune(&mut lines, 0, len, path, key)?;
     if !changed {
         return Ok(None);
+    }
+    if keep_map
+        && parent.as_mapping().is_some_and(|m| m.len() == 1)
+        && let Some((last, prefix)) = path.split_last()
+    {
+        let len = lines.len();
+        set_in_lines(&mut lines, 0, len, 0, prefix, last, "{}", detect_eol(text))?;
     }
     if suppress_inherited {
         let len = lines.len();

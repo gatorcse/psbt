@@ -16,6 +16,9 @@ use scpm_resolve::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Explanation {
+    /// Local workspace files and the declarations they own.
+    #[serde(skip_serializing_if = "indexmap::IndexMap::is_empty")]
+    pub include: indexmap::IndexMap<String, Vec<String>>,
     pub user_config: UserConfigInfo,
     pub proxy: ProxyInfo,
     pub repositories: Vec<RepoExplanation>,
@@ -121,8 +124,8 @@ pub fn explain(ws: &Workspace) -> Result<Explanation, InstallError> {
         &|var| std::env::var(var).ok(),
         locations.home.as_deref(),
     );
-    // A single-module project keeps its repositories in scpm.yaml.
-    let file = ws.settings_file();
+    e.include.clone_from(&ws.config.include);
+    let file = ws.setting_file("repositories");
     if file != scpm_model::config::WORKSPACE_FILE {
         for repo in &mut e.repositories {
             if let Some(c) = repo.credentials.as_mut().filter(|c| c.source == scpm_model::config::WORKSPACE_FILE) {
@@ -213,6 +216,7 @@ fn build(
         })
         .collect();
     Explanation {
+        include: Default::default(),
         user_config: UserConfigInfo { path: machine.path.as_deref().map(shown), exists: machine.exists },
         proxy: ProxyInfo { settings: proxy.cloned() },
         repositories,
@@ -303,6 +307,9 @@ pub fn render(e: &Explanation) -> String {
         (None, _) => "none (no config directory)".to_string(),
     };
     let _ = writeln!(out, "{:width$}  {config}", "config");
+    for (file, keys) in &e.include {
+        let _ = writeln!(out, "{:width$}  {file} ({})", "include", keys.join(", "));
+    }
     for i in &e.ignored {
         let _ = writeln!(
             out,

@@ -2,6 +2,8 @@
 
 Print the resolved configuration of selected variants (after preset and variant overlay merging), or run `scpm config explain` to inspect machine-local credentials, mirrors, proxies, and ignored foreign tool configs.
 
+With [root includes](/configuration/workspace#include), `scpm config explain` lists each delegated file and its keys. The JSON `include` map is omitted when all settings are inline.
+
 ## Examples
 
 ```bash
@@ -25,7 +27,7 @@ Usage: scpm config [OPTIONS] [TARGETS]...
        scpm config <COMMAND>
 
 Commands:
-  explain  Show where each repository's credentials, mirror and proxy come from (machine-local settings), and which settings of other tools are ignored
+  explain  Show delegated workspace files and keys, the source of each repository's credentials, mirror and proxy, and which settings of other tools are ignored
   help     Print this message or the help of the given subcommand(s)
 
 Arguments:
@@ -42,7 +44,7 @@ Options:
 ### `scpm config explain --help`
 
 ```text
-Show where each repository's credentials, mirror and proxy come from (machine-local settings), and which settings of other tools are ignored
+Show delegated workspace files and keys, the source of each repository's credentials, mirror and proxy, and which settings of other tools are ignored
 
 Usage: scpm config explain [OPTIONS]
 

@@ -2211,3 +2211,90 @@ fn doctor_reports_workspace_outside_and_warnings() {
         "{daemon_doc:#}"
     );
 }
+
+#[test]
+fn include_rejects_ambiguous_partial_and_unowned_settings() {
+    for (declaration, content, why) in [
+        ("include: {a.yaml: [catalog]}\ncatalog: {}", "catalog: {}", "defined inline"),
+        ("include: {a.yaml: [boms]}\nboms: {}", "boms: {}", "defined inline"),
+        ("include: {a.yaml: [catalogs.x]}\ncatalogs: {x: {}}", "catalogs: {x: {}}", "defined inline"),
+        ("include: {a.yaml: [catalogs], b.yaml: [catalogs.x]}", "catalogs: {}", "overlapping"),
+        ("include: {a.yaml: [catalogs.x], b.yaml: [catalogs]}", "catalogs: {}", "overlapping"),
+        ("include: {a.yaml: [catalog, catalog]}", "catalog: {}", "overlapping"),
+        ("include: {a.yaml: [catalog], ./a.yaml: [policy]}", "catalog: {}", "must appear once"),
+        ("include: {a.yaml: [catalog.org:name]}", "catalog: {}", "whole workspace keys"),
+        ("include: {a.yaml: [catalogs.x.y]}", "catalogs: {}", "whole workspace keys"),
+        ("include: {a.yaml: ['*']}", "catalog: {}", "explicit workspace key"),
+        ("include: {a.yaml: [scpm]}", "scpm: 1", "must stay"),
+        ("include: {a.yaml: [modules]}", "modules: []", "must stay"),
+        ("include: {a.yaml: [catalog]}", "include: {a.yaml: [catalog]}", "recursive"),
+        ("include: {a.yaml: [catalog]}", "catalog: {}\npolicy: {}", "not delegated"),
+        ("include: {a.yaml: [catalogs.x]}", "catalogs: {x: {}, y: {}}", "catalogs.y"),
+        ("include: {a.yaml: [catalog, policy]}", "policy: {}", "missing"),
+        ("include: {a.yaml: [catalog]}", "catalog: {a:lib: bom}", "exact versions"),
+        ("include: {a.yaml: [repositories]}", "repositories: [central, central]", "duplicate repository id"),
+        ("include: {a.yaml: [toolchain]}", "toolchain: {jdk: invalid}", "valid JDK"),
+    ] {
+        let dir = workspace(&[
+            ("scpm.yaml", &format!("scala: none\n{declaration}\n")),
+            ("a.yaml", content),
+            ("b.yaml", "catalogs: {}"),
+        ]);
+        let err = config_error(dir.path(), &["config"]);
+        assert!(err.contains(why) && err.contains("a.yaml"), "{declaration}: {err}");
+    }
+}
+
+#[test]
+fn include_only_allows_local_files_below_the_root() {
+    for path in [
+        "../outside.yaml",
+        "/etc/scpm.yaml",
+        "C:/config.yaml",
+        "https://example.org/config.yaml",
+        "*.yaml",
+        "missing.yaml",
+        "scpm.yaml",
+    ] {
+        let ws = workspace(&[("scpm.yaml", &format!("scala: none\ninclude: {{'{path}': [catalog]}}\n"))]);
+        let msg = config_error(ws.path(), &["config"]);
+        assert!(msg.contains("cannot include") && msg.contains(path), "{msg}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn include_rejects_symlinks_in_directories_and_leaf_files() {
+    for (from, to) in [("real", "linked"), ("real/config.yaml", "linked/config.yaml")] {
+        let ws = workspace(&[
+            ("scpm.yaml", "scala: none\ninclude: {linked/config.yaml: [catalog]}\n"),
+            ("real/config.yaml", "catalog: {}"),
+        ]);
+        let dest = ws.path().join(to);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(ws.path().join(from), dest).unwrap();
+        assert!(config_error(ws.path(), &["config"]).contains("symlink traversal"));
+    }
+}
+
+#[test]
+fn include_separates_workspace_and_module_settings() {
+    let ws = workspace(&[
+        (
+            "scpm.yaml",
+            "name: core\nscala: ['3.9.0', '2.13.18']\nide: {primary: '2.13'}\ninclude: {config.yaml: [ide]}\n",
+        ),
+        ("config.yaml", "ide: {semanticdb: true}\n"),
+    ]);
+    assert_eq!(json(ws.path(), &["config"]).as_array().unwrap().len(), 2);
+    fs::write(ws.path().join("config.yaml"), "$schema: local\nide: {}\n").unwrap();
+    let err = config_error(ws.path(), &["config"]);
+    assert!(err.contains("$schema") && err.contains("not delegated"), "{err}");
+
+    let ws = workspace(&[
+        ("scpm-workspace.yaml", "modules: [app]\ninclude: {app/scpm.yaml: [catalog]}\n"),
+        ("app/scpm.yaml", "name: app\nscala: none\n"),
+    ]);
+    let err = config_error(ws.path(), &["config"]);
+    assert!(err.contains("module manifest cannot also be an included file"), "{err}");
+}
