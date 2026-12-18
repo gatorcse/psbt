@@ -134,7 +134,7 @@ struct Server {
 impl Server {
     #[cfg(test)]
     fn new(start: PathBuf, out: Box<dyn Write + Send>) -> Server {
-        Self::with_daemon(start, out, scpm_api::execution::daemon_enabled())
+        Self::with_daemon(start, out, scpm_api::daemon::enabled())
     }
 
     fn with_daemon(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {

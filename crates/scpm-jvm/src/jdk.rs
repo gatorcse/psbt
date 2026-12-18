@@ -27,6 +27,30 @@ where
     paths.into_iter().map(|p| p.as_ref().display().to_string()).collect::<Vec<_>>().join(CLASSPATH_SEP)
 }
 
+/// Observe termination of an owned child without freeing its PID. This allows
+/// a process group to be stopped while draining inherited pipes. The caller
+/// must still reap the child with `Child::wait` after unregistering it.
+#[cfg(unix)]
+pub fn wait_unreaped(pid: u32) -> std::io::Result<()> {
+    let mut info = std::mem::MaybeUninit::<libc::siginfo_t>::uninit();
+    loop {
+        // SAFETY: waitid writes to a properly sized siginfo_t. We never read
+        // its contents. P_PID selects only the specified process.
+        let result =
+            unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(), libc::WEXITED | libc::WNOWAIT) };
+        if result == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ECHILD) {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, error));
+        }
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 /// Kills the process group (on Unix) or process tree (on Windows) rooted at `pid`.
 pub fn kill_process_group(pid: u32) {
     #[cfg(unix)]

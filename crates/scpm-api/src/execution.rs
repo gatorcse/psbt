@@ -21,7 +21,6 @@ use crate::{CommandError, compile_error};
 use program::Program;
 
 pub use scpm_build::report::plain_text;
-pub use scpm_jvm::daemon::enabled as daemon_enabled;
 
 /// Each selected case applies to every suite in this invocation. An empty
 /// selection runs all suites or cases, respectively.
@@ -145,9 +144,7 @@ impl Executor {
         const REASON: &str = "was stopped (request cancelled)";
         self.worker.cancel(REASON);
         active.tests.cancel(REASON);
-        if let Some(pid) = *lock(&active.program) {
-            scpm_jvm::worker::kill_process_group(pid);
-        }
+        active.stop_program();
     }
 
     /// Stop the current request and reject queued builds. Queries may finish.
@@ -228,30 +225,34 @@ impl Active {
         // Validate before preparing tests, which clears previous reports.
         let validate =
             |id: &String| project.ws.variant(id).ok_or_else(|| CommandError::usage(format!("unknown target `{id}`")));
-        let tc = Toolchain::new(&project.ws, &project.lock).map_err(compile_error)?;
-        let compile = |targets: &BTreeSet<String>, tests, runtime, handle: &_| {
+        let toolchain = || Toolchain::new(&project.ws, &project.lock).map_err(compile_error);
+        let compile = |tc: &Toolchain, targets: &BTreeSet<String>, tests, runtime, handle: &_| {
             if self.flag.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            compile::compile(&tc, &project.graph, targets, compile::Scope { tests, runtime }, handle)
+            compile::compile(tc, &project.graph, targets, compile::Scope { tests, runtime }, handle)
                 .map_err(compile_error)
         };
         match operation {
             Operation::Rejected { error, .. } => Err(error),
             Operation::Compile { mut mains, tests, runtime } => {
                 mains.iter().chain(&tests).try_for_each(|id| validate(id).map(drop))?;
+                let tc = toolchain()?;
                 let handle = session.worker(&tc);
                 mains.retain(|id| !tests.contains(id));
                 let mut ok = true;
                 for (targets, with_tests) in [(tests, true), (mains, false)] {
                     if !targets.is_empty() {
-                        ok &= compile(&targets, with_tests, runtime, &handle)?;
+                        ok &= compile(&tc, &targets, with_tests, runtime, &handle)?;
                     }
                 }
                 Ok(if ok { Next::Complete } else { Next::Failed })
             }
             Operation::Test { mut runs, framework_args } => {
                 runs.keys().try_for_each(|id| validate(id).map(drop))?;
+                let tc = toolchain().inspect_err(|_| {
+                    testing::clear_reports_of(project.root(), runs.keys().map(String::as_str), session.reporter());
+                })?;
                 let selected = runs.keys().cloned().collect();
                 let Some(testing::PreparedTests { variants, runner_cp }) =
                     testing::compile_tests(&tc, &project.graph, &selected, session, &self.tests, |_| {})
@@ -284,7 +285,8 @@ impl Active {
             }
             Operation::Run(spec) => {
                 let v = validate(&spec.variant)?;
-                if !compile(&[v.id.clone()].into(), false, true, &session.worker(&tc))? {
+                let tc = toolchain()?;
+                if !compile(&tc, &[v.id.clone()].into(), false, true, &session.worker(&tc))? {
                     return Ok(Next::Failed);
                 }
                 let mut command =
@@ -304,7 +306,9 @@ mod tests {
     fn a_disappearing_target_still_leaves_one_complete_failed_log() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: none\n").unwrap();
-        let project = Project::fixture(dir.path());
+        let mut project = Project::fixture(dir.path());
+        // A broken toolchain must not replace the original rejection.
+        project.ws.config.repositories.push(scpm_model::config::Repository::Named("unknown".into()));
         let executor = Executor::new(false);
         let request = executor.request(&Arc::new(AtomicBool::new(false))).unwrap();
         let error = CommandError::usage("target disappeared");
@@ -316,6 +320,31 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [Event::RunStart {command,..}, Event::RunEnd {ok:false,..}] if command == "test")
         );
+    }
+
+    #[test]
+    fn a_toolchain_failure_removes_only_the_requested_test_reports() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: none\n").unwrap();
+        let mut project = Project::fixture(dir.path());
+        project.ws.config.repositories.push(scpm_model::config::Repository::Named("unknown".into()));
+        let report = |variant| {
+            let dir = scpm_model::out_layout::VariantOut::new(project.root(), variant).test_reports();
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("junit.xml");
+            std::fs::write(&file, "old").unwrap();
+            file
+        };
+        let selected = report("demo@jvm");
+        let other = report("other@jvm");
+        let executor = Executor::new(false);
+        let request = executor.request(&Arc::new(AtomicBool::new(false))).unwrap();
+        let runs = [("demo@jvm".to_string(), vec![TestRun::default()])].into();
+        let test = Operation::Test { runs, framework_args: vec![] };
+        let outcome = request.execute(&project, test, Arc::new(|_| {})).unwrap();
+        assert!(matches!(outcome, Outcome::Error(e) if e.message.contains("unknown repository")));
+        assert!(!selected.exists());
+        assert!(other.exists());
     }
 
     #[test]
