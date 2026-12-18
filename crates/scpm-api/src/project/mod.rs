@@ -33,9 +33,15 @@ pub enum ProjectError {
     #[error(transparent)]
     Install(#[from] crate::InstallError),
     #[error(transparent)]
-    Toolchain(#[from] CompileError),
+    Toolchain(Box<CompileError>),
     #[error("unknown target '{0}'")]
     UnknownTarget(String),
+}
+
+impl From<CompileError> for ProjectError {
+    fn from(error: CompileError) -> Self {
+        Self::Toolchain(Box::new(error))
+    }
 }
 
 pub struct Import {
