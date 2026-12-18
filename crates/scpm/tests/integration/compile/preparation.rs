@@ -259,3 +259,93 @@ fn query_adapters_share_results_and_honor_refresh_policy() {
     assert_eq!(frozen, cli(root, &["classpath", "app"], 0).0);
     assert!(mbt.is_file());
 }
+
+/// Exercise the public Rust interface in a separate process so we can capture
+/// both streams and isolate the client's environment even under cargo test.
+#[test]
+fn quiet_rust_client_installs_updates_and_tests() {
+    const CHILD: &str = "SCPM_TEST_RUST_CLIENT";
+    if std::env::var_os(CHILD).is_some() {
+        println!("client-begin");
+        run_rust_client();
+        println!("client-end");
+        return;
+    }
+    if !super::prerequisites() {
+        return;
+    }
+    let Ok(runner) = scpm_jvm::worker::helper_jar(scpm_jvm::helpers::Helper::TestRunner) else {
+        support::skip("needs the test runner jar");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let daemon = dir.path().join("daemon");
+    let out = assert_cmd::Command::new(std::env::current_exe().unwrap())
+        .timeout(std::time::Duration::from_secs(300))
+        .args(["--exact", "compile::preparation::quiet_rust_client_installs_updates_and_tests", "--nocapture"])
+        .env(CHILD, "1")
+        .env("SCPM_CONFIG", test_cache::empty_user_config())
+        .env("COURSIER_CACHE", test_cache::coursier_cache())
+        .env("SCPM_AOT_DIR", test_cache::aot_dir())
+        .env("SCPM_WORKER_JAR", super::worker_jar())
+        .env("SCPM_WORKER_HEAP", crate::shared_daemon::HEAP)
+        .env("SCPM_TEST_RUNNER_JAR", runner)
+        .env("SCPM_NO_DAEMON", "1")
+        .env("SCPM_DAEMON_DIR", &daemon)
+        .env("SCPM_DAEMON_FALLBACK_DIR", &daemon)
+        .env_remove("CI")
+        .env_remove("GITHUB_ACTIONS")
+        .env_remove("SCPM_TEST_SKIP_BOOT")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    // Exclude libtest's own progress text but require the child to actually run.
+    assert!(String::from_utf8_lossy(&out.stdout).contains("client-begin\nclient-end"), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    assert!(!daemon.exists());
+}
+
+fn run_rust_client() {
+    use scpm_api::build::{self, Execution, Operation, TestRequest};
+    use scpm_api::deps::{self, UpdateOptions};
+
+    let project = tempfile::tempdir().unwrap();
+    let root = project.path();
+    let manifest = root.join("scpm.yaml");
+    let lock = root.join("scpm-lock.yaml");
+    fs::write(&manifest, "name: app\nscala: 3.9.0\ntestDependencies:\n  org.scalameta::munit: 1.2.0\n").unwrap();
+    let sources = root.join("src/test/scala");
+    fs::create_dir_all(&sources).unwrap();
+    fs::write(
+        sources.join("ClientSuite.scala"),
+        r#"class ClientSuite extends munit.FunSuite:
+  test("client") {
+    println("output from the test JVM")
+    System.err.println("diagnostic from the test JVM")
+    assertEquals(1 + 1, 2)
+  }
+"#,
+    )
+    .unwrap();
+
+    let installed = scpm_api::install(root, Default::default()).unwrap();
+    assert!(installed.summary.lockfile_written);
+    assert!(fs::read_to_string(&lock).unwrap().contains("org.scalameta:munit_3:1.2.0"));
+
+    let pin = UpdateOptions { dependencies: vec!["org.scalameta::munit@1.2.1".into()], ..Default::default() };
+    let updated = deps::update(root, &pin).unwrap();
+    assert!(updated.install.unwrap().lockfile_written);
+    let [change] = &updated.changes[..] else { panic!("unexpected changes: {:?}", updated.changes) };
+    assert_eq!((change.from.as_str(), change.to.as_str()), ("1.2.0", "1.2.1"));
+    assert!(fs::read_to_string(&manifest).unwrap().contains("org.scalameta::munit: 1.2.1"));
+    let committed = fs::read_to_string(&lock).unwrap();
+    assert!(committed.contains("org.scalameta:munit_3:1.2.1"));
+    assert!(!committed.contains("org.scalameta:munit_3:1.2.0"));
+
+    let op = Operation::Test(TestRequest { frozen: true, ..Default::default() });
+    let report = build::execute(root, &[], op, Execution::default()).unwrap();
+    let summary = report.outcome.summary();
+    assert!(report.outcome.ok(), "{summary}");
+    assert_eq!(summary["tests"]["passed"], 1, "{summary}");
+    assert_eq!(fs::read_to_string(lock).unwrap(), committed);
+}
