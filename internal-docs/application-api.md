@@ -11,8 +11,9 @@ Pass a starting directory and the operation's options. For example, call
 The [client integration test](../crates/scpm/tests/integration/compile/preparation.rs)
 exercises this sequence and checks that the process stays quiet.
 
-- Explicit installation owns verification, system selection, the JDK check and
-  managed IDE refresh. Build preparation uses implicit installation. Dependency
+- Explicit installation owns verification, system selection and the JDK check.
+  It refreshes managed IDE files only when the install is unfrozen. CI implies
+  frozen mode. Build preparation uses implicit installation. Dependency
   edits own validation, writes, installation and rollback. A frontend must
   never follow an edit with its own refresh or rollback.
 - Use `Execution::default()` for a quiet standalone build. A long-lived client

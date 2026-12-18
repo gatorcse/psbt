@@ -525,15 +525,12 @@ impl Reporter {
         }
         match self.mode {
             Mode::Github => {
-                let prefix = |f: Option<String>| {
-                    f.map(|f| if Path::new(&f).is_absolute() { f } else { format!("{}{f}", self.repo_prefix) })
-                };
                 let mut diags: Vec<Diagnostic> = state
                     .diagnostics
                     .iter()
                     .cloned()
                     .map(|mut d| {
-                        d.file = prefix(d.file);
+                        d.file = d.file.map(|file| github::annotation_path(file, &self.repo_prefix));
                         d
                     })
                     .collect();
@@ -543,19 +540,12 @@ impl Reporter {
                     .cloned()
                     .map(|mut t| {
                         if let Some(f) = t.failure.as_mut() {
-                            f.file = prefix(f.file.take());
+                            f.file = f.file.take().map(|file| github::annotation_path(file, &self.repo_prefix));
                         }
                         t
                     })
                     .collect();
-                let run_error = error.and_then(|e| {
-                    if let Some(config) = &e.diagnostics {
-                        diags.extend(github::from_config_diagnostics(config, command, &self.repo_prefix));
-                        None
-                    } else {
-                        Some(RunError { file: prefix(e.file.clone()), ..e.clone() })
-                    }
-                });
+                let run_error = error.and_then(|e| github::prepare_error(e, command, &self.repo_prefix, &mut diags));
                 github::emit(&diags, &tests, &state.tasks, command, ok, run_error.as_ref())
             }
             Mode::Json => println!(
@@ -718,14 +708,33 @@ pub mod github {
     /// GitHub shows at most 10 annotations per type per step and drops the rest silently.
     pub const PER_TYPE_CAP: usize = 10;
 
+    pub(super) fn annotation_path(file: String, prefix: &str) -> String {
+        if Path::new(&file).is_absolute() { file } else { format!("{prefix}{file}") }
+    }
+
+    /// Expand a configuration error into annotations or anchor a command
+    /// error to its repository path. Keep the original for other renderers.
+    pub(super) fn prepare_error(
+        error: &RunError,
+        command: &str,
+        prefix: &str,
+        diags: &mut Vec<Diagnostic>,
+    ) -> Option<RunError> {
+        if let Some(config) = &error.diagnostics {
+            diags.extend(from_config_diagnostics(config, command, prefix));
+            None
+        } else {
+            let mut error = error.clone();
+            error.file = error.file.map(|file| annotation_path(file, prefix));
+            Some(error)
+        }
+    }
+
     /// Render a CI failure that occurred before a build session could start.
     pub fn emit_failure(error: &RunError, prefix: &str) {
-        if let Some(diags) = &error.diagnostics {
-            let report = from_config_diagnostics(diags, "ci", prefix);
-            emit(&report, &[], &[], "ci", false, None);
-        } else {
-            emit(&[], &[], &[], "ci", false, Some(error));
-        }
+        let mut diags = Vec::new();
+        let run_error = prepare_error(error, "ci", prefix, &mut diags);
+        emit(&diags, &[], &[], "ci", false, run_error.as_ref());
     }
 
     pub fn emit(
@@ -824,10 +833,7 @@ pub mod github {
             .0
             .iter()
             .map(|d| {
-                let file = d.file.as_ref().map(|p| {
-                    let s = scpm_model::diag::slash_path(p);
-                    if Path::new(&s).is_absolute() { s } else { format!("{repo_prefix}{s}") }
-                });
+                let file = d.file.as_ref().map(|p| annotation_path(scpm_model::diag::slash_path(p), repo_prefix));
                 let range = d.line.map(|l| {
                     let c = d.column.unwrap_or(1) as u64;
                     Range { start: Position { line: l as u64, col: c }, end: Position { line: l as u64, col: c } }
@@ -1054,6 +1060,21 @@ mod tests {
             s_compiled,
             r#"{"t":"task.end","task":"a#compile","status":"ok","durationMs":12,"compiledSources":2}"#
         );
+    }
+
+    #[test]
+    fn github_failure_paths_are_relative_to_the_repository() {
+        let absolute = std::env::current_dir().unwrap().join("scpm.yaml").to_string_lossy().into_owned();
+        for (file, expected) in [
+            (Some("scpm.yaml"), Some("packages/app/scpm.yaml")),
+            (Some(absolute.as_str()), Some(absolute.as_str())),
+            (None, None),
+        ] {
+            let error = RunError { file: file.map(String::from), ..RunError::new("JDK mismatch") };
+            let prepared = prepare_error(&error, "ci", "packages/app/", &mut vec![]).unwrap();
+            assert_eq!(prepared.file.as_deref(), expected);
+            assert_eq!(error.file.as_deref(), file);
+        }
     }
 
     #[test]
