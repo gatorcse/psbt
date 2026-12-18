@@ -4,6 +4,8 @@ Print the resolved configuration of selected variants (after preset and variant 
 
 With [root includes](/configuration/workspace#include), `scpm config explain` lists each delegated file and its keys. The JSON `include` map is omitted when all settings are inline.
 
+For variants that [use named settings](/configuration/module#use), `scpm config --json` and the MCP `config` tool include `settingSources`. Each selected key maps to a list of `file` and `key` pairs from the module or variant selection through any intermediate groups to the original definition. Variants without selections omit this field.
+
 ## Examples
 
 ```bash

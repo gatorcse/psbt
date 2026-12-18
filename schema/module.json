@@ -285,6 +285,31 @@
         }
       ]
     },
+    "use": {
+      "description": "Named settings and the exact keys to copy from each.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "enum": [
+            "scalacOptions",
+            "javacOptions",
+            "release",
+            "jvmOptions",
+            "sources",
+            "resources",
+            "testSources",
+            "testResources",
+            "testParallelism",
+            "testWorkingDir",
+            "versionScheme"
+          ]
+        },
+        "minItems": 1,
+        "uniqueItems": true
+      }
+    },
     "variants": {
       "description": "Overrides for variants matching a selector such as `2.13`, `js` or `js-2.13`.",
       "type": "object",

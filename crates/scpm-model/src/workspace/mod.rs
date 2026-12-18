@@ -9,6 +9,7 @@ use std::str::FromStr;
 mod discover;
 mod expand;
 mod include;
+mod settings;
 mod validate;
 
 use discover::discover_modules;
@@ -67,6 +68,14 @@ impl Module {
     }
 }
 
+/// One step from the consuming module through a `use` selection to its declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SettingSource {
+    #[serde(serialize_with = "ser_path")]
+    pub file: PathBuf,
+    pub key: String,
+}
+
 /// One buildable unit: a module on one platform with one Scala version.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +95,9 @@ pub struct Variant {
     /// Conversions need the selected lists after preset and variant replacement.
     #[serde(skip)]
     pub bundle_selections: IndexMap<Scope, Vec<String>>,
+    /// Only imported settings have a provenance chain, ordered consumer to provider.
+    #[serde(skip_serializing_if = "IndexMap::is_empty")]
+    pub setting_sources: IndexMap<String, Vec<SettingSource>>,
     pub workspace_dependencies: Vec<WorkspaceDependency>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compiler_plugins: Vec<Dependency>,
@@ -247,21 +259,27 @@ pub enum DeclarationOwner {
     },
 }
 
-impl DependencyDeclaration {
-    /// YAML keys leading to the map containing this dependency's coordinate.
-    pub fn path(&self) -> Vec<&str> {
-        if let DeclarationOwner::Bundle { name, .. } = &self.owner {
+impl DeclarationOwner {
+    fn key_path<'a>(&'a self, selector: Option<&'a str>, key: &'a str) -> Vec<&'a str> {
+        if let Self::Bundle { name, .. } = self {
             return vec!["bundles", name];
         }
         let mut keys = Vec::new();
-        if let DeclarationOwner::Preset(name) = &self.owner {
+        if let Self::Preset(name) = self {
             keys.extend(["presets", name.as_str()]);
         }
-        if let Some(selector) = &self.selector {
-            keys.extend(["variants", selector.as_str()]);
+        if let Some(selector) = selector {
+            keys.extend(["variants", selector]);
         }
-        keys.push(self.scope);
+        keys.push(key);
         keys
+    }
+}
+
+impl DependencyDeclaration {
+    /// YAML keys leading to the map containing this dependency's coordinate.
+    pub fn path(&self) -> Vec<&str> {
+        self.owner.key_path(self.selector.as_deref(), self.scope)
     }
 }
 
@@ -497,6 +515,7 @@ fn load_at(
         root,
         config: &config,
         presets: IndexMap::new(),
+        settings: settings::resolve(&config, ws_file.as_deref(), &mut diags),
         ws_file,
         boms: Vec::new(),
         bundles: IndexMap::new(),
@@ -563,6 +582,7 @@ pub(super) struct Ctx<'a> {
     pub(super) config: &'a WorkspaceFile,
     /// Raw preset values for merging, with variant keys normalized.
     pub(super) presets: IndexMap<String, Value>,
+    settings: settings::Resolved,
     pub(super) ws_file: Option<PathBuf>,
     /// Parsed workspace `boms`.
     pub(super) boms: Vec<Dependency>,
