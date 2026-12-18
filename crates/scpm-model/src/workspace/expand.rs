@@ -553,6 +553,22 @@ fn build_variant(
             Err(d) => diags.push(d.in_file(file).at_key(format!("boms.{key}"))),
         }
     }
+    if boms.is_empty() {
+        for dep in dependencies.iter().filter(|d| d.is_bom_managed()) {
+            let mut path = dep.declaration.path();
+            let key = dep.coord.to_string();
+            path.push(&key);
+            diags.push(
+                Diagnostic::new(format!(
+                    "{} requests a BOM-managed version but {id} imports no applicable BOM",
+                    dep.coord
+                ))
+                .in_file(&dep.declaration.file)
+                .at_key(path.join("."))
+                .with_help("import a BOM under 'boms' in the module or workspace, or specify an exact version"),
+            );
+        }
+    }
     // The module's own directories were checked as written; any that leave the workspace here
     // came from a preset, which can't know the module's depth.
     let depth = depth_of(rel_dir);
@@ -644,8 +660,15 @@ fn external_dependency(
         ))
         .with_help("use the full artifact name with a single `:`, e.g. `org:name_3`"));
     }
-    let (resolved, source) = resolve_catalog(ctx, key, spec.version())?;
+    let (resolved, mut source) = resolve_catalog(ctx, key, spec.version())?;
     let version = match resolved {
+        VersionSpec::Bom => {
+            if declaration.scope == "compilerPlugins" {
+                return Err(Diagnostic::new("compiler plugins cannot use a BOM-managed version"));
+            }
+            source = vec![VersionSource::Bom { declared: spec.version().as_str().to_owned() }];
+            resolved.to_string()
+        }
         VersionSpec::Exact { version } => version,
         VersionSpec::Workspace { .. } => {
             return Err(Diagnostic::new("`workspace:` is only for workspace modules (keys without `:`)"));
@@ -698,6 +721,7 @@ pub(super) fn bom_dependency(
     let coord = Coord::parse(key).map_err(|e| Diagnostic::new(e.to_string()))?;
     let (resolved, source) = resolve_catalog(ctx, key, spec)?;
     let version = match resolved {
+        VersionSpec::Bom => return Err(Diagnostic::new("a BOM import requires an exact version or catalog reference")),
         VersionSpec::Exact { version } => version,
         VersionSpec::Workspace { .. } => {
             return Err(Diagnostic::new("a BOM's version cannot be `workspace:`"));

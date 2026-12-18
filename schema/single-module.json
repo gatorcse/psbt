@@ -415,7 +415,7 @@
       ]
     },
     "DepSpec": {
-      "description": "A dependency's value: a version spec string, or a detailed object.",
+      "description": "A version spec or a detailed object. Ordinary dependencies can request\na managed version with `bom` when the module or workspace imports a BOM.\nCompiler plugins cannot use `bom`.",
       "anyOf": [
         {
           "$ref": "#/$defs/Ver"

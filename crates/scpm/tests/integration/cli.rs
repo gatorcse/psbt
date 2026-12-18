@@ -1766,6 +1766,49 @@ fn config_explain_shows_machine_settings_and_ignored_sources() {
 }
 
 #[test]
+fn direct_bom_requests_retain_their_source_and_require_an_import() {
+    let dir = workspace(&[("scpm.yaml", "name: app\nscala: none\n")]);
+    let file = dir.path().join("scpm.yaml");
+    for (invalid, expected) in [
+        ("dependencies:\n  a:lib: bom", "imports no applicable BOM"),
+        ("overrides:\n  a:lib: bom", "overrides must be exact versions"),
+        ("catalog:\n  a:lib: bom", "catalog entries must be exact versions"),
+        ("boms:\n  a:platform: bom", "a BOM import requires an exact version or catalog reference"),
+        (
+            "boms: {a:platform: 1}\ncatalog: {a:lib: bom}\ndependencies: {a:lib: catalog}",
+            "catalog entries must be exact versions",
+        ),
+        (
+            "boms: {a:platform: 1}\ncatalogs: {legacy: {a:lib: bom}}\ndependencies: {a:lib: catalog:legacy}",
+            "catalog entries must be exact versions",
+        ),
+    ] {
+        fs::write(&file, format!("name: app\nscala: none\n{invalid}\n")).unwrap();
+        let error = config_error(dir.path(), &["config"]);
+        assert!(error.contains(expected), "{invalid}: {error}");
+    }
+    fs::write(&file, "name: app\nscala: none\nboms:\n  a:platform: 1\n").unwrap();
+    scpm(dir.path()).args(["add", "a:lib@bom", "--no-install"]).assert().success();
+    let cfg = json(dir.path(), &["config"]);
+    let dep = &cfg[0]["dependencies"][0];
+    assert_eq!(dep["version"], "bom");
+    assert_eq!(dep["source"], serde_json::json!([{"kind":"bom","declared":"bom"}]));
+    let before = fs::read(&file).unwrap();
+    for arg in ["a:lib@2", "a:lib:2"] {
+        scpm(dir.path())
+            .args(["update", arg, "--no-install"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("BOM-managed request"));
+    }
+    for action in ["outdated", "dedupe"] {
+        let report = json(dir.path(), &[action, "a:lib"]);
+        assert!(report["warnings"][0].as_str().unwrap().contains("BOM-managed request"), "{report}");
+    }
+    assert_eq!(fs::read(&file).unwrap(), before);
+}
+
+#[test]
 fn bom_versions_resolve_through_catalogs() {
     let ws = format!(
         "{WS}catalog:\n  a:bom: '1.0'\ncatalogs:\n  x:\n    b:bom: '2.0'\nboms:\n  a:bom: catalog\n  b:bom: catalog:x\n"

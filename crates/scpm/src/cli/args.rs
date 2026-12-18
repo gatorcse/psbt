@@ -267,7 +267,7 @@ pub(super) enum Command {
     },
     /// Add dependencies to a module (and optionally a workspace catalog) and update the lockfile.
     Add {
-        /// Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, or workspace module name).
+        /// Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, `org::name@bom`, or workspace module name).
         #[arg(required = true, value_name = "DEP")]
         dependencies: Vec<String>,
         #[command(flatten)]

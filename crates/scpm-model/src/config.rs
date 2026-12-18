@@ -521,7 +521,9 @@ impl<'de, T: serde::de::DeserializeOwned> Deserialize<'de> for OneOrMany<T> {
     }
 }
 
-/// A dependency's value: a version spec string, or a detailed object.
+/// A version spec or a detailed object. Ordinary dependencies can request
+/// a managed version with `bom` when the module or workspace imports a BOM.
+/// Compiler plugins cannot use `bom`.
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(untagged)]
 pub enum DepSpec {

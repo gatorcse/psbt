@@ -1421,6 +1421,80 @@ fn foreign_mirror_settings_do_not_redirect_resolver() {
 }
 
 #[test]
+fn direct_bom_managed_dependency_uses_the_imported_version() {
+    let mut files = hello_repo_files(b"hello jar");
+    let pom = String::from_utf8(files["/maven/com/example/hello/1.0/hello-1.0.pom"].clone()).unwrap();
+    files.insert(
+        "/maven/com/example/hello/2.0/hello-2.0.pom".into(),
+        pom.replace("<version>1.0", "<version>2.0").into_bytes(),
+    );
+    files.insert("/maven/com/example/hello/2.0/hello-2.0.jar".into(), b"hello 2".to_vec());
+    files.insert(
+        "/maven/com/example/platform/1/platform-1.pom".into(),
+        br#"
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId><artifactId>platform</artifactId><version>1</version><packaging>pom</packaging>
+  <dependencyManagement><dependencies><dependency>
+    <groupId>com.example</groupId><artifactId>hello</artifactId><version>1.0</version>
+  </dependency></dependencies></dependencyManagement>
+</project>"#
+            .to_vec(),
+    );
+    let server = Server::maven(files, None);
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let settings = format!(
+        "repositories:\n  - {{id: local, url: '{}'}}\nboms:\n  com.example:platform: 1\n",
+        server.url("/maven")
+    );
+    let dep = "dependencies:\n  com.example:hello: bom\n";
+    java_workspace(ws.path(), &settings, dep);
+    let cmd = || scpm_no_boot(ws.path(), cache.path());
+    cmd().arg("install").assert().success();
+    let managed = lock(ws.path());
+    cmd().args(["install", "--frozen"]).assert().success();
+    for action in ["outdated", "dedupe"] {
+        let output = cmd().args(["--json", action]).assert().success();
+        let report: Value = serde_json::from_slice(&output.get_output().stdout).unwrap();
+        assert!(
+            report["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().contains("BOM-managed request for com.example:hello")),
+            "{report}"
+        );
+    }
+    let why = cmd().args(["why", "com.example:hello"]).assert().success().get_output().stdout.clone();
+    let why = String::from_utf8(why).unwrap();
+    assert!(why.contains("com.example:hello:1.0") && !why.contains("requested bom"), "{why}");
+    java_workspace(ws.path(), &settings, &format!("{dep}testDependencies:\n  com.example:hello: '2.0'\n"));
+    cmd().arg("install").assert().success();
+    let mixed = lock(ws.path());
+    let variant = &mixed["variants"]["lib@jvm"];
+    assert_eq!(strings(&variant["compileClasspath"]), ["com.example:hello:1.0"]);
+    assert_eq!(strings(&variant["testRuntimeClasspath"]), ["com.example:hello:2.0"]);
+    let why = cmd().args(["why", "com.example:hello"]).assert().success().get_output().stdout.clone();
+    let why = String::from_utf8(why).unwrap();
+    assert!(why.contains("requested 1.0, got 2.0"), "{why}");
+    java_workspace(ws.path(), &settings, "dependencies:\n  com.example:hello: '1.0'\n");
+    cmd().arg("install").assert().success();
+    let explicit = lock(ws.path());
+    for name in ["compileClasspath", "runtimeClasspath", "testCompileClasspath", "testRuntimeClasspath"] {
+        let cp = &managed["variants"]["lib@jvm"][name];
+        assert_eq!(strings(cp), ["com.example:hello:1.0"]);
+        assert_eq!(cp, &explicit["variants"]["lib@jvm"][name]);
+    }
+    for extra in ["", "overrides:\n  com.example:unmanaged: 1\n"] {
+        java_workspace(ws.path(), &format!("{settings}{extra}"), "dependencies:\n  com.example:unmanaged: bom\n");
+        let error = stderr_of(cmd().arg("install"));
+        assert!(error.contains("no imported BOM manages com.example:unmanaged"), "{error}");
+        assert_eq!(lock(ws.path()), explicit);
+    }
+}
+
+#[test]
 fn bom_versions_come_from_catalogs_and_are_locked() {
     let ws = tempfile::tempdir().unwrap();
     // jackson-databind 2.17.0 depends on jackson-core 2.17.0; the BOM manages it.

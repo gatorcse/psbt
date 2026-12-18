@@ -220,7 +220,8 @@ pub(super) fn artifact_name(variant: &Variant, coord: &Coord) -> String {
 pub(super) fn add_dependency(req: &mut ResolveRequest, variant: &Variant, dep: &Dependency) {
     req.roots.push(RootDependency {
         module: format!("{}:{}", dep.coord.org, artifact_name(variant, &dep.coord)),
-        version: dep.version.clone(),
+        // Rustier fills an empty version constraint from dependency management.
+        version: if dep.is_bom_managed() { String::new() } else { dep.version.clone() },
         transitive: dep.transitive,
         exclusions: dep.exclude.clone(),
         classifier: dep.classifier.clone(),
@@ -377,6 +378,9 @@ pub(super) fn hand_declared_native_notes(
             .map(|d| format!("{}:{}", d.coord.org, artifact_name(v, &d.coord)))
             .collect();
         for dep in &v.dependencies {
+            if dep.is_bom_managed() {
+                continue;
+            }
             let Some(classifier) = dep.classifier.as_deref() else { continue };
             let module = format!("{}:{}", dep.coord.org, artifact_name(v, &dep.coord));
             if ws_overridden.contains(module.as_str()) || variant_overridden.contains(&module) {

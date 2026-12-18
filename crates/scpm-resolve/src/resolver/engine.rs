@@ -419,12 +419,33 @@ fn category(status: &str, offline: bool) -> &'static str {
     }
 }
 
+/// A matching explicit root or force must not mask a missing managed version.
+/// Inspect the processed requests before reconciliation, once all BOMs loaded.
+fn check_managed_roots(res: &Resolution) -> Result<(), ErrorBody> {
+    if res.root_dependencies().iter().any(|d| d.version_constraint.as_str().is_empty())
+        && res.has_all_boms()
+        && let Some(dep) = res.processed_root_dependencies().iter().find(|d| d.version_constraint.as_str().is_empty())
+    {
+        return Err(ErrorBody::plain(
+            "unmanaged_dependency",
+            format!(
+                "no imported BOM manages {} for this classpath. Check the BOM imports or specify an exact version",
+                dep.module.repr()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn map_error(e: &Error, offline: bool) -> ErrorBody {
     let mut tried = Vec::new();
     let mut unrouted = None;
     let mut message = None;
     match e {
         Error::Resolution(res) => {
+            if let Err(error) = check_managed_roots(res.resolution()) {
+                return error;
+            }
             for error in res.flatten() {
                 if let ResolutionError::CantDownloadModule {
                     module, version_constraint, per_repository_errors, ..
@@ -582,6 +603,7 @@ async fn resolve_system(
         .with_classpath_order(true)
         .add_siblings(native);
     let result = Fetch::from_parts(resolve, artifacts).run().await.map_err(|e| map_error(&e, offline))?;
+    check_managed_roots(result.resolution())?;
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for record in result.artifacts().records() {
@@ -800,6 +822,7 @@ pub(crate) async fn graph(
     let resolve = build_resolve(&resolver, &req_spec, system).map_err(|e| ResolverError::Setup(e.message))?;
     let result =
         resolve.run().await.map_err(|e| ResolverError::Failed(map_error(&e.into(), spec.offline).describe()))?;
+    check_managed_roots(result.resolution()).map_err(|error| ResolverError::Failed(error.describe()))?;
     let graph = result.resolution().graph();
     let nodes = graph
         .selected_modules()
@@ -837,7 +860,23 @@ pub(crate) async fn graph(
     for node in &mut contexts {
         node.parents.sort_by_key(|(id, _)| !roots[*id]);
     }
-    Ok(DependencyGraph { nodes, contexts })
+    let resolution = result.resolution();
+    let mut managed = Vec::new();
+    if resolution.root_dependencies().iter().any(|dep| dep.version_constraint.as_str().is_empty()) {
+        let overrides = resolution.bom_dep_mgmt_overrides();
+        for root in resolution.root_dependencies().iter().filter(|d| d.version_constraint.as_str().is_empty()) {
+            let key = root.dep_management_key();
+            if let Some(entry) = overrides.get(&key) {
+                managed.push(super::ManagedRequest {
+                    module: root.module.repr(),
+                    classifier: key.classifier.as_str().to_owned(),
+                    kind: key.ty.as_str().to_owned(),
+                    version: entry.version_constraint.as_str().to_owned(),
+                });
+            }
+        }
+    }
+    Ok(DependencyGraph { nodes, contexts, managed })
 }
 
 pub(crate) async fn sources(

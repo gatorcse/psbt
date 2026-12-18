@@ -95,12 +95,29 @@ pub(super) fn check_catalog_pin(
     Ok(())
 }
 
+/// A managed member can coexist with an editable pin for the same artifact.
+pub(super) fn managed_members<'a>(
+    ws: &'a Workspace,
+    selected: &BTreeSet<String>,
+    filters: &[String],
+) -> indexmap::IndexSet<&'a Coord> {
+    roots(ws)
+        .filter(|(v, dep)| selected.contains(&v.id) && dep.is_bom_managed() && matches_dep_filter(&dep.coord, filters))
+        .map(|(_, dep)| &dep.coord)
+        .collect()
+}
+
+pub(super) fn managed_warning(coord: &Coord) -> String {
+    format!("the BOM-managed request for {coord} has no local version. Update the imported BOM to change it")
+}
+
 /// Gather all consumers before filtering. A single module or even a single
 /// variant may use one catalog entry in several distinct classpaths.
 pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, dep_filters: &[String]) -> Vec<DepGroup> {
     let mut map = BTreeMap::new();
     for (v, dep) in roots(ws) {
-        if !matches_dep_filter(&dep.coord, dep_filters) {
+        // Update the BOM import itself. The member has no editable version.
+        if dep.is_bom_managed() || !matches_dep_filter(&dep.coord, dep_filters) {
             continue;
         }
         let target = VersionTarget::of(ws, v, dep);

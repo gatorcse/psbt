@@ -60,13 +60,18 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
     let groups = collect_dep_groups(&ws, &selected, &opts.dependencies);
+    let mut warnings = ws.warnings.clone();
+    warnings.extend(
+        super::ownership::managed_members(&ws, &selected, &opts.dependencies)
+            .iter()
+            .map(|coord| super::ownership::managed_warning(coord)),
+    );
     if groups.is_empty() {
-        return Ok(OutdatedReport { ok: true, outdated: Vec::new(), checked: 0, up_to_date: 0, warnings: ws.warnings });
+        return Ok(OutdatedReport { ok: true, outdated: Vec::new(), checked: 0, up_to_date: 0, warnings });
     }
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
-    let mut warnings = ws.warnings.clone();
 
     let mut outdated_list = Vec::new();
     let mut checked = 0usize;
