@@ -96,8 +96,8 @@ pub fn sources_jars(
     let fetch = |modules: &[String]| -> Result<SourcesFetch, String> {
         let (repos, machine) = scpm_resolve::install::repositories(tc.ws).map_err(|e| e.to_string())?;
         let cache = cache::cache_dir();
-        scpm_resolve::resolver::Resolver::shared()
-            .sources(machine, modules, tc.lock.system(), tc.lock.jdk(), &repos, &cache)
+        scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache)
+            .sources(modules, tc.lock.system(), tc.lock.jdk())
             .map_err(|e| e.to_string())
     };
     let fingerprint = if opts.fetch { sources_fingerprint(tc.ws) } else { String::new() };

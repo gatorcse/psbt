@@ -238,7 +238,7 @@ pub(super) fn fetch_items_with_hasher<'a>(
                 scpm_model::lockfile::LOCK_FILE
             ))
         })?;
-        let path = cache::maven_path(key).ok_or_else(|| {
+        let path = crate::resolver::maven::path(key).ok_or_else(|| {
             InstallError::Resolve(format!("{} has an invalid artifact key `{key}`", scpm_model::lockfile::LOCK_FILE))
         })?;
         // The recorded repository is a hint (design §5.4): asked first if the artifact's group may

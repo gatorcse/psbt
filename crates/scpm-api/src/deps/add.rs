@@ -17,7 +17,7 @@ use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::{
-    DepScope, DepsError, EditLocation, EditPlan, EditTarget, ParsedDepArg, ResolverCtx, catalog_key,
+    DepScope, DepsError, EditLocation, EditPlan, EditTarget, MetadataContext, ParsedDepArg, catalog_key,
     fetch_common_versions, parse_dep_arg, select_edit_targets,
 };
 
@@ -71,7 +71,10 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
-    let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
+    let rctx = MetadataContext {
+        resolver: scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+        cancel: opts.cancel.as_deref(),
+    };
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
     // Pre-parse all arguments and resolve bare versions before touching files.
     let mut parsed_args: Vec<ParsedDepArg> = Vec::with_capacity(opts.dependencies.len());
@@ -290,7 +293,7 @@ fn resolve_spec_preview(ws: &Workspace, coord: &str, spec: &str) -> Option<Strin
 }
 
 fn resolve_latest_stable(
-    ctx: &ResolverCtx<'_>,
+    ctx: &MetadataContext<'_>,
     coord: &Coord,
     targets: &[EditTarget<'_>],
     versions_cache: &mut HashMap<String, Vec<String>>,

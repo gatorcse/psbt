@@ -7,10 +7,10 @@ use rustier::cache::{ExpectedArtifact, VerifiedFileError};
 use rustier::replay::{MavenKey, Operation, ReplayFailure, ReplayItem, ReplayWarning, Trust};
 use rustier::routing::SourceId;
 use rustier::{Classifier, Extension, Version};
-use scpm_fs::{cache, fs_util};
+use scpm_fs::fs_util;
 use scpm_model::lockfile::{ArtifactLock, LOCK_FILE};
 
-use super::{Resolver, engine, routing};
+use super::{Resolver, engine, maven, routing};
 use crate::fetch::{FetchError, FetchFailure, FetchReport, host_of, http_hint};
 use crate::install::InstallError;
 use crate::machine::Machine;
@@ -29,7 +29,7 @@ pub(crate) enum Mode {
 pub(crate) fn supported(machine: &Machine, repos: &[Repo], keys: &BTreeSet<String>) -> bool {
     // A v1 lock does not record the concrete snapshot required by replay.
     if keys.iter().any(|key| {
-        cache::maven_parts(key).is_some_and(|parts| {
+        maven::parts(key).is_some_and(|parts| {
             parts.version.ends_with("SNAPSHOT")
                 || rustier::core::maven::to_base_version(&Version::new(parts.version)) != parts.version
         })
@@ -49,7 +49,7 @@ pub(crate) fn supported(machine: &Machine, repos: &[Repo], keys: &BTreeSet<Strin
 
 fn item(key: &str, art: &ArtifactLock) -> Result<ReplayItem, InstallError> {
     let invalid = || InstallError::Resolve(format!("{LOCK_FILE} has an invalid artifact key `{key}`"));
-    let parts = cache::maven_parts(key).ok_or_else(invalid)?;
+    let parts = maven::parts(key).ok_or_else(invalid)?;
     let module = format!("{}:{}", parts.group, parts.artifact).parse().map_err(|_| invalid())?;
     let mut maven = MavenKey::new(module, Version::new(parts.version), Extension::new(parts.ext));
     if let Some(classifier) = parts.classifier {
@@ -127,7 +127,7 @@ pub(crate) fn restore<'a>(
         let mut url = None;
         for attempt in record.attempts.iter().filter(|a| a.operation == Operation::Download) {
             if let Some(repo) = repos.iter().find(|r| r.id == attempt.source.id.as_str()) {
-                let source = format!("{}{}", repo.fetch_url(), cache::maven_path(key).expect("validated key"));
+                let source = format!("{}{}", repo.fetch_url(), maven::path(key).expect("validated key"));
                 *failure.attempted.entry(host_of(&source)).or_default() += 1;
                 url = Some(source);
             }
@@ -240,7 +240,7 @@ mod tests {
             },
         ];
         let path = |repo: &Repo| {
-            cache::cache_path(tmp.path(), &format!("{}{}", repo.url, cache::maven_path(key).unwrap()), None).unwrap()
+            scpm_fs::cache::cache_path(tmp.path(), &format!("{}{}", repo.url, maven::path(key).unwrap()), None).unwrap()
         };
         let first = path(&repos[0]);
         let second = path(&repos[1]);

@@ -17,9 +17,7 @@ pub(crate) struct Entry {
 
 /// The lock key of an entry: `group:artifact:version[:classifier][@extension]`.
 pub(crate) fn entry_key(e: &Entry) -> String {
-    let classifier = e.classifier.as_deref().filter(|c| !c.is_empty()).map(|c| format!(":{c}")).unwrap_or_default();
-    let ext = if e.extension == "jar" { String::new() } else { format!("@{}", e.extension) };
-    format!("{}:{}:{}{classifier}{ext}", e.group, e.artifact, e.version)
+    super::maven::key(&e.group, &e.artifact, &e.version, e.classifier.as_deref(), &e.extension)
 }
 
 /// Canonical merge of per-system classpaths (design §5.4):

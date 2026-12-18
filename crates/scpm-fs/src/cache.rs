@@ -1,5 +1,4 @@
-//! Coursier v1 cache directory layout, Maven artifact key/path math (design §5.2, §5.3),
-//! and `scpm`'s own cache root (`SCPM_CACHE_DIR`).
+//! Coursier v1 cache layout and scpm cache roots.
 
 use std::env;
 use std::ffi::OsStr;
@@ -90,64 +89,6 @@ fn escape(input: &str) -> String {
     out
 }
 
-/// Builds a lock key from coursier's report coordinate (`g:a:v` or `g:a:type:classifier:v`)
-/// and the file's extension.
-pub fn artifact_key(coord: &str, file: &Path) -> Option<String> {
-    let parts: Vec<&str> = coord.split(':').collect();
-    let (group, artifact, classifier, version) = match parts.as_slice() {
-        [g, a, v] | [g, a, _, v] => (*g, *a, None, *v),
-        [g, a, _ty, c, v] => (*g, *a, (!c.is_empty()).then_some(*c), *v),
-        _ => return None,
-    };
-    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("jar");
-    let mut key = format!("{group}:{artifact}:{version}");
-    if let Some(c) = classifier {
-        key.push(':');
-        key.push_str(c);
-    }
-    if ext != "jar" {
-        key.push('@');
-        key.push_str(ext);
-    }
-    Some(key)
-}
-
-/// The Maven repository path for a lock key: `g/r/o/u/p/artifact/version/artifact-version[-classifier].ext`.
-/// `None` for a malformed key, including components that would navigate paths (empty, `.`,
-/// `..`, or containing `/` or `\`), since lock keys become cache paths.
-pub fn maven_path(key: &str) -> Option<String> {
-    let MavenParts { group, artifact, version, classifier, ext } = maven_parts(key)?;
-    let suffix = classifier.map(|c| format!("-{c}")).unwrap_or_default();
-    Some(format!("{}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}", group.replace('.', "/")))
-}
-
-/// Validated components of a v1 Maven lock key.
-pub struct MavenParts<'a> {
-    pub group: &'a str,
-    pub artifact: &'a str,
-    pub version: &'a str,
-    pub classifier: Option<&'a str>,
-    pub ext: &'a str,
-}
-
-pub fn maven_parts(key: &str) -> Option<MavenParts<'_>> {
-    let (coords, ext) = match key.split_once('@') {
-        Some((c, e)) => (c, e),
-        None => (key, "jar"),
-    };
-    let parts: Vec<&str> = coords.split(':').collect();
-    let (group, artifact, version, classifier) = match parts.as_slice() {
-        [g, a, v] => (*g, *a, *v, None),
-        [g, a, v, c] => (*g, *a, *v, Some(*c)),
-        _ => return None,
-    };
-    let safe = |s: &str| !s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\']);
-    if !(group.split('.').all(safe) && [artifact, version, ext].into_iter().chain(classifier).all(safe)) {
-        return None;
-    }
-    Some(MavenParts { group, artifact, version, classifier, ext })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,36 +112,7 @@ mod tests {
     }
 
     #[test]
-    fn keys_and_paths() {
-        let key =
-            artifact_key("io.netty:netty-transport-native-epoll:jar:linux-x86_64:4.1.115.Final", Path::new("x.jar"))
-                .unwrap();
-        assert_eq!(key, "io.netty:netty-transport-native-epoll:4.1.115.Final:linux-x86_64");
-        assert_eq!(
-            maven_path(&key).unwrap(),
-            "io/netty/netty-transport-native-epoll/4.1.115.Final/netty-transport-native-epoll-4.1.115.Final-linux-x86_64.jar"
-        );
-        let aar = artifact_key("g.x:a:1.0", Path::new("a-1.0.aar")).unwrap();
-        assert_eq!(aar, "g.x:a:1.0@aar");
-        assert_eq!(maven_path(&aar).unwrap(), "g/x/a/1.0/a-1.0.aar");
-    }
-
-    #[test]
-    fn lock_keys_cannot_leave_the_cache() {
-        for key in [
-            "g:a:..",
-            "g:..:1",
-            "..:a:1",
-            "g..x:a:1",
-            "g:a/b:1",
-            "g:a:1:../../x",
-            "g:a:1@../x",
-            "g:a:1@",
-            "g:a:1\\x",
-            "g::1",
-        ] {
-            assert_eq!(maven_path(key), None, "{key}");
-        }
+    fn cache_urls_cannot_leave_the_cache() {
         let cache = Path::new("/c");
         assert!(cache_path(cache, "https://h/a/../../../etc/passwd", None).is_none());
         assert!(cache_path(cache, "https://h/a//b", None).is_none());

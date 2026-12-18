@@ -7,11 +7,11 @@ use std::fmt;
 use scpm_model::config::VersionScheme;
 use scpm_model::version_scheme::{self, CandidateVersions};
 use scpm_model::workspace::Workspace;
-use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
+use scpm_resolve::resolver::{ResolveRequest, RootDependency};
 use serde::Serialize;
 
 use super::ownership::DepGroup;
-use super::{DepsError, ResolverCtx, check_resolver_access, fetch_common_versions, metadata_jdk};
+use super::{DepsError, MetadataContext, fetch_common_versions, metadata_jdk};
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -49,7 +49,7 @@ impl fmt::Display for Scheme {
 }
 
 pub(super) struct Metadata<'a> {
-    ctx: &'a ResolverCtx<'a>,
+    ctx: &'a MetadataContext<'a>,
     jdk: String,
     fallback: Option<VersionScheme>,
     allow_unavailable: bool,
@@ -60,7 +60,7 @@ pub(super) struct Metadata<'a> {
 impl<'a> Metadata<'a> {
     pub fn new(
         ws: &Workspace,
-        ctx: &'a ResolverCtx<'a>,
+        ctx: &'a MetadataContext<'a>,
         fallback: Option<VersionScheme>,
         allow_unavailable: bool,
     ) -> Self {
@@ -81,8 +81,9 @@ impl<'a> Metadata<'a> {
             ..Default::default()
         };
         let ctx = self.ctx;
-        let graph = Resolver::shared()
-            .graph(ctx.machine, &request, &scpm_jvm::jdk::host().system, &self.jdk, ctx.repos, ctx.cache)
+        let graph = ctx
+            .resolver
+            .graph(&request, &scpm_jvm::jdk::host().system, &self.jdk)
             .map_err(|e| DepsError::from(scpm_resolve::install::InstallError::from(e)))?;
         let node = graph.nodes.iter().find(|n| n.module == module && n.version == version).ok_or_else(|| {
             let resolved = graph.nodes.iter().map(|n| format!("{}:{}", n.module, n.version)).collect::<Vec<_>>();
@@ -113,7 +114,7 @@ impl<'a> Metadata<'a> {
         if let Some(s) = self.schemes.get(&key) {
             return Ok(*s);
         }
-        check_resolver_access(self.ctx.machine, self.ctx.repos, self.ctx.cancel)?;
+        self.ctx.check_access()?;
         let scheme = match self.lookup(module, version) {
             Ok(s) => s,
             Err(e) if self.allow_unavailable => {

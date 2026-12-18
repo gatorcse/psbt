@@ -811,7 +811,7 @@ fn mapped_native_jar_403_omits_while_401_fails() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
+    use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -848,7 +848,7 @@ fn mapped_native_jar_403_omits_while_401_fails() {
     // 403 on the mapped native classifier omits it cleanly.
     let cache1 = tempfile::tempdir().unwrap();
     let res =
-        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache1.path()).unwrap();
+        ResolverContext::new(&machine, &repos, cache1.path()).resolve(&[&req], &["linux-x86_64".into()], "25").unwrap();
     let arts = resolution_keys(&res.into_iter().next().unwrap().unwrap());
     assert_eq!(arts, ["org.fix:nat:1.0"]);
 
@@ -856,7 +856,7 @@ fn mapped_native_jar_403_omits_while_401_fails() {
     code.store(401, std::sync::atomic::Ordering::SeqCst);
     let cache2 = tempfile::tempdir().unwrap();
     let res401 =
-        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache2.path()).unwrap();
+        ResolverContext::new(&machine, &repos, cache2.path()).resolve(&[&req], &["linux-x86_64".into()], "25").unwrap();
     let err = res401.into_iter().next().unwrap().unwrap_err();
     assert!(err.contains("unauthorized") || err.contains("401"), "{err}");
 }
@@ -868,7 +868,7 @@ fn multiple_native_rows_pick_first_matching_interval() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
+    use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -896,7 +896,7 @@ fn multiple_native_rows_pick_first_matching_interval() {
     };
     let cache = tempfile::tempdir().unwrap();
     let res =
-        Resolver::shared().resolve(&machine, &[&req], &["linux-x86_64".into()], "25", &repos, cache.path()).unwrap();
+        ResolverContext::new(&machine, &repos, cache.path()).resolve(&[&req], &["linux-x86_64".into()], "25").unwrap();
     let arts = resolution_keys(&res.into_iter().next().unwrap().unwrap());
     assert_eq!(arts, ["org.fix:nat:2.0", "org.fix:nat:2.0:v2"]);
 }
@@ -907,7 +907,7 @@ fn multiple_native_rows_pick_first_matching_interval() {
 fn list_versions_handles_404_401_403_refresh_and_group_routing() {
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::Resolver;
+    use scpm_resolve::resolver::ResolverContext;
     use std::sync::{Arc, Mutex};
 
     let meta_xml = |versions: &[&str]| -> Vec<u8> {
@@ -951,25 +951,20 @@ fn list_versions_handles_404_401_403_refresh_and_group_routing() {
     let machine = Machine::none();
     let cache = tempfile::tempdir().unwrap();
 
+    let resolver = ResolverContext::new(&machine, &repos, cache.path());
     // Missing module (404) -> Ok(empty), and `other` is never asked for `org.fix`.
-    assert!(Resolver::shared().list_versions(&machine, "org.fix:missing", &repos, cache.path()).unwrap().is_empty());
+    assert!(resolver.list_versions("org.fix:missing").unwrap().is_empty());
     assert!(blocked_server.requests.lock().unwrap().is_empty());
 
     // Refresh updates versions even immediately after reading.
-    assert_eq!(Resolver::shared().list_versions(&machine, "org.fix:lib", &repos, cache.path()).unwrap(), ["1.0.0"]);
+    assert_eq!(resolver.list_versions("org.fix:lib").unwrap(), ["1.0.0"]);
     *body.lock().unwrap() = meta_xml(&["1.1.0", "1.0.0", "1.1.0"]);
-    assert_eq!(
-        Resolver::shared().list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true).unwrap(),
-        ["1.0.0", "1.1.0"]
-    );
+    assert_eq!(resolver.list_versions_with_refresh("org.fix:lib", true).unwrap(), ["1.0.0", "1.1.0"]);
 
     // 401 and 403 on metadata fail clearly.
     for st in [401, 403] {
         auth_status.store(st, std::sync::atomic::Ordering::SeqCst);
-        let err = Resolver::shared()
-            .list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true)
-            .unwrap_err()
-            .to_string();
+        let err = resolver.list_versions_with_refresh("org.fix:lib", true).unwrap_err().to_string();
         assert!(err.contains(&format!("HTTP {st}")), "{st}: {err}");
     }
 }
@@ -980,7 +975,7 @@ fn concurrent_requests_match_isolated_results() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
+    use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency};
     use std::collections::BTreeMap;
 
     let server = fixture();
@@ -1005,15 +1000,15 @@ fn concurrent_requests_match_isolated_results() {
     let systems = vec!["linux-x86_64".into(), "macos-aarch64".into(), "windows-x86_64".into()];
 
     let cache_batch = tempfile::tempdir().unwrap();
-    let batch = Resolver::shared()
-        .resolve(&machine, &[&req_app, &req_hello], &systems, "25", &repos, cache_batch.path())
+    let batch = ResolverContext::new(&machine, &repos, cache_batch.path())
+        .resolve(&[&req_app, &req_hello], &systems, "25")
         .unwrap();
 
     let cache_solo = tempfile::tempdir().unwrap();
     let solo_app =
-        Resolver::shared().resolve(&machine, &[&req_app], &systems, "25", &repos, cache_solo.path()).unwrap();
+        ResolverContext::new(&machine, &repos, cache_solo.path()).resolve(&[&req_app], &systems, "25").unwrap();
     let solo_hello =
-        Resolver::shared().resolve(&machine, &[&req_hello], &systems, "25", &repos, cache_solo.path()).unwrap();
+        ResolverContext::new(&machine, &repos, cache_solo.path()).resolve(&[&req_hello], &systems, "25").unwrap();
 
     assert_eq!(resolution_keys(batch[0].as_ref().unwrap()), resolution_keys(solo_app[0].as_ref().unwrap()));
     assert_eq!(resolution_keys(batch[1].as_ref().unwrap()), resolution_keys(solo_hello[0].as_ref().unwrap()));
