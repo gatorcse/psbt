@@ -481,7 +481,7 @@ Unknown keys are **errors** with did-you-mean suggestions, matching pnpm 12's `E
 
 ### 5.1 What coursier gives us (and what it doesn't)
 
-**Coursier gives us** (verified against 2.1.27 source and docs):
+Coursier 2.1.27 is a compatibility reference. scpm runs `rustier` in process (§5.2). These observations describe Coursier itself.
 
 - Maven and Ivy resolution with ~10 years of edge cases handled: parent POMs, properties, `dependencyManagement`, profile activation, relocations.
 - **BOMs**: `--bom`, `Dependency.addBom`.
@@ -515,305 +515,31 @@ Unknown keys are **errors** with did-you-mean suggestions, matching pnpm 12's `E
 |---|---|
 | Spawn native `cs` and parse `fetch -j` JSON | **Phase 1.** Zero build cost. `cs fetch` gives the graph as JSON; `cs resolve` is text only; versions come via `cs complete-dep org:name:` (text). There are hidden but real flags: `--bom`, `-V`, `--intransitive`, `--reconciliation`, `--strict`, `--rule`, `--checksum`, `-m offline`. The limitation is that errors are only stderr text. |
 | Own resolver sidecar: a small Scala 3 app on the coursier API (`worker/resolver`), JSON lines over stdio | **Interim (retired in PR #127).** Structured errors, the repository and file of every artifact, `groups` enforced inside resolution, the whole resolution context (OS, arch, JDK) for every system of a universal lock, version listing and the dependency graph. Design and measurements: §5.2.1. |
-| Host the resolver inside `scpmd` | A fine alternative once the daemon exists; but resolution should not *require* a warm JVM in CI, so keep the sidecar. |
+| Host the resolver inside `scpmd` | Rejected. Dependency resolution would depend on a running JVM. |
 | JNI or GraalVM `--shared` C library | Possible but adds little over a sidecar process. Skip. |
 | Reimplement in Rust | **Initially rejected, later realized via [`rustier`](https://github.com/gatorcse/rustier).** Originally skipped because reimplementing profiles, BOM import cycles, relocations, Gradle variant matching, and coursier's latest-wins semantics inside `scpm` risked divergence and months of work; `gatorcse/rustier` later filled this gap as a standalone Coursier-compatible Rust crate, replacing `worker/resolver` in PR #127. |
 
-The **one thing Rust does natively is restoring from the lockfile**, which is not resolution: it is "download these N files and verify sha256" into the coursier cache layout. It ships in **Phase 1**, behind a compatibility test suite that runs `cs` and the Rust fetcher concurrently on one cache.
-
-- URL: the configured URL of the artifact's `repo` id (§5.4), with mirrors applied, plus the Maven path;
-- path: `<cache>/https/<host>/<path>`, with coursier's escaping rules;
-- write `.part` then rename;
-- take POSIX `fcntl` locks to interoperate with the JVM's `FileChannel.lock` (**[verify on macOS]**);
-- write no checksum sidecars: the sha256 from the lock is the check, and coursier fetches `.sha1` files on demand when it next verifies a file; files already in the cache are trusted when their size matches the lock, and `scpm install --verify` re-hashes them (re-downloading any that don't match);
-- retry 429/5xx, transport errors and truncated bodies (a byte count other than the locked `size`), honouring `Retry-After` up to 30s;
-- authenticate with the repository's `credentials` and, for repositories without them, coursier's own credential sources (§5.7), putting the matched user in the cache path (`<protocol>/<user>@<host>/…`) as coursier's `FileCache` does.
-
-Release artifacts are immutable, so this is safe. Changing (`-SNAPSHOT`) artifacts are always delegated to coursier.
+**Current implementation.** [scpm-resolve](../crates/scpm-resolve/src/resolver/mod.rs) calls `rustier` in process. The planner supplies ordered typed roots with cross-version names, classifiers, types, exclusions and transitivity. Requests include the applicable BOMs and overrides. Compile and test-runtime classpaths reconcile independently. The resolver shares a runtime and host throttle, with repository, cache and machine settings supplied explicitly. Resolution requires neither `cs` nor a JVM.
 
 #### Who downloads what, and why
 
-There are two cases, and **no single command chains a coursier resolve into a Rust download**. So there is no cross-tool waterfall.
+| Operation | Work performed |
+|---|---|
+| Stale inputs, non-frozen install | Rustier resolves the affected requests using Maven metadata and downloads artifacts for the locked systems. scpm records the resulting classpaths, sizes and SHA-256 digests. |
+| Current lock, including frozen install | scpm selects the requested systems and restores missing files from the lock without resolving POMs. A stale or missing lock fails a frozen install. |
+| Version queries, `why` and missing IDE sources | scpm uses the corresponding in-process resolver APIs. A version query has its own refresh policy. |
 
-| Case | When | Who does it | Requests |
-|---|---|---|---|
-| **Lock is stale** | `scpm add`, `scpm update`, a manifest edit | Coursier, resolving *and* downloading in one `cs fetch`. Rust only hashes the jars it got (local disk, no network) to write sha256 into the lock. | All POMs (with parent and BOM chains), then all jars |
-| **Lock is fresh** | CI, a fresh clone, a new worktree, switching branches | Rust alone, from the coordinates, repository ids and sha256 values in the lock. No resolution at all. | The host system's jars only (§5.4, "Systems"), in one parallel burst |
+[Verified replay](../crates/scpm-resolve/src/resolver/replay.rs) handles eligible direct anonymous HTTP(S) restores. scpm supplies the locked sizes, digests and repository hints and checks current routing. If the projection needs credentials, mirrors, proxies, snapshots or unsupported roots, scpm uses its [Rust fetcher](../crates/scpm-resolve/src/fetch.rs) for that projection. New downloads must verify before publication. The repository hint never overrides group routing or the digest.
 
-**What coursier actually does** (verified in the 2.1.27 source: `Fetch.scala`, `ResolutionProcess.scala`):
-
-- **No overlap between resolution and jar downloads.** `Fetch` resolves completely, then starts downloading jars.
-- **Resolution runs in rounds with a barrier.** Each round fetches every missing POM in parallel; the next round starts only when the slowest one finishes.
-  - Parent POMs cost one round per level.
-  - Imported BOMs are only discovered once the parents are in, so they cost more rounds.
-  - The critical path is roughly the deepest dependency path × (1 + parent depth + BOM depth) round-trips.
-- **Concurrency defaults to 6 downloads.**
-- **There is no "just download these" mode.** `--intransitive` still fetches each POM and its parents, and the `url=` dependency parameter still sends a HEAD request per artifact.
-
-That serial depth is inherent to Maven resolution, and it's the real cost in a cold CI run. The lockfile removes it: every URL is known up front, so Rust can:
-
-- **Skip POMs entirely.** That's roughly half the requests, and all of the serial rounds.
-- **Use high concurrency over HTTP/2.** Many streams per host instead of 6 connections.
-- **Verify sha256 from the lock.** Coursier only checks checksums that the repository serves, usually SHA-1.
-- **Overlap downloads with other startup work**: starting `scpmd`, restoring the remote cache.
-
-The POMs Rust skipped are not missing from anything that needs them. Coursier fetches them on demand the next time it resolves, and the coursier cache stays valid either way.
-
-**Optional optimisation for the stale-lock case: speculative prefetch.** When the lock is stale, most entries in the *old* lock are still right. Rust can start downloading those jars while coursier resolves, and whatever coursier then asks for is already cached. Wrong guesses cost bandwidth but never correctness.
-
-**Why not have coursier do the fresh-lock case too?** It can't do it without POMs from the CLI. It could through the library (`cache.file(artifact)` for each artifact, gathered), which the resolver sidecar (§5.2.1) could expose. But Rust already has the lock in memory, needs the sha256 checks anyway, and starting the fetch costs it no process spawn. The Phase 0 spike should measure a cold `cs fetch` against a Rust lock restore on a GitHub runner to quantify the gap.
+Both paths share the Coursier cache layout (§5.3). The [cache interoperability test](../crates/scpm/tests/integration/install.rs) runs `cs` and scpm concurrently against an empty cache. The Coursier executable is a test dependency for cache interoperability. Running scpm itself does not require it.
 
 #### 5.2.1 The resolver sidecar
 
-> Status: **Superseded by `rustier` in-process resolution**: the JVM `worker/resolver` sidecar and `worker/helpers.txt` have been replaced by the pure-Rust `rustier` library in `crates/scpm-resolve/src/resolver/`, keeping the same resolution, universal locking, routing, native mapping, credentials, proxy, TLS, and eviction semantics without a JVM process. Historical Phase 1–3 rationale below is preserved for context.
+**Retired in #127.** The current resolver is the Rust library described in §5.2. No resolver classpath, JVM, helper list or resolver selection environment variable is needed.
 
-The sidecar replaces `cs` for everything that resolves: re-locks, boot entries, `why`, and version listing. The Rust fetcher keeps restoring from the lock (§5.2), and no frozen CI run starts the sidecar.
+**Current packaging.** [`sbt embedHelpers`](../worker/build.sbt) copies exactly two plain JARs, `scpm-compile-worker.jar` and `scpm-test-runner.jar`. The [release workflow](../.github/workflows/release.yml) sets `SCPM_EMBED_HELPERS_DIR` when building the Rust binary. At runtime [helper lookup](../crates/scpm-jvm/src/helpers.rs) materializes the embedded bytes atomically at `<cache>/scpm/helpers/<sha256>.jar` without a download. Development builds can use the checkout outputs or the `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR` overrides. See [releasing](releasing.md) for the build procedure.
 
-**Why not keep `cs`.** Phase 1 gets correct results from `cs` 2.1.27, but only with workarounds that exist because a CLI reads its own configuration and takes only flags:
-
-| `cs` limitation | Phase 1 workaround | With the sidecar |
-|---|---|---|
-| Reads ambient config: env, `settings.xml`, mirror files, Scala CLI config | Sealed environment: an allowlist of `COURSIER_*`/`CS_*` variables, `CS_MAVEN_HOME` pointing at an empty directory, `SCALA_CLI_CONFIG` and `COURSIER_MIRRORS` naming missing files (§5.9) | A minimal environment, and every setting passed explicitly to the API (below) |
-| Two launcher kinds take JVM options differently | A launcher probe: `-J-D…` arguments for the native launcher, `JAVA_TOOL_OPTIONS` for the jpackage one | scpm starts the JVM itself |
-| Credentials only from files | A private 0600 credentials file (§5.7) | Credentials in the request, never on disk; matched by origin as today (below) |
-| No per-repository group filter | Grouped repositories first; violations are refused after the fact (§5.4) | `groups` enforced during resolution |
-| Profile activation by OS/arch follows the machine | One system per lock, and only the JDK part of its context applies (§5.4) | OS, arch and JDK come from the request, for every system in the lock: the universal lock (§5.4, "Systems") depends on this |
-| Text output (`resolve`, `complete-dep`), stderr errors | Parsing trees and ANSI codes; errors are stderr text | Structured results and error codes |
-
-**Packaging.**
-
-| | Decision | Why |
-|---|---|---|
-| Project | `worker/resolver`, a third sbt project in `worker/build.sbt`; Scala 3.9 like the compile worker; main class `scpm.resolver.Main`; runtime dependencies in `worker/deps/resolver.txt` | One build and one dependency-file convention for all JVM helpers |
-| Coursier | `io.get-coursier:coursier_3:2.1.27` | The same version as the pinned `cs`, so the compatibility test (Migration, below) compares coursier with itself. 2.1.25 was the first release with `_3` artifacts, so no Scala 2.13 module is needed (only `scala-library` 2.13.18, which Scala 3 uses anyway). Its closure already has `jsoniter-scala-core_3` 2.43.0, the version the compile worker uses, so the JSON code comes free. Coursier is upgraded by changing `deps/resolver.txt` and the compatibility pin together; once `cs` is gone, by the golden-lock tests alone |
-| Distribution (Current) | **2 helper JARs embedded in release binaries; no JVM resolver JARs.** Release builds (`SCPM_EMBED_HELPERS_DIR`, produced by `sbt embedHelpers`) embed `scpm-compile-worker.jar` and `scpm-test-runner.jar` directly into the binary and materialize them atomically into `<cache>/scpm/helpers/<sha256>.jar` at runtime (zero network); dependency resolution runs in-process via `rustier`. | Removes all JVM resolver JAR fetching, pinning (`worker/helpers.txt`), and startup latency. **Later (`#60`):** publishing `scpm`'s own JARs to Maven Central remains optional |
-| JDK | The JDK the compile worker detects (`detect_java`: `SCPM_JAVA`, then `SCPM_JAVA_HOME`, then `JAVA_HOME`, then `PATH`, reading the JDK's `release` file). **Minimum JDK 17** for compilation/testing; 25 or newer for `compile-worker` AOT caching. | Dependency resolution runs in Rust and needs no JDK |
-| Development | `SCPM_WORKER_JAR` / `SCPM_TEST_RUNNER_JAR` override the remaining helper JARs | For running local worker builds |
-
-**Historical Phase 3 Packaging/Bootstrap note (retired):** Previously `scpm` also embedded `scpm-resolver.jar`, pinned its 19 third-party Maven dependencies in `worker/helpers.txt`, supported `SCPM_RESOLVER_CLASSPATH`, and trained a resolver Leyden AOT cache. That machinery was removed when dependency resolution moved to `rustier`.
-
-**JVM start-up.** The one-shot sidecar starts with the worker spike's recipe (JDK 25 AOT cache, C1 only):
-
-- **AOT cache** (JEP 483/514/515). The first run with a new key is the training run (`-XX:AOTCacheOutput`), which writes to a temporary path that is renamed into place, so concurrent scpm processes never read a half-written cache. Training costs about 1 s once (1.25 s through `mise exec` against 0.37 s without training, M2 Pro), and the cache is about 28 MB. It lives in `~/.cache/scpm/aot/resolver-<key>.aot`. The key covers the scpm build, the **exact classpath string**, the JDK build and the JVM flags, as for the worker. The `setup-scpm` action caches it. A detected JDK older than 25 runs without a cache. M1 runs without an AOT cache (an M1 cut, below); it arrives with M2.
-- **`-XX:TieredStopAtLevel=1`** (C1 only) for one-shot runs. A kept-alive sidecar runs tiered by default. In the spike C1 was faster even on the 10th warm request, so the default should be revisited after measuring a large graph (spark-sql).
-- Always `-XX:+DisplayVMOutputToStderr -Xlog:disable -Xlog:all=warning:stderr -XX:+ExitOnOutOfMemoryError` (stdout carries protocol JSON only, as for the worker), a modest `-Xmx` (512m to start with), and probably `-XX:-UsePerfData` (no `hsperfdata` file) and `-XX:+DisableAttachMechanism` (no attach socket while it holds credentials). The stable private `user.home` (below) is also part of what the AOT cache sees.
-
-**Native-image later.** The protocol is the only contract, so a native-image build of the same sources (coursier ships its own native-image configuration) can replace the jar without any Rust change except how the process starts. It would be published per OS and arch, a classifier per `os-arch` with type `exe`. The spike says when that is worth it: native `cs` answers in 31 ms on the Mac, where a cold JVM sidecar with the AOT cache and C1 needs 164–194 ms (table below), so the gap is about 160 ms on every command that re-locks. Frozen CI never pays it. **Decided:** that cold cost is acceptable for now, so native-image waits.
-
-**Protocol.** It uses the [worker protocol](worker-protocol.md)'s envelope: JSON lines on stdin/stdout, `{"id", "method", "params"}` → exactly one `{"id", "result"}` or `{"id", "error"}`, `event` notifications, unknown fields ignored, and free-form logs on stderr only. Requests may run concurrently.
-
-| Method | Params | Result |
-|---|---|---|
-| `initialize` | `protocolVersion` (2), `proxy`, `trust` (`{pemBundle}`: on Linux the system PEM bundle's path, below; `null` on macOS and Windows, which use their OS stores) | `resolverVersion`, `coursierVersion`, `javaVersion`, `pid`. A version mismatch is `unsupported_protocol`; Rust and the resolver ship together, so that only happens with a development override |
-| `resolve` | `repositories`, `cache`, `ttl`, `refresh`, `offline`, and `requests`: one per classpath to resolve, each with a `label` (`core@jvm-3 testRuntime`, `boot scala-compiler@3.9.0`), `systems` (a list), `jdk`, `natives`, `roots` (`{module, version, classifier?, type?, exclusions[], transitive}`), `boms`, `forced` (`org:name:version`) and `artifactTypes` | One entry per request, in order: either `classpath`, merged across the request's systems (below), or `error` (below). One bad variant doesn't hide the others |
-| `listVersions` | `repositories`, `cache`, `ttl`, `refresh`, `module` (`org:name`) | `versions` (ascending) and, per allowed repository, `{id, versions}` |
-| `graph` | as one `resolve` request, with a single `system`; resolves metadata only, downloads no artifacts | The resolved graph: `roots`, `nodes` (`{module, version}`) and `edges` (`{from, to, requested}`; excluded dependencies aren't edges, "As implemented (M2)"), with evictions (`requested` ≠ selected). `why` computes chains in Rust, which replaces parsing `--what-depends-on` trees, and can also say "requested 2.9.0, got 2.13.0" |
-| `shutdown` | — | `{}`, then exit. End of stdin exits too, so the sidecar never outlives scpm |
-
-- **A classpath entry** is structured: `{group, artifact, version, classifier?, extension, url, file, size, repository}` (`size` is not in M1). Rust keeps its single key function (`artifact_key`, which uses the file's extension rather than the Maven type) to build the lock's `group:artifact:version[:classifier][@type]`, so `cs` and the sidecar can't disagree about keys. `repository` is the id of the repository that served the module (below).
-- **`repositories`** is the whole configured list, in declared order: `{id, url, exclusiveGroups?, alsoServes?, auth?}`. `url` is the URL actually contacted, with mirrors already applied by scpm (§5.9). `auth` is `{user, password, realm?}` after scpm's plain-HTTP and origin policy (§5.7, §5.9). A bearer token still goes out as basic auth for the user `token`, as in Phase 1 (decided), so the cache path coursier derives from the user (`https/token@host/…`, §5.2) stays the same for `cs`, the fetcher and the sidecar; `realm` carries a realm-scoped entry imported from coursier's credential sources, which is otherwise sent only after a challenge naming that realm, as today. The sidecar applies `exclusiveGroups` / `alsoServes` itself (below), so Rust doesn't send a pre-filtered list. Repositories that share a URL become one coursier repository; `repository` in a result is then the first of them allowed for the module, and scpm's existing hint rule applies (§5.4).
-- **Several systems in one call** (part of M1, not a cut). `systems` and `jdk` are per request. The sidecar resolves the request once per system, concurrently, with that system's OS and arch (below), and returns one merged `classpath`.
-  - Entries on every system carry no `systems`, and the others list theirs, sorted: §5.4's lock form, so Rust writes it as it comes.
-  - The sidecar does §5.4's canonical merge itself, identifying entries by `(group, artifact, version, classifier, extension)` (the fields `artifact_key` uses). It returns `bySystem` lists for the whole classpath only when the merge finds a cycle.
-  - `natives` (`[{module, versions?, natives: {<system>: <classifier>}}]`) are the native mappings that apply, built-in and configured, sent by Rust. The sidecar applies them to any node, direct or transitive, through `Fetch`'s extra-artifacts hook, from the repository that served the module.
-  - A request with one system is the single-system case `cs` can also do.
-- **`proxy`** (`{http?, https?, noProxy[]}`, already resolved and normalised by scpm, §5.9) is set once in `initialize`, because the JVM's `ProxySelector` is global. A kept-alive sidecar is restarted when the proxy settings change.
-- **Cache policy.** `ttl` and `refresh` are explicit. The defaults are what coursier's `CacheEnv` yields with no environment: checksums `[SHA-1, none]`, a 24 h TTL for changing metadata, and the policies `LocalUpdateChanging` then `FetchMissing`. `refresh: true` re-checks changing metadata (`maven-metadata.xml`) regardless of the TTL; `scpm update` and `scpm outdated` use it.
-- **sha256 is computed by Rust**, from `file`, as today: Rust already hashes what coursier downloaded (§5.2), and the spike shows that hashing in a C1-only JVM is slow (19 MB of jars: about +130 ms with C1 against +15 ms with C2). `size` lets Rust check it read the file coursier wrote.
-- **`listVersions`** is implemented with coursier's `Versions` over the routed repositories, never with `Complete`, so `completeOpt` can't bypass routing. A 404 or a missing listing counts as no versions from that repository. **Any 401, 403 or transport failure on an allowed repository fails the request** (`unauthorized`/`transport`), so a missing token can't silently select a lower version. Release ages (§5.6) are per version, and `maven-metadata.xml`'s `<lastUpdated>` is per artifact, so `minimumReleaseAge` is checked by the Rust fetcher with HEAD requests on the candidate versions, not by the sidecar. The compatibility test compares version **sets** with `cs complete-dep`.
-- **Errors** carry `code`, `message` and `data`. The worker's codes (`bad_request`, `unknown_method`, `unsupported_protocol`, `internal`) plus:
-
-  | Code | Meaning | `data` |
-  |---|---|---|
-  | `not_found` | No allowed repository has the module or version | `module`, `version`, `tried: [{repository, url, status}]` |
-  | `no_artifact` | A root with a classifier or non-jar type resolved to no file (§5.4) | `root` |
-  | `unauthorized` | 401/403 | `repository`, `url`, `status` |
-  | `transport` | Network failure after coursier's retries | `repository`, `url`, `cause` |
-  | `checksum` | A served checksum didn't match | `url`, `expected`, `actual` |
-  | `offline_miss` | `offline` and not cached | `url` |
-  | `bad_environment` | Start-up found a setting it must not inherit (below) | `what` |
-
-  `tried` comes from a recording wrapper around the cache's `fetch`, which logs each URL and status per request. `bad_environment` is detected at start-up, before any request has an id: the sidecar answers the `initialize` request with it and exits, and if stdin closes first it exits with status 2 and the reason on stderr.
-
-**No ambient configuration.** The sidecar reads nothing but its request. Coursier's library defaults read the environment and system properties (`CacheDefaults`, `CacheEnv`, `CoursierEnv` in 2.1.27): `COURSIER_CACHE`, `COURSIER_CREDENTIALS` with `credentials.properties`, `SCALA_CLI_CONFIG`, `COURSIER_CONFIG_DIR`, `COURSIER_TTL`, `COURSIER_MODE`, `COURSIER_CHECKSUMS`, `COURSIER_CACHE_SERVER*`, `COURSIER_REPOSITORIES`, `COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`, `COURSIER_MAVEN_SETTINGS`, `CS_MAVEN_HOME`, `MAVEN_HOME`, `coursier.*` properties, `CI` (user agent), and `os.*`/`java.version` (profile activation). The `@data` case classes evaluate their default arguments **at construction**, before any `with…` call: `Resolve(cache)` evaluates `Resolve.defaultRepositories` and `defaultMirrors`, `Versions(cache)` evaluates `defaultMirrorConfFiles`, `Fetch(cache)` does both, and a malformed file then throws even though its result would be replaced. So the sidecar never relies on a default and never calls the convenience constructors:
-
-- **Every object is built with each defaulted field given**: `FileCache(location, …)`, `Resolve(cache, repositories = routed, mirrors = Nil, mirrorConfFiles = Nil, resolutionParams = …, …)`, `Artifacts(cache, …)`, `new Fetch(resolve, artifacts, None)`, and `Versions(cache, Some(module), routed, mirrorConfFiles = Nil, mirrors = Nil)`. A unit test fails when a coursier upgrade adds a defaulted field the sidecar doesn't set.
-- **`FileCache`**, one per request, gets: `credentials` (the request's, below), `cachePolicies`, `checksums` and `ttl` (above), retry and timeout settings, `userAgent` (§5.7), a pool sized by scpm (below), and `allowCacheSubstitution = false`, which turns off the `COURSIER_CACHE_SERVER` path. `CacheDefaults.credentials`, which reads the credential files and the Scala CLI config, is then never evaluated.
-- **Credentials** become `DirectCredentials` on that per-request `FileCache` (host, user, password, `realm`, `httpsOnly` per the plain-HTTP policy), not `Authentication` on each repository: coursier matches them by origin on every request, including after redirects, which is what `cs` and the reqwest fetcher do today. Per-repository `Authentication` would need `passOnRedirect` and would behave differently from the fetcher on a redirect.
-- **TLS trust: the OS trust store** (decided), as for the Rust fetcher (reqwest with rustls, which verifies against the OS's store **[verify for reqwest 0.13]**). The sidecar builds its own `SSLContext` and passes it to each `FileCache` (`sslSocketFactoryOpt`) instead of setting `javax.net.ssl.*` properties:
-  - on macOS, the Keychain (`KeychainStore-ROOT` and `KeychainStore`);
-  - on Windows, `Windows-ROOT`;
-  - on Linux, the system PEM bundle, whose path Rust finds the same way its own TLS stack does and sends in `initialize`.
-
-  The JDK's own `cacerts` is not used, so a corporate root CA installed in the OS works on both paths.
-- **`ResolutionParams`** gets the request's `osInfoOpt` and `jdkVersionOpt0`, plus `useSystemOsInfo = false` and `useSystemJdkVersion = false`.
-- **Proxy.** `coursier.proxy.SetupProxy` (what the `cs` CLI calls to read `settings.xml` proxies) is never called. Coursier opens connections with `URL.openConnection()`, which asks the JVM-wide `ProxySelector`, so the sidecar installs its own from `initialize`'s `proxy`, with scpm's `noProxy` rules (§5.9). That matches the fetcher better than translating to `http.nonProxyHosts`. `java.net.useSystemProxies` stays off.
-- **The process is sealed too.** scpm starts the JVM with a cleared environment plus a short allowlist: the parent's `LANG`/`LC_*` (so non-ASCII cache paths decode as they do for scpm), and on Windows `SystemRoot`, `SystemDrive`, `windir`, `TEMP` and `TMP`. That removes the JVM option variables (`JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`) and every `COURSIER_*`/`CS_*` variable in one step, without a list to maintain. The command line also sets `-Duser.home=<stable private directory>` (stable so the AOT cache stays valid), `-Dcoursier.config-dir=<private empty directory>` and `-Dscala-cli.config=<missing file>`, so a stray `~/.m2`, coursier config directory or Scala CLI config lookup finds nothing. On Windows, coursier finds its config directory through the Known Folders API (dirs-dev), which ignores `user.home`; there the `coursier.config-dir` property is the guard, and the Windows run of the hostile suite must cover it.
-- **Start-up check.** The sidecar answers `bad_environment` when any `coursier.*` property other than `coursier.config-dir`, any `scala-cli.*` other than `scala-cli.config`, any `*.proxyHost`, or `java.net.useSystemProxies` is set.
-
-**`groups` inside resolution.** Each configured repository is wrapped in a delegating `Repository`, `Routed(underlying, id, allows: Module => Boolean)`:
-
-- For a module it may not serve, it answers not-found (`Left("org:name is not routed to acme")`) **without making a request**. It overrides `find0`, the deprecated `find`, and both `versions` overloads, all routed.
-- It does **not** override `findFromVersionConstraint`: the inherited implementation calls the routed `versions` and `find0`.
-- It forwards `versionsCheckHasModule`. `completeOpt` returns `None`, because nothing in the sidecar uses `Complete` and it must not bypass routing.
-- `find0` returns the **underlying** repository as the `ArtifactSource`. `Resolution.artifacts` matches on `ArtifactSource.ModuleBased`, so returning the wrapper would make Gradle-module artifacts vanish. The spike already did this, and got the same 14 artifacts in the same order as `cs`.
-- Because results name the underlying repository, the sidecar keeps a map from each underlying instance to its configured id, which is how a classpath entry gets its `repository`.
-- Coursier 2.1.27 type-tests `MavenRepositoryLike` in three places only. When it applies mirrors, scpm applies them instead. When it parses repository strings, the sidecar doesn't use it. When it toggles Gradle module support, the sidecar sets that on the underlying repository before wrapping it. The compatibility test confirms nothing else depends on the concrete type.
-
-`allows` is the §5.4 rule computed for that repository, which covers both directions: a grouped repository serves only the groups for which it has the longest covering prefix; a repository without `groups` serves only groups that no rule covers. Repositories go to coursier in declared order, not grouped ones first. The matcher (dot boundaries, longest prefix wins) then exists in both Rust (`allowed_repos`, used by the fetcher) and Scala, so both test suites run one shared fixture file of `(repositories, group) → allowed ids`.
-
-The wrapper takes a predicate, not a list, so it can support both forms in §5.4's "Later" note. With an **exclusive** form (today's `groups`), a covered group is served only by its repositories. With a **non-exclusive** form (e.g. `alsoServes:`, like Gradle's plain `includeGroup`), the repository is added to a group's candidates without taking the group away from the others: `allows(m)` is true for a repository without `groups`, or one whose `alsoServes` covers the group, as long as no exclusive rule covers the group. Order stays the declared order.
-
-What this changes in §5.4's resolution limit: a re-lock no longer asks any repository about a module it may not serve, in either direction. That covers version listings for ranges inside POMs (coursier takes the first allowed repository whose listing succeeds) and the `graph` behind `why`. An internal module missing from its own repository is a `not_found` naming that repository, not a copy found elsewhere and then refused. The refusal after the fact stays as a cheap second check, and as the only check for restores behind a shared mirror. What `groups` can't see stays as it is: a machine's catch-all mirror forwarding a request upstream.
-
-**Resolution context.** Each system is turned into the system properties a JVM on it would report, and coursier's own `Activation.Os.fromProperties` derives the activation values from them. That covers the family (`unix`, `mac`, `windows`), the name and the arch:
-
-| System | `os.name` | `os.arch` | `path.separator` |
-|---|---|---|---|
-| `linux-x86_64` | `Linux` | `amd64` | `:` |
-| `linux-aarch64` | `Linux` | `aarch64` | `:` |
-| `macos-aarch64` | `Mac OS X` | `aarch64` | `:` |
-| `macos-x86_64` | `Mac OS X` | `x86_64` | `:` |
-| `windows-x86_64` | `Windows 11` | `amd64` | `;` |
-| `windows-aarch64` | `Windows 11` | `aarch64` | `;` |
-
-`os.version` is left unset, so profiles that test a version never activate. The JDK goes in as `jdkVersionOpt0`. The lock then no longer depends on the resolving machine, which removes §5.4's Phase 1 limit; `resolvedOn` and its warning go away. Every variant the sidecar writes carries `fullContext: true`. A variant without it (written by `cs`, or converted from Phase 1) may hold the resolving machine's OS-profile choices, so the next non-frozen sidecar run re-locks just those variants (§5.4, "Systems").
-
-This is what makes the **universal lock** (§5.4, "Systems") possible and cheap. Each classpath becomes one request with several systems, and each extra system costs about one warm resolve (≈10–25 ms for the spike's graph). Comparing the per-system results shows exactly which artifacts are system-specific; those are the only entries that carry `systems` in the lock.
-
-**Lifecycle.**
-
-| Front-end | Sidecar lifetime |
-|---|---|
-| `scpm install`, `add`, `update`, `why`, `outdated` | Started at the first resolve, used for the rest of the command, `shutdown` at the end. All of a command's requests go to one process concurrently (today: up to 8 `cs` processes) |
-| `scpm bsp`, `scpm mcp` (from M2; M1 is one-shot only) | One sidecar per front-end and workspace, kept alive and stopped after 10 minutes idle (its own timer, plus end of stdin). A manifest edit then re-locks in about 20 ms instead of about 200 |
-| The shared daemon (`scpmd`, §6.3) | None for now: it serves every workspace, so a sidecar it owned would hold several workspaces' credentials |
-| `--frozen` / CI restore | Never started |
-
-- **Concurrency.** Requests run in parallel. Each has its own `FileCache` for credentials, and all share one download pool and the on-disk cache. Coursier's in-process locking and its cache file locks coordinate with other scpm processes, sbt and Mill, as `cs` does today. Today a re-lock runs about 48 downloads at once (8 `cs` processes × coursier's 6), so the pool is sized for **total** concurrency, with a per-host limit, rather than coursier's per-process 6. Coursier also runs resolution work on `cache.ec`, so the pool can't simply be the download limit. A cold-cache, many-variant re-lock is among the measurements still to do. Timeouts are scpm's job (it kills the process). A `cancel` method can follow when BSP needs it.
-- **Not a shared per-user daemon**, unlike `scpmd`. Resolution is rare, and warm it is cheap. A process shared across workspaces would also hold several workspaces' credentials; a per-workspace child holds only one workspace's, and only for the request.
-- **Not inside `scpmd`** for now, for the same credentials reason, plus crash and heap isolation and §5.2's rule that resolving must not need a warm daemon.
-
-**Tests** (beyond the golden locks):
-
-- **Routing**, against a recording fixture server: zero disallowed requests, in both directions, per resolution path. Cases: an internal artifact with a public parent POM, a public BOM imported by an internal POM, a relocation across groups, a range in a third-party POM, `latest.release`, `listVersions` and `graph`.
-- **Concurrency**: two requests with different system sets running in parallel in one sidecar must give the same results as when run alone.
-- **Universal lock**:
-  - each system's projection equals a single-system resolve for that system;
-  - the canonical merge gives the same bytes whatever order the per-system results arrive in;
-  - a fixture with a cycle produces `bySystem` for the whole classpath;
-  - built-in and overridden native mappings, on direct and transitive nodes;
-  - a mapping-table change: M > N re-locks only the variants holding a module inside a touched range of a change or tombstone (including a range an entry was narrowed away from), and raises the header whenever the lock is written; M < N stops any re-lock; a frozen run only notes it;
-  - a `cs`-written variant (no `fullContext`) next to sidecar-written ones: the sidecar re-locks only the unmarked one;
-  - a jar-only fixture has no `systems` entry;
-  - a host outside the set, with and without system-specific entries;
-  - a frozen restore downloads only the host's files.
-- **Hostile environment** (§5.9), on Linux, macOS and **Windows** CI.
-- **Compatibility fixtures** served from a local fixture repository, so results don't drift with Central.
-
-**Migration.**
-
-| Step | What | `cs` |
-|---|---|---|
-| M0 (done) | The spike below | Default |
-| M1 | The minimum: `worker/resolver`, the Rust client and the bootstrap list; `resolve` (with multi-system resolution) and `listVersions`; lockfile version 2 from both resolvers; `SCPM_RESOLVER=sidecar` opts in, and a project may then set several `lock.systems` | Default, single system only; also `why` |
-| M2 | Sidecar is the default; the **standard system set becomes the default** for new locks and for locks whose header came from the old default, at their first explicit non-frozen install (or the first re-lock of a lock `cs` wrote alone; §5.4, "Systems", and "As implemented (M2)" below) | Fallback for one release, for single-system workspaces only |
-| M3 (done, `#37`) | The `cs` resolve path (`SCPM_RESOLVER=cs`, `coursier.rs`) is deleted; shared repository and cache helpers live in `repo.rs` and `cache.rs` | Gone |
-
-- **M1 scope (decided): the minimum, except multi-system resolution.** M1 leaves out:
-  - the kept-alive sidecar (BSP, MCP);
-  - `alsoServes`;
-  - release-age data from the sidecar;
-  - `size` in results;
-  - the AOT cache;
-  - `graph`: `why` stays on `cs` in M1, so it explains only the host system's classpath. `why --system <s>` for any other system is an error in M1 that names the sidecar's `graph` method (M2); it never prints the host's graph as if it were another system's.
-
-  All of these follow in M2. Multi-system resolution is in M1, so projects can opt into universal locks before M2 makes them the default.
-- **M1 prerequisites.** The implementation lands after #14 (machine settings) and #5 (the compile worker launcher and `detect_java`) have merged, so its branch has both. The Rust CLI on `machine-config` doesn't start any JVM yet. In M1 the sidecar runs on the JDK the compile worker detects: no JDK download, and no `cs java-home`.
-- **Compatibility test.** Every golden-lock fixture is resolved both ways on one warm cache and must give a **byte-identical `scpm-lock.yaml`**, identical `why` chains, and equal version sets. These fixtures are single-system, with the system equal to the host, and use no module with a native mapping, so `cs` can agree. `fullContext` and `nativeMappings`, which only the sidecar writes, are stripped before comparing. Multi-system fixtures are tested against the sidecar alone (Tests, above). The known differences each have a test of their own where only the sidecar is right: a non-host context, and a `groups` violation (`not_found` instead of a refusal).
-- **Deleted from `coursier.rs`** at M3, once nothing else calls `cs`:
-  - the sealing: `seal`, `unsealed_env`, `KEPT_COURSIER_ENV`, `JVM_OPTION_ENV`;
-  - the launcher probe: `launcher_jvm_options`, `JvmOptions`;
-  - the credentials file: `credential_properties`, `credentials_env_value`, `escape_property`;
-  - `add_common_args*` and `CommonArgs`, `clean_stderr`, the `cs fetch` report parsing (`Report`, `report_parts`, `artifact_types`), and the tree parsing for `why` (`reverse_tree_chains`, `strip_ansi`);
-  - the proxy-to-JVM-properties translation and its `http.nonProxyHosts` test.
-
-  `foreign.rs` keeps its notices but no longer needs `unsealed_env`: the sidecar ignores every inherited variable. If anything still calls `cs`, its sealing stays until that caller is gone.
-- **Stays:**
-  - the Rust fetcher (`fetch.rs`) and the cache layout (`cache_path`, `escape`, `maven_path`);
-  - `artifact_key`, the single key function;
-  - `repositories()`, the plain-HTTP and credential policy, and the origin rule with its clash error (§5.9);
-  - `machine.rs`, whose resolved settings now go into the request instead of `cs`'s environment;
-  - `allowed_repos` for restores.
-
-**Spike** (2026-11-26, *measured*). A throwaway coursier-API resolver (Scala 3.9, `coursier_3` 2.1.27, a `Routed`-style wrapper over Central, a Linux context) resolved `org.typelevel:cats-effect_3:3.5.7` + `org.scalameta:munit_3:1.3.6` (14 jars) with a warm cache. Each figure is the median of 7 runs after one discarded warm-up, wall clock from spawn to exit; kept-alive figures are timed inside the sidecar. JDK Temurin 25.0.5.1 on both. The Linux container is arm64 Docker on the same Mac with `--cpus=2`, so it reproduces a 2-vCPU runner's core count, not its x86 cores.
-
-| Configuration (ms) | M2 Pro, 10 CPUs | Linux, 2 CPUs |
-|---|---|---|
-| `cs fetch`, native launcher | **31** | not measured |
-| `cs fetch`, JVM (`coursier-cli_3` on JDK 25) | 717 | 712 |
-| Sidecar cold, plain | 443 | 439 |
-| Sidecar cold, C1 only | 368 | 336 |
-| Sidecar cold, AOT cache | 222 | 264 |
-| Sidecar cold, AOT + C1 | 194 | **168** |
-| Sidecar cold, AOT + C1 + SerialGC | 191 | 164 |
-| Kept alive, 2nd request (tiered / C1) | 26 / 20 | 23 / 18 |
-| Kept alive, 10th request (tiered / C1) | 12 / 8 | 12 / 8 |
-
-Read: AOT + C1 cuts a cold sidecar by 56% (Mac) to 62% (Linux), matching the worker spike. That leaves it 163 ms behind native `cs` on the Mac, and about 4× faster than `cs`'s own JVM launcher. Of the AOT + C1 total, the first request takes about 100 ms and JVM start-up the rest. A kept-alive sidecar beats native `cs` from the second request. The sidecar resolved the same artifacts as `cs`, in the same order.
-
-**Risks.**
-
-1. **Coursier API drift.** The design relies on `@data` fields (`allowCacheSubstitution`, `useSystemOsInfo`, `jdkVersionOpt0`) and constructor defaults. The defaulted-field test, the cleared environment, the private directories and the hostile-environment suite catch a new default being read.
-2. **Duplicate matchers** (`groups` routing, `noProxy`) in Rust and Scala, kept in step by shared fixtures.
-3. **A Java is needed for `scpm add`** in a project that has never compiled: JDK 17 or newer, found by `detect_java` as for compiling. Its absence, or an older JDK, fails with a clear message.
-4. **The resolver's third-party Maven dependencies need a Maven repository on first re-lock**: `scpm`'s own 3 helper JARs are embedded in release binaries (zero network), while the first re-lock with the sidecar restores the resolver's 19 third-party Maven dependencies into `COURSIER_CACHE` through configured workspace repositories, user-config `mirrors:`, `credentials:`, and `proxy:`. Already-cached JARs in `COURSIER_CACHE` are reused without downloading. `SCPM_WORKER_JAR`, `SCPM_TEST_RUNNER_JAR`, and `SCPM_RESOLVER_CLASSPATH` override the helpers for development (without pins).
-5. **Universal-lock costs.**
-   - A native-heavy project's lock grows by one entry per system for each native module.
-   - A re-lock does one resolve per system, and downloads every system's files to hash them: JavaFX or LWJGL natives five times over.
-   - The built-in mapping table needs maintaining as libraries rename classifiers.
-6. **Unmeasured:** large graphs (heap, C1 against C2, AOT training on a spark-sql-sized resolve), a cold-cache many-variant re-lock against today's 48 parallel downloads, native `cs` on the 2-CPU container, and AOT cache portability across machines with the same JDK build (also open in §6.3).
-
-**Decisions (user, 2026-11-27).**
-
-1. **Bootstrap:** the resolver's own jars are restored from a list built into scpm, not from the lock.
-2. **Distribution:** GitHub Releases assets on `gatorcse/scpm` for now, not Maven Central. GitHub Packages Maven needs auth even for public packages, so Releases assets are used instead. Moving to Central later changes only the built-in list's URLs.
-3. **Bearer tokens:** keep sending them as basic auth for the user `token`.
-4. **TLS trust:** the OS trust store.
-5. **Cold cost:** about 160 ms more than native `cs` per re-lock is acceptable; native-image waits.
-6. **M1 scope:** the minimum, except that multi-system resolution is not cut (Migration, above).
-7. **Naming:** an OS and arch pair is a *system* (`lock.systems`, `--system`, `--all-systems`, `natives:`, `lock.nativeClassifiers`); *platform* stays `jvm`/`js`/`native` (§5.4, "Systems").
-
-**As implemented (M2, the defaults).** The sidecar is the default resolver (`SCPM_RESOLVER=cs` selects the fallback; `sidecar` is still accepted). `system::DEFAULT_SYSTEMS` is the standard set, as default set version 2.
-- **The upgrade from default set 1 happens at an explicit, non-frozen install**: `scpm install`, or the MCP `install` tool. The install that `compile`, `test` and `run` start first keeps the header's set, so running a program doesn't re-lock every variant for five systems unasked (default; user may revisit), **except for a lock `cs` wrote alone** (no variant or boot section marked `fullContext`, no `nativeMappings`): the sidecar re-locks all of that anyway, so it moves the set in the same pass rather than re-locking twice, and says so as a warning (that install prints no notes). The note names both sets and points at `lock.systems` for a set of one's own. A re-lock that was moving the set and fails says so, and how to keep the old set.
-- **Under `SCPM_RESOLVER=cs`**, the current default is set 1: a new lock, `--reset-systems` and a lock whose `lock.systems` was removed all get `[linux-x86_64]`, with a note (on a re-lock only) saying the standard set needs the sidecar. An explicit install leaves a set-1 header alone, silently: the note would otherwise repeat on every re-lock of a `cs` user's lock.
-- **`graph`** is module-level, as `cs resolve --what-depends-on` was: one node per module, so when a module is reached through paths with different exclusions, a chain through it may not honour one path's exclusions (the module is still on the classpath through another). It is implemented as the table above says, except that **excluded dependencies aren't edges**: coursier can't name the version of a module an exclusion cut (it was never reconciled), and what's cut isn't on the classpath anyway. The result also carries `roots` (the request's root modules). `why` asks for one graph per variant, on the system it explains (`--system`, or the host), and walks it upward from each match to a root, or to a module nothing depends on: chains at the selected versions, cycles cut, at most 50 per module. So `why --system <s>` works for any system: it installs for that system as `classpath --system` does (its files restored, the host's not, so a host outside the lock's set doesn't matter), explains its projection, and says so when `<s>` is outside the set. `requested` isn't printed yet; it is there for a later "requested 2.9.0, got 2.13.0". Under `SCPM_RESOLVER=cs`, `why` still runs `cs resolve --what-depends-on` and explains only the host.
-- **Sources jars** (the IDE commands, BSP's `dependencySources`) come through the sidecar's `resolve`: one intransitive request per module, for its `sources` classifier, on the host system. A module without one fails its own request and is left out, as before; the jars land in the coursier cache next to the artifact, where the cached-only refresh finds them. Under `SCPM_RESOLVER=cs`, `cs fetch --sources` as before. **So no command needs `cs`** unless `SCPM_RESOLVER=cs` asks for it.
-- **Not done yet** (the rest of M2): the suggestion to drop hand-declared native classifiers that a built-in mapping covers; the kept-alive sidecar for BSP and MCP; the AOT cache; `alsoServes`; release-age data and `size` in results.
-
-**As implemented (M1).** `worker/resolver`, `crates/scpm/src/resolver.rs` (the client and the bootstrap) and `natives.rs` (the mapping table); opt in with `SCPM_RESOLVER=sidecar`. The protocol is documented in [worker-protocol.md](worker-protocol.md). Details settled, or changed, in the implementation:
-
-- **`initialize` also takes `userAgent`**, so the sidecar sends the same `User-Agent` as `cs` and the fetcher. **`ttl` is in seconds.** The client sends no `ttl`, `refresh` or `offline` yet (the defaults apply): `refresh: true` (which re-checks changing metadata with a zero TTL) waits for `scpm update` and `scpm outdated`, which don't exist yet. Realm-scoped entries from coursier's credential sources are all sent (`challenges`), and the realm a challenge names picks one.
-- **TLS trust** comes from the OS store, with the JDK's `cacerts` added where that store can't be read whole, and a note on stderr when that is a fallback:
-  - macOS: `KeychainStore-ROOT` (the system roots) and `KeychainStore` (the user's keychain). `KeychainStore-ROOT` exists from JDK 23; on JDK 17–22 the user keychain holds no public roots, so `cacerts` stands in for the system roots (with a note).
-  - Windows: `Windows-ROOT` plus `cacerts`. Windows adds a root to its store only when its own chain building first needs it, and the JDK's `Windows-ROOT` reads the store without triggering that, so a public root may not be there yet; corporate roots installed in Windows still count.
-  - Linux: the PEM bundle scpm sends; without one, `cacerts` (with a note).
-- **`repository` in a result** is derived in the sidecar from the artifact's URL (the longest matching configured URL, then the first allowed for the group), the same rule Rust uses for the lock's `repo` hint, rather than from a map of underlying repository instances. Rust keeps deriving `repo` itself, so the field is informational. `listVersions` names repositories sharing a URL the same way.
-- **The download pool** is a fixed 48 threads in the sidecar, shared by every request's `FileCache`; there is no per-host limit yet (coursier's `HostThrottle` handles 429s, one for the whole sidecar). Requests, and the per-system resolutions of a request, run on two fixed pools sized to the CPUs (at least 4), so many requests wait their turn instead of each holding a thread.
-- **`bad_environment`** answers the first request, whatever its method, then the sidecar exits with status 2. **`shutdown`** first lets requests still running finish and answer.
-- **Errors:** `tried` lists only what repositories answered (a refresh of changing metadata after its TTL included, never the cache's own misses); a miss in an `offline` request is `offline_miss`, naming the POM it needed from the first allowed repository; an artifact's `not_found` names its module and version; a served checksum that doesn't match is `checksum` (in `listVersions` too; `expected` and `actual` are empty when coursier's error doesn't give them); a resolution failure that isn't a missing module is `internal`; among several missing modules, a refused one (401/403) is reported first. **`listVersions`** fails on a refused or broken `maven-metadata.xml` only; coursier's fallback after a 404 there, a directory listing, often isn't allowed (a Nexus without browse rights, S3 without ListBucket), so its failures count as no listing; a `maven-metadata.xml` that was served but gives no versions (unreadable) is `transport`, not an empty list.
-- **Timeouts** (scpm's job): 60 s for the sidecar to start and answer `initialize`, 30 min for one `resolve` or `listVersions` (a whole cold re-lock), 10 s to exit after `shutdown`; past them scpm kills the process and the command fails saying which.
-- **The JVM** is the detected JDK's own `bin/java` (the JDK whose `release` file scpm read), never a shim or wrapper on PATH, which may not work, or pick another JDK, in the sealed environment. Without a JDK home the sidecar doesn't start, and the error names `SCPM_JAVA_HOME`.
-- **The bootstrap & embedded helpers (`#97`, superseding M1's GitHub Release asset fetch):** Release builds embed `scpm`'s own 3 JARs (`scpm-compile-worker.jar`, `scpm-test-runner.jar`, `scpm-resolver.jar`, built by `sbt embedHelpers`) at compile time (`crates/scpm-jvm/build.rs` when `SCPM_EMBED_HELPERS_DIR` is set) and materialize them atomically into `<cache>/scpm/helpers/<sha256>.jar`. `worker/helpers.txt` (`sbt helperList` / `scripts/helper-list.sh`) pins ONLY the resolver's 19 third-party Maven dependencies as `<sha256> <size> <group>:<artifact>:<version>[:<classifier>][@<ext>]` (no `release` line, no own JARs). Restoring them checks the local Coursier cache first (reusing matching SHA-256 artifacts across repository paths) and fetches misses via `repo::allowed_repos`, user-config `mirrors:`, `credentials:`, `allowInsecureCredentials`, `proxy:`, and `fetch::fetch_all`. `helperMirror` is removed. Development builds without `SCPM_EMBED_HELPERS_DIR` continue to use `worker/target/out/jvm` (`sbt "package; resolver/stage"`) or `SCPM_WORKER_JAR` / `SCPM_TEST_RUNNER_JAR` / `SCPM_RESOLVER_CLASSPATH`. Tests can override `worker/helpers.txt` via `SCPM_TEST_HELPER_LIST` in debug builds only. **The release workflow** (`.github/workflows/release.yml`, [releasing.md](releasing.md)) builds the 3 JARs, checks `worker/helpers.txt`, embeds them into the platform binaries via `SCPM_EMBED_HELPERS_DIR`, and uploads only the platform tarballs and `SHA256SUMS` to a draft release.
-- **The built-in mapping table** is version 1. A module may have several rows, each a version range and the systems it maps there, following what Maven Central publishes: Netty epoll `linux-x86_64` from 4.1.0.Final, `linux-aarch64` (no underscore) for [4.1.50.Final, 4.1.55.Final), `linux-aarch_64` from 4.1.55.Final; kqueue `osx-x86_64` from 4.1.11.Final and `osx-aarch_64` from 4.1.68.Final; io_uring (`linux-x86_64`, `linux-aarch_64`) from 4.2.0.Final; LWJGL's `lwjgl`, `-glfw`, `-jemalloc`, `-openal`, `-opengl` and `-stb` from 3.3.0 (the first with every arm64 classifier). Each module has a change-log line; the M > N rule and tombstones are implemented and unit-tested with a synthetic table.
-- **Missing native jars.** The sidecar requests native jars as optional, and coursier 2.1.27 skips an optional artifact answered 404 or 403 (measured in `ServiceSuite`; S3 answers 403 for a missing object when the caller lacks ListBucket); a 401, a transport failure or a bad checksum still fails the resolution. What `scpm install` then says, when it re-locks:
-  - a system no row maps at the resolved version (a library that doesn't support it, or a version older than its natives): a **note**;
-  - a system a built-in row maps, whose jar the repository answered 404 or 403 for: a **warning**, since the table follows Maven Central and this means a proxy's negative cache or a mirror without the classifier jars. The lock keeps no record of the omission beyond the jar's absence, so every later install (frozen ones too) reads it back from the lock and warns again when the host system is affected, telling how to re-lock once the jar is served;
-  - the same under a mapping the user wrote (`natives:`, `lock.nativeClassifiers`), most likely a typo in a classifier: an **error**, and the lock isn't written;
-  - a module whose mapping is turned off (`natives: {}`): nothing.
-- **Not done in M1:** `scpm config explain` doesn't name the resolver's hosts yet; the hostile-environment test runs on the CI's Linux only (no Windows job exists yet).
-
-**Still open.** Host the resolver inside `scpmd` later, as a separate class loader, once per-workspace credentials can be kept apart there?
+**Decision history.** The original `cs` subprocess could not independently control OS and architecture profile activation per target system. The interim Scala sidecar added structured requests, repository routing and multi-system resolution. It also introduced JVM startup costs, a third embedded JAR and a pinned bootstrap list. In-process Rustier retained those resolution capabilities and removed the resolver process. The [archived sidecar design and measurements](https://github.com/gatorcse/psbt/blob/9e53ef26129c0f359295ac5b9fcfdaf7c64624b8/internal-docs/design.md#L566-L816) describe that retired implementation.
 
 ### 5.3 Cache sharing
 
@@ -883,11 +609,11 @@ Each variant locks four ordered classpaths:
 
 **Artifacts** are keyed `group:artifact:version[:classifier][@type]`, with `@type` omitted for `jar`. Each file has one entry, shared by every variant that uses it, holding `repo`, `sha256` and `size`. The lock records no dependency graph between artifacts: it would depend on the order variants happened to be locked in, so `scpm why` asks coursier instead (below). Declared classifiers and types (`classifier: sources`, `type: exe`, `aar`, `test-jar`, `bundle`, …) are locked like any other file, and a direct dependency that resolves to no file is an error naming it, except a plain POM-packaged aggregator (no classifier or non-jar type, such as `groovy-all`), which contributes only its transitive artifacts. **IDE sources jars are not in the lock.** They are fetched on demand and verified against the repository's checksum.
 
-**Boot** holds the closures of the Scala compiler, compiler bridge, scpm worker, test runner, and tools (scalafmt, scalafix), each a list of references into `artifacts`. The resolver sidecar's own jars are not in the lock: scpm restores them from a list built into each release (§5.2.1). A CI run can then fetch everything it needs in parallel from Rust before any JVM starts. `boot.jdk` is the project JDK (§6.3), keyed by `os-arch` (`linux-x86_64`, `macos-aarch64`, …). In Phase 1 it records only the JVM index id, which `cs java-home --jvm <id>` turns into a cached JDK; the Rust JDK fetcher (Phase 3) adds a URL and sha256 per entry. Boot entries re-resolve when their inputs change: a Scala 2 compiler bridge's key carries the Zinc version (`compiler-bridge@2.13.18+zinc-2.1.0`), and the top-level `bootInputs` hash covers the repositories, the system set and the JDK, so changing any of them re-resolves every boot entry.
+**Boot** records external compiler, bridge and helper runtime dependencies by reference to `artifacts`. The compile worker and test runner themselves ship with the binary (§5.2.1). Rustier is linked into scpm.
 
 #### Systems: a universal lock
 
-> The default from M2 of the resolver sidecar (§5.2.1). Until then a new lock covers one system (below).
+> New locks default to the standard five systems. `lock.systems` selects an explicit set.
 
 **Terms.** A **system** is an OS and CPU architecture pair (`linux-x86_64`, `macos-aarch64`), following Nix's use of the word. **Platform** keeps its §4.5 meaning: `jvm`, `js` or `native`. The names `lock.systems`, `--system`, `--all-systems`, `natives:` and `lock.nativeClassifiers` were confirmed by the user.
 
@@ -922,7 +648,7 @@ dependencies:
       # other systems in the set: no native jar for this module
 ```
 
-- **Built-in mappings.** scpm ships a mapping table keyed by module, with a version range where a library renamed its classifiers: for example Netty's epoll, kqueue and io_uring transports, and LWJGL's modules. A mapping applies wherever its module appears in a JVM variant's graph, direct or transitive. The sidecar then adds the mapped classifier jar at the resolved version, from the repository that served the module. Most projects never write a mapping.
+- **Built-in mappings.** scpm ships a mapping table keyed by module, with a version range where a library renamed its classifiers: for example Netty's epoll, kqueue and io_uring transports, and LWJGL's modules. A mapping applies wherever its module appears in a JVM variant's graph, direct or transitive. Rustier then adds the mapped classifier jar at the resolved version, from the repository that served the module. Most projects never write a mapping.
 - **Versioned table.** The table has a version number. Each entry keeps a short change log: for every table version that changed it, the **touched range**, the union of the entry's version range before and after that change. A deleted entry leaves a tombstone whose touched range is its last range. So the binary can list, for any (N, M], every version range whose mapping changed, including the parts a newer range dropped (an entry narrowed from 1–3 to 2–3 has touched range 1–3), without shipping old tables.
 - **Mapped modules contribute a jar.** A mapping applies only to a module that has an entry on the variant's locked classpaths; the native jar is added next to that entry. A module that is only a POM in the graph (a parent, a BOM, a `type: pom` dependency) gets no native jar. Every library in the built-in table publishes its natives next to a regular jar, so this costs nothing, and it is what makes "affected" decidable from the lock alone.
 - **Overrides.**
@@ -971,8 +697,8 @@ artifacts:                           # every system's files, one entry each, all
   io.netty:netty-transport-native-epoll:4.1.115.Final:linux-x86_64: { repo: central, sha256: …, size: … }
 ```
 
-- **Projection.** A system's classpath is the list filtered to the entries without `systems` or listing that system, in list order. It equals coursier's order for that system.
-- **Canonical merge.** The sidecar merges the per-system orders deterministically, so every machine writes the same bytes:
+- **Projection.** A system's classpath is the list filtered to the entries without `systems` or listing that system, in list order. It equals the resolver's order for that system.
+- **Canonical merge.** scpm merges the per-system orders deterministically, so every machine writes the same bytes:
   - Entries are identified by `(group, artifact, version, classifier, extension)`, the fields `artifact_key` uses.
   - The merge is a Kahn topological sort over the union of the per-system orders, with an edge from each entry to the next one in every system's list.
   - Among the entries ready at each step, the one earliest in the first system of the sorted header goes first (entries absent there come after those present), then the smallest key.
@@ -990,52 +716,26 @@ artifacts:                           # every system's files, one entry each, all
 - **A host outside the set** (default; user may revisit) is an error only when the lock has system-specific entries. The error names the host and suggests adding it to `lock.systems`; scpm doesn't guess a nearby system. When the lock has no system-specific entries, scpm uses the common projection and prints a note. `install --frozen` makes this check before downloading anything.
 - **Restores.** A frozen restore downloads only the host system's files: the projection of every variant and boot entry. CI therefore downloads what it runs and no more. `scpm install --system <s>[,…]` or `--all-systems` also fetches others. The `setup-scpm` cache key includes the host system, computed by the same rule (the project JDK's `release` file, else scpm's own OS and arch), so the project JDK must be set up before that step.
 - **Packaging** (Phase 4) uses the target system's projection.
-- **`why`** explains the host system's classpath, or the one `--system` names (from M2; in M1 only the host's, §5.2.1).
+- **`why`** explains the host system’s classpath or the one selected with `--system`.
 - **Cost.**
-  - A re-lock resolves every classpath once per system, concurrently, in one sidecar call (§5.2.1). Each extra system costs about one warm resolve: ≈10–25 ms for the spike's graph, still to be measured on a large workspace.
+  - The resolver evaluates affected classpaths for each locked system concurrently in process (§5.2).
   - A re-lock also **downloads every system's files**, because Rust hashes them for the lock. JavaFX or LWJGL natives are then fetched five times over (once per system), on a re-lock only. Restores still fetch only the host's.
 
-**This needs the resolver sidecar.** `cs` takes only `--jdk-version`. OS and arch profile activation follow the machine running it, so it can't resolve for another system. The native mappings also need per-node control over artifacts that its flags don't offer.
+**Default systems and compatibility.** The [lock writer](../crates/scpm-model/src/lockfile.rs) uses `lockfileVersion: 1`. With no explicit `lock.systems`, scpm remembers the default set recorded by an existing lock. An explicit non-frozen install can advance an older default. `--reset-systems` requests the current default when no explicit set is configured. See [system selection](../crates/scpm-resolve/src/install/mod.rs) and [install options](../docs/cli/install.md).
 
-- **Both resolvers write lockfile version 2 from M1.**
-  - `cs` writes only a single-system set. With `cs`, a set of more than one system is an error that names the sidecar.
-  - **`cs` applies no native mappings and writes neither `fullContext` nor `nativeMappings`.** It doesn't strip them either: a `cs` re-lock keeps the existing `nativeMappings` header, and the markers on the variants (and the boot section) it didn't re-lock.
-- **`fullContext: true` is per variant**, and written only by the sidecar, which applies the declared OS and arch. The boot section carries one such flag for all its entries, because `bootInputs` re-resolves them together.
-  - A `cs` re-lock writes its variants without the marker, because under `cs` OS and arch profile activation follow the host (the Phase 1 limit below).
-  - The next non-frozen sidecar run re-locks **only the variants without the marker** and sets it on them. That covers a single-system workspace whose profiles followed the host under `cs` and follow the declared system under the sidecar. It is also how native mappings first come into a lock that `cs` wrote.
-  - The **boot section** follows the same rule: a non-frozen sidecar run re-resolves an unmarked boot section, whatever `bootInputs` says, and marks it. A `cs`-written boot closure may hold the host's profile choices, and `bootInputs` alone would never notice.
-  - A frozen run uses unmarked variants and an unmarked boot section as they are, with a note.
-- **Converting a v1 lock** (Phase 1: one `resolutionContext: {os, arch, jdk}`) gives `systems: [<os-arch>]` and `jdk`, plus `defaultSystems: 1` when the context was Phase 1's default. Conversion **keeps every `inputsHash`**: a single-system set is hashed exactly as v1's context was, absent overrides add nothing, and built-in mappings aren't in the hash, so converting alone re-locks nothing. Converted variants carry no `fullContext`, so the first sidecar run re-locks them. Phase 1's workspace key `lock.resolutionContext` is replaced by `lock.systems` and `lock.jdk` (scpm is unreleased, so there is no alias).
-- **Until M2 (§5.2.1) the default set for new locks was one system, `[linux-x86_64]`** (default set version 1). With `SCPM_RESOLVER=sidecar` (M1), a project could set more systems. M2 is in (§5.2.1, "As implemented (M2)").
-  - **Phase 1 limit:** `cs` applies only the JDK part of the context. The lock doesn't record the resolving machine, because that would make otherwise identical locks differ by who resolved them. `scpm install` reports it instead (`resolvedOn` in `--json`) and warns when it differs from the declared system, only when it actually re-locked something.
-  - **Local-runtime trade-off:** with the single `linux-x86_64` system, a macOS developer's `run` and `test` get the artifacts a Linux profile selects, including OS-classifier natives. Natives that differ by OS have to be declared by hand, one classifier per OS, in `runtimeDependencies`, and every one of them lands on every classpath.
-- **At M2 the default set becomes the standard set** (version 2).
-  - A new lock gets it.
-  - An existing lock whose header came from default set 1 (`defaultSystems: 1`, `lock.systems` unset) is upgraded by **the first non-frozen `scpm install`** with an M2 binary, which says so in its summary (default; user may revisit). That keeps the low-effort default the user asked for, shows up as a reviewed lock diff, and never happens in CI (frozen). A lock with an explicit `lock.systems` is left alone.
-  - That same install suggests removing hand-declared native classifiers that a built-in mapping now covers.
-  - Under `SCPM_RESOLVER=cs`, the M2 default-set upgrade, and any change to more than one system, is skipped (as implemented, the note comes only with a new lock or a reset, §5.2.1 "As implemented (M2)"). `cs` then works only for a workspace whose set has a single system.
-  - **Version skew:** an M1 binary on `cs` running a non-frozen install over a lock that already has several systems (written by an M2 binary, or by the sidecar in M1) stops with the "needs the sidecar" error. A frozen run with it works, because restores need no resolver.
-
-**As implemented (M1, lockfile version 2).** Details the text above leaves open, settled in the implementation:
-
-- The boot section's flag is a top-level `bootFullContext: true` next to `bootInputs` (the `boot` map holds only entries). A re-lock that resolves any boot entry without the full context clears it.
-- **`cs` and several systems:** the "needs the sidecar" error comes only when `cs` would resolve something (a stale variant or a missing boot entry). An install over a several-system lock with nothing to re-lock only restores, as a frozen one does.
-- **The frozen note about unmarked variants** is given only for a lock that already mixes them with sidecar-written ones (a variant or the boot section marked, or a `nativeMappings` header), or when the sidecar resolves. Under `cs` every variant is unmarked, and a note on every frozen CI run would say nothing new.
-- **Notes** (a host outside the set, unmarked variants, the project-JDK fallback) are part of `scpm install`'s summary (`notes` in `--json`). Commands that install first (`compile`, `test`, …) don't print them; errors are always printed.
-- **The project JDK** is, until scpm provisions `toolchain.jdk` (§6.3), the JDK that runs `run` and `test` today: the one `detect_java` finds. The worker-JDK check is in place (before restoring and compiling) but can't fail until the two are separate JDKs.
-- `scpm install --system <s>[,…]`, `--all-systems` and `--reset-systems`, and `scpm classpath --system <s>` exist; `scpm why --system <s>` accepts only the host system (M1 scope, §5.2.1). `classpath --system <s>` restores only that system's files and works from a host outside the set (packaging for Linux on a Mac). `run --system` is deferred (it would run another system's natives on the host's JVM; packaging, Phase 4, is the real consumer).
-- **Converting a v1 lock** maps Phase 1's free-form `os`/`arch` to the canonical system (`Linux`/`amd64` → `linux-x86_64`, which counts as default set 1). Only the canonical spellings (`linux`, `macos`, `windows`; `x86_64`, `aarch64`) hash as v1 did; a lock written with another spelling re-locks once.
+The [earlier migration plan](https://github.com/gatorcse/psbt/blob/9e53ef26129c0f359295ac5b9fcfdaf7c64624b8/internal-docs/design.md#L998-L1027) described switching between the Coursier CLI and the resolver sidecar. Its version 2 markers and resolver switches are historical.
 
 #### Resolution context and repositories
 
-- **Resolution context:** the system set and `lock.jdk` (above), never the machine's own. The sidecar passes them to coursier once per system (§5.2.1).
+- **Resolution context.** scpm supplies the selected systems and JDK to Rustier for profile activation (§5.2).
 - **Mirrors** are applied at fetch time and never recorded. They are machine settings (§5.9).
 - **Which repositories serve which artifacts comes from config rules, never from discovering where bytes came from.** An artifact's identity is its key and sha256; where the bytes come from doesn't change what is built. This is the pattern of npm/pnpm scopes (scope → registry), Cargo (a logical source, with source replacement), Gradle (`content { includeGroup }`) and Maven 3.9 (repository filtering by group prefix).
   - **`exclusiveGroups:`** on a repository (`- {id: acme, url: …, exclusiveGroups: [com.acme, org.acme.internal]}`; renamed from `groups:`, which is now a load-time error directing users to `exclusiveGroups:` or `alsoServes:`) lists group-id prefixes, matched at a dot boundary: `com.acme` covers `com.acme` and `com.acme.util`, not `com.acmes`. An artifact whose group a repository's `exclusiveGroups` covers comes only from the repositories with the **longest** covering prefix (several, in declared order, when they list the same one): it is resolved, locked and restored from them and never requested from any other repository, so internal names don't reach Central. That holds for the repositories scpm is configured with: a machine's catch-all mirror (a Nexus group proxying Central, say) can still forward a request for an internal name upstream, which is that machine's choice and outside what `exclusiveGroups` can see.
   - **`alsoServes:`** on a repository (`- {id: confluent, url: …, exclusiveGroups: [io.confluent], alsoServes: [org.apache.kafka]}`) lists non-exclusive group-id prefixes (like Gradle's plain `includeGroup`). For groups covered by no `exclusiveGroups` rule, a repository whose `alsoServes` covers the group is added to the candidate list alongside unrestricted repositories (those with neither `exclusiveGroups` nor `alsoServes`), in declared order, without taking the group away from them. A repository that sets `exclusiveGroups` and/or `alsoServes` never serves groups matched by neither, and an artifact it serves anyway is refused (below). If every repository restricts its groups (`exclusiveGroups` or `alsoServes`) and none covers an artifact, that is an error naming the group. `central` is an ordinary repository here: the built-in name has neither key, a full `{id: central, url: …, exclusiveGroups: […]}` may, and scpm never uses coursier's default repositories. Empty lists and anything but dot-separated names are config errors. Both `exclusiveGroups` and `alsoServes` are part of `inputsHash` and `bootInputs`, so changing them re-locks (repositories without them keep their previous hash).
   - **Vendor repositories with mixed groups.** Vendor repositories that host forks of public groups next to their own (such as Confluent's `org.apache.kafka:kafka-clients:*-ccs` builds beside `io.confluent`) combine `exclusiveGroups: [io.confluent]` with `alsoServes: [org.apache.kafka]`: `io.confluent*` never reaches Central, `org.apache.kafka*` resolves from both Central and the vendor in declared order, and unrelated public groups are never requested from the vendor.
-  - **Resolution limit (`cs` 2.1.27):** `cs` has no per-repository group filter. scpm hands it the repositories with `groups` first, and `cs` takes each module from the first repository that has it, so an internal artifact is found in its own repository before any other is asked. Version listing for a range (§5.5) is scpm's own and asks only the allowed repositories, in both directions. Putting the repositories with `groups` first means `cs` asks them about public names too (direction 2), until they answer 404; that can't be avoided with `cs`, but what they answer is refused, never locked. `scpm why` runs `cs` the same way and records nothing. IDE sources jars (fetched on demand, above) aren't fetched by this version yet; they will follow the same rule. A re-lock can still ask another repository about an internal name when its own repository lacks that version, or, for a range inside a POM, when its own repository has no listing for the module: coursier then takes the first other repository whose listing succeeds (it merges listings across repositories only for `latest.integration`). Restores never do. The resolver sidecar (Phase 3) applies the rule inside resolution: each repository is wrapped so it answers not-found, without a request, for modules it may not serve, in both directions and for coursier's own version listing too. That removes everything in this paragraph except the refusal, which stays as a second check (§5.2.1).
-- **`repo`** in the lock is a **hint**: the repository a restore asks first, one request instead of N, and a privacy aid (public repositories aren't asked about internal names). It is derived on every re-lock from the artifact's URL, matched against the configured repository URLs (and their mirrors) by prefix, longest match first, among the repositories allowed for its group: an artifact already in the lock keeps its id if that is still one of them (repositories sharing a mirror can't be told apart by URL), else the first in declared order. `groups` route both ways, for every request about a dependency, so a file that came from a repository its group may not come from is **refused, not locked**: the re-lock fails before the lock is written. For a group a rule covers, its own repository lacked it and `cs` found a copy elsewhere, which may be dependency confusion; the error names the key, the repository it came from (and the user config mirror it came through, which is then what to fix) and the repositories its group is restricted to. For a group no rule covers, a repository with `groups` served it, typically because its URL is a combined one that also proxies Central; locking those bytes under Central's name would let a tampered public jar uploaded to the internal side pass as Central's. The error names the artifact and the grouped repository, and gives the two correct setups: point the grouped repository at the internal-only repository URL (`…/repository/acme-releases/`, not the combined group URL), and reach Central through the company server with a mirror of `central` (user config today; project-level `required` mirrors later, §5.9). A URL that matches no configured repository is an error. Nothing is probed and nothing fails because of a shared mirror.
+  - scpm passes the routing rules to Rustier. They apply during resolution, including transitive dependencies. A restricted group cannot fall back to an unrelated repository.
+- **`repo`** in the lock is a hint. scpm derives it from an allowed configured repository matching the artifact URL. A mirror can represent several repositories. scpm prefers an existing applicable hint, then declaration order.
+  - Before writing the lock, [scpm checks the download URL](../crates/scpm-resolve/src/install/lock.rs) against the configured repositories and mirrors allowed for the artifact's group. It refuses a file from an unknown or disallowed source and aborts the re-lock. Check the named artifact and source against the group's routing rules and the effective mirror in `scpm config explain`.
   - **Restore** asks the recorded repository first, if the artifact's group may come from it; on a 404 (or 410), or when a source can't be asked at all (its credential variable is unset, or its scheme's proxy is unusable), it asks the other allowed repositories, in declared order, each with its own credentials, cache path and proxy route; any other answer, such as a 401 or 403, ends the search, and a source's problem is reported only if no source has the file; the sha256 decides that the file is the locked one. A recorded id that is no longer configured is simply not asked, instead of being an error. A copy already cached from the first of them is used as is (like any cache hit); one cached from another allowed repository is used once its sha256 matches the lock, and classpaths then name it.
   - **Trade-off:** after a wrong hint, a restore may ask a later repository about the name once. `groups:` is how internal names are kept from repositories that must not see them.
   - Changing repositories still re-locks every variant and boot entry (they are in `inputsHash` and `bootInputs`), which re-derives every hint.
@@ -1067,7 +767,7 @@ Why exact versions instead of npm/Cargo-style ranges:
 4. `scpm config` records a `source` provenance chain (`inline`, `catalog`, …) with each step's `declared` literal alongside the resolved `version`, while keeping provenance out of `inputsHash` and `scpm-lock.yaml` so refactoring inline versions into a catalog never invalidates the lock.
 5. Bounded, compatibility-aware updates (`early-semver` / `info.versionScheme`) belong in `scpm outdated` and `scpm update`, which rewrite exact versions in manifests/catalogs and re-lock.
 
-Transitive Maven ranges inside third-party POMs continue to be resolved by Coursier and pinned by `scpm-lock.yaml`. After resolution, future conflict policy checks every eviction against the evicted library's `info.versionScheme` (`early-semver`, `pvp`, `semver-spec`, `strict`, `always`), as sbt does.
+Transitive Maven ranges inside third-party POMs continue to be resolved by Rustier and pinned by `scpm-lock.yaml`. After resolution, future conflict policy checks every eviction against the evicted library's `info.versionScheme` (`early-semver`, `pvp`, `semver-spec`, `strict`, `always`), as sbt does.
 
 ### 5.6 Supply-chain policy (cheap wins borrowed from pnpm 11 / aube)
 
@@ -1112,13 +812,13 @@ The trust anchor is the advisory database's "fixed in" data (curated GHSA/OSV), 
 
 ### 5.7 Enterprise repositories (optional fast paths)
 
-**Credentials.** A repository's `credentials` is either `env:VAR` (sent as a bearer token) or `{user: env:U, password: env:P}` (basic auth). Credentials come only from workspace `credentials` and user config `config.yaml`; Coursier's `COURSIER_CREDENTIALS` / `credentials.properties` are intentionally ignored (and surfaced by `foreign` / `scpm config explain` when they match active repositories). Coursier's credential sources only express basic auth, so when `cs` resolves a stale lock scpm passes a bearer token as a basic-auth password of the user `token` (which Artifactory and GitHub Packages accept). Secrets never go on `cs`'s command line (a repository URL with `user@` is rejected). From Phase 3 the resolver sidecar takes credentials in its request, so no credentials file is needed. A bearer token keeps going out as basic auth for the user `token`, so cache paths stay the same on every path (§5.2.1).
+**Credentials.** scpm reads repository credentials from the workspace and user configuration (§5.9). `env:VAR` specifies a token and `{user: env:U, password: env:P}` specifies basic authentication. scpm passes credentials directly to the in-process resolver. Use `scpm config explain` to inspect credential sources and ignored foreign settings.
 
 **Plain HTTP.** Credentials only go over HTTPS by default. Configured `credentials` on an `http://` repository are a config error unless the repository sets `allowInsecureCredentials: true`. With the opt-in, credentials go to exactly that repository's scheme, host and port, never to the rest of the host. The opt-in is per repository, but coursier scopes credentials by origin only, so it can't cover a peer: when another repository reached at the same `http://` origin doesn't opt in, no user config entry goes to that origin, and a repository there with its own credentials is an error for a re-lock (the fetcher sends them to that repository alone). A user config mirror may opt in too (`allowInsecureCredentials: true` on the mirror entry, §5.9): it covers exactly the mirror's own origin, for the repositories reached through that mirror, and nothing else.
 
-The environment variables are read only when needed: a frozen restore and `classpath` with every artifact cached work without them. `why` and re-locking start `cs`, which passes the credentials it can read and needs them for any POM it has not cached (a Rust restore fetches jars, not POMs). There a missing or empty variable leaves that repository's credentials out and is reported only as a note if `cs` then fails, so a successful `why` or re-lock doesn't show the credentials work. A Rust restore that must download from the repository fails on it.
+A fully cached frozen restore can work without credential variables. Resolution and `why` may need access to uncached POMs. A successful cached operation does not establish that remote credentials work.
 
-Correctness always comes from coursier. These only speed up `outdated`, version listing and checksums:
+The following proposed repository integrations would accelerate metadata and checksum queries. Rustier remains responsible for resolution.
 
 **Artifactory**
 
@@ -1150,7 +850,7 @@ Correctness always comes from coursier. These only speed up `outdated`, version 
 - `maven.pkg.github.com/OWNER/REPO`.
 - Auth is required even for public packages, and only classic PATs or `GITHUB_TOKEN` work. Coordinates must be lowercase.
 - **GraphQL for packages is deprecated for Maven.** Use REST `GET /orgs/{org}/packages/maven/{name}/versions`, one package per call; there is no batch API.
-- `scpm login github` could write coursier-format credentials from `gh auth token`.
+- A future `scpm login github` could populate scpm user credentials.
 
 **Maven Central**
 - Search API for `outdated`.
@@ -1198,31 +898,7 @@ Some settings legitimately differ between a laptop and CI: a developer reaches A
 
 A machine setting therefore decides whether a download *succeeds*, not *what* a restore downloads: the lock's sha256 values settle that. A difference between a laptop and CI fails loudly (a 401 naming the repository) instead of silently building something else. One caveat for re-locking: a mirror is another server and may not hold exactly what the repository does. A mirror for one id that points at a Nexus group can serve artifacts the real repository lacks (the lock then names a repository that, reached directly, answers 404; a restore without the mirror then asks the other repositories allowed for the artifact, §5.4, and fails only if none has it), and stale mirror metadata can change which version a range or `latest` picks. The re-lock is reviewed like any other lock change. sbt draws this line less firmly: `~/.sbt/1.0/global.sbt` can add plugins and change settings, so the same commit builds differently per machine. scpm has no user-level file that can do that.
 
-**The real risk is two downloaders, not two machines.** scpm downloads through two paths: `cs` when it re-locks (and for `why`), and the Rust fetcher when it restores (§5.2). Coursier reads a lot of ambient configuration by itself. Every source `cs` reads that scpm doesn't is a place where the two paths disagree on one machine: a re-lock succeeds because `cs` quietly found a mirror or a password, then a restore, or CI, fails, and nothing in the repository says why. Verified against `cs` 2.1.27:
-
-| Source coursier reads | What it can set | Today |
-|---|---|---|
-| `COURSIER_REPOSITORIES`, Scala CLI `repositories.default` | default repositories | ignored: scpm passes `--no-default` and its own `--repository` list |
-| `COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`, `mirror.properties` in coursier's config directory (`COURSIER_CONFIG_DIR`) | mirrors | ignored: `cs` gets a `COURSIER_MIRRORS` naming no file (which also disables `mirror.properties`), and no `COURSIER_EXTRA_MIRRORS` (read even then) |
-| Maven `settings.xml` (`~/.m2`, `$CS_MAVEN_HOME/settings.xml`, `$MAVEN_HOME/settings.xml`, `COURSIER_MAVEN_SETTINGS`) | mirrors, `<server>` credentials for mirrors, proxies | ignored: `cs` gets `COURSIER_MAVEN_SETTINGS=false`, which stops mirrors and servers but not proxies (coursier's proxy setup reads `settings.xml` on its own, from `$CS_MAVEN_HOME`, else `$MAVEN_HOME` or `~/.m2`), so `cs` also gets a `CS_MAVEN_HOME` naming an empty directory |
-| Scala CLI config (`SCALA_CLI_CONFIG`) | credentials, mirrors, default repositories | ignored since M2: `cs` gets a `SCALA_CLI_CONFIG` that names no file |
-| `COURSIER_CREDENTIALS`, `credentials.properties` in coursier's config directory (`COURSIER_CONFIG_DIR`) | credentials | ignored: not loaded by scpm or `rustier`; detected as a foreign setting by `foreign` / `scpm config explain` |
-| JVM properties (`https.proxyHost`, …) | proxies | replaced: `cs` ignores `HTTPS_PROXY`, so scpm passes its resolved proxy as JVM properties (below), and the Rust fetcher gets the same proxy explicitly with reqwest's environment lookup off |
-| `COURSIER_CACHE_SERVER` (with `_USER`, `_PASSWORD`) | a server every download goes through, with its own mirrors, credentials and proxy | ignored: removed from `cs`'s environment |
-| `COURSIER_TTL`, `COURSIER_MODE`, `COURSIER_CHECKSUMS` | cache policy | ignored: removed from `cs`'s environment |
-| any other `COURSIER_*` or `CS_*` variable | whatever a coursier version reads | ignored: `cs` keeps only `COURSIER_PROGRESS` and `COURSIER_NO_TERM` (output only) and the variables scpm sets |
-| `JAVA_TOOL_OPTIONS`, `_JAVA_OPTIONS`, `JDK_JAVA_OPTIONS`, `JAVA_OPTS` (read by a JVM launcher, not the native one) | proxies and other JVM properties | ignored: removed from `cs`'s environment; for the JVM launcher `JAVA_TOOL_OPTIONS` is set again, to exactly scpm's resolved proxy |
-
-A mirror from `settings.xml` with `<mirrorOf>*</mirrorOf>`, common in companies, used to break re-locking: `cs` downloads from the mirror, the URL matches no configured repository, and the lock refuses it (§5.4). The error was loud but baffling.
-
-**Rule: `cs` runs sealed.** scpm resolves every machine setting itself, then hands `cs` exactly that and nothing else:
-
-- `--no-default` and one `--repository` per configured repository, with mirrors already applied (so `cs` asks the mirror directly);
-- `COURSIER_CREDENTIALS` naming scpm's private credentials file (§5.7);
-- `SCALA_CLI_CONFIG` and `COURSIER_MIRRORS` naming files that don't exist, `CS_MAVEN_HOME` naming an empty directory, `COURSIER_MAVEN_SETTINGS=false`, and every other inherited `COURSIER_*` and `CS_*` variable (`COURSIER_CACHE_SERVER`, `COURSIER_EXTRA_MIRRORS`, `COURSIER_REPOSITORIES`, `COURSIER_TTL`, …; all but `COURSIER_PROGRESS` and `COURSIER_NO_TERM`) and the JVM option variables removed: an allowlist, so a variable scpm doesn't know about can't leak in;
-- the resolved proxy as JVM properties (`https.proxyHost`, `http.nonProxyHosts`, …), in the one form the launcher takes. Coursier ships two kinds of `cs`, and neither takes the other's: the native launcher sets `-J-Dname=value` arguments itself and reads no Java option variable, while the JVM launcher (a jpackage image, e.g. `cs-x86_64-pc-linux-jvm`, which is what mise installs on Linux) hands every argument to coursier, which rejects `-J…`, but its JVM reads `JAVA_TOOL_OPTIONS`. scpm asks once per run, only when a proxy applies: if `cs version -J-Dscpm.probe=true` succeeds, the properties go in as `-J-D…` arguments (coursier's `sh` launcher passes those to `java` too); otherwise `JAVA_TOOL_OPTIONS` is set to exactly them, and the JVM's `Picked up JAVA_TOOL_OPTIONS` line is dropped from `cs` errors.
-
-The Rust fetcher gets the same resolved values: the same mirror URL, the same credentials and an explicit proxy, instead of reqwest's own environment lookup. Both paths see identical inputs by construction. The compatibility suite (§5.2) runs a re-lock and a restore under a hostile environment (every source above set to something wrong) and checks they still agree. From Phase 3 the resolver sidecar replaces this sealing (§5.2.1): scpm starts it with a cleared environment (a short allowlist), private `user.home`, coursier config directory and Scala CLI config, and passes every setting to the coursier API explicitly, so nothing in the table above reaches it.
+**Machine settings for resolution and restore.** scpm resolves machine configuration in Rust before passing explicit repositories, credentials, cache settings and proxies to the in-process resolver or restore path. A project can therefore use the same mirror for a fresh resolution and a later frozen restore. The [old subprocess isolation rules](https://github.com/gatorcse/psbt/blob/9e53ef26129c0f359295ac5b9fcfdaf7c64624b8/internal-docs/design.md#L1201-L1225) documented how the retired `cs` adapter isolated the same inputs.
 
 **Where machine settings come from**, highest precedence first:
 
@@ -1249,14 +925,14 @@ The Rust fetcher gets the same resolved values: the same mirror URL, the same cr
    - The file is parsed strictly (an unknown key is an error, like the workspace files); a missing file, even one `SCPM_CONFIG` names, means no settings (with a warning when `SCPM_CONFIG` names it). `scpm schema user-config` prints its JSON Schema.
    - Item 1's `credentials` live on the repository definitions in `scpm-workspace.yaml`.
    - When several credential entries match a URL, the longest path wins. A `file:` value is read without one trailing newline; `~` is the home directory and a relative path is relative to the user config's directory.
-   - **One origin, one set of credentials.** `cs` scopes credentials by scheme, host and port only (default ports ignored), so a path can choose which credentials a repository gets but can't keep them from another URL on the same origin. A repository or mirror without credentials of its own therefore gets its origin's, on both paths: the Rust fetcher sends what `cs` would. Credentials that can't be read (an unset variable) count as none, and only matter once a download fails. When two repositories or mirrors on one origin have different readable credentials, scpm refuses to run `cs` (exit code 2) and names both URLs; two GitHub Packages organisations with different tokens hit this, one token for both doesn't. A restore isn't affected: the fetcher then sends each repository its own. The resolver sidecar (Phase 3, §5.2.1) keeps this rule: its credentials are coursier `DirectCredentials` matched by origin and re-matched after redirects, like `cs` and the fetcher, so the clash error stays for re-locks.
+   - **One origin, one set of credentials for resolution.** scpm groups credentials by scheme, host and effective port. It rejects conflicting readable credentials for the same origin during resolution. Repository paths alone cannot isolate credentials.
    - A mirror whose `mirrorOf` names the repository's id or a prefix of its URL wins over one for `*`; otherwise the first entry wins.
    - **A mirrored repository's workspace credentials are not sent to the mirror**, which is another host: they were declared for the repository. Its credentials are the user config's entry for the mirror's URL.
-   - **Plain HTTP:** user config credentials for an `http://` URL need the repository's `allowInsecureCredentials`, or the mirror's it is reached through (§5.7). For a mirrored repository the opt-in covers the mirror's scheme, host and port, the origin actually contacted, and nothing else. One repository's opt-in can't cover a peer: coursier scopes credentials by origin, so every repository reached at a plain-HTTP origin that gets credentials must opt in itself. A user config mirror of `central` onto a plain-HTTP Nexus that also hosts an opted-in private repository therefore needs an opt-in for `central` too; otherwise a re-lock is refused, and the error says how. The natural one is the mirror's: `mirrors: [{url: 'http://nexus.local:8081/repository/group/', mirrorOf: [central], allowInsecureCredentials: true}]`. It covers exactly that mirror's scheme, host and port, for the repositories reached through it: user config credentials for that origin may then go there, on both paths and for restore fallbacks. It covers no other origin, and doesn't opt in those repositories anywhere else. It belongs to the machine because the mirror does: the workspace never chose to send anything over plain HTTP, the machine that routes Central through an `http://` server did. Without it, credentials stay off plain HTTP as before. The no-peer-cover rule still holds for a repository reached at that origin directly, not through the mirror: it must opt in itself (`cs` would send it the origin's credentials). `central` written out in full with its own `allowInsecureCredentials: true` works too. `scpm config explain` shows where an opt-in comes from (`repository`, or `user config, mirror <url>`).
-   - Repositories that share one mirror (`mirrorOf: ["*"]`) can't be told apart by URL; `cs` gets the mirror once. The lock's `repo` is only a hint (§5.4): an artifact already in the lock keeps its id if that is one of them, and a new one gets the first of them allowed for its group, in declared order. Nothing is probed and nothing fails (except an artifact refused because its group is restricted, §5.4). Hints can differ between machines behind such a mirror for an artifact first locked on each, a round of harmless churn until an existing id is kept. A restore without the mirror that misses at the hint asks the other allowed repositories, and the sha256 decides. So the mirror never decides which repositories an artifact may come from (`groups` do), only which one is asked first.
+   - **Plain HTTP:** user config credentials for an `http://` URL need the repository's `allowInsecureCredentials`, or the mirror's it is reached through (§5.7). For a mirrored repository the opt-in covers the mirror's scheme, host and port, the origin actually contacted, and nothing else. One repository's opt-in can't cover a peer: scpm scopes credentials by origin, so every repository reached at a plain-HTTP origin that gets credentials must opt in itself. A user config mirror of `central` onto a plain-HTTP Nexus that also hosts an opted-in private repository therefore needs an opt-in for `central` too; otherwise a re-lock is refused, and the error says how. The natural one is the mirror's: `mirrors: [{url: 'http://nexus.local:8081/repository/group/', mirrorOf: [central], allowInsecureCredentials: true}]`. It covers exactly that mirror's scheme, host and port, for the repositories reached through it: user config credentials for that origin may then go there, on both paths and for restore fallbacks. It covers no other origin, and doesn't opt in those repositories anywhere else. It belongs to the machine because the mirror does: the workspace never chose to send anything over plain HTTP, the machine that routes Central through an `http://` server did. Without it, credentials stay off plain HTTP as before. The no-peer-cover rule still holds for a repository reached at that origin directly, not through the mirror: it must opt in itself. `central` written out in full with its own `allowInsecureCredentials: true` works too. `scpm config explain` shows where an opt-in comes from (`repository`, or `user config, mirror <url>`).
+   - Repositories that share one mirror (`mirrorOf: ["*"]`) can't be told apart by URL. The lock's `repo` is only a hint (§5.4): an artifact already in the lock keeps its id if that is one of them, and a new one gets the first of them allowed for its group, in declared order. Nothing is probed and nothing fails (except an artifact refused because its group is restricted, §5.4). Hints can differ between machines behind such a mirror for an artifact first locked on each, a round of harmless churn until an existing id is kept. A restore without the mirror that misses at the hint asks the other allowed repositories, and the sha256 decides. So the mirror never decides which repositories an artifact may come from (`groups` do), only which one is asked first.
    - **Future: project-level mirrors (not in this PR).** `mirrors:` would also be allowed in the workspace config (and in shared configs, once they exist), with the same schema as the user config's, and could be marked `required`, so that a user config can add mirrors but not bypass that one, like Gradle's `FAIL_ON_PROJECT_REPOS`, a committed `.npmrc`, or Cargo's committed source replacement. Credentials stay machine-only. This is safe because a mirror can't change what is built: the lock pins sha256 values and never records mirrors.
-   - **Proxies** are `http://host[:port]` (port 80 by default): `cs`'s JVM properties speak plain HTTP to the proxy, so `https://` and `socks5://` proxies are refused rather than handled differently by the two paths. A proxy URL with a user (an `@` anywhere after `://`) is refused too (proxy authentication is out of scope). No error about a proxy, credential or mirror URL repeats the value, which may hold a password. A `proxy` key in the user config replaces the environment entirely, even with no server in it. Of the environment variables, the upper-case form wins. A bad proxy in the user config is a configuration error; a bad one in the environment only fails requests of its own scheme that `noProxy` doesn't cover, so a `socks5://` `HTTP_PROXY` doesn't stop `https://` downloads. The fetcher checks each download it makes; `cs`'s requests can't be checked one by one, so a re-lock (or `why`) fails before `cs` starts when any repository it is given needs the unusable proxy, even if `cs` would have found everything in its cache.
-   - `noProxy` entries cover a host and its subdomains (`*.domain` means `.domain`; `domain|*.domain` for `cs`), `*` covers everything, and loopback (`localhost`, `127.0.0.1`, `::1`) is always direct, as in the JVM's default. Address ranges (`10.0.0.0/8`), other wildcards and entries with a port (`nexus.corp:8081`, which neither path matches) can't be applied the same way by both paths, so both drop them and `scpm config explain` lists them. The fetcher and `explain` decide with one matcher; a test checks `cs`'s `http.nonProxyHosts` against it on real host names.
+   - **Proxies.** Configure an HTTP proxy as `http://host[:port]`. The user configuration’s `proxy` key replaces the environment, including when no server is specified. Only plain HTTP proxy URLs are supported. scpm rejects proxy credentials, `https://` and SOCKS proxy URLs. A malformed user configuration is an error at load time. A malformed environment proxy affects requests of the corresponding scheme that need that proxy. A repository can still use HTTPS through an HTTP proxy.
+   - `noProxy` entries match a host and its subdomains. `*` covers everything. Loopback addresses are always direct. Use `scpm config explain` to inspect ignored entries.
    - **Redirects** from HTTPS to plain HTTP are refused by both paths (coursier's default), so neither credentials nor artifacts travel unencrypted after a redirect.
 3. **Proxy environment variables**: the standard `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` variables when the user config sets no proxy.
 
@@ -1279,7 +955,7 @@ ignored  ~/.m2/settings.xml: mirror "corp" for * (https://corp.example) (would a
 
 As implemented: credentials name their source (`scpm-workspace.yaml` or `user config`) and say when a variable is not set or a file is missing; notes say when a user config credential is held back by the plain-HTTP policy or workspace credentials are not sent to a mirror. `scpm config [targets]` still prints variants; a module named `explain` is selected with `-F explain`. Foreign sources are found by a shallow read: `settings.xml` mirrors (Maven `mirrorOf` rules), servers (by repository or mirror id) and active proxies (assumed to apply to every repository; `nonProxyHosts` is not evaluated); `mirror.properties` (`COURSIER_MIRRORS`, else coursier's config directory) and `COURSIER_EXTRA_MIRRORS` by `from` prefix; Coursier credentials (`COURSIER_CREDENTIALS` inline/file or `<coursier config dir>/credentials*.properties`) by host (never retaining or displaying usernames or passwords); the Scala CLI config's `repositories.credentials` (by `host`) and `repositories.mirrors` (by `from`), matching every repository when entries have another shape. Inherited `COURSIER_*` and `CS_*` variables `cs` doesn't get (other than those naming the files above, and those scpm reads itself) are listed by name only, never by value, as applying to every repository, and only when the command ran `cs`. JVM proxy properties can't be detected. Other tools' URLs are shown as `scheme://host[:port]` only, since they may hold credentials, and not at all when a numeric "port" could be the start of a password. The notice names the first applying setting and counts the rest, and is printed (on stderr, and as `notices` in `--json`) only when the command contacted a repository (a re-lock, a download, `why`) or failed while doing so; `scpm config import maven` is planned, not implemented.
 
-**Not in scope:** proxy authentication, and per-repository proxies. Both wait for a user who needs them; `cs`'s JVM proxy-auth properties need verifying first **[verify]**.
+**Out of scope.** Proxy authentication and per-repository proxies.
 
 ---
 
@@ -1364,7 +1040,7 @@ Inspired by aube's and pnpm's global virtual store. In the JVM world most of it 
 | Resource | Sharing across worktrees |
 |---|---|
 | Dependency jars | Coursier cache (already global). |
-| JDKs, compiler, tools | Coursier / `cs java` cache. |
+| JDKs, compiler, tools | JDK from the environment or external tool manager. Compiler dependencies use the shared Coursier cache. |
 | Compile daemon | One per `(scpm, worker JDK)` per user; workspaces are keyed by absolute path. |
 | Build outputs + Zinc analysis | **Per worktree** (`.scpm/out/`), but **seeded** on creation (below). |
 | Task-result cache | Global local cache at `~/.cache/scpm/tasks`, keyed by content hash, so a hit in one worktree is a hit in all. |
@@ -1539,7 +1215,7 @@ Ordered by how much we expect people to need each kind:
 - **Classpaths come from the lock**, following the Maven importer's split. A main namespace gets the compile classpath (compile + provided). A test namespace gets the test compile classpath plus anything that is only on the test runtime classpath. Upstream workspace variants become `dependsOn` (transitively, as on the locked classpath). Jars are `file:` URIs into the coursier cache, and each dependency module is listed once and shared.
 - **Sources jars are not in the lock**, as §5.4 says.
   - For each artifact, scpm uses `<artifact>-<version>-sources.jar` if it is already next to the jar in the cache.
-  - Only the explicit `scpm ide …` commands download missing ones, in a single `cs fetch --sources --intransitive` call that verifies them against the repository's checksums.
+  - Explicit `scpm ide …` commands request missing sources through Rustier’s in-process sources API.
   - Modules that publish no sources jar are listed in `.scpm/ide/no-sources` so they aren't requested again. The list is tagged with a fingerprint of the repositories (ids and URLs) and the user each one authenticates as, never a secret, and is dropped when that changes. `--refresh-sources` asks again regardless.
   - A failed fetch (offline, HTTP 429, …) is a warning, and nothing is recorded, so the next `scpm ide …` retries.
   - `--no-sources` uses only cached jars.
@@ -1662,7 +1338,7 @@ So the downgrade is mostly **server quality plus IntelliJ's weaker BSP sync UX**
     - The source and target roots are explicit because the compiler runs in the daemon's directory. They are absolute, so a worktree at another path recompiles once.
     - `scpm ide idea` leaves these options out, since IntelliJ's own compiler must not write into scpm's outputs. Java-only modules get no SemanticDB (no semanticdb-javac yet).
     - When the client is Metals (its `displayName`, or `semanticdbVersion` in the initialize data) and the setting is off, the server sends one `build/showMessage` naming the setting.
-  - `buildTarget/dependencySources`: sources jars as for `scpm ide …`, cached ones plus a single `cs fetch --sources` for missing ones, with the same no-sources memory.
+  - `buildTarget/dependencySources` returns cached sources and requests missing ones through the in-process resolver, with the same no-sources memory.
   - `buildTarget/dependencyModules`: `maven` data with the jar and, if cached, the `sources` artifact.
   - `buildTarget/jvmRunEnvironment` and `buildTarget/jvmTestEnvironment`, which drive IntelliJ's and Metals' own runners.
     - The classpath is `scpm run`'s or `scpm test`'s runtime classpath, with outputs listed even before they exist.
@@ -1820,7 +1496,7 @@ No longer needed — we chose exact versions only in manifests (§5.5), keeping 
 |---|---|
 | Scope: this is pnpm + sbt + changesets + turbo. | Strict phasing (see [roadmap](roadmap.md)): each phase must be useful on its own. Phase 1 alone (lockfile, catalogs, fast compile, GitHub annotations) is already better than the status quo. |
 | bleep closes the gap first. | Differentiate on the package-manager half (lock, catalogs, provenance, releases); consider collaborating. |
-| Writing to the coursier cache from Rust corrupts it. | The Phase 1 fetcher ships behind a compatibility suite that runs `cs` and Rust concurrently on one cache (locks, `.part` files). |
+| Writing to the coursier cache from Rust corrupts it. | The cache interoperability suite runs `cs` and Rust concurrently on one cache (locks, `.part` files). |
 | Daemons accumulate memory (bleep's experience). | Idle timeout, heap governor, `scpm daemon top`, and one daemon per worker JDK rather than per workspace. |
 | Zinc portable analysis has edge cases (Zinc 2.1 just fixed several). | Fall back to a full compile on analysis mismatch, and report it as an event so it's visible. |
 | Ranges confuse users coming from Maven/sbt. | Exact versions only in manifests; bounded upgrades live in `scpm outdated`/`scpm update`. |
