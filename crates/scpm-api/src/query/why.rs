@@ -39,6 +39,8 @@ pub struct Eviction {
 pub struct RootRequest {
     pub declared_by: String,
     pub scope: String,
+    /// Version before reconciliation, when available from the resolver.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub requested: String,
     pub source: Vec<VersionSource>,
 }
@@ -134,9 +136,11 @@ pub fn format_path(p: &WhyPath) -> String {
         };
         let owner = match r.source.last() {
             Some(VersionSource::Catalog { name, .. }) => format!(" from catalog {name}"),
+            Some(VersionSource::Bom { .. }) if !r.requested.is_empty() => " from BOM".into(),
             _ => String::new(),
         };
-        text.push_str(&format!("\n  {} {}{bundle} requested {}{owner}", r.declared_by, r.scope, r.requested));
+        let version = if r.requested.is_empty() { "a BOM-managed version" } else { &r.requested };
+        text.push_str(&format!("\n  {} {}{bundle} requested {version}{owner}", r.declared_by, r.scope));
     }
     text
 }
@@ -379,6 +383,28 @@ mod tests {
         assert!(matches(key, "cats-kernel"));
         assert!(!matches(key, "cats"));
         assert!(!matches(key, "org.other::cats-kernel"));
+    }
+
+    #[test]
+    fn formats_bom_bundle_requests_even_without_an_exact_resolver_match() {
+        let mut path = WhyPath {
+            variant: "app@jvm".into(),
+            declared_by: "app@jvm".into(),
+            chain: vec!["g:x:2.0".into()],
+            root_requests: vec![RootRequest {
+                declared_by: "app@jvm".into(),
+                scope: "dependencies".into(),
+                requested: String::new(),
+                source: vec![
+                    VersionSource::Bundle { name: "tools".into(), declared: "bom".into() },
+                    VersionSource::Bom { declared: "bom".into() },
+                ],
+            }],
+            evictions: vec![],
+        };
+        assert!(format_path(&path).ends_with("via bundle tools requested a BOM-managed version"));
+        path.root_requests[0].requested = "1.0".into();
+        assert!(format_path(&path).ends_with("via bundle tools requested 1.0 from BOM"));
     }
 
     #[test]

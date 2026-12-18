@@ -235,11 +235,19 @@ pub enum DeclarationOwner {
     Module,
     Preset(String),
     Workspace,
+    /// The workspace owns the member. The consumer owns the bundle selection.
+    Bundle {
+        name: String,
+        selection: Box<DependencyDeclaration>,
+    },
 }
 
 impl DependencyDeclaration {
     /// YAML keys leading to the map containing this dependency's coordinate.
     pub fn path(&self) -> Vec<&str> {
+        if let DeclarationOwner::Bundle { name, .. } = &self.owner {
+            return vec!["bundles", name];
+        }
         let mut keys = Vec::new();
         if let DeclarationOwner::Preset(name) = &self.owner {
             keys.extend(["presets", name.as_str()]);
@@ -283,8 +291,8 @@ impl Dependency {
 
     /// The membership selection is independent of who owns the version.
     pub fn bundle(&self) -> Option<&str> {
-        match self.source.first() {
-            Some(VersionSource::Bundle { name, .. }) => Some(name),
+        match &self.declaration.owner {
+            DeclarationOwner::Bundle { name, .. } => Some(name),
             _ => None,
         }
     }
@@ -930,15 +938,46 @@ variants:
             deps.iter().map(|d| d.bundle().unwrap()).collect::<Vec<_>>(),
             ["base", "extra", "other", "base", "extra", "other"]
         );
-        assert_eq!(deps[0].declaration.owner, DeclarationOwner::Preset("p".into()));
-        assert_eq!(deps[1].declaration.owner, DeclarationOwner::Module);
-        assert!(deps[1].declaration.selector.is_none());
-        assert_eq!(deps[2].declaration.selector.as_deref(), Some("3"));
+        fn selected_by(dep: &Dependency) -> &DependencyDeclaration {
+            let DeclarationOwner::Bundle { selection, .. } = &dep.declaration.owner else { panic!() };
+            selection
+        }
+        assert_eq!(deps[0].declaration.path(), ["bundles", "base"]);
+        assert_eq!(selected_by(&deps[0]).owner, DeclarationOwner::Preset("p".into()));
+        assert_eq!(selected_by(&deps[0]).path(), ["presets", "p", "dependencies"]);
+        assert_eq!(selected_by(&deps[1]).owner, DeclarationOwner::Module);
+        assert!(selected_by(&deps[1]).selector.is_none());
+        assert_eq!(selected_by(&deps[2]).selector.as_deref(), Some("3"));
         assert_eq!([deps[3].scope, deps[4].scope, deps[5].scope], [Scope::Provided, Scope::Runtime, Scope::Test]);
         let deps = &ws.variant("app@jvm-2.13").unwrap().dependencies;
         assert_eq!(deps.len(), 1);
         assert_eq!(deps[0].bundle(), Some("other"));
-        assert_eq!(deps[0].declaration.selector.as_deref(), Some("2.13"));
+        assert_eq!(selected_by(&deps[0]).selector.as_deref(), Some("2.13"));
+    }
+
+    #[test]
+    fn bundled_catalog_declarations_distinguish_member_and_selection_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join(WORKSPACE_FILE), "modules: [app]\ncatalog:\n  g:x: 1.0.0\nbundles:\n  shared: [g:x]\n")
+            .unwrap();
+        fs::create_dir(root.join("app")).unwrap();
+        fs::write(
+            root.join("app").join(MODULE_FILE),
+            "scala: none\nvariants:\n  jvm:\n    testDependencies:\n      bundles: [shared]\n",
+        )
+        .unwrap();
+        let ws = load(root).unwrap();
+        let dep = &ws.variant("app@jvm").unwrap().dependencies[0];
+        let member = &dep.declaration;
+        assert_eq!(member.file, Path::new(WORKSPACE_FILE));
+        assert_eq!(member.path(), ["bundles", "shared"]);
+        assert_eq!(member.scope, "testDependencies");
+        let DeclarationOwner::Bundle { selection, .. } = &member.owner else { panic!() };
+        assert_eq!(selection.owner, DeclarationOwner::Module);
+        assert_eq!(selection.file, Path::new("app").join(MODULE_FILE));
+        assert_eq!(selection.path(), ["variants", "jvm", "testDependencies"]);
+        assert!(matches!(dep.source.last(), Some(VersionSource::Catalog { name, .. }) if name == "default"));
     }
 
     #[test]

@@ -108,7 +108,13 @@ impl Effective {
                     )).in_file(&origin.file).at_key(format!("{}.bundles", origin.path().join("."))));
                     continue;
                 }
-                roots.push(Dependency { scope, declaration: origin.clone(), ..dep.clone() });
+                let declaration = DependencyDeclaration {
+                    file: dep.declaration.file.clone(),
+                    owner: DeclarationOwner::Bundle { name: name.clone(), selection: Box::new(origin.clone()) },
+                    selector: None,
+                    scope: scope.key(),
+                };
+                roots.push(Dependency { scope, declaration, ..dep.clone() });
             }
         }
         roots
@@ -607,19 +613,18 @@ fn build_variant(
     }
     if boms.is_empty() {
         for dep in dependencies.iter().filter(|d| d.is_bom_managed()) {
-            let error = Diagnostic::new(format!(
-                "{} requests a BOM-managed version but {id} imports no applicable BOM",
-                dep.coord
-            ))
-            .with_help("import a BOM under 'boms' in the module or workspace, or specify an exact version");
-            diags.push(if let Some(bundle) = dep.bundle() {
-                ctx.in_ws(error.at_key(format!("bundles.{bundle}.{}", dep.coord)))
-            } else {
-                let mut path = dep.declaration.path();
-                let key = dep.coord.to_string();
-                path.push(&key);
-                error.in_file(&dep.declaration.file).at_key(path.join("."))
-            });
+            let mut path = dep.declaration.path();
+            let key = dep.coord.to_string();
+            path.push(&key);
+            diags.push(
+                Diagnostic::new(format!(
+                    "{} requests a BOM-managed version but {id} imports no applicable BOM",
+                    dep.coord
+                ))
+                .in_file(&dep.declaration.file)
+                .at_key(path.join("."))
+                .with_help("import a BOM under 'boms' in the module or workspace, or specify an exact version"),
+            );
         }
     }
     // The module's own directories were checked as written; any that leave the workspace here

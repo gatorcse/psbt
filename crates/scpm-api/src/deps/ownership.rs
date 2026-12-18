@@ -37,19 +37,12 @@ impl VersionTarget {
             };
             return Self { file: ws.settings_file().into(), path, source, owner: VersionOwner::Catalog };
         }
-        if let Some(name) = dep.bundle() {
-            return Self {
-                file: ws.settings_file().into(),
-                path: vec!["bundles".into(), name.into()],
-                source: format!("bundles.{name}"),
-                owner: VersionOwner::Workspace,
-            };
-        }
         let decl = &dep.declaration;
         let source = match &decl.owner {
             DeclarationOwner::Module => v.module.clone(),
             DeclarationOwner::Preset(name) => format!("presets.{name}"),
             DeclarationOwner::Workspace => "workspace.boms".into(),
+            DeclarationOwner::Bundle { name, .. } => format!("bundles.{name}"),
         };
         Self {
             file: decl.file.clone(),
