@@ -19,6 +19,15 @@ pub use scpm_build::report::{Event, Mode, TaskStatus};
 pub use scpm_build::session::BuildOutcome;
 pub use scpm_build::testing::{CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
 
+/// Repository-relative path for CI annotations when workspace loading failed
+/// before a build session could provide its own prefix.
+pub fn ci_repo_prefix(start: &Path) -> String {
+    let root = scpm_model::workspace::find_root(start)
+        .map(|(root, _)| root)
+        .unwrap_or_else(|_| start.canonicalize().unwrap_or_else(|_| start.to_owned()));
+    scpm_build::report::repo_prefix(&root)
+}
+
 #[derive(Debug, Default)]
 pub struct TestRequest {
     pub frozen: bool,
@@ -42,10 +51,7 @@ impl TestRequest {
             Some(n) => Some(n as u32),
             None => None,
         };
-        let mut extra_jvm_options = self.jvm_options;
-        if let Some(port) = self.debug_port {
-            extra_jvm_options.push(testing::jdwp_option(port));
-        }
+        let extra_jvm_options = crate::launch::jvm_options(self.jvm_options, self.debug_port);
         let timeout = match self.timeout_seconds {
             Some(0) => None,
             Some(secs) => Some(Duration::from_secs(secs)),
@@ -143,7 +149,7 @@ impl<'a> Execution<'a> {
         Self { shared: Some(Shared { server, cancelled, test_cancel }), ..Self::default() }
     }
 
-    fn emit(&self, message: Message<'_>) {
+    pub(crate) fn emit(&self, message: Message<'_>) {
         if let Some(send) = self.messages {
             send(message);
         }
@@ -155,6 +161,32 @@ impl<'a> Execution<'a> {
             && let Some(notice) = jars.notice
         {
             send(Message::HelperNotice(notice));
+        }
+    }
+
+    pub(crate) fn cancelled(&self) -> Option<&'a AtomicBool> {
+        self.shared.as_ref().map(|s| s.cancelled)
+    }
+
+    /// Record exactly one build and release its worker and output guard before
+    /// returning a JVM command, including a command suspended for debugging.
+    pub(crate) fn compile_for_launch(
+        &mut self,
+        tc: &Toolchain,
+        graph: &scpm_model::graph::Graph,
+        id: &str,
+        tests: bool,
+        command: &'static str,
+    ) -> Result<Option<BuildOutcome<'a>>, Failure> {
+        let mut session = self.begin(&tc.ws.root, command, false)?;
+        self.helper(Helper::CompileWorker);
+        let scope = compile::Scope { tests, runtime: true };
+        let result = compile::compile(tc, graph, &[id.to_owned()].into(), scope, &session.worker(tc));
+        let outcome = session.finish(result.map_err(compile_error));
+        match &outcome.result {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(outcome)),
+            Err(error) => Err(error.clone().into()),
         }
     }
 
@@ -232,7 +264,7 @@ pub fn execute<'a>(
     }
     let plan = BuildPlan::select(start, selectors, request)?;
     let started = Instant::now();
-    let cancelled = execution.shared.as_ref().map(|s| s.cancelled);
+    let cancelled = execution.cancelled();
     let build = match plan.prepare(cancelled).map_err(Failure::from) {
         Ok(build) => build,
         Err(failure) if ci && failure.error.kind != ErrorKind::Config => {
@@ -315,7 +347,7 @@ pub fn preview_test<'a>(
     let request = BuildRequest::Test { preview: true, frozen: test.frozen };
     let opts = test.options()?;
     let plan = BuildPlan::select(start, selectors, request)?;
-    let build = plan.prepare(execution.shared.as_ref().map(|s| s.cancelled))?;
+    let build = plan.prepare(execution.cancelled())?;
     execution.emit(Message::Prepared { install: &build.install, test_dep_notice: build.test_dep_notice.as_deref() });
     let tc = Toolchain::new(build.workspace, &build.lock)?;
     let variants = testing::with_tests(&tc, build.selected)?;
@@ -333,15 +365,8 @@ pub fn preview_test<'a>(
     };
     let runner_cp = testing::runner_classpath(&tc)?;
     execution.helper(Helper::TestRunner);
-    let mut session = execution.begin(plan.root(), request.command(), false)?;
-    execution.helper(Helper::CompileWorker);
-    let scope = compile::Scope { tests: true, runtime: true };
-    let result = compile::compile(&tc, build.graph, &[v.id.clone()].into(), scope, &session.worker(&tc));
-    let outcome = session.finish(result.map_err(compile_error));
-    match &outcome.result {
-        Ok(true) => {}
-        Ok(false) => return Ok(TestPreview::CompilationFailed(outcome)),
-        Err(error) => return Err(error.clone().into()),
+    if let Some(outcome) = execution.compile_for_launch(&tc, build.graph, &v.id, true, request.command())? {
+        return Ok(TestPreview::CompilationFailed(outcome));
     }
     let launch = testing::TestLaunchPlan::new(&tc, v, &runner_cp, &opts)?;
     Ok(TestPreview::Ready {

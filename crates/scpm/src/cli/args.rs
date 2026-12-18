@@ -25,6 +25,86 @@ pub(super) struct Cli {
     pub(super) command: Command,
 }
 
+#[derive(Debug, clap::Args)]
+pub(super) struct TestArgs {
+    /// Module names or variant ids; shorthand for `-F`.
+    pub(super) targets: Vec<String>,
+    /// Only suites whose fully qualified name matches this glob (repeatable).
+    #[arg(long = "suite", value_name = "GLOB")]
+    pub(super) suites: Vec<String>,
+    /// Only test cases with this name (repeatable).
+    #[arg(short = 't', long = "test", value_name = "NAME")]
+    pub(super) tests: Vec<String>,
+    /// Maximum number of test suites to run concurrently inside each test JVM
+    /// (overrides `testParallelism` in `scpm.yaml`; default 1, forced to 1 under `--debug`).
+    #[arg(long = "suite-parallelism", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=(i32::MAX as i64)))]
+    pub(super) suite_parallelism: Option<u32>,
+    /// Kill a variant's test JVM after this many seconds (0: never; default 1800, or disabled under --debug).
+    #[arg(long, value_name = "SECS")]
+    pub(super) timeout: Option<u64>,
+    /// Extra JVM option passed to the test JVM (repeatable).
+    #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+    pub(super) jvm_opts: Vec<String>,
+    /// Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+    pub(super) debug: Option<u16>,
+    /// Print the test runner launch command after compiling instead of running tests
+    /// (`--timeout` is accepted and ignored since no test JVM is spawned).
+    #[arg(long)]
+    pub(super) print_command: bool,
+    /// Fail if the lockfile is out of date instead of updating it (default when CI=true).
+    #[arg(long)]
+    pub(super) frozen: bool,
+    /// Extra arguments passed through to the test framework (after `--`, e.g. `-- -o '*pattern*'`).
+    #[arg(last = true, value_name = "ARG")]
+    pub(super) framework_args: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct RunArgs {
+    /// Variant id or a module with a single variant; may be left out when there is only one
+    /// module.
+    pub(super) target: Option<String>,
+    /// Main class (default: the module's `mainClass`).
+    #[arg(long)]
+    pub(super) main: Option<String>,
+    /// Extra JVM option passed to the JVM (repeatable).
+    #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+    pub(super) jvm_opts: Vec<String>,
+    /// Start the JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+    pub(super) debug: Option<u16>,
+    /// Print the launch command after compiling instead of running it.
+    #[arg(long)]
+    pub(super) print_command: bool,
+    #[arg(long)]
+    pub(super) frozen: bool,
+    /// Arguments for the program (after `--`).
+    #[arg(last = true)]
+    pub(super) args: Vec<String>,
+}
+
+#[derive(Debug, clap::Args)]
+pub(super) struct ConsoleArgs {
+    /// Variant id or a module with a single variant; may be left out when there is only one
+    /// module.
+    pub(super) target: Option<String>,
+    /// Include test classes, test resources, and test dependencies on the REPL classpath.
+    #[arg(long)]
+    pub(super) tests: bool,
+    /// Extra JVM option passed to the REPL JVM (repeatable).
+    #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
+    pub(super) jvm_opts: Vec<String>,
+    /// Start the REPL JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
+    pub(super) debug: Option<u16>,
+    #[arg(long)]
+    pub(super) frozen: bool,
+    /// Extra arguments passed to the Scala REPL (after `--`).
+    #[arg(last = true)]
+    pub(super) args: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
     /// Start a single-module project (or with --workspace, a workspace with one app module), or
@@ -103,39 +183,7 @@ pub(super) enum Command {
     },
     /// Compile and run tests (forked JVM per variant; JUnit XML in .scpm/out/<id>/test-reports).
     /// Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root).
-    Test {
-        /// Module names or variant ids; shorthand for `-F`.
-        targets: Vec<String>,
-        /// Only suites whose fully qualified name matches this glob (repeatable).
-        #[arg(long = "suite", value_name = "GLOB")]
-        suites: Vec<String>,
-        /// Only test cases with this name (repeatable).
-        #[arg(short = 't', long = "test", value_name = "NAME")]
-        tests: Vec<String>,
-        /// Maximum number of test suites to run concurrently inside each test JVM
-        /// (overrides `testParallelism` in `scpm.yaml`; default 1, forced to 1 under `--debug`).
-        #[arg(long = "suite-parallelism", value_name = "N", value_parser = clap::value_parser!(u32).range(1..=(i32::MAX as i64)))]
-        suite_parallelism: Option<u32>,
-        /// Kill a variant's test JVM after this many seconds (0: never; default 1800, or disabled under --debug).
-        #[arg(long, value_name = "SECS")]
-        timeout: Option<u64>,
-        /// Extra JVM option passed to the test JVM (repeatable).
-        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
-        jvm_opts: Vec<String>,
-        /// Start the test JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
-        debug: Option<u16>,
-        /// Print the test runner launch command after compiling instead of running tests
-        /// (`--timeout` is accepted and ignored since no test JVM is spawned).
-        #[arg(long)]
-        print_command: bool,
-        /// Fail if the lockfile is out of date instead of updating it (default when CI=true).
-        #[arg(long)]
-        frozen: bool,
-        /// Extra arguments passed through to the test framework (after `--`, e.g. `-- -o '*pattern*'`).
-        #[arg(last = true, value_name = "ARG")]
-        framework_args: Vec<String>,
-    },
+    Test(TestArgs),
     /// What CI runs: a frozen install (a missing or stale lock is an error), then compile every
     /// selected variant with its test sources and run its tests. Covers the whole workspace
     /// unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on
@@ -147,49 +195,10 @@ pub(super) enum Command {
     },
     /// Compile a module and run its main class with the remaining arguments. The program runs
     /// in the current directory (not the module's, and not `-C`'s), like `java` would.
-    Run {
-        /// Variant id or a module with a single variant; may be left out when there is only one
-        /// module.
-        target: Option<String>,
-        /// Main class (default: the module's `mainClass`).
-        #[arg(long)]
-        main: Option<String>,
-        /// Extra JVM option passed to the JVM (repeatable).
-        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
-        jvm_opts: Vec<String>,
-        /// Start the JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
-        debug: Option<u16>,
-        /// Print the launch command after compiling instead of running it.
-        #[arg(long)]
-        print_command: bool,
-        #[arg(long)]
-        frozen: bool,
-        /// Arguments for the program (after `--`).
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
+    Run(RunArgs),
     /// Compile a module and start an interactive Scala REPL on its classpath. The REPL runs
     /// in the current directory (not the module's, and not `-C`'s).
-    Console {
-        /// Variant id or a module with a single variant; may be left out when there is only one
-        /// module.
-        target: Option<String>,
-        /// Include test classes, test resources, and test dependencies on the REPL classpath.
-        #[arg(long)]
-        tests: bool,
-        /// Extra JVM option passed to the REPL JVM (repeatable).
-        #[arg(long = "jvm-opt", value_name = "OPT", allow_hyphen_values = true)]
-        jvm_opts: Vec<String>,
-        /// Start the REPL JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port).
-        #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "5005", value_name = "PORT")]
-        debug: Option<u16>,
-        #[arg(long)]
-        frozen: bool,
-        /// Extra arguments passed to the Scala REPL (after `--`).
-        #[arg(last = true)]
-        args: Vec<String>,
-    },
+    Console(ConsoleArgs),
     /// Manage the shared compile daemon.
     Daemon {
         #[command(subcommand)]
@@ -524,8 +533,8 @@ pub(super) struct SourcesArgs {
 }
 
 impl SourcesArgs {
-    pub(super) fn options(self) -> scpm_build::sources::SourcesOptions {
-        scpm_build::sources::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
+    pub(super) fn options(self) -> scpm_api::ide::SourcesOptions {
+        scpm_api::ide::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
     }
 }
 
@@ -630,7 +639,7 @@ mod tests {
     fn test_command_parses_targets_suite_parallelism_and_framework_args() {
         let cli = Cli::try_parse_from(["scpm", "test", "app", "--", "-o", "*foo*"]).unwrap();
         match cli.command {
-            Command::Test { targets, framework_args, .. } => {
+            Command::Test(TestArgs { targets, framework_args, .. }) => {
                 assert_eq!(targets, vec!["app"]);
                 assert_eq!(framework_args, vec!["-o", "*foo*"]);
             }
@@ -639,7 +648,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["scpm", "test", "--", "-o", "*foo*"]).unwrap();
         match cli.command {
-            Command::Test { targets, framework_args, .. } => {
+            Command::Test(TestArgs { targets, framework_args, .. }) => {
                 assert!(targets.is_empty());
                 assert_eq!(framework_args, vec!["-o", "*foo*"]);
             }
@@ -648,7 +657,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["scpm", "test", "app", "util"]).unwrap();
         match cli.command {
-            Command::Test { targets, framework_args, .. } => {
+            Command::Test(TestArgs { targets, framework_args, .. }) => {
                 assert_eq!(targets, vec!["app", "util"]);
                 assert!(framework_args.is_empty());
             }
@@ -657,7 +666,7 @@ mod tests {
 
         let cli = Cli::try_parse_from(["scpm", "test", "--suite-parallelism", "4"]).unwrap();
         match cli.command {
-            Command::Test { suite_parallelism, .. } => assert_eq!(suite_parallelism, Some(4)),
+            Command::Test(TestArgs { suite_parallelism, .. }) => assert_eq!(suite_parallelism, Some(4)),
             other => panic!("unexpected command: {other:?}"),
         }
 

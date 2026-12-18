@@ -608,36 +608,6 @@ fn esc(s: &str) -> String {
     esc_text(s).replace('"', "&quot;").replace('\n', "&#10;").replace('\t', "&#9;")
 }
 
-/// Runs a main class on `v`'s runtime classpath with extra JVM options prepended after
-/// `v.jvm_options` and inherited stdio. On Unix the scpm process is replaced by the JVM, so
-/// signals and exit codes behave exactly as for `java` itself; elsewhere the exit code is passed
-/// back.
-pub fn exec_main_with(
-    tc: &Toolchain,
-    v: &Variant,
-    main_class: Option<&str>,
-    extra_jvm_options: &[String],
-    args: &[String],
-) -> Result<i32, CompileError> {
-    let main = main_class.or(v.main_class.as_deref()).ok_or_else(|| {
-        CompileError::Setup(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
-    })?;
-    let java = worker::java()?;
-    let mut cmd = main_command(tc, v, main, extra_jvm_options, args)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(CompileError::Setup(format!("cannot start {}: {err}", java.path.display())))
-    }
-    #[cfg(not(unix))]
-    {
-        let status =
-            cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {}: {e}", java.path.display())))?;
-        Ok(status.code().unwrap_or(1))
-    }
-}
-
 /// `java <jvmOptions> <extra_jvm_options> -cp <runtime classpath> <main> <args>` with the
 /// variant's environment, as `scpm run` starts it (the BSP server runs it the same way).
 pub fn main_command(

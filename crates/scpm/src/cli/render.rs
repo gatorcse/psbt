@@ -8,8 +8,7 @@ use std::process::Command;
 use serde::Serialize;
 
 use super::Failure;
-use scpm_ide::ide;
-use scpm_resolve::install::InstallSummary;
+use scpm_api::InstallSummary;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,14 +44,6 @@ pub(super) fn report_ensure(summary: &InstallSummary) {
     if !summary.relocked.is_empty() || summary.fetch.downloaded > 0 {
         eprintln!("installed: {} re-locked, {} downloaded", summary.relocked.len(), summary.fetch.downloaded);
     }
-}
-
-/// IDE files regenerated after an install go to stderr, so stdout keeps its own format.
-pub(super) fn report_refresh(r: &ide::Refreshed) {
-    for w in &r.warnings {
-        eprintln!("warning: {w}");
-    }
-    report_updated(&r.written);
 }
 
 pub(super) fn report_updated(files: &[String]) {
@@ -181,7 +172,7 @@ pub(super) fn print_install_summary(s: &InstallSummary) -> io::Result<()> {
 
 /// What `scpm init` wrote, and what to run next (with `-C` when the root isn't the current
 /// directory).
-pub(super) fn print_init(report: &scpm_import::init::InitReport) -> io::Result<()> {
+pub(super) fn print_init(report: &scpm_api::workspace::InitReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");
     }
@@ -244,7 +235,7 @@ pub(super) fn print_convert(report: &scpm_api::deps::ConvertReport) -> io::Resul
         writeln!(out, "  - {f}")?;
     }
     if !report.workspace_keys.is_empty() {
-        writeln!(out, "Moved to {}: {}", scpm_model::config::WORKSPACE_FILE, report.workspace_keys.join(", "))?;
+        writeln!(out, "Moved to {}: {}", scpm_api::workspace::WORKSPACE_FILE, report.workspace_keys.join(", "))?;
     }
     let c = dir_flag(&report.root);
     let scala = report.new_module_scala.as_ref().map(|v| format!(" --scala {v}")).unwrap_or_default();
@@ -254,7 +245,7 @@ pub(super) fn print_convert(report: &scpm_api::deps::ConvertReport) -> io::Resul
         None => writeln!(
             out,
             "Next: to add modules, widen `modules:` in {} (it lists only {}), then run `scpm {c}init <dir>{scala}`",
-            scpm_model::config::WORKSPACE_FILE,
+            scpm_api::workspace::WORKSPACE_FILE,
             report.module_dir
         )?,
     }
@@ -291,7 +282,7 @@ pub(super) fn print_extract_testkit(report: &scpm_api::deps::ExtractTestkitRepor
     out.flush()
 }
 
-pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Result<()> {
+pub(super) fn print_import(report: &scpm_api::workspace::ImportReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning [{}]: {}", w.scope, w.message);
         if let Some(help) = &w.help {
@@ -323,7 +314,7 @@ pub(super) fn print_import(report: &scpm_import::import::ImportReport) -> io::Re
         writeln!(out, "  ~ {f}")?;
     }
     let non_builtin_plugins: Vec<_> =
-        report.plugin_mappings.iter().filter(|p| !scpm_import::import::is_builtin_sbt_plugin(&p.plugin)).collect();
+        report.plugin_mappings.iter().filter(|p| !scpm_api::workspace::is_builtin_sbt_plugin(&p.plugin)).collect();
     if !non_builtin_plugins.is_empty() {
         writeln!(out, "\nPlugin mappings:")?;
         for p in non_builtin_plugins {

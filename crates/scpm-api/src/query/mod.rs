@@ -69,7 +69,7 @@ fn select(ws: &Workspace, graph: &Graph, selectors: &[String], cwd: &Path) -> Re
 
 /// Selects the single variant targeted by `scpm run`, `scpm console`, or `scpm classpath`,
 /// intersecting with `-F`.
-pub fn select_single_variant(
+pub(crate) fn select_single_variant(
     ws: &Workspace,
     graph: &Graph,
     target: Option<String>,
