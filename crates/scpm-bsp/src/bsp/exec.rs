@@ -263,10 +263,8 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
     let target = Server::refs(model, &json!([params["target"]]), true)?.remove(0);
     let variant = model.target(&target);
     let data = (params["dataKind"] == "scala-main-class").then(|| params["data"].clone());
-    let main = data
-        .as_ref()
-        .and_then(|d| d["class"].as_str().map(str::to_string))
-        .or_else(|| variant.main_class().map(str::to_string))
+    let main = variant
+        .resolve_main(data.as_ref().and_then(|d| d["class"].as_str().map(str::to_string)))
         .ok_or_else(|| (INVALID_PARAMS, format!("{} has no `mainClass`; pass a scala-main-class", target.variant)))?;
     let strings = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
@@ -275,13 +273,8 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
         Some(d) if d["arguments"].is_array() => strings(&d["arguments"]),
         _ => strings(&params["arguments"]),
     };
-    // `scalaMainClasses` hands out the variant's own `jvmOptions`, and the launch adds them
-    // again: a client echoing them back would apply each twice (two `-javaagent`s). Drop that
-    // echoed prefix; options the client added are kept.
-    let mut jvm_options = data.as_ref().map(|d| strings(&d["jvmOptions"])).unwrap_or_default();
-    if jvm_options.starts_with(variant.jvm_options()) {
-        jvm_options.drain(..variant.jvm_options().len());
-    }
+    let jvm_options =
+        variant.additional_jvm_options(data.as_ref().map(|d| strings(&d["jvmOptions"])).unwrap_or_default());
     let mut env: Vec<(String, String)> = params["environmentVariables"]
         .as_object()
         .into_iter()

@@ -718,6 +718,16 @@ pub mod github {
     /// GitHub shows at most 10 annotations per type per step and drops the rest silently.
     pub const PER_TYPE_CAP: usize = 10;
 
+    /// Render a CI failure that occurred before a build session could start.
+    pub fn emit_failure(error: &RunError, prefix: &str) {
+        if let Some(diags) = &error.diagnostics {
+            let report = from_config_diagnostics(diags, "ci", prefix);
+            emit(&report, &[], &[], "ci", false, None);
+        } else {
+            emit(&[], &[], &[], "ci", false, Some(error));
+        }
+    }
+
     pub fn emit(
         diags: &[Diagnostic],
         tests: &[TestCase],

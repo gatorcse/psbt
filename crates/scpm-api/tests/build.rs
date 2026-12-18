@@ -57,3 +57,18 @@ fn invalid_suite_parallelism_precedes_workspace_access_in_test_and_preview() {
         assert_eq!(test.error, preview.error);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn quiet_ci_retains_discovery_warnings_on_preparation_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("modules/core")).unwrap();
+    fs::write(root.join("scpm-workspace.yaml"), "modules: ['modules/*']\ntoolchain: {jdk: '99'}\n").unwrap();
+    fs::write(root.join("modules/core/scpm.yaml"), "scala: none\n").unwrap();
+    // A component longer than NAME_MAX triggers a warning even for privileged users.
+    std::os::unix::fs::symlink("x".repeat(300), root.join("modules/unreadable")).unwrap();
+    let report = build::execute(root, &[], Operation::Ci { timeout_seconds: 0 }, Execution::default()).unwrap();
+    assert!(report.install.is_none());
+    assert_eq!(report.warnings().iter().filter(|w| w.contains("modules/unreadable")).count(), 1);
+}

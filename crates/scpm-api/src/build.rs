@@ -13,11 +13,23 @@ use scpm_build::toolchain::{CompileError, Toolchain};
 use scpm_build::worker_slot::WorkerSlot;
 use scpm_jvm::helpers::Helper;
 
-use crate::{BuildPlan, BuildRequest, CommandError, ErrorKind, InstallReport, PreparationError, compile_error};
+use crate::prepare::{BuildPlan, BuildRequest, PreparationError};
+use crate::{CommandError, ErrorKind, InstallReport, compile_error};
 
+pub use scpm_build::report::github::emit_failure as emit_github_failure;
 pub use scpm_build::report::{Event, Mode, TaskStatus};
 pub use scpm_build::session::BuildOutcome;
 pub use scpm_build::testing::{CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
+
+/// Startup notices for frontends that support both compilation and tests.
+/// Missing helpers are reported by the operation that needs them.
+pub fn server_helper_notices() -> impl Iterator<Item = String> {
+    [Helper::CompileWorker, Helper::TestRunner].into_iter().filter_map(helper_notice)
+}
+
+fn helper_notice(helper: Helper) -> Option<String> {
+    scpm_jvm::worker::helper_jars(helper).ok()?.notice
+}
 
 /// Repository-relative path for CI annotations when workspace loading failed
 /// before a build session could provide its own prefix.
@@ -157,8 +169,7 @@ impl<'a> Execution<'a> {
 
     fn helper(&self, helper: Helper) {
         if let Some(send) = self.messages
-            && let Ok(jars) = scpm_jvm::worker::helper_jars(helper)
-            && let Some(notice) = jars.notice
+            && let Some(notice) = helper_notice(helper)
         {
             send(Message::HelperNotice(notice));
         }
@@ -242,6 +253,17 @@ pub struct Report<'a> {
     /// Absent only when CI includes a failed frozen install in its run summary.
     pub install: Option<InstallReport>,
     pub test_dep_notice: Option<String>,
+    failed_install_warnings: Vec<String>,
+}
+
+impl Report<'_> {
+    /// Preparation warnings are available even when CI failed before installation completed.
+    pub fn warnings(&self) -> &[String] {
+        match &self.install {
+            Some(report) => &report.summary.warnings,
+            None => &self.failed_install_warnings,
+        }
+    }
 }
 
 pub fn execute<'a>(
@@ -278,6 +300,7 @@ pub fn execute<'a>(
             return Ok(Report {
                 outcome: session.finish(Err(*failure.error)),
                 install: None,
+                failed_install_warnings: failure.warnings,
                 test_dep_notice: failure.test_dep_notice,
             });
         }
@@ -328,7 +351,12 @@ pub fn execute<'a>(
                 CompileAndTestOutcome::NoFilteredMatch => Err(CommandError::new(execution.no_match_message)),
             }
         });
-    Ok(Report { outcome: session.finish(result), install: Some(build.install), test_dep_notice: build.test_dep_notice })
+    Ok(Report {
+        outcome: session.finish(result),
+        install: Some(build.install),
+        failed_install_warnings: Vec::new(),
+        test_dep_notice: build.test_dep_notice,
+    })
 }
 
 pub enum TestPreview<'a> {

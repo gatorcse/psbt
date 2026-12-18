@@ -25,13 +25,22 @@ impl Project {
 
 pub struct Target<'a> {
     ws: &'a Workspace,
-    variant: &'a Variant,
+    pub(super) variant: &'a Variant,
     test: bool,
 }
 
 impl<'a> Target<'a> {
-    pub fn main_class(&self) -> Option<&'a str> {
-        self.variant.main_class.as_deref()
+    pub fn resolve_main(&self, requested: Option<String>) -> Option<String> {
+        requested.or_else(|| self.variant.main_class.clone())
+    }
+
+    /// Strip exactly one inherited prefix echoed by a client. Both run and
+    /// debug already add the module options, including any Java agents.
+    pub fn additional_jvm_options(&self, mut requested: Vec<String>) -> Vec<String> {
+        if requested.starts_with(self.jvm_options()) {
+            requested.drain(..self.jvm_options().len());
+        }
+        requested
     }
 
     pub fn jvm_options(&self) -> &'a [String] {

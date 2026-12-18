@@ -59,7 +59,8 @@ pub enum Operation {
         tests: BTreeSet<String>,
         runtime: bool,
     },
-    /// One or more runner invocations per selected variant.
+    /// Runner invocations per variant. An explicitly empty list skips that
+    /// variant without clearing its reports. Use one default run for all suites.
     Test {
         runs: BTreeMap<String, Vec<TestRun>>,
         framework_args: Vec<String>,
@@ -250,6 +251,10 @@ impl Active {
             }
             Operation::Test { mut runs, framework_args } => {
                 runs.keys().try_for_each(|id| validate(id).map(drop))?;
+                runs.retain(|_, invocations| !invocations.is_empty());
+                if runs.is_empty() {
+                    return Ok(Next::Complete);
+                }
                 let tc = toolchain().inspect_err(|_| {
                     testing::clear_reports_of(project.root(), runs.keys().map(String::as_str), session.reporter());
                 })?;
@@ -320,6 +325,24 @@ mod tests {
         assert!(
             matches!(events.as_slice(), [Event::RunStart {command,..}, Event::RunEnd {ok:false,..}] if command == "test")
         );
+    }
+
+    #[test]
+    fn an_empty_test_selection_leaves_previous_reports_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: none\n").unwrap();
+        let project = Project::fixture(dir.path());
+        let reports = scpm_model::out_layout::VariantOut::new(project.root(), "demo@jvm").test_reports();
+        std::fs::create_dir_all(&reports).unwrap();
+        let report = reports.join("junit.xml");
+        std::fs::write(&report, "keep").unwrap();
+        let executor = Executor::new(false);
+        let request = executor.request(&Arc::new(AtomicBool::new(false))).unwrap();
+        let runs = [("demo@jvm".to_string(), vec![])].into();
+        let test = Operation::Test { runs, framework_args: vec![] };
+        let outcome = request.execute(&project, test, Arc::new(|_| {})).unwrap();
+        assert!(matches!(outcome, Outcome::Succeeded));
+        assert_eq!(std::fs::read_to_string(report).unwrap(), "keep");
     }
 
     #[test]

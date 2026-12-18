@@ -9,9 +9,7 @@ use scpm_fs::lock;
 
 use super::{INTERNAL_ERROR, Server};
 
-pub(super) fn error_reply(id: Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
-}
+pub(super) use scpm_fs::json_rpc_error as error_reply;
 
 pub(super) fn internal(e: impl std::fmt::Display) -> (i64, String) {
     (INTERNAL_ERROR, e.to_string())

@@ -3,6 +3,7 @@
 mod args;
 mod build;
 mod deps;
+mod monitor;
 mod query;
 mod render;
 
@@ -13,8 +14,9 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use args::{Cli, Command};
+use scpm_api::build::{Mode, emit_github_failure};
 use scpm_api::{CommandError, ErrorKind, launch};
-use scpm_build::report::Mode;
+
 /// Exit codes: 0 success, 1 the command failed (including writing its output), 2 invalid
 /// configuration or usage.
 pub fn main() -> ExitCode {
@@ -32,16 +34,11 @@ pub fn main() -> ExitCode {
                 let github = is_ci && Mode::detect(false) == Mode::Github;
                 if let Some(diags) = &error.diagnostics {
                     eprintln!("{diags}");
-                    if github {
-                        let prefix = ci_repo_prefix(dir.as_deref());
-                        let report_diags = scpm_build::report::github::from_config_diagnostics(diags, "ci", &prefix);
-                        scpm_build::report::github::emit(&report_diags, &[], &[], "ci", false, None);
-                    }
                 } else {
                     eprintln!("error: {}", error.message);
-                    if github {
-                        scpm_build::report::github::emit(&[], &[], &[], "ci", false, Some(&error));
-                    }
+                }
+                if github {
+                    emit_github_failure(&error, &ci_repo_prefix(dir.as_deref()));
                 }
             }
             ExitCode::from(error_exit(error.kind))
