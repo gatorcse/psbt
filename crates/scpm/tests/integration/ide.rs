@@ -903,7 +903,7 @@ fn print_command_skips_ide_refresh_handles_multi_variant_and_json_errors() {
     let util_orig = read(dir, "modules/util/scpm.yaml");
     fs::write(&util_yaml, format!("{util_orig}scalacOptions: [-deprecation]\n")).unwrap();
 
-    // `scpm run --print-command` and `scpm test --print-command` use `install_quietly` and must NOT refresh `.metals/mbt.json`.
+    // Launch previews must leave the managed Metals configuration unchanged.
     let run_doc = run_json_with(scpm_cached(dir), &["run", "app@jvm-3", "--print-command", "--main", "app.Main"]);
     assert_eq!(run_doc["ok"], true, "{run_doc:#}");
     assert_eq!(fs::read_to_string(&mbt_path).unwrap(), mbt_before, "run --print-command must not mutate mbt.json");

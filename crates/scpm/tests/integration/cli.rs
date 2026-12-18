@@ -1355,6 +1355,12 @@ fn module_discovery_skips_unreadable_directories_with_warning_unless_named_direc
     assert!(stderr.contains("warning:") && stderr.contains("modules/b"), "{stderr}");
     assert!(stderr.contains("warning:") && stderr.contains("modules/a/sub"), "{stderr}");
 
+    // The discovery warning also explains why a build selector failed to match.
+    let out = scpm(dir.path()).args(["--json", "compile", "c"]).assert().code(2).get_output().clone();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(stderr.matches("modules/b").count(), 1, "{stderr}");
+    support::error_message(&serde_json::from_slice(&out.stdout).unwrap(), "usage");
+
     // `config explain --json` carries the discovery warnings in its JSON `warnings` field.
     let explain = json(dir.path(), &["config", "explain"]);
     let warnings = explain["warnings"].as_array().unwrap();

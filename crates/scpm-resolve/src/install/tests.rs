@@ -1004,13 +1004,13 @@ fn inputs_hashes_are_deterministic_and_sensitive_to_context() {
 #[test]
 fn install_lock_serializes_same_process_threads() {
     let dir = tempfile::tempdir().unwrap();
-    let guard = acquire_install_lock(dir.path()).unwrap();
+    let guard = InstallGuard::acquire(dir.path(), None).unwrap();
     let (started_tx, started_rx) = std::sync::mpsc::channel();
     let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
     let root = dir.path().to_path_buf();
     let handle = std::thread::spawn(move || {
         started_tx.send(()).unwrap();
-        let _g = acquire_install_lock(&root).unwrap();
+        let _g = InstallGuard::acquire(&root, None).unwrap();
         acquired_tx.send(()).unwrap();
     });
     started_rx.recv().unwrap();
@@ -1047,7 +1047,7 @@ fn frozen_install_does_not_take_or_block_on_install_lock() {
     assert!(!dir.path().join(".scpm/install.lock").exists());
 
     // Even while a non-frozen install holds `.scpm/install.lock`, `--frozen` does not block.
-    let _guard = acquire_install_lock(dir.path()).unwrap();
+    let _guard = InstallGuard::acquire(dir.path(), None).unwrap();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let handle = std::thread::spawn(move || {
         let res = install(&ws, &graph, &test_host(), InstallOptions { frozen: true, ..Default::default() });
@@ -1080,7 +1080,7 @@ fn install_rejects_an_old_selection_but_install_current_adopts_the_new_snapshot(
 
     // Reproduce the state after a writer publishes its manifest and lock. The CLI
     // transaction tests separately synchronize an actual caller on guard contention.
-    let guard = acquire_install_lock(dir.path()).unwrap();
+    let guard = InstallGuard::acquire(dir.path(), None).unwrap();
     std::fs::write(dir.path().join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  a: workspace:*\n").unwrap();
     let ws_new = scpm_model::workspace::load(dir.path()).unwrap();
     let graph_new = Graph::build(&ws_new).unwrap();

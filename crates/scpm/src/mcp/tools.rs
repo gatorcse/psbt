@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use scpm_api::{CommandError, compile_error};
+use scpm_api::{BuildPlan, BuildRequest, CommandError, compile_error};
 use scpm_build::compile;
 use scpm_build::report::{Event, TaskStatus};
 use scpm_build::session::BuildSession;
@@ -18,6 +18,24 @@ use scpm_resolve::install;
 
 use super::protocol::send_message;
 use super::{DEFAULT_MAX_ITEMS, MAX_MESSAGE, Progress, Server, ToolError};
+
+fn add_build_messages(doc: &mut Value, warnings: &[String], test_dep_notice: Option<String>) {
+    if !warnings.is_empty() {
+        doc["warnings"] = json!(warnings);
+    }
+    if let Some(note) = test_dep_notice {
+        doc["notes"] = json!([note]);
+    }
+}
+
+impl From<scpm_api::PreparationError> for ToolError {
+    fn from(failure: scpm_api::PreparationError) -> Self {
+        let error = CommandError::from(failure.error);
+        let mut doc = json!({"error": error});
+        add_build_messages(&mut doc, &failure.warnings, failure.test_dep_notice);
+        ToolError { partial: Some(doc), ..error.into() }
+    }
+}
 
 impl Server {
     pub(super) fn run_tool(
@@ -111,7 +129,7 @@ impl Server {
     fn build<F>(
         &self,
         args: &Value,
-        command: &str,
+        request: BuildRequest,
         progress: Progress,
         cancelled: &AtomicBool,
         body: F,
@@ -119,11 +137,11 @@ impl Server {
     where
         F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &mut BuildSession) -> Result<bool, CommandError>,
     {
-        let (ws, graph) = self.load()?;
-        let selected = self.select(&ws, &graph, args)?;
-        let lock = scpm_build::toolchain::ensure(&ws, &graph, false)?.lock;
+        let plan = BuildPlan::select(&self.start, &string_array(args, "targets"))?;
+        let build = plan.prepare(request, Some(cancelled))?;
+        let summary = &build.install.summary;
         let Some(mut session) =
-            BuildSession::shared(&ws.root, command, &self.slot, cancelled).map_err(compile_error)?
+            BuildSession::shared(plan.root(), request.command(), &self.slot, cancelled).map_err(compile_error)?
         else {
             // The protocol suppresses responses to cancelled requests.
             return Err(CommandError::new("cancelled").into());
@@ -147,15 +165,17 @@ impl Server {
                 }
             });
         }
-        for w in &ws.warnings {
+        for w in &summary.warnings {
             reporter.emit(Event::Log { task: "workspace".into(), level: "warn".into(), message: w.clone() });
         }
-        let result =
-            Toolchain::new(&ws, &lock).map_err(compile_error).and_then(|tc| body(&tc, &graph, &selected, &mut session));
+        let result = Toolchain::new(build.workspace, &build.lock)
+            .map_err(compile_error)
+            .and_then(|tc| body(&tc, build.graph, build.selected, &mut session));
         let outcome = session.finish(result);
         let mut doc = compact(outcome.summary(), max_items(args));
-        if !ws.warnings.is_empty() {
-            doc["warnings"] = json!(ws.warnings);
+        add_build_messages(&mut doc, &summary.warnings, build.test_dep_notice);
+        if !summary.notices.is_empty() {
+            doc["notices"] = json!(summary.notices);
         }
         match outcome.result {
             Ok(_) => Ok(doc),
@@ -165,7 +185,8 @@ impl Server {
 
     fn compile(&self, args: &Value, progress: Progress, cancelled: &AtomicBool) -> Result<Value, ToolError> {
         let tests = args["tests"].as_bool().unwrap_or(false);
-        self.build(args, "compile", progress, cancelled, |tc, graph, selected, session| {
+        let request = BuildRequest::Compile { tests, frozen: false };
+        self.build(args, request, progress, cancelled, |tc, graph, selected, session| {
             compile::compile(tc, graph, selected, compile::Scope { tests, runtime: false }, &session.worker(tc))
                 .map_err(compile_error)
         })
@@ -199,13 +220,16 @@ impl Server {
             .filter(|d| !d.is_zero()),
             ..Default::default()
         };
-        self.build(args, "test", progress, cancelled, |tc, graph, selected, session| {
-            match testing::compile_and_test(tc, graph, selected, &opts, session, cancel, None).map_err(compile_error)? {
-                testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
-                testing::CompileAndTestOutcome::Failed => Ok(false),
-                testing::CompileAndTestOutcome::NoFilteredMatch => {
-                    Err(CommandError::new("no tests matched `suites` / `tests`"))
-                }
+        let request = BuildRequest::Test { preview: false, frozen: false };
+        self.build(args, request, progress, cancelled, |tc, graph, selected, session| match testing::compile_and_test(
+            tc, graph, selected, &opts, session, cancel, None,
+        )
+        .map_err(compile_error)?
+        {
+            testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
+            testing::CompileAndTestOutcome::Failed => Ok(false),
+            testing::CompileAndTestOutcome::NoFilteredMatch => {
+                Err(CommandError::new("no tests matched `suites` / `tests`"))
             }
         })
     }
