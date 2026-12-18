@@ -9,6 +9,7 @@ pub mod ide;
 mod install;
 pub mod launch;
 mod prepare;
+pub mod project;
 pub mod query;
 pub mod workspace;
 pub mod worktree;
