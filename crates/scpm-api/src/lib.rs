@@ -5,6 +5,7 @@ pub mod deps;
 mod diagnostics;
 mod install;
 mod prepare;
+pub mod project;
 pub mod query;
 
 // The reporter is also used by the build engine, below the application layer.

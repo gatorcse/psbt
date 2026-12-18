@@ -10,6 +10,9 @@ publish = false
 [lib]
 doctest = false
 
+[features]
+test-support = []
+
 [dependencies]
 scpm-build.workspace = true
 scpm-fs.workspace = true
@@ -21,8 +24,8 @@ scpm-resolve.workspace = true
 
 indexmap.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 tempfile.workspace = true

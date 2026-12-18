@@ -34,8 +34,6 @@ use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, uri_to_path};
 use scpm_ide::BSP_VERSION;
 use scpm_jvm::rpc::error_reply;
-use scpm_model::out_layout::VariantOut;
-use scpm_model::workspace;
 
 mod debug;
 mod exec;
@@ -142,7 +140,7 @@ struct Server {
     debug_sessions: Mutex<HashMap<u64, Arc<debug::DebugSessionHandle>>>,
     next_debug_session: AtomicU64,
     /// Cached jar paths for debug adapter + expression compiler + decoder coordinates.
-    debug_tool_cache: Mutex<HashMap<Vec<String>, Vec<PathBuf>>>,
+    debug_tools: scpm_api::project::debug::Tools,
 }
 
 impl Server {
@@ -176,7 +174,7 @@ impl Server {
             next_task: AtomicU64::new(0),
             debug_sessions: Mutex::new(HashMap::new()),
             next_debug_session: AtomicU64::new(0),
-            debug_tool_cache: Mutex::new(HashMap::new()),
+            debug_tools: scpm_api::project::debug::Tools::default(),
         }
     }
 
@@ -301,7 +299,7 @@ impl Server {
         if let Some(root) = params["rootUri"].as_str().and_then(uri_to_path).filter(|p| p.is_dir()) {
             let normalized: PathBuf = root.components().collect();
             *lock(&self.client_root) = Some(normalized.clone());
-            if workspace::find_root(&start).is_err() {
+            if !scpm_api::project::has_workspace(&start) {
                 *lock(&self.start) = normalized;
             }
         }
@@ -404,8 +402,7 @@ impl Server {
             "workspace/buildTargets" => Ok(json!({"targets": self.model_fresh()?.targets})),
             "workspace/reload" => self.reload(flag),
             "buildTarget/sources" => self.per_target(params, |m, r| {
-                let v = m.variant(r);
-                let dirs = if r.test { &v.test_sources } else { &v.sources };
+                let dirs = m.target(r).sources();
                 let sources: Vec<Value> = dirs
                     .iter()
                     .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2, "generated": false}))
@@ -413,24 +410,16 @@ impl Server {
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {
-                let v = m.variant(r);
-                let dirs = if r.test { &v.test_resources } else { &v.resources };
+                let dirs = m.target(r).resources();
                 let uris: Vec<String> = dirs.iter().map(|d| dir_uri(&m.display_root.join(d))).collect();
                 Ok(json!({"target": {"uri": r.uri}, "resources": uris}))
             }),
             "buildTarget/outputPaths" => self.per_target(params, |m, r| {
-                // IntelliJ applies excludes only under a module's base directory: a module at the
-                // workspace root excludes all of `.scpm/` (and the other tools' directories).
-                let at_root = m.ws.module(&m.variant(r).module).is_some_and(|md| md.dir == ".");
-                if at_root {
-                    let dirs: Vec<Value> = [".scpm", ".metals", ".bsp"]
-                        .iter()
-                        .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2}))
-                        .collect();
-                    return Ok(json!({"target": {"uri": r.uri}, "outputPaths": dirs}));
-                }
-                let out = VariantOut::new(&m.display_root, &r.variant);
-                Ok(json!({"target": {"uri": r.uri}, "outputPaths": [{"uri": dir_uri(out.dir()), "kind": 2}]}))
+                let dirs: Vec<Value> = m.target(r).output_paths()
+                    .iter()
+                    .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2}))
+                    .collect();
+                Ok(json!({"target": {"uri": r.uri}, "outputPaths": dirs}))
             }),
             "buildTarget/inverseSources" => self.inverse_sources(params),
             "buildTarget/scalacOptions" => self.options(params, true),
@@ -440,11 +429,11 @@ impl Server {
             "buildTarget/jvmRunEnvironment" => self.jvm_environment(params, false),
             "buildTarget/jvmTestEnvironment" => self.jvm_environment(params, true),
             "buildTarget/scalaMainClasses" => self.per_target(params, |m, r| {
-                let v = m.variant(r);
-                let env: Vec<String> = v.env.iter().map(|(k, val)| format!("{k}={val}")).collect();
+                let v = m.target(r);
+                let env: Vec<String> = v.env().iter().map(|(k, val)| format!("{k}={val}")).collect();
                 let classes: Vec<Value> = main_classes(m, r)
                     .into_iter()
-                    .map(|c| json!({"class": c, "arguments": [], "jvmOptions": v.jvm_options, "environmentVariables": env}))
+                    .map(|c| json!({"class": c, "arguments": [], "jvmOptions": v.jvm_options(), "environmentVariables": env}))
                     .collect();
                 Ok(json!({"target": {"uri": r.uri}, "classes": classes}))
             }),
@@ -675,8 +664,8 @@ mod tests {
         let sink = Sink::default();
         let server = Arc::new(Server::new(root.to_path_buf(), Box::new(sink)));
         let (initial_model, initial_cache) = model::test_model(root);
-        let ws = initial_model.ws.clone();
-        *lock(&server.model) = Some(Arc::new(initial_model));
+        let ws = Arc::new(initial_model);
+        *lock(&server.model) = Some(ws.clone());
         *lock(&server.stamp_cache) = Some(initial_cache);
 
         let flag = Arc::new(AtomicBool::new(false));

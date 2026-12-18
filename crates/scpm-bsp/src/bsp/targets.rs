@@ -1,27 +1,21 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
 
-use scpm_build::report::{Diagnostic, Severity};
-use scpm_build::sources::{self, SourcesOptions};
-use scpm_build::testing::{self, DiscoveryOutcome};
-use scpm_build::toolchain::{Toolchain, compiler_options, runtime_classpath_unchecked};
-use scpm_fs::lock;
-use scpm_fs::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
-use scpm_jvm::classfile::scan_main_classes;
-use scpm_model::lockfile::{ClasspathEntry, ClasspathKind};
-use scpm_model::out_layout::VariantOut;
-use scpm_resolve::install;
-
 use super::model::{Model, TargetRef};
 use super::protocol::{bsp_diagnostic, internal};
 use super::{INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_WARNING, REQUEST_CANCELLED, Rpc, Server};
+use scpm_api::project::{Compiler, TestSuites};
+use scpm_api::query::OutputTarget;
+use scpm_build::report::{Diagnostic, Severity};
+use scpm_fs::lock;
+use scpm_fs::uri::{classpath_uri, dir_uri, file_uri, uri_to_path};
 
 fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String> {
-    if model.display_root == model.ws.root {
+    if model.display_root == model.root() {
         return options;
     }
     let rewrite = |value: &str| model.display_path(Path::new(value)).display().to_string();
@@ -43,32 +37,30 @@ fn display_scalac_options(model: &Model, mut options: Vec<String>) -> Vec<String
     options
 }
 
-pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
-    let v = model.variant(r);
-    let mut classes: Vec<String> = if r.test { Vec::new() } else { v.main_class.iter().cloned().collect() };
-    let dir = VariantOut::new(&model.ws.root, &v.id).classes_for(r.test);
-    for c in scan_main_classes(&dir) {
-        if !classes.contains(&c) {
-            classes.push(c);
-        }
+impl TargetRef {
+    pub(super) fn output(&self) -> OutputTarget<'_> {
+        OutputTarget { variant: &self.variant, test: self.test }
     }
-    classes
+}
+
+pub(super) fn main_classes(model: &Model, r: &TargetRef) -> Vec<String> {
+    model.target(r).main_classes()
 }
 
 impl Server {
     pub(super) fn semanticdb_hint(&self, model: &Model) {
-        let scala = model.ws.variants().any(|v| v.scala.is_some());
-        if !self.metals.load(Ordering::SeqCst) || !scala {
+        let Some(enabled) = model.semanticdb_enabled() else { return };
+        if !self.metals.load(Ordering::SeqCst) {
             return;
         }
-        if install::semanticdb_enabled(&model.ws) {
+        if enabled {
             if self.semanticdb_hinted.swap(false, Ordering::SeqCst) {
                 self.log_message(MSG_INFO, "SemanticDB is now enabled".to_string(), None);
             }
         } else if !self.semanticdb_hinted.swap(true, Ordering::SeqCst) {
             self.notify(
                 "build/showMessage",
-                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.ws.settings_file())}),
+                json!({"type": MSG_WARNING, "message": format!("scpm compiles without SemanticDB, so Metals can't find references, rename, implementations or show run/test code lenses. Set `ide: {{semanticdb: true}}` in {} to enable it for scpm compile and scpm bsp alike.", model.settings_file())}),
             );
         }
     }
@@ -104,13 +96,7 @@ impl Server {
         let file = file.canonicalize().unwrap_or(file);
         let mut targets = Vec::new();
         for (uri, r) in model.by_uri.iter().collect::<BTreeMap<_, _>>() {
-            let v = model.variant(r);
-            let dirs = if r.test { &v.test_sources } else { &v.sources };
-            let under = |d: &PathBuf| {
-                let dir = model.ws.root.join(d);
-                file.starts_with(&dir) || dir.canonicalize().is_ok_and(|c| file.starts_with(c))
-            };
-            if dirs.iter().any(under) {
+            if model.target(r).contains_source(&file) {
                 targets.push(json!({"uri": uri}));
             }
         }
@@ -119,76 +105,35 @@ impl Server {
 
     pub(super) fn options(&self, params: &Value, scala: bool) -> Rpc<Value> {
         let model = self.model()?;
-        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let queries = model.queries().map_err(internal)?;
+        let compiler = if scala { Compiler::Scala } else { Compiler::Java };
         let mut items = Vec::new();
         for r in Self::refs(&model, &params["targets"], false)? {
-            let v = model.variant(&r);
-            if scala && v.scala.is_none() {
-                continue;
-            }
-            let opts = compiler_options(&tc, v, r.test).map_err(internal)?;
-            // Exactly the classpath `scpm compile` compiles against.
-            let kind = if r.test { ClasspathKind::TestCompile } else { ClasspathKind::Compile };
-            let mut classpath: Vec<PathBuf> =
-                tc.classpath(&v.id, kind).map_err(internal)?.into_iter().map(|(_, p)| p).collect();
-            let v_out = VariantOut::new(&model.ws.root, &v.id);
-            if r.test {
-                classpath.insert(0, v_out.classes());
-            }
-            let out = v_out.classes_for(r.test);
+            let Some(opts) = queries.options(r.output(), compiler).map_err(internal)? else { continue };
             items.push(json!({
                 "target": {"uri": r.uri},
-                "options": if scala { display_scalac_options(&model, opts.scalac) } else { opts.javac },
-                "classpath": classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
-                "classDirectory": dir_uri(&model.display_path(&out)),
+                "options": if scala { display_scalac_options(&model, opts.options) } else { opts.options },
+                "classpath": opts.classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
+                "classDirectory": dir_uri(&model.display_path(&opts.class_directory)),
             }));
         }
         Ok(json!({"items": items}))
     }
 
-    /// Artifact keys on a target's classpaths: compile for a main target; test compile plus test
-    /// runtime for a test target (as for Metals v2's mbt.json).
-    fn artifact_keys(model: &Model, r: &TargetRef) -> Vec<String> {
-        let Some(vlock) = model.lock.variant(&r.variant) else { return Vec::new() };
-        let kinds: &[ClasspathKind] =
-            if r.test { &[ClasspathKind::TestCompile, ClasspathKind::TestRuntime] } else { &[ClasspathKind::Compile] };
-        let mut keys = Vec::new();
-        for kind in kinds {
-            for e in kind.entries(vlock) {
-                if let ClasspathEntry::Artifact(k) = e
-                    && sources::is_jar(k)
-                    && !keys.contains(k)
-                {
-                    keys.push(k.clone());
-                }
-            }
-        }
-        keys
-    }
-
     pub(super) fn dependency_sources(&self, params: &Value) -> Rpc<Value> {
         let model = self.model()?;
-        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let queries = model.queries().map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
-        let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
-        // Cached sources jars, plus one resolver call for missing ones (as `scpm ide …`).
+        let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
         let mut warnings = Vec::new();
-        let (sources, _) =
-            sources::sources_jars(&tc, &all, SourcesOptions { fetch: true, refresh: false }, &mut warnings);
+        let sources = queries.dependency_sources(&targets, &mut warnings);
         warnings.into_iter().for_each(|w| self.log_message(MSG_WARNING, w, None));
-        let items: Vec<Value> = refs
+        let items: Vec<_> = refs
             .iter()
-            .map(|r| {
-                let mut jars: Vec<String> = Vec::new();
-                for key in Self::artifact_keys(&model, r) {
-                    if let Some(jar) = sources::sources_module(&key).and_then(|m| sources.get(&m)) {
-                        let uri = file_uri(jar);
-                        if !jars.contains(&uri) {
-                            jars.push(uri);
-                        }
-                    }
-                }
-                json!({"target": {"uri": r.uri}, "sources": jars})
+            .zip(sources)
+            .map(|(r, jars)| {
+                let uris: Vec<_> = jars.iter().map(|jar| file_uri(jar)).collect();
+                json!({"target": {"uri": r.uri}, "sources": uris})
             })
             .collect();
         Ok(json!({"items": items}))
@@ -196,28 +141,20 @@ impl Server {
 
     pub(super) fn dependency_modules(&self, params: &Value) -> Rpc<Value> {
         let model = self.model()?;
-        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let queries = model.queries().map_err(internal)?;
         let refs = Self::refs(&model, &params["targets"], false)?;
-        let all: BTreeSet<String> = refs.iter().flat_map(|r| Self::artifact_keys(&model, r)).collect();
-        let (sources, _) = sources::sources_jars(&tc, &all, SourcesOptions::default(), &mut Vec::new());
+        let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
         let mut items = Vec::new();
-        for r in &refs {
+        for (r, dependencies) in refs.iter().zip(queries.dependencies(&targets).map_err(internal)?) {
             let mut modules = Vec::new();
-            for key in Self::artifact_keys(&model, r) {
-                let parts: Vec<&str> = key.split(':').collect();
-                let (org, name, version, classifier) = match parts.as_slice() {
-                    [g, a, v] => (*g, *a, *v, None),
-                    [g, a, v, c] => (*g, *a, *v, Some(*c)),
-                    _ => continue,
-                };
-                let path = tc.file(&key).map_err(internal)?;
-                let mut artifacts = vec![json!({"uri": file_uri(&path), "classifier": classifier})];
-                if let Some(src) = sources::sources_module(&key).and_then(|m| sources.get(&m)) {
-                    artifacts.push(json!({"uri": file_uri(src), "classifier": "sources"}));
+            for d in dependencies {
+                let mut artifacts = vec![json!({"uri": file_uri(&d.path), "classifier": d.classifier})];
+                if let Some(src) = d.sources {
+                    artifacts.push(json!({"uri": file_uri(&src), "classifier": "sources"}));
                 }
                 modules.push(json!({
-                    "name": format!("{org}:{name}"), "version": version, "dataKind": "maven",
-                    "data": {"organization": org, "name": name, "version": version, "artifacts": artifacts},
+                    "name": format!("{}:{}", d.organization, d.name), "version": d.version, "dataKind": "maven",
+                    "data": {"organization": d.organization, "name": d.name, "version": d.version, "artifacts": artifacts},
                 }));
             }
             items.push(json!({"target": {"uri": r.uri}, "modules": modules}));
@@ -225,34 +162,20 @@ impl Server {
         Ok(json!({"items": items}))
     }
 
-    /// The environment IntelliJ's and Metals' own runners start JVMs with: the runtime
-    /// classpath scpm runs with (test runtime for tests, or for a test target), the variant's
-    /// `jvmOptions` and `env`, and the working directory `scpm test` uses (the module
-    /// directory) or, to run programs, the workspace root.
     pub(super) fn jvm_environment(&self, params: &Value, tests: bool) -> Rpc<Value> {
         let model = self.model()?;
-        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let queries = model.queries().map_err(internal)?;
         let mut items = Vec::new();
         for r in Self::refs(&model, &params["targets"], false)? {
-            let v = model.variant(&r);
-            let test = tests || r.test;
-            let classpath = runtime_classpath_unchecked(&tc, v, test).map_err(internal)?;
-            let cwd = if tests {
-                model.ws.test_working_dir_under(&model.display_root, v)
-            } else {
-                model.display_root.clone()
-            };
-            let main_classes: Vec<Value> = if tests {
-                Vec::new()
-            } else {
-                main_classes(&model, &r).into_iter().map(|c| json!({"className": c, "arguments": []})).collect()
-            };
+            let env = queries.environment(r.output(), tests).map_err(internal)?;
+            let main_classes: Vec<Value> =
+                env.main_classes.iter().map(|c| json!({"className": c, "arguments": []})).collect();
             items.push(json!({
                 "target": {"uri": r.uri},
-                "classpath": classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
-                "jvmOptions": v.jvm_options,
-                "workingDirectory": file_uri(&cwd),
-                "environmentVariables": v.env,
+                "classpath": env.classpath.iter().map(|p| classpath_uri(&model.display_path(p))).collect::<Vec<_>>(),
+                "jvmOptions": env.jvm_options,
+                "workingDirectory": file_uri(&model.display_path(&env.working_directory)),
+                "environmentVariables": env.env,
                 "mainClasses": main_classes,
             }));
         }
@@ -269,21 +192,19 @@ impl Server {
         if refs.is_empty() {
             return Ok(json!({"items": []}));
         }
-        let tc = Toolchain::new(&model.ws, &model.lock).map_err(internal)?;
+        let queries = model.queries().map_err(internal)?;
         let mut items = Vec::new();
         for r in refs {
-            let v = model.variant(&r);
-            match testing::discover_tests_cached(&tc, v, Some(flag)) {
-                Ok(DiscoveryOutcome::Suites(_, suites)) => {
+            match queries.test_suites(r.output(), flag) {
+                Ok(TestSuites::Found(suites)) => {
                     for (framework, classes) in suites {
                         items.push(json!({"target": {"uri": r.uri}, "framework": framework, "classes": classes}));
                     }
                 }
-                Ok(DiscoveryOutcome::Uncompiled) => {}
-                Ok(DiscoveryOutcome::Cancelled) => {
+                Ok(TestSuites::Cancelled) => {
                     return Err((REQUEST_CANCELLED, "request cancelled".into()));
                 }
-                Err(e) => self.log_message(MSG_WARNING, format!("test discovery in {}: {e}", v.id), None),
+                Err(e) => self.log_message(MSG_WARNING, format!("test discovery in {}: {e}", r.variant), None),
             }
         }
         Ok(json!({"items": items}))
