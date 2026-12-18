@@ -173,6 +173,31 @@ pub struct Spawn<'a> {
     pub cancel: Option<&'a AtomicBool>,
 }
 
+struct PreparedCommand {
+    cmd: Command,
+    java: Java,
+    aot_cache: Option<crate::aot::AotArchive>,
+}
+
+impl Spawn<'_> {
+    /// Build the launch command without training or loading an AOT archive. For one-shot
+    /// workers with no AOT cache this is the exact command used by [`Worker::spawn`].
+    pub fn command(&self) -> Result<Command, WorkerError> {
+        Ok(Worker::prepare_command(self, false)?.cmd)
+    }
+}
+
+const FIRST_REQUEST_ID: u64 = 1;
+
+/// The first line sent to a fresh worker with no initialize handshake, excluding the newline.
+pub fn initial_request_line<P: Serialize>(method: &str, params: &P) -> Result<String, serde_json::Error> {
+    request_line(FIRST_REQUEST_ID, method, params)
+}
+
+fn request_line<P: Serialize>(id: u64, method: &str, params: &P) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&rpc::envelope::Request { id, method, params })
+}
+
 /// Requests waiting for a reply; `None` once the worker's stdout has closed.
 type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Reply>>>>>;
 
@@ -246,18 +271,14 @@ impl Worker {
         Ok(worker)
     }
 
-    fn spawn_inner(
-        spec: &Spawn<'_>,
-        on_event: impl Fn(Value) + Send + 'static,
-        allow_aot: bool,
-    ) -> Result<Worker, WorkerError> {
+    fn prepare_command(spec: &Spawn<'_>, allow_aot: bool) -> Result<PreparedCommand, WorkerError> {
         let java = match spec.java.clone() {
             Some(java) => java,
             None => java()?,
         };
         // Relative entries (e.g. a relative `SCPM_TEST_RUNNER_JAR`) must name files relative to
         // where scpm runs, not to the child's `cwd`.
-        let abs_cp: Vec<PathBuf> = spec.classpath.iter().map(|p| absolute(p)).collect();
+        let abs_cp: Vec<PathBuf> = spec.classpath.iter().map(|p| without_verbatim_prefix(absolute(p))).collect();
         let cp = join_classpath(&abs_cp);
         let flags = helper_jvm_flags(&java);
         let aot_cache = if allow_aot {
@@ -293,6 +314,15 @@ impl Worker {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
+        Ok(PreparedCommand { cmd, java, aot_cache })
+    }
+
+    fn spawn_inner(
+        spec: &Spawn<'_>,
+        on_event: impl Fn(Value) + Send + 'static,
+        allow_aot: bool,
+    ) -> Result<Worker, WorkerError> {
+        let PreparedCommand { mut cmd, java, aot_cache } = Self::prepare_command(spec, allow_aot)?;
         let mut child =
             cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| {
                 WorkerError::Spawn {
@@ -464,7 +494,7 @@ impl Worker {
             writer: Mutex::new(Some(writer)),
             pending,
             sinks,
-            next_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(FIRST_REQUEST_ID),
             stderr_tail,
             init: OnceLock::new(),
             #[cfg(unix)]
@@ -546,8 +576,7 @@ impl Worker {
         timeout: Option<Duration>,
     ) -> Result<Value, WorkerError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let req = rpc::envelope::Request { id, method, params };
-        let line = serde_json::to_string(&req)
+        let line = request_line(id, method, params)
             .map_err(|e| WorkerError::Setup(format!("{} failed to encode `{method}` request: {e}", self.name)))?;
         let (tx, rx) = channel();
         // Release `pending` before `exited()`, which locks `child` (`is_alive` takes `child`

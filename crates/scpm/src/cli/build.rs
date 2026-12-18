@@ -12,7 +12,7 @@ use scpm_build::compile;
 use scpm_build::report::{Mode, RunError};
 use scpm_build::session::{BuildOutcome, BuildSession};
 use scpm_build::testing;
-use scpm_build::toolchain::{Toolchain, runtime_classpath};
+use scpm_build::toolchain::Toolchain;
 use scpm_ide::ide;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
@@ -79,25 +79,6 @@ pub(super) fn test(
     if let Some(port) = debug {
         extra_jvm_options.push(testing::jdwp_option(port));
     }
-    if print_command {
-        let lock = super::install_quietly(&ws, &graph, frozen)?;
-        return print_test_command(
-            &ws,
-            &graph,
-            &lock,
-            &selected,
-            suites,
-            tests,
-            framework_args,
-            suite_parallelism,
-            debug.is_some(),
-            extra_jvm_options,
-            json,
-            use_daemon,
-        );
-    }
-    let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let mut session = BuildSession::start(&ws.root, "test", Mode::detect(json), use_daemon)?;
     let opts = testing::TestOptions {
         filters: suites,
         test_names: tests,
@@ -108,6 +89,12 @@ pub(super) fn test(
         extra_jvm_options,
         debug: debug.is_some(),
     };
+    if print_command {
+        let lock = super::install_quietly(&ws, &graph, frozen)?;
+        return print_test_command(&ws, &graph, &lock, &selected, &opts, json, use_daemon);
+    }
+    let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
+    let mut session = BuildSession::start(&ws.root, "test", Mode::detect(json), use_daemon)?;
     let result = compile_and_test(&ws, &graph, &lock, &selected, &opts, &mut session);
     reported_outcome(session.finish(result))
 }
@@ -212,10 +199,7 @@ pub(super) fn run_main(
             Failure::command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
         })?;
         let cmd = testing::main_command(&tc, v, main, &extra_jvm_options, &args)?;
-        let launch_cwd = std::env::current_dir().map_err(|e| Failure::command(e.to_string()))?;
-        let program = PathBuf::from(cmd.get_program());
-        let cmd_args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-        return render::print_launch_command(json, &v.id, "main", &launch_cwd, &program, &cmd_args, &v.env, None);
+        return render::print_launch_command(json, &v.id, "main", &cmd, None);
     }
     match testing::exec_main_with(&tc, v, main.as_deref(), &extra_jvm_options, &args) {
         Ok(0) => Ok(()),
@@ -541,18 +525,12 @@ fn compile_variant_for_launch(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn print_test_command(
     ws: &Workspace,
     graph: &Graph,
     lock: &ProjectedLock,
     selected: &BTreeSet<String>,
-    suites: Vec<String>,
-    tests: Vec<String>,
-    framework_args: Vec<String>,
-    suite_parallelism: Option<u32>,
-    debug: bool,
-    extra_jvm_options: Vec<String>,
+    opts: &testing::TestOptions,
     json: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
@@ -580,34 +558,9 @@ fn print_test_command(
         json,
         use_daemon,
     )?;
-    let mut classpath = runner_cp;
-    classpath.extend(runtime_classpath(&tc, v, true)?);
-    let java = scpm_jvm::worker::java().map_err(|e| Failure::command(e.to_string()))?;
-    let joined = std::env::join_paths(&classpath).map_err(|e| Failure::command(e.to_string()))?;
-    let mut cmd_args = v.jvm_options.clone();
-    cmd_args.extend(extra_jvm_options);
-    cmd_args.push("-cp".into());
-    cmd_args.push(joined.to_string_lossy().into_owned());
-    cmd_args.push("scpm.testrunner.Main".into());
-    let test_cwd = ws.test_working_dir(v);
-    let opts = testing::TestOptions { suite_parallelism, debug, ..Default::default() };
-    let params = scpm_jvm::rpc::test_runner::RunParams {
-        target: v.id.clone(),
-        test_classes_dirs: vec![scpm_model::out_layout::VariantOut::new(&ws.root, &v.id).test_classes()],
-        frameworks: Vec::new(),
-        filters: suites,
-        test_names: tests,
-        framework_args,
-        parallelism: testing::effective_suite_parallelism(v, &opts),
-    };
-    let req_line = serde_json::to_string(&serde_json::json!({
-        "id": 1,
-        "method": "run",
-        "params": params,
-    }))
-    .map_err(|e| Failure::command(e.to_string()))?;
+    let plan = testing::TestLaunchPlan::new(&tc, v, &runner_cp, opts)?;
     let namespace = format!("{}:test", v.id);
-    render::print_launch_command(json, &namespace, "test", &test_cwd, &java.path, &cmd_args, &v.env, Some(&req_line))
+    render::print_launch_command(json, &namespace, "test", &plan.command()?, Some(&plan.request_line()?))
 }
 
 /// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the

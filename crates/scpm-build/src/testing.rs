@@ -325,6 +325,74 @@ fn run_variant_tests(
     status == TaskStatus::Ok
 }
 
+/// Inputs for one forked test JVM and its first RPC. Timeouts, cancellation and process
+/// lifetime belong to the executor and do not affect the command a client can replay.
+pub struct TestLaunchPlan {
+    java: worker::Java,
+    classpath: Vec<PathBuf>,
+    jvm_options: Vec<String>,
+    env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    cwd: PathBuf,
+    params: RunParams,
+}
+
+impl TestLaunchPlan {
+    const METHOD: &'static str = "run";
+
+    /// Build a plan after compiling the variant, using the preflight [`runner_classpath`].
+    pub fn new(tc: &Toolchain, v: &Variant, runner_cp: &[PathBuf], opts: &TestOptions) -> Result<Self, CompileError> {
+        let mut classpath = runner_cp.to_vec();
+        classpath.extend(runtime_classpath(tc, v, true)?);
+        let test_cwd = tc.ws.test_working_dir(v);
+        let mut jvm_options = v.jvm_options.clone();
+        jvm_options.extend(opts.extra_jvm_options.iter().cloned());
+        let params = RunParams {
+            target: v.id.clone(),
+            test_classes_dirs: vec![VariantOut::new(&tc.ws.root, &v.id).test_classes()],
+            frameworks: Vec::new(),
+            filters: opts.filters.clone(),
+            test_names: opts.test_names.clone(),
+            framework_args: opts.framework_args.clone(),
+            parallelism: effective_suite_parallelism(v, opts),
+        };
+        Ok(Self {
+            java: worker::java()?,
+            classpath,
+            jvm_options,
+            env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
+            cwd: test_cwd,
+            params,
+        })
+    }
+
+    fn spec(&self) -> worker::Spawn<'_> {
+        worker::Spawn {
+            name: "the test JVM",
+            classpath: &self.classpath,
+            main: "scpm.testrunner.Main",
+            jvm_options: &self.jvm_options,
+            env: self.env.clone(),
+            cwd: Some(&self.cwd),
+            log_file: None,
+            initialize: false,
+            own_process_group: true,
+            clear_env: false,
+            java: Some(self.java.clone()),
+            aot: None,
+            cancel: None,
+        }
+    }
+
+    pub fn command(&self) -> Result<Command, CompileError> {
+        Ok(self.spec().command()?)
+    }
+
+    /// The test runner must receive this line followed by a newline, with stdin kept open.
+    pub fn request_line(&self) -> Result<String, CompileError> {
+        worker::initial_request_line(Self::METHOD, &self.params).map_err(|e| CompileError::Setup(e.to_string()))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fork_runner(
     tc: &Toolchain,
@@ -336,26 +404,7 @@ fn fork_runner(
     cases: &Arc<Mutex<Vec<TestCase>>>,
     cancel: &CancelToken,
 ) -> Result<(TaskStatus, Option<String>), CompileError> {
-    let mut classpath = runner_cp.to_vec();
-    classpath.extend(runtime_classpath(tc, v, true)?);
-    let test_cwd = tc.ws.test_working_dir(v);
-    let mut jvm_options = v.jvm_options.clone();
-    jvm_options.extend(opts.extra_jvm_options.iter().cloned());
-    let spec = worker::Spawn {
-        name: "the test JVM",
-        classpath: &classpath,
-        main: "scpm.testrunner.Main",
-        jvm_options: &jvm_options,
-        env: v.env.iter().map(|(k, val)| (k.into(), val.into())).collect(),
-        cwd: Some(&test_cwd),
-        log_file: None,
-        initialize: false,
-        own_process_group: true,
-        clear_env: false,
-        java: None,
-        aot: None,
-        cancel: None,
-    };
+    let plan = TestLaunchPlan::new(tc, v, runner_cp, opts)?;
     let on_event = {
         let reporter = reporter.clone();
         let cases = cases.clone();
@@ -388,7 +437,7 @@ fn fork_runner(
             }
         }
     };
-    let runner = Arc::new(Worker::spawn(spec, on_event)?);
+    let runner = Arc::new(Worker::spawn(plan.spec(), on_event)?);
     cancel.register(&runner);
     let started = Instant::now();
 
@@ -415,16 +464,7 @@ fn fork_runner(
             }
         })
     });
-    let params = RunParams {
-        target: v.id.clone(),
-        test_classes_dirs: vec![VariantOut::new(&tc.ws.root, &v.id).test_classes()],
-        frameworks: Vec::new(),
-        filters: opts.filters.clone(),
-        test_names: opts.test_names.clone(),
-        framework_args: opts.framework_args.clone(),
-        parallelism: effective_suite_parallelism(v, opts),
-    };
-    let result: Result<RunResult, _> = runner.request_typed("run", &params);
+    let result: Result<RunResult, _> = runner.request_typed(TestLaunchPlan::METHOD, &plan.params);
     let _ = done_tx.send(());
     if let Some(w) = watchdog {
         let _ = w.join();
