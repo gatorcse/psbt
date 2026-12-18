@@ -237,6 +237,8 @@ impl DependencyGraph {
         #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
             at: usize,
+            suffix: usize,
+            chains: &mut BTreeMap<(usize, &'a str), (usize, bool)>,
             path: &mut Vec<&'a str>,
             graph: &'a DependencyGraph,
             out: &mut Chains,
@@ -250,12 +252,15 @@ impl DependencyGraph {
             *budget -= 1;
             let node = &graph.contexts[at];
             path.push(&node.module);
-            if node.root || node.parents.is_empty() {
+            // Intern each visible suffix once, even across different exclusion
+            // contexts. Count each chain once beyond the display cap as well.
+            let next_id = chains.len() + 1;
+            let (id, counted) = chains.entry((suffix, &node.module)).or_insert((next_id, false));
+            let id = *id;
+            if (node.root || node.parents.is_empty()) && !*counted {
+                *counted = true;
                 if out.chains.len() < DependencyGraph::MAX_CHAINS {
-                    let chain: Vec<String> = path.iter().rev().map(|m| coord(m)).collect();
-                    if !out.chains.contains(&chain) {
-                        out.chains.push(chain);
-                    }
+                    out.chains.push(path.iter().rev().map(|m| coord(m)).collect());
                 } else {
                     out.omitted += 1;
                 }
@@ -264,7 +269,7 @@ impl DependencyGraph {
                 if path.contains(&graph.contexts[up].module.as_str()) {
                     continue;
                 }
-                walk(up, path, graph, out, coord, budget);
+                walk(up, id, chains, path, graph, out, coord, budget);
                 if out.step_limit_hit {
                     break;
                 }
@@ -273,9 +278,10 @@ impl DependencyGraph {
         }
         if version.contains_key(module) {
             let mut budget = Self::MAX_STEPS;
+            let mut chains = BTreeMap::new();
             for (id, node) in self.contexts.iter().enumerate() {
                 if node.module == module {
-                    walk(id, &mut Vec::new(), self, &mut out, &coord, &mut budget);
+                    walk(id, 0, &mut chains, &mut Vec::new(), self, &mut out, &coord, &mut budget);
                     if out.step_limit_hit {
                         break;
                     }
@@ -472,7 +478,9 @@ mod tests {
         let mut wide_nodes: Vec<GraphNode> = wide_roots.iter().map(|r| node(r, "1")).collect();
         wide_nodes.push(node("g:leaf", "1"));
         let wide_edges: Vec<_> = wide_roots.iter().map(|r| edge(r, "g:leaf", "1")).collect();
-        let wide = graph(wide_roots, wide_nodes, wide_edges);
+        let mut wide = graph(wide_roots, wide_nodes, wide_edges);
+        // The same visible chains can arise from another effective request.
+        wide.contexts.push(wide.contexts.last().unwrap().clone());
         let wide_res = wide.chains_to("g:leaf");
         assert_eq!(wide_res.chains.len(), DependencyGraph::MAX_CHAINS);
         assert_eq!(wide_res.omitted, 15);

@@ -364,7 +364,8 @@ fn evictions_of(res: &Resolution) -> Vec<EvictionInfo> {
         let version_scheme = selected
             .version_scheme
             .as_ref()
-            .or(edge.requested_version_scheme.as_ref())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| edge.requested_version_scheme.as_ref().filter(|s| !s.trim().is_empty()))
             .map(|s| s.trim().to_ascii_lowercase());
         let forced = matches!(selected.source, SelectionSource::ConfiguredForce);
         let compatible = version_scheme
@@ -429,35 +430,54 @@ fn map_error(e: &Error, offline: bool) -> ErrorBody {
                 } = error
                 {
                     for failure in per_repository_errors {
-                        let repository = failure.source.as_ref().map(|s| s.id.as_str()).unwrap_or_default().to_owned();
-                        let status = match &failure.error {
-                            RepositoryError::NotFound(_) | RepositoryError::NoEligibleSource(_) => "404",
-                            other => other.transfer().map(transfer_status).unwrap_or("transport"),
-                        };
-                        let url = match &failure.error {
-                            RepositoryError::Parse { location, .. } => location.clone(),
-                            RepositoryError::Transfer { source, .. } => match &**source {
-                                ArtifactError::NotFound { file, .. }
-                                | ArtifactError::Forbidden { file }
-                                | ArtifactError::Unauthorized { file, .. } => file.clone(),
+                        let mut pending = vec![&failure.error];
+                        while let Some(cause) = pending.pop() {
+                            match cause {
+                                RepositoryError::Candidates(attempts) => {
+                                    pending.extend(attempts.iter().rev().map(|(_, error)| error));
+                                    continue;
+                                }
+                                RepositoryError::NoEligibleSource(_) => {
+                                    return ErrorBody::plain("not_found", cause.diagnostic());
+                                }
+                                _ => {}
+                            }
+                            let repository =
+                                failure.source.as_ref().map(|s| s.id.as_str()).unwrap_or_default().to_owned();
+                            let status = match cause {
+                                RepositoryError::NotFound(_) => "404",
+                                other => other.transfer().map(transfer_status).unwrap_or("transport"),
+                            };
+                            let url = match cause {
+                                RepositoryError::NotFound(location)
+                                    if location.starts_with("http://") || location.starts_with("https://") =>
+                                {
+                                    location.clone()
+                                }
+                                RepositoryError::Parse { location, .. } => location.clone(),
+                                RepositoryError::Transfer { source, .. } => match &**source {
+                                    ArtifactError::NotFound { file, .. }
+                                    | ArtifactError::Forbidden { file }
+                                    | ArtifactError::Unauthorized { file, .. } => file.clone(),
+                                    _ => format!("{}:{version_constraint}", module.repr()),
+                                },
                                 _ => format!("{}:{version_constraint}", module.repr()),
-                            },
-                            _ => format!("{}:{version_constraint}", module.repr()),
-                        };
-                        if matches!(status, "401" | "403") {
-                            return ErrorBody::plain(
-                                "unauthorized",
-                                format!("repository `{repository}` refused {url} (HTTP {status})"),
-                            );
+                            };
+                            if matches!(status, "401" | "403") {
+                                return ErrorBody::plain(
+                                    "unauthorized",
+                                    format!("repository `{repository}` refused {url} (HTTP {status})"),
+                                );
+                            }
+                            if status == "404" {
+                                message = Some(format!(
+                                    "Error downloading {}:{version_constraint}\n  {}",
+                                    module.repr(),
+                                    cause.diagnostic()
+                                ));
+                            }
+                            tried.push(Tried { repository, url, status });
                         }
-                        if status == "404" {
-                            message = Some(format!(
-                                "Error downloading {}:{version_constraint}\n  {}",
-                                module.repr(),
-                                failure.error.diagnostic()
-                            ));
-                        }
-                        tried.push(Tried { repository, url, status });
                     }
                 }
             }
@@ -735,6 +755,7 @@ pub(crate) async fn list_versions(
             RepositoryError::Transfer { source, .. } => match transfer_status(source) {
                 code @ ("401" | "403") => format!("repository `{id}` refused {module} (HTTP {code}): {source}"),
                 "checksum" => format!("repository `{id}` checksum mismatch on {module}: {source}"),
+                "offline" => format!("repository `{id}` has no cached metadata for {module} in offline mode"),
                 _ => format!("repository `{id}` cannot reach {module}: {source}"),
             },
             _ => format!(
@@ -775,7 +796,7 @@ pub(crate) async fn graph(
         .map(|(m, v)| GraphNode {
             module: m.repr(),
             version: v.version.as_str().to_string(),
-            version_scheme: v.version_scheme.clone(),
+            version_scheme: v.version_scheme.as_ref().filter(|s| !s.trim().is_empty()).cloned(),
         })
         .collect();
     // Intern graph-local IDs, not module names. Distinct effective requests
