@@ -1,0 +1,24 @@
+crates/scpm-model/src/workspace/mod.rs
+  s_efd70dffe76476::t_87912cc1864407 956-967
+  s_efd70dffe76476::t_8615468590d6ee 955
+crates/scpm-model/src/workspace/validate.rs
+  s_efd70dffe76476::t_87912cc1864407 7,85-99
+docs/guide/repositories.md
+  s_efd70dffe76476::t_87912cc1864407 25-26
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cf4fb6dc212d1e2cb128b358cefa8a219b2ed0a4",
+  "prompts": {},
+  "sessions": {
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
