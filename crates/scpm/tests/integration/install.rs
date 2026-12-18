@@ -187,7 +187,13 @@ fn frozen_install_restores_into_an_empty_cache_without_poms() {
     let files: Vec<PathBuf> = walk(empty.path());
     assert!(files.iter().any(|f| f.ends_with("guava-33.4.0-jre.jar")));
     assert!(!files.iter().any(|f| f.extension().is_some_and(|e| e == "pom")), "no POMs: {files:?}");
-    assert!(!files.iter().any(|f| f.to_string_lossy().ends_with(".part") || f.to_string_lossy().ends_with(".lock")));
+    // Rustier keeps the cache-wide structure lock on a stable inode between processes.
+    let structure_lock = empty.path().join(".structure.lock");
+    for file in &files {
+        if file != &structure_lock {
+            assert!(!file.extension().is_some_and(|e| e == "part" || e == "lock"), "leftover transfer file: {file:?}");
+        }
+    }
 
     // coursier can use (and extend) a cache that scpm populated.
     let ok = StdCommand::new("cs")
@@ -1601,31 +1607,6 @@ fn unknown_system_flag_is_a_usage_error() {
     assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("unknown system `linux-amd64`"));
 }
 
-#[cfg(unix)]
-struct RestoreMode(PathBuf, u32);
-
-#[cfg(unix)]
-impl Drop for RestoreMode {
-    fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(self.1));
-    }
-}
-
-#[cfg(unix)]
-fn make_unreadable(path: &Path) -> Option<RestoreMode> {
-    use std::os::unix::fs::PermissionsExt;
-    let prev = fs::metadata(path).ok()?.permissions().mode();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o000)).ok()?;
-    let guard = RestoreMode(path.to_path_buf(), prev);
-    if fs::File::open(path).is_err() {
-        Some(guard)
-    } else {
-        drop(guard);
-        None
-    }
-}
-
 #[test]
 fn classpath_keeps_the_installed_projection_when_another_writer_replaces_the_lock_during_restore() {
     let ws = tempfile::tempdir().unwrap();
@@ -1682,9 +1663,9 @@ fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
     let main_reqs = main.count(HELLO_JAR_PATH);
     let acme_reqs = acme.count(HELLO_JAR_PATH);
 
-    // Second frozen restore and `classpath` must not open/read the cached fallback jar.
-    #[cfg(unix)]
-    let _guard = make_unreadable(&jar);
+    // Both commands and a fresh BSP process must reuse the fallback without
+    // contacting either server. chmod changes ctime and invalidates Rustier’s
+    // verdict, so test reuse of the actual verification evidence separately.
     let second = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
     assert_eq!(
         (&second["fetch"]["present"], &second["fetch"]["downloaded"]),
@@ -1696,8 +1677,6 @@ fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
     crate::bsp::assert_cached_classpath(ws.path(), cache.path(), &jar);
     assert_eq!(main.count(HELLO_JAR_PATH), main_reqs);
     assert_eq!(acme.count(HELLO_JAR_PATH), acme_reqs);
-    #[cfg(unix)]
-    drop(_guard);
 
     // Modifying the fallback copy (same size, newer mtime) invalidates the verdict and repairs it.
     let t0 = fs::metadata(&jar).unwrap().modified().unwrap();
@@ -1731,13 +1710,13 @@ fn fallback_copy_verdict_is_cached_and_repaired_on_change_or_verify() {
     assert_eq!(main.count(HELLO_JAR_PATH), main_before_verify + 1, "corrupt fallback copy did not displace hint");
     assert_eq!(fs::read(&jar).unwrap(), b"hello jar");
 
-    // Subsequent restore skips reading the repaired fallback copy again.
-    #[cfg(unix)]
-    let _guard = make_unreadable(&jar);
+    // The repaired copy must also restore without another download.
+    let requests = (main.count(HELLO_JAR_PATH), acme.count(HELLO_JAR_PATH));
     let after = json_install_no_boot(ws.path(), cache.path(), &["--frozen"]);
     assert_eq!(
         (&after["fetch"]["present"], &after["fetch"]["downloaded"]),
         (&serde_json::json!(1), &serde_json::json!(0)),
         "{after}"
     );
+    assert_eq!(requests, (main.count(HELLO_JAR_PATH), acme.count(HELLO_JAR_PATH)));
 }

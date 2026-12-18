@@ -279,11 +279,27 @@ pub struct ArtifactPaths<'a> {
 
 impl<'a> ArtifactPaths<'a> {
     pub fn new(ws: &'a Workspace, lock: &'a ProjectedLock, cache: &Path) -> Result<Self, InstallError> {
-        let (repos, _) = repositories(ws)?;
+        let (repos, machine) = repositories(ws)?;
         let keys = lock.referenced_artifacts().into_iter().map(str::to_owned).collect();
-        // Repository warnings are already reported during installation.
-        let items = fetch_items_of(|k| lock.artifact(k), &keys, &repos, cache, false, &mut Vec::new())?;
-        let files = items.into_iter().map(|i| (i.key, i.dest)).collect();
+        let mut files = HashMap::new();
+        if crate::resolver::replay::supported(machine, &repos, &keys) {
+            let report = crate::resolver::replay::restore(
+                &keys,
+                |k| lock.artifact(k),
+                machine,
+                &repos,
+                cache,
+                crate::resolver::replay::Mode::Lookup,
+            )?;
+            files.extend(report.paths);
+        }
+        // Metadata-only commands may need a projected path for a file that
+        // has not been downloaded yet. A lookup must never initiate a fetch.
+        let missing = keys.into_iter().filter(|k| !files.contains_key(k)).collect::<BTreeSet<_>>();
+        if !missing.is_empty() {
+            let items = fetch_items_of(|k| lock.artifact(k), &missing, &repos, cache, false, &mut Vec::new())?;
+            files.extend(items.into_iter().map(|i| (i.key, i.dest)));
+        }
         Ok(Self { root: &ws.root, lock, files })
     }
 

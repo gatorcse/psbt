@@ -116,6 +116,21 @@ pub fn artifact_key(coord: &str, file: &Path) -> Option<String> {
 /// `None` for a malformed key, including components that would navigate paths (empty, `.`,
 /// `..`, or containing `/` or `\`), since lock keys become cache paths.
 pub fn maven_path(key: &str) -> Option<String> {
+    let MavenParts { group, artifact, version, classifier, ext } = maven_parts(key)?;
+    let suffix = classifier.map(|c| format!("-{c}")).unwrap_or_default();
+    Some(format!("{}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}", group.replace('.', "/")))
+}
+
+/// Validated components of a v1 Maven lock key.
+pub struct MavenParts<'a> {
+    pub group: &'a str,
+    pub artifact: &'a str,
+    pub version: &'a str,
+    pub classifier: Option<&'a str>,
+    pub ext: &'a str,
+}
+
+pub fn maven_parts(key: &str) -> Option<MavenParts<'_>> {
     let (coords, ext) = match key.split_once('@') {
         Some((c, e)) => (c, e),
         None => (key, "jar"),
@@ -130,8 +145,7 @@ pub fn maven_path(key: &str) -> Option<String> {
     if !(group.split('.').all(safe) && [artifact, version, ext].into_iter().chain(classifier).all(safe)) {
         return None;
     }
-    let suffix = classifier.map(|c| format!("-{c}")).unwrap_or_default();
-    Some(format!("{}/{artifact}/{version}/{artifact}-{version}{suffix}.{ext}", group.replace('.', "/")))
+    Some(MavenParts { group, artifact, version, classifier, ext })
 }
 
 #[cfg(test)]
