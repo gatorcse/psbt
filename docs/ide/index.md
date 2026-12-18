@@ -29,4 +29,4 @@ Whenever you run a non-frozen `scpm install` (or a local `compile`, `test`, or `
 
 ## AI Agents & MCP
 
-`scpm mcp` runs a Model Context Protocol (MCP) server over stdio with 9 compact read/build tools (`compile`, `test`, `diagnostics`, `ls`, `graph`, `config`, `install`, `why`, `classpath`) and 2 workspace/run resources. See [AI Agents & MCP](/ide/mcp).
+`scpm mcp` serves build, test, inspection and dependency management tools over stdio. See [AI Agents & MCP](/ide/mcp#tools) for the full tool reference and workspace resources.

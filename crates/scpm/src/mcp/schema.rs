@@ -155,6 +155,50 @@ pub(super) fn tools() -> Value {
 mod tests {
     use super::*;
 
+    // Compare the public tools/list schema directly, without a workspace, worker or network.
+    #[test]
+    fn mcp_reference_matches_published_tools_and_inputs() {
+        let reference = include_str!("../../../../docs/ide/mcp.md").replace("\r\n", "\n");
+        let table = reference.split_once("## Tools\n").unwrap().1.split("\n##").next().unwrap();
+        let mut rows = std::collections::BTreeMap::new();
+        for line in table.lines().filter(|line| line.starts_with("| `")) {
+            // Enum alternatives contain escaped pipes. Only spaced pipes separate cells.
+            let mut cells = line.strip_prefix("| ").unwrap().split(" | ");
+            let name = cells.next().unwrap().trim_matches('`');
+            let mut inputs = cells.next().unwrap().split(", ").collect::<Vec<_>>();
+            inputs.sort_unstable();
+            assert!(rows.insert(name, inputs).is_none(), "duplicate MCP tool {name}");
+        }
+        for tool in tools().as_array().unwrap() {
+            let name = tool["name"].as_str().unwrap();
+            let actual = rows.remove(name).unwrap_or_else(|| panic!("document {name} in docs/ide/mcp.md"));
+            let schema = &tool["inputSchema"];
+            let mut expected = Vec::new();
+            for (key, prop) in schema["properties"].as_object().unwrap() {
+                let required = schema["required"].as_array().unwrap().iter().any(|v| v == key);
+                let ty = if let Some(values) = prop["enum"].as_array() {
+                    values.iter().map(|v| v.as_str().unwrap()).collect::<Vec<_>>().join("\\|")
+                } else if prop["type"] == "array" {
+                    format!("{}[]", prop["items"]["type"].as_str().unwrap())
+                } else {
+                    prop["type"].as_str().unwrap().to_owned()
+                };
+                let optional = if required { "" } else { "?" };
+                let mut input = format!("`{key}{optional}: {ty}`");
+                if required {
+                    input.push_str(" (required)");
+                }
+                if let (Some(min), Some(max)) = (prop["minimum"].as_i64(), prop["maximum"].as_i64()) {
+                    input.push_str(&format!(" ({min}–{max})"));
+                }
+                expected.push(input);
+            }
+            expected.sort_unstable();
+            assert_eq!(actual, expected, "update {name} inputs in docs/ide/mcp.md");
+        }
+        assert!(rows.is_empty(), "obsolete MCP tools in docs/ide/mcp.md: {rows:?}");
+    }
+
     #[test]
     fn test_tool_schema_bounds_suite_parallelism() {
         let all = tools();
