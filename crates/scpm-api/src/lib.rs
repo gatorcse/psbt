@@ -1,5 +1,6 @@
 //! Application operations shared by scpm frontends.
 
+pub mod build;
 mod diagnostics;
 mod install;
 mod prepare;

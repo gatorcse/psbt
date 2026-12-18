@@ -4,12 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
-use scpm_api::{BuildPlan, BuildRequest, CommandError, compile_error};
-use scpm_build::compile;
-use scpm_build::report::{Event, TaskStatus};
-use scpm_build::session::BuildSession;
-use scpm_build::testing::{self, CancelToken};
-use scpm_build::toolchain::Toolchain;
+use scpm_api::build::{self, CancelToken, Event, Execution, Operation, TaskStatus, TestRequest};
 use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ClasspathKind;
@@ -28,9 +23,9 @@ fn add_build_messages(doc: &mut Value, warnings: &[String], test_dep_notice: Opt
     }
 }
 
-impl From<scpm_api::PreparationError> for ToolError {
-    fn from(failure: scpm_api::PreparationError) -> Self {
-        let error = CommandError::from(failure.error);
+impl From<build::Failure> for ToolError {
+    fn from(failure: build::Failure) -> Self {
+        let error = *failure.error;
         let mut doc = json!({"error": error});
         add_build_messages(&mut doc, &failure.warnings, failure.test_dep_notice);
         ToolError { partial: Some(doc), ..error.into() }
@@ -53,7 +48,7 @@ impl Server {
             "graph" => self.graph(&args),
             "config" => self.config(&args),
             "install" => self.install(&args),
-            "compile" => self.compile(&args, progress, cancelled),
+            "compile" => self.compile(&args, progress, cancelled, test_cancel),
             "test" => self.test(&args, progress, cancelled, test_cancel),
             "diagnostics" => self.diagnostics(&args),
             "why" => self.why(&args),
@@ -125,57 +120,48 @@ impl Server {
         Ok(serde_json::to_value(report.summary)?)
     }
 
-    /// Runs `body` with a quiet reporter and the shared worker, returning the compact summary.
-    fn build<F>(
+    fn build(
         &self,
         args: &Value,
-        request: BuildRequest,
+        operation: Operation,
         progress: Progress,
         cancelled: &AtomicBool,
-        body: F,
-    ) -> Result<Value, ToolError>
-    where
-        F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &mut BuildSession) -> Result<bool, CommandError>,
-    {
-        let plan = BuildPlan::select(&self.start, &string_array(args, "targets"), request)?;
-        let build = plan.prepare(Some(cancelled))?;
-        let summary = &build.install.summary;
-        let Some(mut session) =
-            BuildSession::shared(plan.root(), request.command(), &self.slot, cancelled).map_err(compile_error)?
-        else {
-            // The protocol suppresses responses to cancelled requests.
-            return Err(CommandError::new("cancelled").into());
-        };
-        let reporter = session.reporter();
-        if let Some((token, cancelled)) = progress {
-            let out = self.out.clone();
-            let done = AtomicU64::new(0);
-            reporter.set_listener(move |event| {
-                // No progress for a cancelled request: the client has already moved on.
-                if cancelled.load(Ordering::SeqCst) {
-                    return;
-                }
-                if let Event::TaskEnd { task, status, .. } = event {
-                    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    let status = serde_json::to_value(status).unwrap_or_default();
-                    let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
-                        "progressToken": token, "progress": n, "message": format!("{task}: {}", status.as_str().unwrap_or("")),
-                    }});
-                    send_message(&out, &msg);
-                }
-            });
-        }
-        for w in &summary.warnings {
-            reporter.emit(Event::Log { task: "workspace".into(), level: "warn".into(), message: w.clone() });
-        }
-        let result = Toolchain::new(build.workspace, &build.lock)
-            .map_err(compile_error)
-            .and_then(|tc| body(&tc, build.graph, build.selected, &mut session));
-        let outcome = session.finish(result);
+        cancel: &CancelToken,
+    ) -> Result<Value, ToolError> {
+        let mut execution = Execution::shared(&self.slot, cancelled, cancel);
+        execution.waiting = scpm_fs::fs_util::print_lock_wait;
+        execution.no_match_message = "no tests matched `suites` / `tests`";
+        let out = self.out.clone();
+        let done = AtomicU64::new(0);
+        execution.progress = Some(Box::new(move |event| {
+            // Server warnings must reach stderr even without a client progress token.
+            if let Event::Log { task, level, message } = event
+                && task == "workspace"
+                && level == "warn"
+            {
+                eprintln!("warning: {message}");
+            }
+            let Some((token, cancelled)) = &progress else { return };
+            if cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            if let Event::TaskEnd { task, status, .. } = event {
+                let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+                let status = serde_json::to_value(status).unwrap_or_default();
+                let msg = json!({"jsonrpc": "2.0", "method": "notifications/progress", "params": {
+                    "progressToken": token, "progress": n, "message": format!("{task}: {}", status.as_str().unwrap_or("")),
+                }});
+                send_message(&out, &msg);
+            }
+        }));
+        let report = build::execute(&self.start, &string_array(args, "targets"), operation, execution)?;
+        let outcome = report.outcome;
         let mut doc = compact(outcome.summary(), max_items(args));
-        add_build_messages(&mut doc, &summary.warnings, build.test_dep_notice);
-        if !summary.notices.is_empty() {
-            doc["notices"] = json!(summary.notices);
+        if let Some(install) = report.install {
+            add_build_messages(&mut doc, &install.summary.warnings, report.test_dep_notice);
+            if !install.summary.notices.is_empty() {
+                doc["notices"] = json!(install.summary.notices);
+            }
         }
         match outcome.result {
             Ok(_) => Ok(doc),
@@ -183,13 +169,15 @@ impl Server {
         }
     }
 
-    fn compile(&self, args: &Value, progress: Progress, cancelled: &AtomicBool) -> Result<Value, ToolError> {
+    fn compile(
+        &self,
+        args: &Value,
+        progress: Progress,
+        cancelled: &AtomicBool,
+        cancel: &CancelToken,
+    ) -> Result<Value, ToolError> {
         let tests = args["tests"].as_bool().unwrap_or(false);
-        let request = BuildRequest::Compile { tests, frozen: false };
-        self.build(args, request, progress, cancelled, |tc, graph, selected, session| {
-            compile::compile(tc, graph, selected, compile::Scope { tests, runtime: false }, &session.worker(tc))
-                .map_err(compile_error)
-        })
+        self.build(args, Operation::Compile { tests, frozen: false }, progress, cancelled, cancel)
     }
 
     fn test(
@@ -199,39 +187,15 @@ impl Server {
         cancelled: &AtomicBool,
         cancel: &CancelToken,
     ) -> Result<Value, ToolError> {
-        let suites = string_array(args, "suites");
-        let tests = string_array(args, "tests");
-        let suite_parallelism = match args.get("suiteParallelism").and_then(Value::as_u64) {
-            Some(0) => return Err(ToolError::usage("`suiteParallelism` must be at least 1")),
-            Some(n) if n > i32::MAX as u64 => {
-                return Err(ToolError::usage(format!("`suiteParallelism` must be at most {}", i32::MAX)));
-            }
-            Some(n) => Some(n as u32),
-            None => None,
-        };
-        let opts = testing::TestOptions {
-            filters: suites,
-            test_names: tests,
+        let request = TestRequest {
+            suites: string_array(args, "suites"),
+            tests: string_array(args, "tests"),
             framework_args: string_array(args, "frameworkArgs"),
-            suite_parallelism,
-            timeout: Some(std::time::Duration::from_secs(
-                args["timeoutSeconds"].as_u64().unwrap_or(testing::DEFAULT_TEST_TIMEOUT_SECS),
-            ))
-            .filter(|d| !d.is_zero()),
+            suite_parallelism: args.get("suiteParallelism").and_then(Value::as_u64),
+            timeout_seconds: args["timeoutSeconds"].as_u64(),
             ..Default::default()
         };
-        let request = BuildRequest::Test { preview: false, frozen: false };
-        self.build(args, request, progress, cancelled, |tc, graph, selected, session| match testing::compile_and_test(
-            tc, graph, selected, &opts, session, cancel, None,
-        )
-        .map_err(compile_error)?
-        {
-            testing::CompileAndTestOutcome::Passed | testing::CompileAndTestOutcome::NoTests => Ok(true),
-            testing::CompileAndTestOutcome::Failed => Ok(false),
-            testing::CompileAndTestOutcome::NoFilteredMatch => {
-                Err(CommandError::new("no tests matched `suites` / `tests`"))
-            }
-        })
+        self.build(args, Operation::Test(request), progress, cancelled, cancel)
     }
 
     /// Current diagnostics of every compiled task (persisted per task), ranked and paged.

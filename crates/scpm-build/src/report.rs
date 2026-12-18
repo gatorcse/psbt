@@ -351,6 +351,12 @@ impl Reporter {
             Event::TestCase(t) => state.tests.push(t.clone()),
             // Output of parallel tasks is buffered per task and printed together when the task
             // ends, so it doesn't interleave.
+            Event::Log { task, level, message } if task == "workspace" && level == "warn" => {
+                // Workspace messages have no TaskEnd to flush a task buffer.
+                if self.mode != Mode::Quiet {
+                    eprintln!("warning: {message}");
+                }
+            }
             Event::Log { task, message, .. } => {
                 if self.prints_text() {
                     let line = if self.color { message.clone() } else { plain_text(message) };

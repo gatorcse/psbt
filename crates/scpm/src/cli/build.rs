@@ -3,150 +3,93 @@
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
-use scpm_api::{BuildPlan, BuildRequest, ErrorKind, PreparedBuild, compile_error};
+use scpm_api::build::Mode;
+use scpm_api::build::{self, Execution, Message, Operation, TestPreview, TestRequest};
+use scpm_api::compile_error;
 use scpm_build::compile;
-use scpm_build::report::{Mode, RunError};
-use scpm_build::session::{BuildOutcome, BuildSession};
+use scpm_build::session::BuildSession;
 use scpm_build::testing;
 use scpm_build::toolchain::Toolchain;
 use scpm_ide::ide;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
-use scpm_model::workspace::{self, Workspace};
+use scpm_model::workspace;
 
-fn preparation_error(failure: scpm_api::PreparationError, json: bool) -> RunError {
-    if !json && let Some(notice) = failure.test_dep_notice {
-        eprintln!("note: {notice}");
+fn show_messages(json: bool, message: Message<'_>) {
+    match message {
+        Message::Prepared { install, test_dep_notice } => {
+            if !json && let Some(notice) = test_dep_notice {
+                eprintln!("note: {notice}");
+            }
+            render::report_ensure(&install.summary);
+            render::report_updated(&install.refreshed);
+        }
+        Message::PreparationFailed { warnings, test_dep_notice } => {
+            if !json && let Some(notice) = test_dep_notice {
+                eprintln!("note: {notice}");
+            }
+            for warning in warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        Message::HelperNotice(notice) => eprintln!("note: {notice}"),
+        Message::NoTests => eprintln!("no test sources in the selected modules"),
     }
-    for warning in failure.warnings {
-        eprintln!("warning: {warning}");
-    }
-    RunError::from(failure.error)
 }
 
-fn build_plan(
+fn build_failure(json: bool, failure: build::Failure) -> Failure {
+    show_messages(
+        json,
+        Message::PreparationFailed { warnings: &failure.warnings, test_dep_notice: failure.test_dep_notice.as_deref() },
+    );
+    Failure::Report(*failure.error)
+}
+
+pub(super) fn execute(
     start: &Path,
-    filter: &[String],
-    targets: Vec<String>,
-    request: BuildRequest,
+    selectors: &[String],
     json: bool,
-) -> Result<BuildPlan, Failure> {
-    let mut selectors = filter.to_vec();
-    selectors.extend(targets);
-    BuildPlan::select(start, &selectors, request).map_err(|err| Failure::Report(preparation_error(err, json)))
-}
-
-fn prepare(plan: &BuildPlan, json: bool) -> Result<PreparedBuild<'_>, RunError> {
-    let build = plan.prepare(None).map_err(|err| preparation_error(err, json))?;
-    if !json && let Some(notice) = &build.test_dep_notice {
-        eprintln!("note: {notice}");
-    }
-    render::report_ensure(&build.install.summary);
-    render::report_updated(&build.install.refreshed);
-    Ok(build)
-}
-
-pub(super) fn compile(
-    start: &Path,
-    filter: &[String],
-    json: bool,
-    targets: Vec<String>,
-    tests: bool,
-    frozen: bool,
+    operation: Operation,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let plan = build_plan(start, filter, targets, BuildRequest::Compile { tests, frozen }, json)?;
-    let build = prepare(&plan, json).map_err(Failure::Report)?;
-    let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
-    let mut session = BuildSession::start(&ws.root, "compile", Mode::detect(json), use_daemon)?;
-    let result = Toolchain::new(ws, &lock).and_then(|tc| {
-        report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-        let scope = compile::Scope { tests, runtime: false };
-        compile::compile(&tc, graph, selected, scope, &session.worker(&tc))
-    });
-    reported_outcome(session.finish(result.map_err(compile_error)))
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn test(
-    start: &Path,
-    filter: &[String],
-    json: bool,
-    targets: Vec<String>,
-    suites: Vec<String>,
-    tests: Vec<String>,
-    suite_parallelism: Option<u32>,
-    timeout: Option<u64>,
-    jvm_opts: Vec<String>,
-    debug: Option<u16>,
-    print_command: bool,
-    frozen: bool,
-    framework_args: Vec<String>,
-    use_daemon: bool,
-) -> Result<(), Failure> {
-    let plan = build_plan(start, filter, targets, BuildRequest::Test { preview: print_command, frozen }, json)?;
-    let build = prepare(&plan, json).map_err(Failure::Report)?;
-    let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
-    let mut extra_jvm_options = jvm_opts;
-    if let Some(port) = debug {
-        extra_jvm_options.push(testing::jdwp_option(port));
-    }
-    let opts = testing::TestOptions {
-        filters: suites,
-        test_names: tests,
-        framework_args,
-        suite_parallelism,
-        timeout: test_timeout(timeout, debug.is_some()),
-        report_name: None,
-        extra_jvm_options,
-        debug: debug.is_some(),
-    };
-    if print_command {
-        return print_test_command(ws, graph, &lock, selected, &opts, json, use_daemon);
-    }
-    let mut session = BuildSession::start(&ws.root, "test", Mode::detect(json), use_daemon)?;
-    let result = compile_and_test(ws, graph, &lock, selected, &opts, &mut session);
-    reported_outcome(session.finish(result))
-}
-
-fn reported_outcome(outcome: BuildOutcome) -> Result<(), Failure> {
-    outcome.render();
-    match outcome.result {
+    let show = |message: Message<'_>| show_messages(json, message);
+    let mut execution = Execution::standalone(Mode::detect(json), use_daemon);
+    execution.messages = Some(&show);
+    execution.waiting = scpm_fs::fs_util::print_lock_wait;
+    execution.no_match_message = "no tests matched --suite / --test";
+    let report = build::execute(start, selectors, operation, execution).map_err(|e| build_failure(json, e))?;
+    report.outcome.render();
+    match report.outcome.result {
         Err(error) => Err(Failure::Exit(super::error_exit(error.kind))),
         Ok(false) => Err(Failure::Silent),
         Ok(true) => Ok(()),
     }
 }
 
-pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> Result<(), Failure> {
-    // A foreground worker, as design §3.2 has it for CI, whether or not the CI system sets
-    // `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would idle on
-    // after the build.
-    let use_daemon = false;
-    let plan = build_plan(start, filter, Vec::new(), BuildRequest::Ci, json)?;
-    let started = std::time::Instant::now();
-    // Config / credential errors exit 2 directly. Other failures belong to the run's single summary.
-    let installed = match prepare(&plan, json) {
-        Err(error) if error.kind == ErrorKind::Config => return Err(Failure::Report(error)),
-        result => result,
-    };
-    let mut session = BuildSession::start(plan.root(), "ci", Mode::detect(json), use_daemon)?;
-    session.include_setup_since(started);
-    let opts =
-        testing::TestOptions { timeout: (timeout > 0).then(|| Duration::from_secs(timeout)), ..Default::default() };
-    let result = match installed {
-        Ok(build) => compile_and_test(build.workspace, build.graph, &build.lock, build.selected, &opts, &mut session),
-        Err(err) => {
-            // As a run that gets as far as testing does: no report is left from before.
-            testing::clear_reports_of(plan.root(), plan.selected().iter().map(String::as_str));
-            Err(err)
+pub(super) fn preview_test(
+    start: &Path,
+    selectors: &[String],
+    json: bool,
+    test: TestRequest,
+    use_daemon: bool,
+) -> Result<(), Failure> {
+    let show = |message: Message<'_>| show_messages(json, message);
+    let mut execution = Execution::standalone(Mode::Text, use_daemon);
+    execution.messages = Some(&show);
+    execution.waiting = scpm_fs::fs_util::print_lock_wait;
+    match build::preview_test(start, selectors, test, execution).map_err(|e| build_failure(json, e))? {
+        TestPreview::Ready { namespace, command, stdin } => {
+            render::print_launch_command(json, &namespace, "test", &command, Some(&stdin))
         }
-    };
-    reported_outcome(session.finish(result))
+        TestPreview::CompilationFailed(outcome) => {
+            if json {
+                render::print_json(&outcome.summary())?;
+            }
+            Err(Failure::Silent)
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -481,15 +424,6 @@ pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Resu
     }
 }
 
-fn test_timeout(explicit: Option<u64>, debug: bool) -> Option<Duration> {
-    match explicit {
-        Some(0) => None,
-        Some(secs) => Some(Duration::from_secs(secs)),
-        None if debug => None,
-        None => Some(Duration::from_secs(testing::DEFAULT_TEST_TIMEOUT_SECS)),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn compile_variant_for_launch(
     tc: &Toolchain,
@@ -516,78 +450,6 @@ fn compile_variant_for_launch(
             Err(Failure::Silent)
         }
         Err(error) => Err(Failure::Report(error)),
-    }
-}
-
-fn print_test_command(
-    ws: &Workspace,
-    graph: &Graph,
-    lock: &ProjectedLock,
-    selected: &BTreeSet<String>,
-    opts: &testing::TestOptions,
-    json: bool,
-    use_daemon: bool,
-) -> Result<(), Failure> {
-    let tc = Toolchain::new(ws, lock)?;
-    let variants = testing::with_tests(&tc, selected)?;
-    let [v] = variants.as_slice() else {
-        if variants.is_empty() {
-            return Err(Failure::command("no test sources in the selected modules".into()));
-        }
-        let ids: Vec<&str> = variants.iter().map(|v| v.id.as_str()).collect();
-        return Err(Failure::usage(format!(
-            "`--print-command` matches {} test variants; name one: {}",
-            ids.len(),
-            ids.join(", ")
-        )));
-    };
-    let runner_cp = testing::runner_classpath(&tc)?;
-    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
-    compile_variant_for_launch(
-        &tc,
-        graph,
-        &v.id,
-        compile::Scope { tests: true, runtime: true },
-        "test",
-        json,
-        use_daemon,
-    )?;
-    let plan = testing::TestLaunchPlan::new(&tc, v, &runner_cp, opts)?;
-    let namespace = format!("{}:test", v.id);
-    render::print_launch_command(json, &namespace, "test", &plan.command()?, Some(&plan.request_line()?))
-}
-
-/// `scpm test` and `scpm ci` after the install: compiles `selected` with test sources (and the
-/// runtime classpath), then runs the tests of those that have any (JUnit reports included).
-/// Returns whether everything passed, and an error for the summary that isn't a task result.
-fn compile_and_test(
-    ws: &Workspace,
-    graph: &Graph,
-    lock: &ProjectedLock,
-    selected: &BTreeSet<String>,
-    opts: &testing::TestOptions,
-    session: &mut BuildSession,
-) -> Result<bool, RunError> {
-    let tc = match Toolchain::new(ws, lock) {
-        Ok(tc) => tc,
-        Err(e) => {
-            // Toolchain setup failed (e.g., missing JDK); clear stale reports before returning.
-            // On the normal path, `testing::compile_and_test` clears them first.
-            testing::clear_reports_of(&ws.root, selected.iter().map(String::as_str));
-            return Err(compile_error(e));
-        }
-    };
-    let cancel = testing::CancelToken::new();
-    match testing::compile_and_test(&tc, graph, selected, opts, session, &cancel, Some(report_helper_notice))
-        .map_err(compile_error)?
-    {
-        testing::CompileAndTestOutcome::Passed => Ok(true),
-        testing::CompileAndTestOutcome::Failed => Ok(false),
-        testing::CompileAndTestOutcome::NoTests => {
-            eprintln!("no test sources in the selected modules");
-            Ok(true)
-        }
-        testing::CompileAndTestOutcome::NoFilteredMatch => Err(RunError::new("no tests matched --suite / --test")),
     }
 }
 

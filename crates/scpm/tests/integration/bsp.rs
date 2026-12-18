@@ -837,6 +837,14 @@ fn runs_tests_and_cancels_them() {
     assert_eq!(c.response(id)["error"]["code"], -32800);
     let r = c.ok("buildTarget/compile", json!({"targets": [t_app]}));
     assert_eq!(r["statusCode"], 1);
+    // A selected module whose final test disappeared must not leave either report behind.
+    fs::remove_dir_all(ws.path().join("modules/app/src/test")).unwrap();
+    fs::create_dir_all(&reports_dir).unwrap();
+    fs::write(reports_dir.join("junit.xml"), "old report").unwrap();
+    fs::write(reports_dir.join("junit-2.xml"), "old suite report").unwrap();
+    let r = c.ok("buildTarget/test", json!({"targets": [t_app]}));
+    assert_eq!(r["statusCode"], 1, "{r}");
+    assert!(!reports_dir.exists(), "stale JUnit files survived removal of the last test");
     c.shutdown();
 }
 

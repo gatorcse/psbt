@@ -124,6 +124,31 @@ pub enum CompileAndTestOutcome {
     NoFilteredMatch,
 }
 
+/// Prepared once for the whole selection, before compiling or running the
+/// first suite. Repeated per-suite runs must keep each other's reports.
+pub struct PreparedTests<'a> {
+    pub variants: Vec<&'a Variant>,
+    pub runner_cp: Vec<PathBuf>,
+}
+
+pub fn prepare_tests<'a>(
+    tc: &'a Toolchain,
+    selected: &BTreeSet<String>,
+    reporter: &Reporter,
+    on_helper: impl Fn(scpm_jvm::helpers::Helper),
+) -> Result<PreparedTests<'a>, CompileError> {
+    // Include targets whose last test disappeared, even if discovery fails.
+    clear_reports_of(&tc.ws.root, selected.iter().map(String::as_str), reporter);
+    let variants = with_tests(tc, selected)?;
+    let runner_cp = if variants.is_empty() {
+        Vec::new()
+    } else {
+        on_helper(scpm_jvm::helpers::Helper::TestRunner);
+        runner_classpath(tc)?
+    };
+    Ok(PreparedTests { variants, runner_cp })
+}
+
 /// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
 ///
 /// Clears stale JUnit reports for `selected` before compiling so any subsequent failure leaves
@@ -135,23 +160,11 @@ pub fn compile_and_test(
     opts: &TestOptions,
     session: &mut BuildSession<'_>,
     cancel: &CancelToken,
-    on_helper: Option<fn(scpm_jvm::helpers::Helper)>,
+    on_helper: impl Fn(scpm_jvm::helpers::Helper),
 ) -> Result<CompileAndTestOutcome, CompileError> {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
-    clear_reports_of(&tc.ws.root, selected.iter().map(String::as_str));
-    let variants = with_tests(tc, selected)?;
-    // Check the runner before compiling anything.
-    let runner_cp = if variants.is_empty() {
-        Vec::new()
-    } else {
-        if let Some(notify) = on_helper {
-            notify(scpm_jvm::helpers::Helper::TestRunner);
-        }
-        runner_classpath(tc)?
-    };
-    if let Some(notify) = on_helper {
-        notify(scpm_jvm::helpers::Helper::CompileWorker);
-    }
+    let PreparedTests { variants, runner_cp } = prepare_tests(tc, selected, session.reporter(), &on_helper)?;
+    on_helper(scpm_jvm::helpers::Helper::CompileWorker);
     let scope = compile::Scope { tests: true, runtime: true };
     let compiled = compile::compile(tc, graph, selected, scope, &session.worker(tc))?;
     if !compiled {
@@ -191,22 +204,17 @@ pub fn with_tests<'a>(tc: &'a Toolchain, targets: &BTreeSet<String>) -> Result<V
     Ok(found)
 }
 
-/// Removes old JUnit reports of `variants`, so a run that fails before tests start (e.g. a
-/// compile error) can't leave a stale passing report for CI to pick up.
-pub fn clear_reports(tc: &Toolchain, variants: &[&Variant]) {
-    clear_reports_of(&tc.ws.root, variants.iter().map(|v| v.id.as_str()));
-}
-
-/// [`clear_reports`] by variant id, for a run that may fail before it has a toolchain (a stale
-/// lock, no JDK), so a report collector never mistakes the last run's reports for this one's.
-/// A report that can't be removed is a warning: the run goes on, but CI may collect it.
-pub fn clear_reports_of<'a>(root: &Path, ids: impl IntoIterator<Item = &'a str>) {
+/// Remove old reports under the output lock, including on failures before
+/// a test run has a toolchain. Surface cleanup failures through the reporter.
+pub fn clear_reports_of<'a>(root: &Path, ids: impl IntoIterator<Item = &'a str>, reporter: &Reporter) {
     for id in ids {
         let dir = VariantOut::new(root, id).test_reports();
         match fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                eprintln!("warning: could not remove the old test reports in {}: {e}", dir.display())
-            }
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => reporter.emit(Event::Log {
+                task: "workspace".into(),
+                level: "warn".into(),
+                message: format!("could not remove the old test reports in {}: {e}", dir.display()),
+            }),
             _ => {}
         }
     }

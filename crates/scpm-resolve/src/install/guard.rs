@@ -25,6 +25,15 @@ pub struct InstallGuard {
 impl InstallGuard {
     /// Lock before validating a dependency edit. Only cancellable callers need to poll.
     pub fn acquire(root: &Path, cancel: Option<&AtomicBool>) -> Result<Self, InstallError> {
+        Self::acquire_with_wait(root, cancel, scpm_fs::fs_util::print_lock_wait)
+    }
+
+    /// Notify the caller on the first contention, without imposing terminal output.
+    pub fn acquire_with_wait(
+        root: &Path,
+        cancel: Option<&AtomicBool>,
+        waiting_message: fn(&str),
+    ) -> Result<Self, InstallError> {
         let dir = root.join(".scpm");
         std::fs::create_dir_all(&dir).map_err(|source| LockError::Write { path: dir.clone(), source })?;
         let path = dir.join("install.lock");
@@ -45,7 +54,9 @@ impl InstallGuard {
                 Ok(()) => return Ok(Self { root: root.to_owned(), _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if !waiting {
-                        eprintln!("waiting for another scpm install or dependency edit in this workspace to finish…");
+                        waiting_message(
+                            "waiting for another scpm install or dependency edit in this workspace to finish…",
+                        );
                         waiting = true;
                     }
                     if cancel.is_some() {

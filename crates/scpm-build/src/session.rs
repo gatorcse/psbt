@@ -31,7 +31,18 @@ pub struct BuildSession<'a> {
 impl<'a> BuildSession<'a> {
     /// Standalone command. The worker connection lasts for the compile phase only.
     pub fn start(root: &Path, command: &'a str, mode: Mode, use_daemon: bool) -> Result<Self, CompileError> {
-        let guard = compile::workspace_lock(root)?;
+        Self::start_with_wait(root, command, mode, use_daemon, scpm_fs::fs_util::print_lock_wait)
+    }
+
+    pub fn start_with_wait(
+        root: &Path,
+        command: &'a str,
+        mode: Mode,
+        use_daemon: bool,
+        waiting: fn(&str),
+    ) -> Result<Self, CompileError> {
+        let guard =
+            compile::workspace_lock_with_wait(root, &AtomicBool::new(false), waiting)?.expect("never cancelled");
         Ok(Self::begin(root, command, mode, guard, Workers::OneShot { use_daemon }))
     }
 
@@ -43,7 +54,17 @@ impl<'a> BuildSession<'a> {
         slot: &'a WorkerSlot,
         cancelled: &'a AtomicBool,
     ) -> Result<Option<Self>, CompileError> {
-        let Some(guard) = compile::workspace_lock_unless(root, cancelled)? else {
+        Self::shared_with_wait(root, command, slot, cancelled, scpm_fs::fs_util::print_lock_wait)
+    }
+
+    pub fn shared_with_wait(
+        root: &Path,
+        command: &'a str,
+        slot: &'a WorkerSlot,
+        cancelled: &'a AtomicBool,
+        waiting: fn(&str),
+    ) -> Result<Option<Self>, CompileError> {
+        let Some(guard) = compile::workspace_lock_with_wait(root, cancelled, waiting)? else {
             return Ok(None);
         };
         if cancelled.load(Ordering::SeqCst) {

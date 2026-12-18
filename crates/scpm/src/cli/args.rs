@@ -142,7 +142,7 @@ pub(super) enum Command {
     /// a worker of its own, never the shared daemon, so nothing outlives the build.
     Ci {
         /// Kill a variant's test JVM after this many seconds (0: never).
-        #[arg(long, default_value_t = scpm_build::testing::DEFAULT_TEST_TIMEOUT_SECS)]
+        #[arg(long, default_value_t = scpm_api::build::DEFAULT_TEST_TIMEOUT_SECS)]
         timeout: u64,
     },
     /// Compile a module and run its main class with the remaining arguments. The program runs

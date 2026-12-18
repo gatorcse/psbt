@@ -39,6 +39,14 @@ pub fn workspace_lock(root: &Path) -> Result<File, CompileError> {
 
 /// [`workspace_lock`] that gives up (returning `None`) once `cancelled` is set.
 pub fn workspace_lock_unless(root: &Path, cancelled: &AtomicBool) -> Result<Option<File>, CompileError> {
+    workspace_lock_with_wait(root, cancelled, scpm_fs::fs_util::print_lock_wait)
+}
+
+pub(crate) fn workspace_lock_with_wait(
+    root: &Path,
+    cancelled: &AtomicBool,
+    waiting: fn(&str),
+) -> Result<Option<File>, CompileError> {
     let dir = OutLayout::root(root);
     fs::create_dir_all(&dir).map_err(|e| CompileError::Setup(format!("{}: {e}", dir.display())))?;
     let path = OutLayout::lock_file(root);
@@ -56,7 +64,7 @@ pub fn workspace_lock_unless(root: &Path, cancelled: &AtomicBool) -> Result<Opti
             Ok(false) if cancelled.load(Ordering::SeqCst) => return Ok(None),
             Ok(false) => {
                 if !warned {
-                    eprintln!("waiting for another scpm command in this workspace to finish…");
+                    waiting("waiting for another scpm command in this workspace to finish…");
                     warned = true;
                 }
                 std::thread::sleep(Duration::from_millis(100));
