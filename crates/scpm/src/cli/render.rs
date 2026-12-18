@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
-use indexmap::IndexMap;
 use serde::Serialize;
 
 use super::Failure;
@@ -61,26 +61,31 @@ pub(super) fn report_updated(files: &[String]) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn print_launch_command(
     json: bool,
     namespace: &str,
     kind: &'static str,
-    cwd: &Path,
-    program: &Path,
-    cmd_args: &[String],
-    env: &IndexMap<String, String>,
+    command: &Command,
     stdin: Option<&str>,
 ) -> Result<(), Failure> {
-    let env: BTreeMap<String, String> = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let cwd = match command.get_current_dir() {
+        Some(dir) => dir.to_path_buf(),
+        None => std::env::current_dir().map_err(|e| Failure::command(e.to_string()))?,
+    };
+    let program = PathBuf::from(command.get_program());
+    let cmd_args: Vec<String> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+    let env: BTreeMap<String, String> = command
+        .get_envs()
+        .filter_map(|(k, v)| Some((k.to_string_lossy().into_owned(), v?.to_string_lossy().into_owned())))
+        .collect();
     if json {
         print_json(&LaunchCommandJson {
             ok: true,
             namespace: namespace.to_string(),
             kind,
-            cwd: cwd.to_path_buf(),
-            program: program.to_path_buf(),
-            args: cmd_args.to_vec(),
+            cwd,
+            program,
+            args: cmd_args,
             env,
             stdin: stdin.map(|line| format!("{line}\n")),
             keep_stdin_open: stdin.map(|_| true),

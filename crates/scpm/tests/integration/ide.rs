@@ -11,6 +11,9 @@ use serde_json::Value;
 
 use crate::{fixture_lock, shared_daemon, support, test_cache};
 
+#[cfg(unix)]
+mod test_launch;
+
 /// A JDK for running compile/test/run fixture checks.
 fn java_available() -> bool {
     if scpm_jvm::worker::java().is_err() {
