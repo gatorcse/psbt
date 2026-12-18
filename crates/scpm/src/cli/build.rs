@@ -7,7 +7,7 @@ use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
 use scpm_api::build::Mode;
 use scpm_api::build::{self, Execution, Message, Operation, TestPreview, TestRequest};
-use scpm_api::{daemon, ide, launch, worktree};
+use scpm_api::{CommandError, daemon, ide, launch, worktree};
 
 fn show_messages(json: bool, message: Message<'_>) {
     match message {
@@ -100,7 +100,7 @@ pub(super) fn launch(
         launch::Outcome::Ready(launch) if preview => {
             render::print_launch_command(json, &launch.namespace, "main", &launch.command, None)
         }
-        launch::Outcome::Ready(launch) => match launch.exec_interactive().map_err(Failure::Report)? {
+        launch::Outcome::Ready(launch) => match exec_interactive(launch.command).map_err(Failure::Report)? {
             0 => Ok(()),
             code => Err(Failure::Exit(code.clamp(1, 255) as u8)),
         },
@@ -244,7 +244,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
                 render::print_json(&daemon::collect_snapshot())?;
                 Ok(())
             } else {
-                daemon::run_monitor(interval, once).map_err(Failure::Output)
+                super::monitor::run(interval, once).map_err(Failure::Output)
             }
         }
         DaemonAction::Serve { key, classpath, jvm_options } => {
@@ -255,8 +255,7 @@ pub(super) fn daemon(json: bool, action: DaemonAction) -> Result<(), Failure> {
 }
 
 pub(super) fn bsp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
-    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
+    report_server_notices();
     match scpm_bsp::serve(start, use_daemon) {
         Ok(0) => Ok(()),
         Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
@@ -265,8 +264,7 @@ pub(super) fn bsp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
 }
 
 pub(super) fn mcp(start: PathBuf, use_daemon: bool) -> Result<(), Failure> {
-    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-    report_helper_notice(scpm_jvm::helpers::Helper::TestRunner);
+    report_server_notices();
     crate::mcp::serve(start, use_daemon).map_err(|e| Failure::command(e.to_string()))?;
     Ok(())
 }
@@ -317,10 +315,23 @@ pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Resu
     }
 }
 
-fn report_helper_notice(helper: scpm_jvm::helpers::Helper) {
-    if let Ok(jars) = scpm_jvm::worker::helper_jars(helper)
-        && let Some(n) = jars.notice
+fn report_server_notices() {
+    for notice in build::server_helper_notices() {
+        eprintln!("note: {notice}");
+    }
+}
+
+// Replace the CLI on Unix so signals and exit status belong to the launched JVM.
+fn exec_interactive(mut command: std::process::Command) -> Result<i32, CommandError> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let failed = |error| CommandError::new(format!("cannot start {program}: {error}"));
+    #[cfg(unix)]
     {
-        eprintln!("note: {n}");
+        use std::os::unix::process::CommandExt;
+        Err(failed(command.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(command.status().map_err(failed)?.code().unwrap_or(1))
     }
 }

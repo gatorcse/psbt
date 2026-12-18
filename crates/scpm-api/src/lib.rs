@@ -20,7 +20,6 @@ pub use scpm_build::report::{Diagnostic, ErrorKind, Position, Range, RunError as
 
 pub use diagnostics::{DiagnosticsReport, DiagnosticsRequest, diagnostics};
 pub use install::{InstallError, InstallReport, InstallRequest, InstallSystems, install};
-pub use prepare::{BuildPlan, BuildRequest, PreparationError, PreparedBuild};
 pub use scpm_fs::with_lock_wait_listener;
 pub use scpm_ide::BSP_VERSION;
 pub use scpm_resolve::install::InstallSummary;

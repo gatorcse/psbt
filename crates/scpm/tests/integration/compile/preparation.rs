@@ -2,7 +2,7 @@
 
 use super::{Mcp, Path, StdCommand, Value, fs, test_cache};
 use crate::support;
-use scpm_api::{BuildPlan, BuildRequest, InstallError};
+use scpm_api::build::{self, Execution, Operation};
 use serde_json::json;
 
 fn command(root: &Path, ci: bool) -> StdCommand {
@@ -115,14 +115,16 @@ fn mismatched_jdk_precedes_missing_current_and_stale_lock_checks() {
             _ => assert!(!lock.exists()),
         }
         let before = fs::read(&lock).ok();
-        let plan = BuildPlan::select(root, &[], BuildRequest::Ci).unwrap();
-        let error = plan.prepare(None).unwrap_err().error;
-        assert!(matches!(error, InstallError::ProjectJdk { file: "scpm.yaml", .. }));
+        let ci = build::execute(root, &[], Operation::Ci { timeout_seconds: 0 }, Execution::default()).unwrap();
+        let error = ci.outcome.result.unwrap_err();
+        assert_eq!(error.kind, scpm_api::ErrorKind::Command);
+        assert_eq!(error.file.as_deref(), Some("scpm.yaml"));
+        assert!(error.message.contains("99"), "{error:?}");
         for tool in ["compile", "test"] {
             let (doc, _) = cli(root, &[tool, "--frozen"], 1);
             let server = mcp(root, true, tool, json!({}), true);
             for result in [doc, server] {
-                assert_eq!(support::error_message(&result, "command"), error.to_string(), "{state}: {result:#}");
+                assert_eq!(support::error_message(&result, "command"), error.message, "{state}: {result:#}");
             }
         }
         assert_eq!(fs::read(&lock).ok(), before);

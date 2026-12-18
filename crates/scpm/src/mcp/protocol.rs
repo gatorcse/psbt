@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Value, json};
 
 use scpm_api::build::CancelToken;
+use scpm_fs::json_rpc_error as error_reply;
 use scpm_fs::lock;
-use scpm_jvm::rpc::error_reply;
 
 use super::schema::{tools, validate};
 use super::{

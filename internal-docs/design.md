@@ -90,6 +90,8 @@ Other relevant prior art:
 
 ## 3. Architecture
 
+See [Application API](application-api.md) for the current crate boundaries, frontend operations and dependency checks.
+
 ```mermaid
 flowchart TB
     subgraph clients["Clients"]

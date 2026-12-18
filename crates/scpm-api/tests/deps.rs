@@ -1,5 +1,8 @@
 //! Exercise the public operations without a terminal, server, JDK or network.
 
+#[cfg(unix)]
+mod support;
+
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -102,9 +105,7 @@ fn testkit_no_install_preserves_module_discovery_warnings() {
     fs::write(root.join("scpm-workspace.yaml"), "modules: ['modules/*']\n").unwrap();
     fs::write(root.join("modules/core/scpm.yaml"), "scala: none\n").unwrap();
     fs::write(&helper, "class Helper {}\n").unwrap();
-    // A target component longer than NAME_MAX triggers a discovery warning
-    // without requiring special user permissions.
-    std::os::unix::fs::symlink("x".repeat(300), root.join("modules/unreadable")).unwrap();
+    support::unreadable_module(&root.join("modules"));
     let request = TestkitRequest {
         extraction: ExtractTestkitOptions { module: "core".into(), all: true, ..Default::default() },
         no_install: true,

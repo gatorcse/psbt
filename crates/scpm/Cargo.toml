@@ -14,10 +14,9 @@ doctest = false
 [dependencies]
 scpm-api.workspace = true
 scpm-bsp.workspace = true
-scpm-build.workspace = true
 scpm-fs.workspace = true
-scpm-jvm.workspace = true
 
+libc.workspace = true
 clap.workspace = true
 indexmap.workspace = true
 serde.workspace = true
@@ -26,7 +25,8 @@ serde_yaml_ng.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-libc.workspace = true
+scpm-build.workspace = true
+scpm-jvm.workspace = true
 scpm-ide.workspace = true
 scpm-model.workspace = true
 scpm-resolve.workspace = true

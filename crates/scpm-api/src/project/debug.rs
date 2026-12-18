@@ -157,17 +157,14 @@ pub fn plan<'a>(
     target: OutputTarget<'_>,
     request: Request,
 ) -> Result<Launch<'a>, LaunchError> {
-    let v = project.ws.variant(target.variant).ok_or_else(|| LaunchError::UnknownTarget(target.variant.into()))?;
+    let selected =
+        project.target(target.variant, target.test).ok_or_else(|| LaunchError::UnknownTarget(target.variant.into()))?;
+    let v = selected.variant;
     let main_class = if request.mode == Mode::Main {
         if target.test {
             return Err(LaunchError::TestTarget);
         }
-        Some(
-            request
-                .main_class
-                .or_else(|| v.main_class.clone())
-                .ok_or_else(|| LaunchError::MissingMain(v.id.clone()))?,
-        )
+        Some(selected.resolve_main(request.main_class).ok_or_else(|| LaunchError::MissingMain(v.id.clone()))?)
     } else {
         None
     };
@@ -175,11 +172,8 @@ pub fn plan<'a>(
     env.extend(request.env);
     let mut jvm_options = Vec::new();
     if request.mode != Mode::Attach {
-        // Clients may send back the inherited JVM options as a prefix.
-        if !request.jvm_options.starts_with(&v.jvm_options) {
-            jvm_options.extend(v.jvm_options.iter().cloned());
-        }
-        jvm_options.extend(request.jvm_options);
+        jvm_options.extend(v.jvm_options.iter().cloned());
+        jvm_options.extend(selected.additional_jvm_options(request.jvm_options));
     }
     let working_directory = request.working_directory.unwrap_or_else(|| {
         if request.mode == Mode::Test {

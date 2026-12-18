@@ -1,8 +1,8 @@
-//! Inspect and manage local compile daemons. Interactive monitoring is opt-in.
+//! Inspect and manage local compile daemons.
 
 use crate::CommandError;
 use scpm_jvm::daemon;
-pub use scpm_jvm::daemon::top::{TopSnapshot, collect_snapshot, run as run_monitor};
+pub use scpm_jvm::daemon::top::{TopSnapshot, collect_snapshot, render_table};
 pub use scpm_jvm::daemon::{ServeArgs, enabled, list, serve};
 use serde::Serialize;
 use std::path::{Path, PathBuf};

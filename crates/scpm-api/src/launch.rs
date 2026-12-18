@@ -49,25 +49,6 @@ pub struct Launch {
     pub command: Command,
 }
 
-impl Launch {
-    /// Hand the current terminal to this JVM. On Unix this replaces the calling
-    /// process, preserving signals and exit status. Embedders can instead spawn
-    /// the command with their own stdio configuration.
-    pub fn exec_interactive(mut self) -> Result<i32, CommandError> {
-        let program = self.command.get_program().to_string_lossy().into_owned();
-        let failed = |error| CommandError::new(format!("cannot start {program}: {error}"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            Err(failed(self.command.exec()))
-        }
-        #[cfg(not(unix))]
-        {
-            Ok(self.command.status().map_err(failed)?.code().unwrap_or(1))
-        }
-    }
-}
-
 pub(crate) fn jvm_options(mut options: Vec<String>, debug_port: Option<u16>) -> Vec<String> {
     if let Some(port) = debug_port {
         options.push(testing::jdwp_option(port));

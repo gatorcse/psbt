@@ -2417,14 +2417,16 @@ fn daemon_protocol_and_top_snapshots() {
     }
 
     // Invalid --interval returns usage exit 2.
-    let bad = Command::cargo_bin("scpm")
-        .unwrap()
-        .args(["daemon", "top", "--interval", "0"])
-        .env("SCPM_DAEMON_DIR", daemons.path())
-        .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
-        .output()
-        .unwrap();
-    assert_eq!(bad.status.code(), Some(2));
+    for value in ["0", "NaN", "inf"] {
+        let bad = Command::cargo_bin("scpm")
+            .unwrap()
+            .args(["daemon", "top", "--interval", value])
+            .env("SCPM_DAEMON_DIR", daemons.path())
+            .env("SCPM_DAEMON_FALLBACK_DIR", daemons.path())
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2), "{value}");
+    }
 }
 
 #[test]

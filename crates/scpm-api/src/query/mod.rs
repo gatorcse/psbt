@@ -15,9 +15,10 @@ use serde::Serialize;
 
 use crate::{CommandError, InstallError, InstallReport, check_system_name};
 
+pub(crate) use explain::explain as explain_workspace;
 pub use explain::{
     CredentialsInfo, Explanation, IgnoredSetting, MirrorInfo, ProxyInfo, RepoExplanation, SecretInfo, UserConfigInfo,
-    explain as explain_workspace, render as render_explanation,
+    render as render_explanation,
 };
 pub(crate) use output::clean;
 pub use output::{CleanOutcome, OutputTarget, cached_diagnostics};
