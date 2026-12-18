@@ -1,0 +1,29 @@
+crates/scpm-api/src/prepare.rs
+  s_efd70dffe76476::t_9746a1b7a9d3df 32-34,36-40,45,73,80-82,84,91,102-103,111
+  s_efd70dffe76476::t_a2f6e541517fde 35,83
+crates/scpm/src/mcp/tools.rs
+  s_efd70dffe76476::t_9746a1b7a9d3df 140-141
+crates/scpm-api/tests/install.rs
+  s_efd70dffe76476::t_9746a1b7a9d3df 10-11,13,16
+crates/scpm/src/cli/build.rs
+  s_efd70dffe76476::t_9746a1b7a9d3df 21-24,31-35,37,40,43-45,62-63,91-92,130,133
+  s_efd70dffe76476::t_1127d250a9e492 36
+crates/scpm/tests/integration/compile/preparation.rs
+  s_efd70dffe76476::t_9746a1b7a9d3df 118-119,163-178
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7b2caf20209eebf1769f937076269f87d6457187",
+  "prompts": {},
+  "sessions": {
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
