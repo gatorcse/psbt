@@ -790,6 +790,10 @@ fn renovate_preset_and_lock_fixup_action_parse() {
     let managers = renovate["customManagers"].as_array().unwrap();
     assert!(!managers.is_empty(), "{renovate}");
     assert_eq!(managers[0]["customType"], "jsonata");
+    let extract = managers[0]["matchStrings"][0].as_str().unwrap();
+    for marker in ["bom", "catalog"] {
+        assert!(extract.contains(&format!(r#"$verStr != "{marker}""#)), "Renovate must skip {marker}");
+    }
 
     let action: serde_yaml_ng::Value =
         serde_yaml_ng::from_str(&fs::read_to_string(root.join(".github/actions/lock-fixup/action.yml")).unwrap())
