@@ -74,9 +74,27 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
     let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
     let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
     // Pre-parse all arguments and resolve bare versions before touching files.
-    let mut parsed_args = Vec::with_capacity(opts.dependencies.len());
+    let mut parsed_args: Vec<ParsedDepArg> = Vec::with_capacity(opts.dependencies.len());
+    let mut catalog_args = HashMap::new();
     for raw in &opts.dependencies {
-        parsed_args.push(parse_dep_arg(raw, true)?);
+        let arg = parse_dep_arg(raw, true)?;
+        // One catalog key can only have one planned version. A bare coordinate
+        // reuses a pin from the same command, regardless of argument order.
+        if opts.catalog.is_some()
+            && let ParsedDepArg::External { coord, spec } = &arg
+        {
+            let index = *catalog_args.entry(coord.clone()).or_insert(parsed_args.len());
+            if let Some(ParsedDepArg::External { spec: prior, .. }) = parsed_args.get_mut(index) {
+                if prior.is_some() && spec.is_some() && prior != spec {
+                    return Err(DepsError::Usage(format!("conflicting catalog versions for `{coord}`")));
+                }
+                if prior.is_none() {
+                    prior.clone_from(spec);
+                }
+                continue;
+            }
+        }
+        parsed_args.push(arg);
     }
     if let Some(catalog) = &opts.catalog {
         let selected = targets.iter().flat_map(|t| &t.variants).map(|v| v.id.as_str()).collect();

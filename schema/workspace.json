@@ -329,7 +329,7 @@
           }
         },
         "dependencies": {
-          "description": "Main dependencies (`org::name: <version>` or `<module>: workspace:*`).",
+          "description": "Main dependencies (`org::name: <version>`, `<module>: workspace:*` or `bundles: [name]`).",
           "type": "object",
           "properties": {
             "bundles": {
@@ -423,7 +423,7 @@
           }
         },
         "providedDependencies": {
-          "description": "Compile-only (Maven `provided`).",
+          "description": "Compile-only dependencies (Maven `provided`), including `bundles: [name]`.",
           "type": "object",
           "properties": {
             "bundles": {
@@ -472,6 +472,7 @@
           }
         },
         "runtimeDependencies": {
+          "description": "Runtime-only dependencies, including `bundles: [name]`.",
           "type": "object",
           "properties": {
             "bundles": {
@@ -527,7 +528,7 @@
           }
         },
         "testDependencies": {
-          "description": "Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
+          "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
           "type": "object",
           "properties": {
             "bundles": {

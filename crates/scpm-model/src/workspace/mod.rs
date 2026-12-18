@@ -81,6 +81,10 @@ pub struct Variant {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     pub dependencies: Vec<Dependency>,
+    /// Effective selections before member expansion, in declaration order.
+    /// Conversions need the selected lists after preset and variant replacement.
+    #[serde(skip)]
+    pub bundle_selections: IndexMap<Scope, Vec<String>>,
     pub workspace_dependencies: Vec<WorkspaceDependency>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub compiler_plugins: Vec<Dependency>,

@@ -79,7 +79,9 @@ function formatSchemaType(prop, defs) {
   }
   if (prop.type === 'object') {
     if (prop.additionalProperties && typeof prop.additionalProperties === 'object') {
-      return `map&lt;string, ${formatSchemaType(prop.additionalProperties, defs)}&gt;`
+      const map = `map&lt;string, ${formatSchemaType(prop.additionalProperties, defs)}&gt;`
+      const bundles = prop.properties?.bundles?.anyOf?.find((value) => value.type === 'array')
+      return bundles ? `${map} + \`bundles\` (${formatSchemaType(bundles, defs)})` : map
     }
     return 'object'
   }

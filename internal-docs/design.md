@@ -473,7 +473,7 @@ Unknown keys are **errors** with did-you-mean suggestions, matching pnpm 12's `E
 
 ## 5. Dependencies and coursier
 
-**Dependency bundles.** A workspace `bundles` entry defines a map of external coordinates to version declarations. A list of coordinates abbreviates default catalog references. A `bundles` sequence inside a module or variant dependency map selects each member in that scope. A scalar sibling dependency named `bundles` retains its ordinary meaning. Expansion tracks each list occurrence across preset and variant merges, with the member's version owned by the bundle or its referenced catalog. Requests from multiple sources remain separate until reconciliation. Only the effective requests contribute to the lock inputs. See [dependency bundles](../docs/guide/dependencies.md#dependency-bundles).
+**Dependency bundles.** A workspace `bundles` entry defines a map of external coordinates to version declarations. A list of coordinates abbreviates default catalog references. A `bundles` sequence inside a module or variant dependency map selects each member in that scope. A scalar sibling dependency named `bundles` retains its ordinary meaning. Expansion tracks each list occurrence across preset and variant merges, with the member's version owned by the bundle, its referenced catalog or its applicable BOM. Requests from multiple sources remain separate until reconciliation. Only the effective requests contribute to the lock inputs. See [dependency bundles](../docs/guide/dependencies.md#dependency-bundles).
 
 ### 5.1 What coursier gives us (and what it doesn't)
 

@@ -29,7 +29,7 @@ Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any
 | `$schema` | string | — | — |
 | `boms` | map&lt;string, string \| integer&gt; | — | BOMs: `org:name: <version>` (exact, `catalog`, or `catalog:<name>`). |
 | `compilerPlugins` | map&lt;string, Ver \| DepDetails&gt; | — | Compiler plugins (`org:::name` for full-cross Scala 2 plugins); added as `-Xplugin`. |
-| `dependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Main dependencies (`org::name: <version>` or `<module>: workspace:*`). |
+| `dependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Main dependencies (`org::name: <version>`, `<module>: workspace:*` or `bundles: [name]`). |
 | `env` | map&lt;string, string&gt; | — | Environment variables for forked `run` and `test` JVMs. |
 | `extends` | string[] | — | Presets to merge in, in order. |
 | `generatedSources` | string[] | — | <Badge type="danger" text="Superseded (#51)" /> Directories under `${outDir}` (`.scpm/out/<variant>/`) written by tasks and compiled with the main sources. |
@@ -40,16 +40,16 @@ Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any
 | `name` | string | — | Module name; defaults to the directory name. |
 | `organization` | string | — | — |
 | `platforms` | (`jvm` \| `js` \| `native`)[] | — | Defaults to `[jvm]`. |
-| `providedDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Compile-only (Maven `provided`). |
+| `providedDependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Compile-only dependencies (Maven `provided`), including `bundles: [name]`. |
 | `publish` | boolean | — | <Badge type="warning" text="Planned (Phase 4)" /> — |
 | `release` | string \| integer | — | Java release target, e.g. `17`. Defaults to the project JDK's major version. |
 | `resources` | string[] | — | — |
-| `runtimeDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | — |
+| `runtimeDependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Runtime-only dependencies, including `bundles: [name]`. |
 | `scala` | Ver \| Ver[] | — | Scala version(s). A list cross-builds. `none` marks a Java-only module. Defaults to `toolchain.scala`. |
 | `scalacOptions` | string[] | — | — |
 | `sources` | string[] | — | Source directories relative to the module. Default `src/main/scala`, `src/main/java` plus version- and platform-specific `src/main/scala-<x>` directories that exist. |
 | `tasks` | map&lt;string, TaskDef&gt; | — | <Badge type="danger" text="Superseded (#51)" /> — |
-| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; | — | Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
+| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
 | `testParallelism` | integer | — | Maximum number of test suites to run concurrently inside the forked test JVM (default `1`, sequential). |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |

@@ -409,18 +409,19 @@ pub struct ModuleFile {
     /// Defaults to `toolchain.scala`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scala: Option<OneOrMany<Ver>>,
-    /// Main dependencies (`org::name: <version>` or `<module>: workspace:*`).
+    /// Main dependencies (`org::name: <version>`, `<module>: workspace:*` or `bundles: [name]`).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     #[schemars(schema_with = "dependency_scope_schema")]
     pub dependencies: IndexMap<String, DepSpec>,
-    /// Compile-only (Maven `provided`).
+    /// Compile-only dependencies (Maven `provided`), including `bundles: [name]`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     #[schemars(schema_with = "dependency_scope_schema")]
     pub provided_dependencies: IndexMap<String, DepSpec>,
+    /// Runtime-only dependencies, including `bundles: [name]`.
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     #[schemars(schema_with = "dependency_scope_schema")]
     pub runtime_dependencies: IndexMap<String, DepSpec>,
-    /// Test dependencies (`org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`
+    /// Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`
     /// to depend on another module's `test` sources and dependencies; extracting shared helpers
     /// with `scpm convert testkit` is recommended).
     #[serde(default, skip_serializing_if = "IndexMap::is_empty")]

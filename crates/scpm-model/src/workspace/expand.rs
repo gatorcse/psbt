@@ -62,7 +62,12 @@ impl Effective {
             {
                 self.bundle_origins.remove(scope);
             }
-            if let Some(names) = bundles.and_then(Value::as_sequence) {
+            // !replace discards preceding origins, then contributes its own list.
+            let bundles = bundles.map(|v| match v {
+                Value::Tagged(tag) => &tag.value,
+                value => value,
+            });
+            if let Some(Value::Sequence(names)) = bundles {
                 self.bundle_origins
                     .entry(scope)
                     .or_default()
@@ -485,6 +490,7 @@ fn build_variant(
     let mut diags = Diagnostics::default();
     let mut dependencies = Vec::new();
     let mut workspace_dependencies = Vec::new();
+    let mut bundle_selections = indexmap::IndexMap::new();
     let scoped = [
         (Scope::Compile, &cfg.dependencies),
         (Scope::Provided, &cfg.provided_dependencies),
@@ -496,6 +502,7 @@ fn build_variant(
             let at = format!("{}.{key}", scope.key());
             let Some(version) = spec.version() else {
                 if let DepSpec::Bundles(names) = spec {
+                    bundle_selections.insert(scope, names.clone());
                     dependencies.extend(effective.expand_bundles(ctx, scope, names, scala.is_some(), &mut diags));
                 }
                 continue;
@@ -679,6 +686,7 @@ fn build_variant(
         organization: cfg.organization.clone().or_else(|| ctx.config.organization.clone()),
         version: cfg.version.as_ref().map(|v| v.0.clone()),
         dependencies,
+        bundle_selections,
         workspace_dependencies,
         compiler_plugins,
         boms,
