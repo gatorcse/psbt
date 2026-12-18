@@ -3,7 +3,7 @@ package scpm.worker
 import com.github.plokhotnyuk.jsoniter_scala.core.*
 import com.github.plokhotnyuk.jsoniter_scala.macros.*
 
-/** Message types of the worker protocol (docs/worker-protocol.md). */
+/** Message types of the worker protocol (internal-docs/worker-protocol.md). */
 object Protocol:
   val Version = 1
 

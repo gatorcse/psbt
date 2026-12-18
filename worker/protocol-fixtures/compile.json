@@ -1,0 +1,1 @@
+{"id":2,"method":"compile","params":{"target":"core@jvm-3","scalaVersion":"3.9.0","scalaCompilerClasspath":["c.jar"],"scalaLibraryClasspath":["l.jar"],"compilerBridge":"b.jar","sources":["/a.scala"],"classpath":[],"classesDir":"/out","analysisFile":"/out.zip","scalacOptions":["-Werror"],"javacOptions":[],"rootPaths":{},"upstreamAnalyses":[]}}

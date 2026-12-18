@@ -3,6 +3,33 @@ package scpm.worker
 import com.github.plokhotnyuk.jsoniter_scala.core.*
 
 class ProtocolSuite extends munit.FunSuite:
+  private def fixture(name: String): String =
+    scala.util.Using.resource(getClass.getResourceAsStream(s"/$name.json")) { stream =>
+      new String(stream.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8).trim
+    }
+
+  test("shared initialize and compile requests match the Rust client") {
+    val init = readFromString[Request](fixture("initialize"))
+    assertEquals((init.id, init.method), (1L, "initialize"))
+    assertEquals(init.params.decode[InitializeParams], InitializeParams(Protocol.Version))
+    val result = InitializeResult(Protocol.Version, "0.1.0", "25.0.2", 12345L)
+    val response = readFromString[ResultResponse](fixture("initialized"))
+    assertEquals(response.id, init.id)
+    assertEquals(response.result.decode[InitializeResult], result)
+    val encoded = writeToString(ResultResponse(init.id, RawJson.encode(result)))
+    assertEquals(encoded, fixture("initialized"))
+
+    val compile = readFromString[Request](fixture("compile"))
+    assertEquals((compile.id, compile.method), (2L, "compile"))
+    val params = compile.params.decode[CompileParams]
+    assertEquals(params, CompileParams(
+      "core@jvm-3", "3.9.0", List("c.jar"), List("l.jar"), "b.jar", List("/a.scala"),
+      classesDir = "/out", analysisFile = "/out.zip", scalacOptions = List("-Werror")
+    ))
+    val event = Event.Diagnostic(compile.id, params.target, "error", None, None, None, "boom", None, Nil)
+    assertEquals(writeToString(Notification(event)), fixture("diagnostic"))
+  }
+
   test("requests ignore unknown fields and default missing params") {
     val request = readFromString[Request]("""{"id":7,"method":"initialize","extra":[1,2]}""")
     assertEquals((request.id, request.method), (7L, "initialize"))

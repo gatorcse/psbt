@@ -1,0 +1,1 @@
+{"id":3,"method":"run","params":{"target":"core@jvm-3","testClassesDirs":["/tests"],"filters":["*Suite"],"testNames":["adds numbers"],"frameworkArgs":["-o","*fast*"],"parallelism":2147483647}}

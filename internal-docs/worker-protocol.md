@@ -5,7 +5,9 @@ UTF-8, `\n`-terminated. The helper reads requests on **stdin** and writes respon
 notifications on **stdout**. **stderr** is for free-form logs only; the CLI captures it
 for `scpm daemon logs` and never parses it.
 
-Two helpers speak this protocol:
+[Shared JSON lines](../worker/protocol-fixtures/) exercise both sides of the wire. Rust tests in [rpc.rs](../crates/scpm-jvm/src/rpc.rs) check outbound requests and decode the JVM replies. The Scala `ProtocolSuite` and Java `RunParamsTest` read the same files as test resources. Update the fixtures and both codecs together when the contract changes.
+
+Two helpers speak this protocol.
 
 | Helper | Main class | Lifetime |
 |---|---|---|
@@ -154,7 +156,7 @@ an empty stdin.
 | `filters` | string[]? | Glob patterns on fully qualified test class names. A filter without wildcards names its suite explicitly, so frameworks run it even if it opts out of discovery (ScalaTest's `@DoNotDiscover`). For Weaver, matched `GlobalResource` objects are kept automatically whenever at least one Weaver suite matches `filters` (never initialized if zero suites match). |
 | `testNames` | string[]? | Run only these test cases (framework support permitting). For Weaver, when `frameworkArgs` does not already contain `-o` or `--only`, the first entry is translated to `-o *.<name>`. |
 | `frameworkArgs` | string[]? | Extra arguments passed to `framework.runner(args, ...)` for each framework with matched suites (e.g. `["-o", "*fast*"]` for Weaver; warns when multiple frameworks match). |
-| `parallelism` | int? | Positive integer (`>= 1`, default `1`): maximum number of suites (`sbt.testing.Task`s) executed concurrently inside the runner JVM. When `> 1` and multiple tasks exist, framework `Logger` output and `System.out`/`System.err` written on each suite's task thread are buffered per suite until each suite finishes (or aborts) so they do not interleave; output from framework-owned background threads streams line-by-line without merging partial lines across threads. |
+| `parallelism` | int? | Integer from `1` to `2147483647` (default `1`). Sets the maximum number of suites (`sbt.testing.Task`s) executed concurrently inside the runner JVM. When `> 1` and multiple tasks exist, framework `Logger` output and `System.out`/`System.err` written on each suite's task thread are buffered per suite until each suite finishes (or aborts) so they do not interleave; output from framework-owned background threads streams line-by-line without merging partial lines across threads. |
 
 `result`: `{"status": "ok" | "failed" | "crashed", "passed": 10, "failed": 1, "skipped": 0, "durationMs": 845}`,
 plus a `message` string when the run was abandoned (`crashed`).
@@ -168,9 +170,11 @@ failing initializer or constructor): "cannot create framework X: <error>". `filt
 suite give an `ok` result with zero counts and a `warn` log event, as do a run that finds no
 framework on the classpath and one that finds no suites in `testClassesDirs`.
 
+The CLI and MCP validate the parallelism range before launch. For raw wire input the Java runner rejects zero or negative values with `bad_request` and clamps positive integers above `2147483647` that fit in a signed 64-bit integer to `Integer.MAX_VALUE`.
+
 ### `discover`
 
-The same params as `run` (`testClassesDirs` required, `frameworks` and `filters` optional). The
+The runner accepts the same params as `run`. The Rust discovery client sends `target` and `testClassesDirs` and omits the optional `frameworks` and `filters`. The
 runner finds the suites a `run` would run, matching classes against the frameworks'
 fingerprints in the same priority order, but runs nothing: classes are loaded without being
 initialized. `result`: `{"status": "ok", "suites": [{"framework": "munit", "classes":
