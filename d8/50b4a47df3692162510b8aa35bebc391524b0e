@@ -1,0 +1,28 @@
+crates/scpm/tests/integration/resolver.rs
+  s_efd70dffe76476::t_06baf35c6fa682 960
+crates/scpm-resolve/src/resolver/engine.rs
+  s_efd70dffe76476::t_194231e688f5c5 281,283,424,442-443,515-518
+  s_efd70dffe76476::t_06baf35c6fa682 775-779
+  s_efd70dffe76476::t_e43e548cd652cc 519
+crates/scpm-resolve/src/resolver/mod.rs
+  s_efd70dffe76476::t_194231e688f5c5 50-52
+crates/scpm-bsp/src/bsp/debug.rs
+  s_efd70dffe76476::t_194231e688f5c5 48-62,498,754-766
+  s_efd70dffe76476::t_f596b2a56c0b83 767
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d850b4a47df3692162510b8aa35bebc391524b0e",
+  "prompts": {},
+  "sessions": {
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
