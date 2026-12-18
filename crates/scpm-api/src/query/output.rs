@@ -21,7 +21,7 @@ pub fn cached_diagnostics(ws: &Workspace, target: OutputTarget<'_>) -> Vec<Diagn
 #[derive(Debug, PartialEq, Eq)]
 pub enum CleanOutcome {
     CancelledBeforeStart,
-    Cancelled,
+    Cancelled { failures: Vec<String> },
     Finished { failures: Vec<String> },
 }
 
@@ -43,21 +43,43 @@ pub fn clean(
     let Some(_lock) = compile::workspace_lock_unless(&ws.root, cancelled).map_err(compile_error)? else {
         return Ok(CleanOutcome::CancelledBeforeStart);
     };
-    let mut failures = Vec::new();
-    for target in targets {
+    Ok(collect_results(targets.iter().map(|target| {
         let out = VariantOut::new(&ws.root, target.variant);
-        match output::clean_target(&out, target.test, Some(cancelled)) {
-            output::CleanOutcome::Cancelled => return Ok(CleanOutcome::Cancelled),
+        output::clean_target(&out, target.test, Some(cancelled))
+    })))
+}
+
+fn collect_results(results: impl IntoIterator<Item = output::CleanOutcome>) -> CleanOutcome {
+    let mut failures = Vec::new();
+    for outcome in results {
+        match outcome {
+            output::CleanOutcome::Cancelled(errors) => {
+                failures.extend(errors);
+                return CleanOutcome::Cancelled { failures };
+            }
             output::CleanOutcome::Done(errors) => failures.extend(errors),
         }
     }
-    Ok(CleanOutcome::Finished { failures })
+    CleanOutcome::Finished { failures }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn cancellation_retains_failures_from_completed_and_partial_targets() {
+        let outcomes = [
+            output::CleanOutcome::Done(vec!["a/classes".into()]),
+            output::CleanOutcome::Cancelled(vec!["b/fingerprint".into()]),
+            output::CleanOutcome::Done(vec!["never reached".into()]),
+        ];
+        assert_eq!(
+            collect_results(outcomes),
+            CleanOutcome::Cancelled { failures: vec!["a/classes".into(), "b/fingerprint".into()] }
+        );
+    }
 
     #[test]
     fn cleanup_checks_every_target_before_deleting_any_outputs() {

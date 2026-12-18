@@ -34,12 +34,7 @@ fn cli(root: &Path, args: &[&str], code: i32) -> (Value, String) {
 }
 
 fn mcp(root: &Path, ci: bool, tool: &str, args: Value, error: bool) -> Value {
-    let mut server = Mcp::spawn(command(root, ci));
-    server.send(json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":tool,"arguments":args}}));
-    let (reply, _) = server.read_until(1);
-    assert!(server.finish().success());
-    assert_eq!(reply["result"]["isError"], error, "{reply:#}");
-    reply["result"]["structuredContent"].clone()
+    super::mcp_tool(command(root, ci), tool, args, error)
 }
 
 #[test]

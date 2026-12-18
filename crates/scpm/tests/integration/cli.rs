@@ -1366,6 +1366,23 @@ fn module_discovery_skips_unreadable_directories_with_warning_unless_named_direc
     let warnings = explain["warnings"].as_array().unwrap();
     assert!(warnings.iter().any(|w| w.as_str().is_some_and(|s| s.contains("modules/b"))), "{explain:#}");
 
+    // The same warning must survive a later graph error in the Rust API and the MCP tool.
+    let manifest = dir.path().join("modules/a/scpm.yaml");
+    let other = dir.path().join("modules/other");
+    fs::create_dir(&other).unwrap();
+    fs::write(other.join("scpm.yaml"), "dependencies: {a: 'workspace:*'}\n").unwrap();
+    fs::write(&manifest, "dependencies: {other: 'workspace:*'}\n").unwrap();
+    let failure = scpm_api::query::graph(dir.path(), Default::default()).unwrap_err();
+    assert!(failure.error.message.contains("cycle"), "{failure:?}");
+    assert!(failure.messages.warnings.iter().any(|w| w.contains("modules/b")));
+    let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("scpm"));
+    cmd.arg("-C").arg(dir.path()).env("SCPM_CONFIG", test_cache::empty_user_config());
+    let reply = crate::compile::mcp_tool(cmd, "graph", serde_json::json!({}), true);
+    assert_eq!(reply["warnings"], serde_json::json!(failure.messages.warnings));
+    assert!(support::error_message(&reply, "config").contains("cycle"));
+    fs::write(&manifest, "{}\n").unwrap();
+    fs::remove_file(other.join("scpm.yaml")).unwrap();
+
     // `!modules/b` alone leaves `modules/b/c` included, so the warning still appears.
     let ws = "toolchain: {scala: '3.9.0'}\nmodules: ['modules/**', '!modules/b']\n";
     fs::write(dir.path().join("scpm-workspace.yaml"), ws).unwrap();

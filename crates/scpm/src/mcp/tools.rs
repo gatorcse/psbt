@@ -36,7 +36,16 @@ impl From<scpm_api::PreparationError> for ToolError {
 
 impl From<Box<query::QueryFailure>> for ToolError {
     fn from(failure: Box<query::QueryFailure>) -> Self {
-        failure.error.into()
+        let query::QueryFailure { error, messages } = *failure;
+        let mut warnings = messages.warnings;
+        let mut partial = json!({"error": error});
+        if let Some(report) = messages.install {
+            warnings.extend(report.summary.warnings);
+            if !report.summary.notices.is_empty() {
+                partial["notices"] = json!(report.summary.notices);
+            }
+        }
+        ToolError { partial: Some(with_warnings(partial, warnings)), ..error.into() }
     }
 }
 

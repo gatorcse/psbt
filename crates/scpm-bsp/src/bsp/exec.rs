@@ -686,7 +686,14 @@ impl Server {
         *lock(&self.current) = None;
         Ok(match result.map_err(|e| internal(e.message))? {
             CleanOutcome::CancelledBeforeStart => json!({"cleaned":false}),
-            CleanOutcome::Cancelled => json!({"cleaned":false,"message":"cancelled"}),
+            CleanOutcome::Cancelled { failures } => {
+                // The protocol sends REQUEST_CANCELLED instead of this result.
+                // Report any failures already observed via a notification.
+                for failure in failures {
+                    self.log_message(MSG_WARNING, failure, params.get("originId"));
+                }
+                json!({"cleaned":false,"message":"cancelled"})
+            }
             CleanOutcome::Finished { failures } if failures.is_empty() => {
                 json!({"cleaned":true,"message":format!("cleaned {} target(s)",refs.len())})
             }

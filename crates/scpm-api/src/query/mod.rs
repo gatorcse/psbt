@@ -57,8 +57,8 @@ fn query<T>(run: impl FnOnce(&mut QueryMessages) -> Result<T, InstallError>) -> 
 
 fn load(start: &Path, messages: &mut QueryMessages) -> Result<(Workspace, Graph), InstallError> {
     let ws = workspace::load(start)?;
-    let graph = Graph::build(&ws)?;
     messages.warnings.clone_from(&ws.warnings);
+    let graph = Graph::build(&ws)?;
     Ok((ws, graph))
 }
 
