@@ -1,6 +1,5 @@
 //! Build, compile, test, run, console, IDE, daemon, server, and worktree command handlers.
 
-use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -8,13 +7,7 @@ use super::args::{DaemonAction, IdeTarget, WorktreeAction};
 use super::{Failure, render};
 use scpm_api::build::Mode;
 use scpm_api::build::{self, Execution, Message, Operation, TestPreview, TestRequest};
-use scpm_api::compile_error;
-use scpm_api::{daemon, ide, worktree};
-use scpm_build::compile;
-use scpm_build::session::BuildSession;
-use scpm_build::testing;
-use scpm_build::toolchain::Toolchain;
-use scpm_model::graph::Graph;
+use scpm_api::{daemon, ide, launch, worktree};
 
 fn show_messages(json: bool, message: Message<'_>) {
     match message {
@@ -89,106 +82,34 @@ pub(super) fn preview_test(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn run_main(
+pub(super) fn launch(
     start: &Path,
-    filter: &[String],
+    filters: &[String],
     json: bool,
-    target: Option<String>,
-    main: Option<String>,
-    jvm_opts: Vec<String>,
-    debug: Option<u16>,
-    print_command: bool,
-    frozen: bool,
-    args: Vec<String>,
+    program: launch::Program,
+    request: launch::Request,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
-        eprintln!("warning: {warning}");
-    }
-    let id = super::select_single_variant(&ws, &graph, target, filter, start, "run")?;
-    let lock = if print_command {
-        super::install_quietly(&ws, &graph, frozen)?
-    } else {
-        super::ensure_installed(&ws, &graph, frozen)?.0
-    };
-    let tc = Toolchain::new(&ws, &lock)?;
-    let v = ws.variant(&id).expect("selected ids exist");
-    compile_variant_for_launch(
-        &tc,
-        &graph,
-        &v.id,
-        compile::Scope { tests: false, runtime: true },
-        "run",
-        json && print_command,
-        use_daemon,
-    )?;
-    let mut extra_jvm_options = jvm_opts;
-    if let Some(port) = debug {
-        extra_jvm_options.push(testing::jdwp_option(port));
-    }
-    if print_command {
-        let main = main.as_deref().or(v.main_class.as_deref()).ok_or_else(|| {
-            Failure::command(format!("{} has no `mainClass`; set it in scpm.yaml or pass --main", v.module))
-        })?;
-        let cmd = testing::main_command(&tc, v, main, &extra_jvm_options, &args)?;
-        return render::print_launch_command(json, &v.id, "main", &cmd, None);
-    }
-    match testing::exec_main_with(&tc, v, main.as_deref(), &extra_jvm_options, &args) {
-        Ok(0) => Ok(()),
-        Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-        Err(e) => Err(e.into()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn console(
-    start: &Path,
-    filter: &[String],
-    target: Option<String>,
-    tests: bool,
-    jvm_opts: Vec<String>,
-    debug: Option<u16>,
-    frozen: bool,
-    args: Vec<String>,
-    use_daemon: bool,
-) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    if let Some(warning) = super::check_toolchain_jdk(&ws, frozen || scpm_fs::fs_util::in_ci())? {
-        eprintln!("warning: {warning}");
-    }
-    let id = super::select_single_variant(&ws, &graph, target, filter, start, "start a console for")?;
-    let v = ws.variant(&id).expect("selected ids exist");
-    if v.platform != scpm_model::platform::Platform::Jvm {
-        return Err(Failure::usage(format!(
-            "`{}` targets {} (`scpm console` only supports JVM variants)",
-            v.id, v.platform
-        )));
-    }
-    if v.scala.is_none() {
-        return Err(Failure::usage(format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id)));
-    }
-    let (lock, _) = super::ensure_installed(&ws, &graph, frozen)?;
-    let tc = Toolchain::new(&ws, &lock)?;
-    compile_variant_for_launch(
-        &tc,
-        &graph,
-        &v.id,
-        compile::Scope { tests, runtime: true },
-        "console",
-        false,
-        use_daemon,
-    )?;
-    let mut extra_jvm_options = jvm_opts;
-    if let Some(port) = debug {
-        extra_jvm_options.push(testing::jdwp_option(port));
-    }
-    let opts = scpm_build::console::ConsoleOptions { tests, extra_jvm_options: &extra_jvm_options, args: &args };
-    match scpm_build::console::exec_console(&tc, v, &opts) {
-        Ok(0) => Ok(()),
-        Ok(code) => Err(Failure::Exit(code.clamp(1, 255) as u8)),
-        Err(e) => Err(e.into()),
+    let show = |message: Message<'_>| show_messages(json, message);
+    // Only the child or the preview may write to stdout.
+    let mut execution = Execution::standalone(Mode::Text, use_daemon);
+    execution.messages = Some(&show);
+    let preview = request.preview;
+    let report = launch::prepare(start, filters, program, request, execution).map_err(|e| build_failure(json, e))?;
+    match report.outcome {
+        launch::Outcome::Ready(launch) if preview => {
+            render::print_launch_command(json, &launch.namespace, "main", &launch.command, None)
+        }
+        launch::Outcome::Ready(launch) => match launch.exec_interactive().map_err(Failure::Report)? {
+            0 => Ok(()),
+            code => Err(Failure::Exit(code.clamp(1, 255) as u8)),
+        },
+        launch::Outcome::CompilationFailed(outcome) => {
+            if json && preview {
+                render::print_json(&outcome.summary())?;
+            }
+            Err(Failure::Silent)
+        }
     }
 }
 
@@ -393,35 +314,6 @@ pub(super) fn worktree(start: &Path, json: bool, action: WorktreeAction) -> Resu
             }
             Ok(())
         }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn compile_variant_for_launch(
-    tc: &Toolchain,
-    graph: &Graph,
-    variant_id: &str,
-    scope: compile::Scope,
-    command: &str,
-    json_on_error: bool,
-    use_daemon: bool,
-) -> Result<(), Failure> {
-    // Task output goes to stderr. The child or preview owns stdout and must
-    // never be preceded by a build summary, even in GitHub Actions.
-    let mut session = BuildSession::start(&tc.ws.root, command, Mode::Text, use_daemon)?;
-    report_helper_notice(scpm_jvm::helpers::Helper::CompileWorker);
-    let target: BTreeSet<String> = [variant_id.to_string()].into();
-    let compiled = compile::compile(tc, graph, &target, scope, &session.worker(tc));
-    let outcome = session.finish(compiled.map_err(compile_error));
-    match outcome.result {
-        Ok(true) => Ok(()),
-        Ok(false) => {
-            if json_on_error {
-                render::print_json(&outcome.summary())?;
-            }
-            Err(Failure::Silent)
-        }
-        Err(error) => Err(Failure::Report(error)),
     }
 }
 

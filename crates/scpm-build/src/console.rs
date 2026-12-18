@@ -137,22 +137,21 @@ pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Res
     Ok(cp)
 }
 
+/// Reject unsupported variants before installing or compiling a workspace.
+pub fn validate_console(v: &Variant) -> Result<&scpm_model::version::ScalaVersion, String> {
+    if v.platform != Platform::Jvm {
+        return Err(format!("`{}` targets {} (`scpm console` only supports JVM variants)", v.id, v.platform));
+    }
+    v.scala.as_ref().ok_or_else(|| format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id))
+}
+
 fn console_command_with(
     tc: &Toolchain,
     v: &Variant,
     opts: &ConsoleOptions<'_>,
     java: &Java,
 ) -> Result<Command, CompileError> {
-    if v.platform != Platform::Jvm {
-        return Err(CompileError::Setup(format!(
-            "`{}` targets {} (`scpm console` only supports JVM variants)",
-            v.id, v.platform
-        )));
-    }
-    let scala = v.scala.as_ref().ok_or_else(|| {
-        CompileError::Setup(format!("`{}` is a Java-only variant (`scala: none`) and has no Scala REPL", v.id))
-    })?;
-
+    let scala = validate_console(v).map_err(CompileError::Setup)?;
     let boot_cp = repl_boot_classpath(tc, &scala.full)?;
     let user_cp = project_classpath(tc, v, opts.tests)?;
     let compiler_opts = compiler_options(tc, v, opts.tests)?;
@@ -179,23 +178,9 @@ fn console_command_with(
     Ok(cmd)
 }
 
-/// Launches the Scala REPL with inherited stdio. On Unix, replaces the current `scpm` process
-/// via `exec` so terminal control, signals, and exit codes go directly to the REPL JVM.
-pub fn exec_console(tc: &Toolchain, v: &Variant, opts: &ConsoleOptions<'_>) -> Result<i32, CompileError> {
-    let java = worker::java()?;
-    let mut cmd = console_command_with(tc, v, opts, &java)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(CompileError::Setup(format!("cannot start {}: {err}", java.path.display())))
-    }
-    #[cfg(not(unix))]
-    {
-        let status =
-            cmd.status().map_err(|e| CompileError::Setup(format!("cannot start {}: {e}", java.path.display())))?;
-        Ok(status.code().unwrap_or(1))
-    }
+/// Construct the Scala REPL command without opening a terminal or spawning the JVM.
+pub fn console_command(tc: &Toolchain, v: &Variant, opts: &ConsoleOptions<'_>) -> Result<Command, CompileError> {
+    console_command_with(tc, v, opts, &worker::java()?)
 }
 
 #[cfg(test)]

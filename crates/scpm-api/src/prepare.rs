@@ -103,30 +103,13 @@ impl BuildPlan {
         let request = self.request;
         let ws = &self.workspace;
         let frozen = match request {
-            BuildRequest::Compile { frozen, .. } | BuildRequest::Test { frozen, .. } => {
-                frozen || scpm_fs::fs_util::in_ci()
-            }
+            BuildRequest::Compile { frozen, .. } | BuildRequest::Test { frozen, .. } => frozen,
             BuildRequest::Ci => true,
         };
         let test_dep_notice = request.test_dep_notice(ws);
-        let mut warnings = ws.warnings.clone();
-        let installed = if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
-            Err(InstallError::from(EngineError::Cancelled))
-        } else {
-            check_project_jdk(ws, frozen).and_then(|warning| {
-                warnings.extend(warning);
-                // Keep the selected snapshot and recorded systems. Worker compatibility is
-                // checked separately. Once the install commits, finish the refresh with it.
-                toolchain::ensure_with_cancel(ws, &self.graph, frozen, cancelled).map_err(InstallError::from)
-            })
-        };
-        let Installed { lock, mut summary, .. } = match installed {
-            Ok(installed) => installed,
-            Err(error) => return Err(PreparationError { error, warnings, test_dep_notice }),
-        };
-        summary.warnings.splice(0..0, warnings);
-        let refresh = !frozen && !matches!(request, BuildRequest::Test { preview: true, .. });
-        let install = InstallReport::finish(ws, &lock, summary, refresh);
+        let preview = matches!(request, BuildRequest::Test { preview: true, .. });
+        let setup = ImplicitInstall::check(ws, frozen, cancelled, test_dep_notice.as_deref())?;
+        let (lock, install) = setup.finish(&self.graph, preview)?;
         Ok(PreparedBuild {
             workspace: ws,
             graph: &self.graph,
@@ -135,5 +118,54 @@ impl BuildPlan {
             install,
             test_dep_notice,
         })
+    }
+}
+
+/// Launch commands validate their single target after the project JDK check
+/// and before any writes. Builds and launches share this installation policy.
+pub(crate) struct ImplicitInstall<'a> {
+    workspace: &'a Workspace,
+    frozen: bool,
+    cancelled: Option<&'a AtomicBool>,
+    warnings: Vec<String>,
+    test_dep_notice: Option<&'a str>,
+}
+
+impl<'a> ImplicitInstall<'a> {
+    pub(crate) fn check(
+        workspace: &'a Workspace,
+        frozen: bool,
+        cancelled: Option<&'a AtomicBool>,
+        test_dep_notice: Option<&'a str>,
+    ) -> Result<Self, PreparationError> {
+        let frozen = frozen || scpm_fs::fs_util::in_ci();
+        let mut setup = Self { workspace, frozen, cancelled, warnings: workspace.warnings.clone(), test_dep_notice };
+        if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+            return Err(setup.failure(EngineError::Cancelled.into()));
+        }
+        let warning = check_project_jdk(workspace, frozen).map_err(|error| setup.failure(error))?;
+        setup.warnings.extend(warning);
+        Ok(setup)
+    }
+
+    pub(crate) fn failure(&self, error: InstallError) -> PreparationError {
+        PreparationError {
+            error,
+            warnings: self.warnings.clone(),
+            test_dep_notice: self.test_dep_notice.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        graph: &Graph,
+        preview: bool,
+    ) -> Result<(ProjectedLock, InstallReport), PreparationError> {
+        let Installed { lock, mut summary, .. } =
+            toolchain::ensure_with_cancel(self.workspace, graph, self.frozen, self.cancelled)
+                .map_err(|error| self.failure(error.into()))?;
+        summary.warnings.splice(0..0, self.warnings);
+        let install = InstallReport::finish(self.workspace, &lock, summary, !self.frozen && !preview);
+        Ok((lock, install))
     }
 }

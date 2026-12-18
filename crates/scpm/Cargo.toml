@@ -16,10 +16,7 @@ scpm-api.workspace = true
 scpm-bsp.workspace = true
 scpm-build.workspace = true
 scpm-fs.workspace = true
-scpm-ide.workspace = true
 scpm-jvm.workspace = true
-scpm-model.workspace = true
-scpm-resolve.workspace = true
 
 clap.workspace = true
 indexmap.workspace = true
@@ -30,6 +27,9 @@ thiserror.workspace = true
 
 [dev-dependencies]
 libc.workspace = true
+scpm-ide.workspace = true
+scpm-model.workspace = true
+scpm-resolve.workspace = true
 scpm-import.workspace = true
 assert_cmd.workspace = true
 dirs.workspace = true

@@ -9,7 +9,6 @@ use serde::Serialize;
 
 use super::Failure;
 use scpm_api::InstallSummary;
-use scpm_ide::ide;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,14 +44,6 @@ pub(super) fn report_ensure(summary: &InstallSummary) {
     if !summary.relocked.is_empty() || summary.fetch.downloaded > 0 {
         eprintln!("installed: {} re-locked, {} downloaded", summary.relocked.len(), summary.fetch.downloaded);
     }
-}
-
-/// IDE files regenerated after an install go to stderr, so stdout keeps its own format.
-pub(super) fn report_refresh(r: &ide::Refreshed) {
-    for w in &r.warnings {
-        eprintln!("warning: {w}");
-    }
-    report_updated(&r.written);
 }
 
 pub(super) fn report_updated(files: &[String]) {
