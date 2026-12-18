@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
-use scpm_build::testing::CancelToken;
+use scpm_api::build::CancelToken;
 use scpm_fs::lock;
 use scpm_jvm::rpc::error_reply;
 

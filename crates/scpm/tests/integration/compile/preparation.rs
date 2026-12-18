@@ -59,8 +59,13 @@ fn cancelling_a_queued_build_releases_the_mcp_server_without_installing() {
             }
         }
     });
-    server.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"compile","arguments":{}}}));
+    server.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"compile","arguments":{},"_meta":{"progressToken":"waiting"}}}));
     waiting.recv_timeout(Duration::from_secs(30)).expect("expected install contention");
+    let line = server.lines.recv_timeout(Duration::from_secs(30)).expect("missing wait notification");
+    let progress: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(progress["method"], "notifications/progress");
+    assert_eq!(progress["params"]["progressToken"], "waiting");
+    assert!(progress["params"]["message"].as_str().unwrap().contains("waiting for another scpm install"));
     server.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
     // A second build must be able to select targets while we still hold the install lock.
     server.send(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"test","arguments":{"targets":["absent"]}}}));

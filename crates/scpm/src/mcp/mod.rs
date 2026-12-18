@@ -17,8 +17,8 @@ use std::sync::{Arc, Mutex};
 use serde_json::Value;
 
 use scpm_api::CommandError;
-use scpm_build::testing::CancelToken;
-use scpm_build::worker_slot::WorkerSlot;
+use scpm_api::build::BuildServer;
+use scpm_api::build::CancelToken;
 
 mod protocol;
 mod schema;
@@ -46,7 +46,7 @@ pub(super) struct ActiveCall {
 
 pub struct Server {
     pub(super) start: PathBuf,
-    pub(super) slot: Arc<WorkerSlot>,
+    pub(super) slot: Arc<BuildServer>,
     pub(super) out: Arc<Mutex<Box<dyn Write + Send>>>,
     /// Serializes calls that build or write the lock.
     pub(super) build_lock: Mutex<()>,
@@ -61,7 +61,7 @@ pub struct Server {
 }
 
 /// A request's progress token and its cancellation flag.
-pub(super) type Progress = Option<(Value, Arc<AtomicBool>)>;
+pub(super) type Progress = Option<Arc<dyn Fn(&str) + Send + Sync>>;
 
 /// A tool failure, reported as `isError` content (the model can correct it).
 pub(super) struct ToolError {
@@ -127,7 +127,7 @@ impl Server {
     pub fn with_output(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {
         Server {
             start,
-            slot: Arc::new(WorkerSlot::new(use_daemon)),
+            slot: Arc::new(BuildServer::new(use_daemon)),
             out: Arc::new(Mutex::new(out)),
             build_lock: Mutex::new(()),
             current: Mutex::new(None),

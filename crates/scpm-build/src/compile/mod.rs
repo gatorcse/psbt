@@ -56,7 +56,7 @@ pub fn workspace_lock_unless(root: &Path, cancelled: &AtomicBool) -> Result<Opti
             Ok(false) if cancelled.load(Ordering::SeqCst) => return Ok(None),
             Ok(false) => {
                 if !warned {
-                    eprintln!("waiting for another scpm command in this workspace to finish…");
+                    scpm_fs::notify_lock_wait("waiting for another scpm command in this workspace to finish…");
                     warned = true;
                 }
                 std::thread::sleep(Duration::from_millis(100));

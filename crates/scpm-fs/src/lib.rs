@@ -4,6 +4,8 @@ pub mod cache;
 pub mod fs_util;
 pub mod journal;
 pub mod uri;
+mod wait;
+pub use wait::{notify_lock_wait, with_lock_wait_listener};
 
 /// Locks a mutex, recovering its guard if a panicking thread poisoned it.
 pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {

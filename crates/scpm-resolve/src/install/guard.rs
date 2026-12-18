@@ -45,7 +45,9 @@ impl InstallGuard {
                 Ok(()) => return Ok(Self { root: root.to_owned(), _file: file }),
                 Err(std::fs::TryLockError::WouldBlock) => {
                     if !waiting {
-                        eprintln!("waiting for another scpm install or dependency edit in this workspace to finish…");
+                        scpm_fs::notify_lock_wait(
+                            "waiting for another scpm install or dependency edit in this workspace to finish…",
+                        );
                         waiting = true;
                     }
                     if cancel.is_some() {

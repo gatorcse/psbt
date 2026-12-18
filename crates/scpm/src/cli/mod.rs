@@ -30,7 +30,7 @@ pub fn main() -> ExitCode {
     let json = cli.json;
     let is_ci = matches!(cli.command, Command::Ci { .. });
     let dir = cli.dir.clone();
-    match run(cli) {
+    match scpm_api::with_lock_wait_listener(|message| eprintln!("{message}"), || run(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Report(error)) => {
             if json {
@@ -149,6 +149,7 @@ impl From<scpm_api::deps::DepsError> for Failure {
 }
 
 fn run(cli: Cli) -> Result<(), Failure> {
+    use scpm_api::build::{Operation, TestRequest};
     let use_daemon = !cli.no_daemon && scpm_jvm::daemon::enabled();
     let cwd = std::env::current_dir().map_err(|e| Failure::usage(e.to_string()))?;
     let start = match &cli.dir {
@@ -174,7 +175,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         }
         Command::Ide { target } => build::ide(&start, cli.json, target),
         Command::Compile { targets, tests, frozen } => {
-            build::compile(&start, &cli.filter, cli.json, targets, tests, frozen, use_daemon)
+            let mut selectors = cli.filter;
+            selectors.extend(targets);
+            build::execute(&start, &selectors, cli.json, Operation::Compile { tests, frozen }, use_daemon)
         }
         Command::Test {
             targets,
@@ -187,23 +190,28 @@ fn run(cli: Cli) -> Result<(), Failure> {
             print_command,
             frozen,
             framework_args,
-        } => build::test(
-            &start,
-            &cli.filter,
-            cli.json,
-            targets,
-            suites,
-            tests,
-            suite_parallelism,
-            timeout,
-            jvm_opts,
-            debug,
-            print_command,
-            frozen,
-            framework_args,
-            use_daemon,
-        ),
-        Command::Ci { timeout } => build::ci(&start, &cli.filter, cli.json, timeout),
+        } => {
+            let mut selectors = cli.filter;
+            selectors.extend(targets);
+            let test = TestRequest {
+                suites,
+                tests,
+                suite_parallelism: suite_parallelism.map(u64::from),
+                timeout_seconds: timeout,
+                jvm_options: jvm_opts,
+                debug_port: debug,
+                frozen,
+                framework_args,
+            };
+            if print_command {
+                build::preview_test(&start, &selectors, cli.json, test, use_daemon)
+            } else {
+                build::execute(&start, &selectors, cli.json, Operation::Test(test), use_daemon)
+            }
+        }
+        Command::Ci { timeout } => {
+            build::execute(&start, &cli.filter, cli.json, Operation::Ci { timeout_seconds: timeout }, use_daemon)
+        }
         Command::Run { target, main, jvm_opts, debug, print_command, frozen, args } => build::run_main(
             &start,
             &cli.filter,

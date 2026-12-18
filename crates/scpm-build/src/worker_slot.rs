@@ -155,7 +155,7 @@ impl WorkerSlot {
     /// The slot's lock is held while a worker starts, but [`WorkerSlot::cancel`] (run on the MCP
     /// reader thread) never waits for it: it reaches the worker through `live`. A new worker is
     /// published there before its handshake, so a cancel can kill one that hangs starting up.
-    fn get(&self, classpath: Vec<PathBuf>, log: &Path) -> Result<Arc<Worker>, CompileError> {
+    fn get(&self, classpath: Vec<PathBuf>, log: &Path, reporter: &Reporter) -> Result<Arc<Worker>, CompileError> {
         let cancelled = || Err(CompileError::Setup("cancelled".into()));
         if self.cancelled.load(Ordering::SeqCst) {
             return cancelled();
@@ -224,7 +224,11 @@ impl WorkerSlot {
                     return install(&mut slot, w, true);
                 }
                 Err(e) => {
-                    eprintln!("warning: compiling without the shared daemon: {e}");
+                    reporter.emit(Event::Log {
+                        task: "workspace".into(),
+                        level: "warn".into(),
+                        message: format!("compiling without the shared daemon: {e}"),
+                    });
                     *scpm_fs::lock(&self.daemon_retry_at) = Some(Instant::now() + DAEMON_RETRY);
                     // Keep using our own worker if it is fine.
                     if let Some(s) = slot.as_ref()
@@ -380,7 +384,7 @@ impl<'a> WorkerHandle<'a> {
         let started = self
             .tc
             .worker_classpath()
-            .and_then(|cp| self.slot.get(cp, &self.tc.ws.root.join(".scpm/logs/worker.log")))
+            .and_then(|cp| self.slot.get(cp, &self.tc.ws.root.join(".scpm/logs/worker.log"), &self.reporter))
             .map_err(|e| e.to_string());
         if let Err(e) = &started {
             *failed = Some(e.clone());
@@ -447,7 +451,11 @@ mod tests {
     fn a_cancelled_slot_starts_no_worker() {
         let slot = WorkerSlot::default();
         slot.cancel("was stopped");
-        let started = slot.get(vec![PathBuf::from("/nonexistent.jar")], Path::new("/nonexistent/worker.log"));
+        let dir = tempfile::tempdir().unwrap();
+        let session =
+            crate::session::BuildSession::start(dir.path(), "compile", crate::report::Mode::Quiet, false).unwrap();
+        let started =
+            slot.get(vec![PathBuf::from("/nonexistent.jar")], Path::new("/nonexistent/worker.log"), session.reporter());
         assert!(matches!(started, Err(CompileError::Setup(m)) if m == "cancelled"));
         assert!(slot.worker.lock().unwrap().is_none());
     }

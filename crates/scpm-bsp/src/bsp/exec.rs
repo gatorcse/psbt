@@ -117,6 +117,9 @@ impl Tasks {
             }
             Event::Diagnostic(d) => lock(&self.state).diagnostics.entry(d.task.clone()).or_default().push(d.clone()),
             Event::Log { task, level, message } => {
+                if task == "workspace" && level == "warn" {
+                    eprintln!("warning: {message}");
+                }
                 let id = lock(&self.state).ids.get(task).cloned();
                 let kind = match level.as_str() {
                     "error" => MSG_ERROR,
@@ -519,13 +522,8 @@ impl Server {
                 .map(|r| r.variant)
                 .filter(|v| !only_listed || selection.contains_key(v))
                 .collect();
-            let with_tests = testing::with_tests(b.tc, &variants).map_err(|e| e.to_string())?;
-            let runner_cp = if with_tests.is_empty() {
-                Vec::new()
-            } else {
-                testing::runner_classpath(b.tc).map_err(|e| e.to_string())?
-            };
-            testing::clear_reports(b.tc, &with_tests);
+            let testing::PreparedTests { variants: with_tests, runner_cp } =
+                testing::prepare_tests(b.tc, &variants, b.reporter, |_| {}).map_err(|e| e.to_string())?;
             let scope = compile::Scope { tests: true, runtime: true };
             if !compile::compile(b.tc, &b.model.graph, &variants, scope, b.handle).map_err(|e| e.to_string())? {
                 return Ok(false);

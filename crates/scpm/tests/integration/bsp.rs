@@ -624,7 +624,12 @@ fn clean_cache_reports_cancellation_and_continues_past_failed_targets() {
     fs::write(&fp, "keep until cleaned").unwrap();
     let java = c.target("javalib@jvm");
     let guard = scpm_build::compile::workspace_lock(ws.path()).unwrap();
-    let id = c.send_request("buildTarget/cleanCache", json!({"targets": [java]}));
+    let id = c.send_request("buildTarget/cleanCache", json!({"targets": [java], "originId": "queued-clean"}));
+    c.wait_notification(Duration::from_secs(30), |n| {
+        n["method"] == "build/logMessage"
+            && n["params"]["originId"] == "queued-clean"
+            && n["params"]["message"].as_str().is_some_and(|s| s.contains("waiting for another scpm command"))
+    });
     c.notify("$/cancelRequest", json!({"id": id}));
     assert_eq!(c.response(id)["error"]["code"], -32800);
     assert!(fp.exists());
@@ -837,6 +842,14 @@ fn runs_tests_and_cancels_them() {
     assert_eq!(c.response(id)["error"]["code"], -32800);
     let r = c.ok("buildTarget/compile", json!({"targets": [t_app]}));
     assert_eq!(r["statusCode"], 1);
+    // A selected module whose final test disappeared must not leave either report behind.
+    fs::remove_dir_all(ws.path().join("modules/app/src/test")).unwrap();
+    fs::create_dir_all(&reports_dir).unwrap();
+    fs::write(reports_dir.join("junit.xml"), "old report").unwrap();
+    fs::write(reports_dir.join("junit-2.xml"), "old suite report").unwrap();
+    let r = c.ok("buildTarget/test", json!({"targets": [t_app]}));
+    assert_eq!(r["statusCode"], 1, "{r}");
+    assert!(!reports_dir.exists(), "stale JUnit files survived removal of the last test");
     c.shutdown();
 }
 
