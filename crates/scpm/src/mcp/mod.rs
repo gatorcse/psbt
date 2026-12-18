@@ -121,7 +121,7 @@ pub fn serve(start: PathBuf, use_daemon: bool) -> io::Result<()> {
 impl Server {
     #[cfg(test)]
     fn new(start: PathBuf) -> Server {
-        Self::with_output(start, Box::new(io::stdout()), scpm_jvm::daemon::enabled())
+        Self::with_output(start, Box::new(io::stdout()), scpm_api::daemon::enabled())
     }
 
     pub fn with_output(start: PathBuf, out: Box<dyn Write + Send>, use_daemon: bool) -> Server {

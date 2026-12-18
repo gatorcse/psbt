@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use super::args::{ConvertTarget, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg};
 use super::{Failure, render};
-use scpm_model::config::{ModuleFile, WorkspaceFile};
+use scpm_api::workspace;
 
 pub(super) fn init(
     start: &Path,
@@ -14,19 +14,8 @@ pub(super) fn init(
     scala: Option<String>,
     workspace: bool,
 ) -> Result<(), Failure> {
-    let target = start.join(&path);
-    let opts = scpm_import::init::InitOptions { name, scala, workspace };
-    let report = scpm_import::init::init(&target, &opts).map_err(|e| {
-        let message = e.to_string();
-        match e {
-            // Said first, then the diagnostics that explain it.
-            scpm_import::init::InitError::Invalid(d) | scpm_import::init::InitError::Workspace(d) => {
-                Failure::config_with_context(message, d)
-            }
-            scpm_import::init::InitError::Io(_) => Failure::command(message),
-            scpm_import::init::InitError::Usage(_) => Failure::usage(message),
-        }
-    })?;
+    let opts = workspace::InitOptions { name, scala, workspace };
+    let report = workspace::init(start, &path, &opts)?;
     if json {
         render::print_json(&report)?;
     } else {
@@ -67,18 +56,8 @@ pub(super) fn import(start: &Path, filter: &[String], json: bool, from: ImportSo
     match from {
         ImportSource::Sbt { force, dry_run, no_catalog, sbt, from_export, write_export } => {
             super::reject_filter(filter, "import")?;
-            let opts =
-                scpm_import::import::ImportOptions { force, dry_run, no_catalog, sbt, from_export, write_export };
-            let report = scpm_import::import::import_sbt(start, &opts).map_err(|e| {
-                let message = e.to_string();
-                match e {
-                    scpm_import::import::ImportError::Invalid(d) => Failure::config_with_context(message, d),
-                    scpm_import::import::ImportError::Io(_) | scpm_import::import::ImportError::Sbt(_) => {
-                        Failure::command(message)
-                    }
-                    scpm_import::import::ImportError::Usage(_) => Failure::usage(message),
-                }
-            })?;
+            let opts = workspace::ImportOptions { force, dry_run, no_catalog, sbt, from_export, write_export };
+            let report = workspace::import_sbt(start, &opts)?;
             if json {
                 render::print_json(&report)?;
             } else {
@@ -90,12 +69,12 @@ pub(super) fn import(start: &Path, filter: &[String], json: bool, from: ImportSo
 }
 
 pub(super) fn schema(file: SchemaFile) -> Result<(), Failure> {
-    let schema = match file {
-        SchemaFile::Workspace => schemars::schema_for!(WorkspaceFile),
-        SchemaFile::Module => schemars::schema_for!(ModuleFile),
-        SchemaFile::SingleModule => scpm_model::config::single_module_schema(),
-        SchemaFile::UserConfig => schemars::schema_for!(scpm_resolve::machine::UserConfigFile),
-    };
+    let schema = workspace::schema(match file {
+        SchemaFile::Workspace => workspace::SchemaFile::Workspace,
+        SchemaFile::Module => workspace::SchemaFile::Module,
+        SchemaFile::SingleModule => workspace::SchemaFile::SingleModule,
+        SchemaFile::UserConfig => workspace::SchemaFile::UserConfig,
+    });
     Ok(render::print_json(&schema)?)
 }
 

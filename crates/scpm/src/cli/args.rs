@@ -524,8 +524,8 @@ pub(super) struct SourcesArgs {
 }
 
 impl SourcesArgs {
-    pub(super) fn options(self) -> scpm_build::sources::SourcesOptions {
-        scpm_build::sources::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
+    pub(super) fn options(self) -> scpm_api::ide::SourcesOptions {
+        scpm_api::ide::SourcesOptions { fetch: !self.no_sources, refresh: self.refresh_sources }
     }
 }
 

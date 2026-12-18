@@ -83,14 +83,6 @@ pub(super) enum Failure {
 }
 
 impl Failure {
-    fn config_with_context(context: String, diagnostics: Diagnostics) -> Self {
-        // Preserve the introductory line on stderr and include it in the JSON message too.
-        eprintln!("error: {context}");
-        let mut error = CommandError::from(diagnostics);
-        error.message = format!("{context}\n{}", error.message);
-        Self::Report(error)
-    }
-
     fn usage(message: String) -> Self {
         Self::Report(CommandError::usage(message))
     }
@@ -130,12 +122,12 @@ impl From<Diagnostics> for Failure {
     }
 }
 
-impl From<scpm_build::worktree::WorktreeError> for Failure {
-    fn from(e: scpm_build::worktree::WorktreeError) -> Self {
-        match e {
-            scpm_build::worktree::WorktreeError::Usage(m) => Failure::usage(m),
-            scpm_build::worktree::WorktreeError::Command(m) => Failure::command(m),
+impl From<scpm_api::workspace::WorkspaceError> for Failure {
+    fn from(failure: scpm_api::workspace::WorkspaceError) -> Self {
+        if let Some(context) = failure.context {
+            eprintln!("error: {context}");
         }
+        Failure::Report(failure.error)
     }
 }
 
@@ -150,7 +142,7 @@ impl From<scpm_api::deps::DepsError> for Failure {
 
 fn run(cli: Cli) -> Result<(), Failure> {
     use scpm_api::build::{Operation, TestRequest};
-    let use_daemon = !cli.no_daemon && scpm_jvm::daemon::enabled();
+    let use_daemon = !cli.no_daemon && scpm_api::daemon::enabled();
     let cwd = std::env::current_dir().map_err(|e| Failure::usage(e.to_string()))?;
     let start = match &cli.dir {
         Some(d) => cwd.join(d),
