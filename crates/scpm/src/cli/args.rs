@@ -105,6 +105,24 @@ pub(super) struct ConsoleArgs {
     pub(super) args: Vec<String>,
 }
 
+#[derive(Debug, clap::Args)]
+pub(super) struct EjectArgs {
+    /// Catalog-backed coordinates as declared, optionally followed by @VERSION.
+    #[arg(required = true, value_name = "DEP")]
+    pub(super) dependencies: Vec<String>,
+    /// Target `dependencies` when a coordinate occurs in multiple scopes.
+    #[arg(long, conflicts_with_all = ["test", "provided", "runtime", "plugin"])]
+    pub(super) compile: bool,
+    #[command(flatten)]
+    pub(super) scope: ScopeArgs,
+    /// Validate and edit manifests without re-locking or downloading artifacts.
+    #[arg(long)]
+    pub(super) no_install: bool,
+    /// Show the transfer of ownership without writing any files.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
     /// Start a single-module project (or with --workspace, a workspace with one app module), or
@@ -287,6 +305,8 @@ pub(super) enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Replace direct catalog references with exact module-local pins.
+    Eject(EjectArgs),
     /// Update exact dependency versions within `versionScheme` compatibility bounds and re-lock.
     Update {
         /// Mix automatic updates (`org::name`) and exact pins (`org::name:version`). Omit to update all.

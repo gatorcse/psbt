@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::support::{Reply, Server};
 
+mod eject;
 mod ownership;
 mod transactions;
 mod updates;

@@ -380,3 +380,41 @@ fn queued_install_sees_rollback_after_mcp_cancellation_and_next_edit_can_commit(
     assert!(fs::read_to_string(lockfile).unwrap().contains("org.fix:lib:1.0.0"));
     scpm_cmd(ws.path(), cache.path()).args(["install", "--frozen"]).timeout(TIMEOUT).assert().success();
 }
+
+#[test]
+fn eject_rechecks_the_catalog_after_waiting_and_honors_mcp_cancellation() {
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let settings = root.join("scpm-workspace.yaml");
+    fs::write(&settings, "modules: [app]\ncatalog: {g:a: 1.0.0}\n").unwrap();
+    fs::create_dir(root.join("app")).unwrap();
+    let manifest = root.join("app/scpm.yaml");
+    let original = "scala: none\ndependencies: {g:a: catalog}\n";
+    fs::write(&manifest, original).unwrap();
+    let lock = hold_lock(root);
+    let cli = queued_cli(root, cache.path(), &["eject", "g:a", "--no-install"]);
+    let changed = "modules: [app]\ncatalog: {g:a: 2.0.0}\n";
+    fs::write(&settings, changed).unwrap();
+    drop(lock);
+    let out = cli.wait_with_output().unwrap();
+    let doc: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(1), "{doc}");
+    assert!(crate::support::error_message(&doc, "command").contains("changed while planning"), "{doc}");
+    assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
+
+    let lock = hold_lock(root);
+    let mut cmd = scpm_process(root, cache.path());
+    cmd.stderr(Stdio::piped());
+    let mut mcp = Mcp::spawn(cmd);
+    mcp.send(json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"eject","arguments":{"dependencies":["g:a"],"noInstall":true}}}));
+    wait_for_contention(&mut mcp.child);
+    mcp.send(json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}));
+    let reply = super::call(&mut mcp, 2, "eject", json!({"dependencies":["g:a"], "dryRun":true}));
+    assert_eq!(reply["structuredContent"]["changes"][0]["to"], "2.0.0", "{reply}");
+    assert!(mcp.finish().success());
+    drop(lock);
+    assert_eq!(fs::read_to_string(manifest).unwrap(), original);
+    assert_eq!(fs::read_to_string(settings).unwrap(), changed);
+}

@@ -124,6 +124,7 @@ Overrides must specify **exact** versions.
 - [`scpm add`](/cli/add): add exact dependencies (or resolve latest stable versions), `catalog` references, or `workspace:*` module links and re-lock.
 - [`scpm remove`](/cli/remove): remove dependencies from module manifests (optionally pruning unused catalog entries with `--prune-catalog`) and re-lock.
 - [`scpm outdated`](/cli/outdated): check repositories (`refresh: true`) for newer compatible (`versionScheme`) and latest versions.
+- [`scpm eject`](/cli/eject) replaces a direct catalog reference with a local pin. Other consumers keep tracking the catalog.
 - [`scpm update`](/cli/update): bump exact versions within `versionScheme` bounds (or `--latest` for breaking bumps) across manifests, presets, and catalogs.
 - [`scpm dedupe`](/cli/dedupe): align divergent versions across modules and scopes, including evicted direct dependencies. Run `scpm dedupe --dry-run` first if you intentionally use different versions in different scopes.
 
@@ -151,7 +152,7 @@ Run `scpm update --dry-run` or `scpm dedupe --dry-run` without a filter to see w
 
 ### Concurrent edits
 
-`add`, `remove`, `update` and `dedupe` plan changes before taking the workspace's `.scpm/install.lock`. Version lookups can run concurrently. Before writing, scpm checks that the workspace settings, module list and manifest contents still match the plan. If another writer changed them, review the changes and retry the command.
+`eject`, `add`, `remove`, `update` and `dedupe` plan changes before taking the workspace's `.scpm/install.lock`. Version lookups can run concurrently. Before writing, scpm checks that the workspace settings, module list and manifest contents still match the plan. If another writer changed them, review the changes and retry the command.
 
 These commands share the lock with non-frozen installs, including installs started by a build. An ordinary install releases it before downloading missing artifacts. A dependency edit holds it through installation and any rollback, so another writer may have to wait for downloads. `--no-install` still locks while applying and validating changes. Dry runs, `dedupe --check` and frozen installs skip this lock.
 

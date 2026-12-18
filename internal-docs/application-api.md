@@ -40,6 +40,7 @@ the frontend has no such operation.
 | `convert workspace`, `convert testkit` | — | `deps::{convert_workspace, convert_testkit}` |
 | `install` | `install` | `install` |
 | `add`, `remove` | `add_dependency`, `remove_dependency` | `deps::{add, remove}` |
+| `eject` | `eject` | `deps::eject` |
 | `update`, `outdated` | `update`, `outdated` | `deps::{update, outdated}` |
 | `dedupe` | — | `deps::dedupe` |
 | `ls` | `ls`, `scpm://workspace` | `query::list` |

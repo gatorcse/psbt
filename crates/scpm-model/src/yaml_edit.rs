@@ -474,7 +474,7 @@ fn split_scalar_and_comment(rest: &str) -> Result<(&str, &str), EditError> {
         return Ok((&rest[..close + 1], after));
     }
     // Unquoted scalar: comment starts at ` #` or `\t#`.
-    let comment_start = rest.find(" #").or_else(|| rest.find("\t#"));
+    let comment_start = rest.match_indices('#').find_map(|(i, _)| rest[..i].ends_with([' ', '\t']).then_some(i));
     match comment_start {
         Some(idx) => {
             let val = rest[..idx].trim_end_matches([' ', '\t']);
@@ -528,8 +528,15 @@ fn split_flow_mapping(rest: &str) -> Option<(&str, &str, &str)> {
     None
 }
 
-/// Parses entries of a single-line flow mapping `inner` into `(raw_key, decoded_key, raw_val)` slices.
-fn parse_flow_entries(inner: &str) -> Result<Vec<(String, String, String)>, EditError> {
+struct FlowEntry {
+    raw_key: String,
+    key: String,
+    value: String,
+    /// Byte offset relative to the inside of the braces.
+    value_start: usize,
+}
+
+fn parse_flow_entries(inner: &str) -> Result<Vec<FlowEntry>, EditError> {
     let mut parts = Vec::new();
     let mut quote: Option<char> = None;
     let mut escape = false;
@@ -555,25 +562,25 @@ fn parse_flow_entries(inner: &str) -> Result<Vec<(String, String, String)>, Edit
             '{' | '[' => depth += 1,
             '}' | ']' => depth = depth.saturating_sub(1),
             ',' if depth == 0 => {
-                let item = inner[start..i].trim();
+                let item = inner[start..i].trim_end();
                 if !item.is_empty() {
-                    parts.push(item);
+                    parts.push((start + item.len(), item.trim_start()));
                 }
                 start = i + 1;
             }
             _ => {}
         }
     }
-    let tail = inner[start..].trim();
+    let tail = inner[start..].trim_end();
     if !tail.is_empty() {
-        parts.push(tail);
+        parts.push((start + tail.len(), tail.trim_start()));
     }
     let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
+    for (end, part) in parts {
         let (decoded, _, rest) = split_kv(part).ok_or_else(|| EditError(format!("cannot edit flow entry `{part}`")))?;
         let colon = part.len() - rest.len();
         let raw_key = part[..colon].trim_end().to_string();
-        out.push((raw_key, decoded, rest.trim().to_string()));
+        out.push(FlowEntry { raw_key, key: decoded, value: rest.to_owned(), value_start: end - rest.len() });
     }
     Ok(out)
 }
@@ -598,33 +605,40 @@ fn set_in_flow(
     let Some((prefix, inner, suffix)) = split_flow_mapping(rest) else {
         return Err(EditError("cannot edit multi-line flow mapping".into()));
     };
-    let mut items = parse_flow_entries(inner)?;
-    if path.is_empty() {
-        if let Some((_, _, val)) = items.iter_mut().find(|(_, k, _)| k == key) {
-            // set_entry already redirected detailed dependencies to their version field.
-            let (tag, _) = split_replace(val);
-            *val = format!("{tag}{new_scalar}");
+    let items = parse_flow_entries(inner)?;
+    let head = path.first().copied().unwrap_or(key);
+    if let Some(item) = items.iter().find(|item| item.key == head) {
+        // Splice only the existing scalar, including inside nested detail
+        // mappings. Rebuilding the whole mapping would normalize sibling bytes.
+        let start = rest_start + prefix.len() + item.value_start;
+        if path.is_empty() {
+            let (tag, _) = split_replace(&item.value);
+            line.replace_range(start + tag.len()..start + item.value.len(), new_scalar);
         } else {
-            items.push((format!("{}:", yaml_key(key)), key.to_string(), new_scalar.to_string()));
+            set_in_flow(line, start, &path[1..], key, new_scalar, eol)?;
         }
-    } else {
-        let sub = path[0];
-        if let Some((_, _, val)) = items.iter_mut().find(|(_, k, _)| k == sub) {
-            // Only the outer line has a line ending. Nested values must stay inline.
-            set_in_flow(val, 0, &path[1..], key, new_scalar, "")?;
-        } else {
-            let mut leaf = format!("{}: {}", yaml_key(key), new_scalar);
-            for &seg in path[1..].iter().rev() {
-                leaf = format!("{}: {{{leaf}}}", yaml_key(seg));
-            }
-            items.push((format!("{}:", yaml_key(sub)), sub.to_string(), format!("{{{leaf}}}")));
-        }
+        return Ok(());
     }
-    let lead_sp = if inner.starts_with(' ') { " " } else { "" };
-    let trail_sp = if inner.ends_with(' ') && !items.is_empty() { " " } else { "" };
-    let rendered = items.iter().map(|(rk, _, rv)| format!("{rk} {rv}")).collect::<Vec<_>>().join(", ");
-    let new_body = format!("{}{}{lead_sp}{rendered}{trail_sp}{suffix}", &body[..rest_start], prefix);
-    *line = format!("{new_body}{}", if line_eol.is_empty() { eol } else { line_eol });
+    let mut leaf = format!("{}: {}", yaml_key(key), new_scalar);
+    for &seg in path.iter().rev() {
+        leaf = format!("{}: {{{leaf}}}", yaml_key(seg));
+    }
+    let existing = inner.trim_end();
+    let sep = if existing.is_empty() {
+        ""
+    } else if existing.ends_with(',') {
+        " "
+    } else {
+        ", "
+    };
+    *line = format!(
+        "{}{}{existing}{sep}{leaf}{}{}{}",
+        &body[..rest_start],
+        prefix,
+        &inner[existing.len()..],
+        suffix,
+        if line_eol.is_empty() { eol } else { line_eol }
+    );
     Ok(())
 }
 
@@ -645,20 +659,20 @@ fn remove_in_flow(line: &mut String, rest_start: usize, path: &[&str], key: &str
     let changed;
     if path.is_empty() {
         let before = items.len();
-        items.retain(|(_, k, _)| k != key);
+        items.retain(|entry| entry.key != key);
         changed = items.len() != before;
     } else {
         let sub = path[0];
-        let Some(pos) = items.iter().position(|(_, k, _)| k == sub) else {
+        let Some(pos) = items.iter().position(|entry| entry.key == sub) else {
             return Ok((false, false));
         };
-        let mut sub_line = items[pos].2.clone();
+        let mut sub_line = items[pos].value.clone();
         let (sub_changed, sub_empty) = remove_in_flow(&mut sub_line, 0, &path[1..], key)?;
         changed = sub_changed;
         if sub_empty {
             items.remove(pos);
         } else if sub_changed {
-            items[pos].2 = sub_line;
+            items[pos].value = sub_line;
         }
     }
     if !changed {
@@ -673,7 +687,7 @@ fn remove_in_flow(line: &mut String, rest_start: usize, path: &[&str], key: &str
     }
     let lead_sp = if inner.starts_with(' ') { " " } else { "" };
     let trail_sp = if inner.ends_with(' ') { " " } else { "" };
-    let rendered = items.iter().map(|(rk, _, rv)| format!("{rk} {rv}")).collect::<Vec<_>>().join(", ");
+    let rendered = items.iter().map(|item| format!("{} {}", item.raw_key, item.value)).collect::<Vec<_>>().join(", ");
     let new_body = format!("{}{}{lead_sp}{rendered}{trail_sp}{suffix}", &body[..rest_start], prefix);
     *line = format!("{new_body}{line_eol}");
     Ok((true, false))
@@ -711,7 +725,7 @@ fn set_in_lines(
             let body = &line[..line.len() - line_eol.len()];
             let (_, comment_suffix) = split_scalar_and_comment(rest)?;
             let new_body = format!("{}{tag}{new_scalar}{comment_suffix}", &body[..entry.val_col]);
-            *line = format!("{new_body}{}", if line_eol.is_empty() { eol } else { line_eol });
+            *line = format!("{new_body}{line_eol}");
             return Ok(());
         }
         // Append new entry at the end of this mapping.
@@ -895,6 +909,16 @@ variants:
             let src = format!("dependencies:\n  g:a: {header}\n    classifier: tests\n");
             let err = set_entry(&src, &["dependencies"], "g:a", "2.0.0").unwrap_err();
             assert_eq!(err.0, "`g:a` is a block value, expected a scalar");
+        }
+    }
+
+    #[test]
+    fn replacing_existing_values_keeps_sibling_bytes_and_final_newline_state() {
+        for src in [
+            "dependencies: {  g:a:  {version:  catalog,   exclude: [g:x]},g:b: 2.0.0, } # test",
+            "dependencies:\r\n  g:a: catalog\t# first # second",
+        ] {
+            assert_eq!(set_entry(src, &["dependencies"], "g:a", "1.2.3").unwrap(), src.replace("catalog", "1.2.3"));
         }
     }
 

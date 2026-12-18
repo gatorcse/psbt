@@ -94,6 +94,7 @@ impl Server {
                 "classpath" => self.classpath(&args),
                 "add_dependency" => self.add_dependency(&args, cancelled),
                 "remove_dependency" => self.remove_dependency(&args, cancelled),
+                "eject" => self.eject(&args, cancelled),
                 "update" => self.update(&args, cancelled),
                 "outdated" => self.outdated(&args, cancelled),
                 _ => Err(ToolError::usage(format!("unknown tool `{name}`"))),
@@ -275,6 +276,18 @@ impl Server {
         };
         let report = scpm_api::deps::remove(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
+    }
+
+    fn eject(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
+        let opts = scpm_api::deps::EjectOptions {
+            dependencies: string_array(args, "dependencies"),
+            filter: string_array(args, "targets"),
+            scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
+            no_install: args["noInstall"].as_bool().unwrap_or(false),
+            dry_run: args["dryRun"].as_bool().unwrap_or(false),
+            cancel: Some(cancelled.clone()),
+        };
+        Ok(serde_json::to_value(scpm_api::deps::eject(&self.start, &opts)?)?)
     }
 
     fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {

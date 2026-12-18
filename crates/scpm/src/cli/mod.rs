@@ -210,6 +210,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Remove { dependencies, scope, variant, prune_catalog, no_install, dry_run } => {
             deps::remove(&start, cli.filter, cli.json, dependencies, scope, variant, prune_catalog, no_install, dry_run)
         }
+        Command::Eject(args) => deps::eject(&start, cli.filter, cli.json, args),
         Command::Update { dependencies, latest, pre, scheme, no_install, dry_run } => {
             deps::update(&start, cli.filter, cli.json, dependencies, latest, pre, scheme, no_install, dry_run)
         }
