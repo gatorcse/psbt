@@ -1,4 +1,4 @@
-//! Command-line interface: top-level dispatch, error mapping, and shared workspace helpers.
+//! Command-line interface: top-level dispatch, error mapping, and shared CLI helpers.
 
 mod args;
 mod build;
@@ -13,16 +13,8 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use args::{Cli, Command};
-use scpm_api::query::select_single_variant;
-use scpm_api::{CommandError, ErrorKind, check_project_jdk as check_toolchain_jdk};
+use scpm_api::{CommandError, ErrorKind, launch};
 use scpm_build::report::Mode;
-use scpm_ide::ide;
-use scpm_model::diag::Diagnostics;
-use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
-use scpm_model::workspace::{self, Workspace};
-use scpm_resolve::install;
-
 /// Exit codes: 0 success, 1 the command failed (including writing its output), 2 invalid
 /// configuration or usage.
 pub fn main() -> ExitCode {
@@ -92,33 +84,15 @@ impl Failure {
     }
 }
 
-impl From<install::InstallError> for Failure {
-    fn from(e: install::InstallError) -> Self {
-        scpm_api::InstallError::from(e).into()
-    }
-}
-
 impl From<scpm_api::InstallError> for Failure {
     fn from(e: scpm_api::InstallError) -> Self {
         Self::Report(e.into())
     }
 }
 
-impl From<scpm_build::toolchain::CompileError> for Failure {
-    fn from(e: scpm_build::toolchain::CompileError) -> Self {
-        Self::Report(scpm_api::compile_error(e))
-    }
-}
-
 impl From<io::Error> for Failure {
     fn from(e: io::Error) -> Self {
         Failure::Output(e)
-    }
-}
-
-impl From<Diagnostics> for Failure {
-    fn from(d: Diagnostics) -> Self {
-        Failure::Report(d.into())
     }
 }
 
@@ -171,31 +145,20 @@ fn run(cli: Cli) -> Result<(), Failure> {
             selectors.extend(targets);
             build::execute(&start, &selectors, cli.json, Operation::Compile { tests, frozen }, use_daemon)
         }
-        Command::Test {
-            targets,
-            suites,
-            tests,
-            suite_parallelism,
-            timeout,
-            jvm_opts,
-            debug,
-            print_command,
-            frozen,
-            framework_args,
-        } => {
+        Command::Test(args) => {
             let mut selectors = cli.filter;
-            selectors.extend(targets);
+            selectors.extend(args.targets);
             let test = TestRequest {
-                suites,
-                tests,
-                suite_parallelism: suite_parallelism.map(u64::from),
-                timeout_seconds: timeout,
-                jvm_options: jvm_opts,
-                debug_port: debug,
-                frozen,
-                framework_args,
+                suites: args.suites,
+                tests: args.tests,
+                suite_parallelism: args.suite_parallelism.map(u64::from),
+                timeout_seconds: args.timeout,
+                jvm_options: args.jvm_opts,
+                debug_port: args.debug,
+                frozen: args.frozen,
+                framework_args: args.framework_args,
             };
-            if print_command {
+            if args.print_command {
                 build::preview_test(&start, &selectors, cli.json, test, use_daemon)
             } else {
                 build::execute(&start, &selectors, cli.json, Operation::Test(test), use_daemon)
@@ -204,22 +167,36 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Ci { timeout } => {
             build::execute(&start, &cli.filter, cli.json, Operation::Ci { timeout_seconds: timeout }, use_daemon)
         }
-        Command::Run { target, main, jvm_opts, debug, print_command, frozen, args } => build::run_main(
+        Command::Run(args) => build::launch(
             &start,
             &cli.filter,
             cli.json,
-            target,
-            main,
-            jvm_opts,
-            debug,
-            print_command,
-            frozen,
-            args,
+            launch::Program::Main { class: args.main },
+            launch::Request {
+                target: args.target,
+                jvm_options: args.jvm_opts,
+                debug_port: args.debug,
+                frozen: args.frozen,
+                args: args.args,
+                preview: args.print_command,
+            },
             use_daemon,
         ),
-        Command::Console { target, tests, jvm_opts, debug, frozen, args } => {
-            build::console(&start, &cli.filter, target, tests, jvm_opts, debug, frozen, args, use_daemon)
-        }
+        Command::Console(args) => build::launch(
+            &start,
+            &cli.filter,
+            cli.json,
+            launch::Program::Console { tests: args.tests },
+            launch::Request {
+                target: args.target,
+                jvm_options: args.jvm_opts,
+                debug_port: args.debug,
+                frozen: args.frozen,
+                args: args.args,
+                preview: false,
+            },
+            use_daemon,
+        ),
         Command::Daemon { action } => build::daemon(cli.json, action),
         Command::Bsp => build::bsp(start, use_daemon),
         Command::Mcp => build::mcp(start, use_daemon),
@@ -254,8 +231,7 @@ fn ci_repo_prefix(dir: Option<&Path>) -> String {
         Some(d) => cwd.join(d),
         None => cwd,
     };
-    let root = workspace::find_root(&start).map(|(r, _)| r).unwrap_or_else(|_| start.canonicalize().unwrap_or(start));
-    scpm_build::report::repo_prefix(&root)
+    scpm_api::build::ci_repo_prefix(&start)
 }
 
 pub(super) fn reject_filter(filter: &[String], command: &str) -> Result<(), Failure> {
@@ -264,44 +240,4 @@ pub(super) fn reject_filter(filter: &[String], command: &str) -> Result<(), Fail
     } else {
         Err(Failure::usage(format!("`--filter` (`-F`) is not supported by `scpm {command}`")))
     }
-}
-
-pub(super) fn load(start: &Path) -> Result<(Workspace, Graph), Failure> {
-    let (ws, graph) = load_quiet(start)?;
-    for w in &ws.warnings {
-        eprintln!("warning: {w}");
-    }
-    Ok((ws, graph))
-}
-
-pub(super) fn load_quiet(start: &Path) -> Result<(Workspace, Graph), Failure> {
-    let ws = workspace::load(start)?;
-    let graph = Graph::build(&ws)?;
-    Ok((ws, graph))
-}
-
-/// Install-before-run (design §5.4): re-lock and fetch as needed (frozen in CI), returning the
-/// installed projection. Outside frozen mode, IDE files scpm maintains are refreshed too: config edits that
-/// don't re-lock (scalacOptions, sources, `ide.primary`, …) reach them as well. The refresh
-/// uses cached sources jars only (no resolver calls), and returns at once when there are no IDE
-/// files. Warnings and notices are printed on stderr; the notices are returned too, for `--json`
-/// reports.
-pub(super) fn ensure_installed(
-    ws: &Workspace,
-    graph: &Graph,
-    frozen: bool,
-) -> Result<(ProjectedLock, Vec<String>), Failure> {
-    let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
-    render::report_ensure(&summary);
-    if !frozen && !scpm_fs::fs_util::in_ci() {
-        render::report_refresh(&ide::refresh(ws, &lock));
-    }
-    Ok((lock, summary.notices))
-}
-
-/// Install-before-run without the IDE refresh (for the commands that generate IDE files).
-pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Result<ProjectedLock, Failure> {
-    let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
-    render::report_ensure(&summary);
-    Ok(lock)
 }
