@@ -147,7 +147,7 @@ boms:
 
 Module-level BOMs override workspace BOMs for the same coordinate, and the nearest BOM wins across upstream workspace dependencies. Scala-suffixed BOMs are skipped on Java-only (`scala: none`) modules.
 
-Use `bom` on an external dependency to request the managed version for each classpath.
+Use `bom` on an external dependency to request the managed version for each classpath. With the BOM already imported, run `scpm add com.fasterxml.jackson.core:jackson-databind@bom` to add the dependency shown below.
 
 ```yaml
 boms:
@@ -176,7 +176,7 @@ Overrides must specify **exact** versions.
 
 `scpm` provides comment-preserving, rollback-safe dependency maintenance commands:
 
-- [`scpm add`](/cli/add): add exact dependencies (or resolve latest stable versions), `catalog` references, or `workspace:*` module links and re-lock.
+- [`scpm add`](/cli/add): add exact dependencies (or resolve latest stable versions), `bom` requests, `catalog` references, or `workspace:*` module links and re-lock.
 - [`scpm remove`](/cli/remove): remove dependencies from module manifests (optionally pruning unused catalog entries with `--prune-catalog`) and re-lock.
 - [`scpm outdated`](/cli/outdated): check repositories (`refresh: true`) for newer compatible (`versionScheme`) and latest versions.
 - [`scpm update`](/cli/update): bump exact versions within `versionScheme` bounds (or `--latest` for breaking bumps) across manifests, presets, and catalogs.
