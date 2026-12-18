@@ -961,6 +961,20 @@ fn write_and_restore(
     let fetch_started = Instant::now();
     let fetch = if matches!(env.opts.restore, RestoreSystems::MetadataOnly(_)) {
         FetchReport::default()
+    } else if crate::resolver::replay::supported(env.machine, env.repos, &keys) {
+        crate::resolver::replay::restore(
+            &keys,
+            |key| lock.artifacts.get(key),
+            env.machine,
+            env.repos,
+            env.cache,
+            if env.opts.verify {
+                crate::resolver::replay::Mode::Verify
+            } else {
+                crate::resolver::replay::Mode::Install
+            },
+        )
+        .map_err(|e| with_notice(e, env.repos, resolved_any))?
     } else {
         let items = fetch_items_of(
             |k| lock.artifacts.get(k),

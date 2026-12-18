@@ -5,6 +5,7 @@
 
 mod engine;
 mod merge;
+pub(crate) mod replay;
 mod routing;
 
 use std::collections::BTreeMap;

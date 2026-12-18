@@ -161,7 +161,15 @@ const ATTEMPTS: u32 = 4;
 /// The longest `Retry-After` honoured on 429/503.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
-fn host_of(url: &str) -> String {
+pub(crate) fn http_hint(status: u16) -> &'static str {
+    match status {
+        401 | 403 => " (check the repository's credentials)",
+        404 => " (the artifact is missing from the repository; was the lock made against another repository?)",
+        _ => "",
+    }
+}
+
+pub(crate) fn host_of(url: &str) -> String {
     url.split_once("://").map(|(_, rest)| rest.split('/').next().unwrap_or(rest)).unwrap_or(url).to_string()
 }
 
@@ -650,11 +658,7 @@ async fn download(
     let resp = req.send().await.map_err(transport)?;
     let status = resp.status().as_u16();
     if status != 200 {
-        let hint = match status {
-            401 | 403 => " (check the repository's credentials)",
-            404 => " (the artifact is missing from the repository; was the lock made against another repository?)",
-            _ => "",
-        };
+        let hint = http_hint(status);
         let retry_after = if matches!(status, 429 | 503) { retry_after(&resp) } else { None };
         return Err(FetchError::Http { key: item.key.clone(), url: item.url.clone(), status, hint, retry_after });
     }

@@ -238,7 +238,7 @@ fn tls_config() -> TlsConfig {
     TlsConfig::PlatformDefault
 }
 
-fn build_file_cache(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<FileCache, ResolverError> {
+pub(super) fn build_file_cache(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<FileCache, ResolverError> {
     let policies = if spec.offline {
         vec![CachePolicy::LocalOnly]
     } else if spec.refresh {
