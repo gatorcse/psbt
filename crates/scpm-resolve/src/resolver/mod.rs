@@ -47,15 +47,9 @@ impl ResolveRequest {
     pub fn helpers(coordinates: &[String], transitive: bool) -> Result<Self, ResolverError> {
         let mut request = Self::default();
         for coordinate in coordinates {
-            let invalid = || ResolverError::Setup(format!("expected org:name:version, got {coordinate}"));
-            let (module, version) = coordinate.rsplit_once(':').ok_or_else(invalid)?;
-            if version.is_empty()
-                || coordinate.contains(',')
-                || !matches!(module.split_once(':'), Some((org, name)) if !org.is_empty() && !name.is_empty() && !name.contains(':'))
-            {
-                return Err(invalid());
-            }
-            request.roots.push(RootDependency { transitive, ..RootDependency::new(module, version) });
+            let (org, name, version) =
+                engine::coordinate_parts(coordinate).map_err(|e| ResolverError::Setup(e.message))?;
+            request.roots.push(RootDependency { transitive, ..RootDependency::new(format!("{org}:{name}"), version) });
         }
         Ok(request)
     }

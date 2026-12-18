@@ -957,7 +957,7 @@ fn list_versions_handles_404_401_403_refresh_and_group_routing() {
 
     // Refresh updates versions even immediately after reading.
     assert_eq!(Resolver::shared().list_versions(&machine, "org.fix:lib", &repos, cache.path()).unwrap(), ["1.0.0"]);
-    *body.lock().unwrap() = meta_xml(&["1.0.0", "1.1.0"]);
+    *body.lock().unwrap() = meta_xml(&["1.1.0", "1.0.0", "1.1.0"]);
     assert_eq!(
         Resolver::shared().list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true).unwrap(),
         ["1.0.0", "1.1.0"]

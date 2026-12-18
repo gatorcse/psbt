@@ -278,9 +278,9 @@ fn module_parts(s: &str) -> Result<(&str, &str), ErrorBody> {
     }
 }
 
-fn coordinate_parts(s: &str) -> Result<(&str, &str, &str), ErrorBody> {
+pub(super) fn coordinate_parts(s: &str) -> Result<(&str, &str, &str), ErrorBody> {
     match s.split(':').collect::<Vec<_>>()[..] {
-        [o, n, v] if !o.is_empty() && !n.is_empty() && !v.is_empty() => Ok((o, n, v)),
+        [o, n, v] if !s.contains(',') && !o.is_empty() && !n.is_empty() && !v.is_empty() => Ok((o, n, v)),
         _ => Err(ErrorBody::plain("bad_request", format!("expected org:name:version, got `{s}`"))),
     }
 }
@@ -421,6 +421,7 @@ fn category(status: &str, offline: bool) -> &'static str {
 
 fn map_error(e: &Error, offline: bool) -> ErrorBody {
     let mut tried = Vec::new();
+    let mut unrouted = None;
     let mut message = None;
     match e {
         Error::Resolution(res) => {
@@ -438,7 +439,8 @@ fn map_error(e: &Error, offline: bool) -> ErrorBody {
                                     continue;
                                 }
                                 RepositoryError::NoEligibleSource(_) => {
-                                    return ErrorBody::plain("not_found", cause.diagnostic());
+                                    unrouted = Some(cause.diagnostic());
+                                    continue;
                                 }
                                 _ => {}
                             }
@@ -509,6 +511,11 @@ fn map_error(e: &Error, offline: bool) -> ErrorBody {
             }
         }
         _ => {}
+    }
+    if tried.is_empty()
+        && let Some(message) = unrouted
+    {
+        return ErrorBody::plain("not_found", message);
     }
     let code = tried
         .iter()
@@ -765,7 +772,11 @@ pub(crate) async fn list_versions(
         };
         return Err(ResolverError::Failed(message));
     }
-    Ok(query.versions().into_iter().flat_map(|v| v.available).map(|v| v.as_str().to_string()).collect())
+    // A single repository may return raw metadata order and duplicate versions.
+    let mut versions: Vec<_> = query.versions().into_iter().flat_map(|v| v.available).collect();
+    versions.sort();
+    let mut seen = HashSet::new();
+    Ok(versions.iter().filter(|v| seen.insert(v.as_str())).map(|v| v.as_str().to_owned()).collect())
 }
 
 pub(crate) async fn graph(
