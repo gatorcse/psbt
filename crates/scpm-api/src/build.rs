@@ -42,7 +42,7 @@ pub struct TestRequest {
 }
 
 impl TestRequest {
-    fn options(self) -> Result<testing::TestOptions, CommandError> {
+    pub(crate) fn options(self) -> Result<testing::TestOptions, CommandError> {
         let suite_parallelism = match self.suite_parallelism {
             Some(0) => return Err(CommandError::usage("`suiteParallelism` must be at least 1")),
             Some(n) if n > i32::MAX as u64 => {
@@ -84,6 +84,15 @@ pub struct BuildServer(WorkerSlot);
 impl BuildServer {
     pub fn new(use_daemon: bool) -> Self {
         Self(WorkerSlot::new(use_daemon))
+    }
+
+    pub(crate) fn session<'a>(
+        &'a self,
+        root: &Path,
+        command: &'a str,
+        cancelled: &'a AtomicBool,
+    ) -> Result<Option<BuildSession<'a>>, CommandError> {
+        BuildSession::shared(root, command, &self.0, cancelled).map_err(compile_error)
     }
 
     pub fn reset_cancel(&self) {
@@ -183,8 +192,9 @@ impl<'a> Execution<'a> {
 
     fn begin(&mut self, root: &Path, command: &'static str, ci: bool) -> Result<BuildSession<'a>, Failure> {
         let session = match &self.shared {
-            Some(shared) if !ci => BuildSession::shared(root, command, &shared.server.0, shared.cancelled)?
-                .ok_or_else(|| CommandError::new("cancelled"))?,
+            Some(shared) if !ci => {
+                shared.server.session(root, command, shared.cancelled)?.ok_or_else(|| CommandError::new("cancelled"))?
+            }
             // CI must use a foreground worker even on hosts without CI=true.
             _ => BuildSession::start(root, command, self.mode, self.use_daemon && !ci)?,
         };

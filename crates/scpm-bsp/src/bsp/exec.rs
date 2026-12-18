@@ -1,36 +1,23 @@
-use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 
+use scpm_api::build::{Event, TaskStatus};
+pub(super) use scpm_api::execution::TestRun;
+use scpm_api::execution::{self, Command, Operation, Outcome, RunSpec};
 use scpm_api::query::{self, CleanOutcome, OutputTarget};
-use scpm_build::compile;
-use scpm_build::report::{Diagnostic, Event, Reporter, RunError, Severity, TaskStatus};
-use scpm_build::session::BuildSession;
-use scpm_build::testing::{self, CancelToken, DEFAULT_TEST_TIMEOUT_SECS};
-use scpm_build::toolchain::Toolchain;
-use scpm_build::worker_slot::WorkerHandle;
+use scpm_api::{CommandError, Diagnostic, Severity};
 use scpm_fs::lock;
 use scpm_fs::uri::{file_uri, uri_or_path};
-use scpm_model::workspace::Variant;
 
 use super::model::{Model, TargetRef};
 use super::protocol::{internal, now_millis};
 use super::{
-    INVALID_PARAMS, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, OUTPUT_GRACE, Rpc, STATUS_CANCELLED, STATUS_ERROR,
+    INVALID_PARAMS, INVALID_REQUEST, MSG_ERROR, MSG_INFO, MSG_LOG, MSG_WARNING, Rpc, STATUS_CANCELLED, STATUS_ERROR,
     STATUS_OK, Server,
 };
-
-/// One test-runner request: these suites (all when empty), limited to these cases (all when
-/// empty). The runner applies `tests` to every suite of the request.
-#[derive(Debug, Default, Clone, PartialEq)]
-pub(super) struct TestRun {
-    pub(super) suites: Vec<String>,
-    pub(super) tests: Vec<String>,
-}
 
 /// Adds suites to a variant's runs: whole suites join the one run without case names; a suite
 /// with chosen cases gets a run of its own.
@@ -127,7 +114,7 @@ impl Tasks {
                     _ => MSG_LOG,
                 };
                 let mut params =
-                    json!({"type": kind, "originId": self.origin, "message": scpm_build::report::plain_text(message)});
+                    json!({"type": kind, "originId": self.origin, "message": execution::plain_text(message)});
                 if let Some(id) = id {
                     params["task"] = json!({"id": id});
                 }
@@ -256,7 +243,7 @@ impl Tasks {
     /// Diagnostics `scpm compile` saved for an up-to-date task.
     fn persisted(&self, task: &str) -> Vec<Diagnostic> {
         let Some((variant, kind)) = task.rsplit_once('#') else { return Vec::new() };
-        query::cached_diagnostics(&self.model.ws, OutputTarget { variant, test: kind == "test-compile" })
+        query::cached_diagnostics(&self.model.project, OutputTarget { variant, test: kind == "test-compile" })
     }
 }
 
@@ -272,25 +259,15 @@ fn current_targets(model: &Model, refs: &[TargetRef]) -> Result<Vec<TargetRef>, 
         .collect()
 }
 
-/// A `buildTarget/run` request resolved against a model.
-struct RunSpec {
-    variant: Variant,
-    main: String,
-    args: Vec<String>,
-    jvm_options: Vec<String>,
-    env: Vec<(String, String)>,
-    cwd: PathBuf,
-}
-
 fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
     let target = Server::refs(model, &json!([params["target"]]), true)?.remove(0);
-    let variant = model.variant(&target).clone();
+    let variant = model.target(&target);
     let data = (params["dataKind"] == "scala-main-class").then(|| params["data"].clone());
     let main = data
         .as_ref()
         .and_then(|d| d["class"].as_str().map(str::to_string))
-        .or_else(|| variant.main_class.clone())
-        .ok_or_else(|| (INVALID_PARAMS, format!("{} has no `mainClass`; pass a scala-main-class", variant.id)))?;
+        .or_else(|| variant.main_class().map(str::to_string))
+        .ok_or_else(|| (INVALID_PARAMS, format!("{} has no `mainClass`; pass a scala-main-class", target.variant)))?;
     let strings = |v: &Value| -> Vec<String> {
         v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
     };
@@ -302,8 +279,8 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
     // again: a client echoing them back would apply each twice (two `-javaagent`s). Drop that
     // echoed prefix; options the client added are kept.
     let mut jvm_options = data.as_ref().map(|d| strings(&d["jvmOptions"])).unwrap_or_default();
-    if jvm_options.starts_with(&variant.jvm_options) {
-        jvm_options.drain(..variant.jvm_options.len());
+    if jvm_options.starts_with(variant.jvm_options()) {
+        jvm_options.drain(..variant.jvm_options().len());
     }
     let mut env: Vec<(String, String)> = params["environmentVariables"]
         .as_object()
@@ -318,141 +295,102 @@ fn run_spec(model: &Model, params: &Value) -> Rpc<RunSpec> {
         }));
     }
     let cwd = params["workingDirectory"].as_str().map(uri_or_path).unwrap_or_else(|| model.display_root.clone());
-    Ok(RunSpec { variant, main, args, jvm_options, env, cwd })
+    Ok(RunSpec { variant: target.variant, main, args, jvm_options, env, cwd })
 }
 
-/// Prepared against the compiled model, launched only after the build log is sealed.
-struct Program {
-    command: std::process::Command,
-    task: String,
-    main: String,
-}
-
-/// What a build body works with.
-pub(super) struct Build<'a> {
-    pub(super) server: &'a Arc<Server>,
-    pub(super) model: &'a Arc<Model>,
-    pub(super) tc: &'a Toolchain<'a>,
-    pub(super) handle: &'a WorkerHandle<'a>,
-    pub(super) reporter: &'a Arc<Reporter>,
-    pub(super) flag: &'a Arc<AtomicBool>,
-    pub(super) cancel: &'a CancelToken,
-    program: Option<Program>,
+fn compile_targets(refs: Vec<TargetRef>, runtime: bool) -> Operation {
+    let mut mains = std::collections::BTreeSet::new();
+    let mut tests = std::collections::BTreeSet::new();
+    for r in refs {
+        if r.test {
+            tests.insert(r.variant);
+        } else {
+            mains.insert(r.variant);
+        }
+    }
+    Operation::Compile { mains, tests, runtime }
 }
 
 impl Server {
-    /// Runs a build: one at a time, on the shared worker, holding the workspace's build lock,
-    /// with run events turned into per-target BSP notifications. Returns a `StatusCode`.
-    pub(super) fn build(
-        self: &Arc<Self>,
-        key: &str,
-        flag: &Arc<AtomicBool>,
-        origin: &Value,
-        title: &str,
-        body: impl FnOnce(&mut Build) -> Result<bool, String>,
-    ) -> Rpc<u8> {
-        let _guard = lock(&self.build_lock);
-        // Reset before publishing `current`: a cancel landing in between must not be undone.
-        self.slot.reset_cancel();
-        let test_cancel = Arc::new(CancelToken::new());
-        self.register(key, test_cancel.clone())?;
-        let result = (|| -> Rpc<u8> {
-            if flag.load(Ordering::SeqCst) {
-                return Ok(STATUS_CANCELLED);
-            }
-            let model = self.model_fresh()?;
-            let Some(mut session) = BuildSession::shared(&model.ws.root, title, &self.slot, flag).map_err(internal)?
-            else {
-                return Ok(STATUS_CANCELLED);
-            };
-            let reporter = session.reporter().clone();
-            let tasks = Arc::new(Tasks {
-                server: self.clone(),
-                model: model.clone(),
-                origin: origin.clone(),
-                cancelled: flag.clone(),
-                state: Mutex::new(TaskState::default()),
-            });
-            {
-                let tasks = tasks.clone();
-                reporter.set_listener(move |e| tasks.on(e));
-            }
-            let mut program = None;
-            let result = Toolchain::new(&model.ws, &model.lock).map_err(|e| e.to_string()).and_then(|tc| {
-                let handle = session.worker(&tc);
-                let mut build = Build {
-                    server: self,
-                    model: &model,
-                    tc: &tc,
-                    handle: &handle,
-                    reporter: &reporter,
-                    flag,
-                    cancel: &test_cancel,
-                    program: None,
-                };
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| body(&mut build)))
-                    .unwrap_or_else(|_| Err(format!("internal error in {title}")));
-                program = build.program;
-                result
-            });
-            let outcome = session.finish(result.map_err(RunError::new));
-            // Keep the BSP request registered for cancellation, but release the
-            // workspace lock and finish the compile log before launching the JVM.
-            let mut ok = outcome.ok();
-            if ok
-                && !flag.load(Ordering::SeqCst)
-                && let Some(program) = program
-            {
-                ok = self.launch(program, &tasks);
-            }
-            let cancelled = flag.load(Ordering::SeqCst);
-            if let Err(error) = &outcome.result
-                && !cancelled
-            {
-                let e = &error.message;
-                self.log_message(MSG_ERROR, e.to_string(), Some(origin));
-                self.notify("build/showMessage", json!({"type": MSG_ERROR, "originId": origin, "message": e}));
-            }
-            let status = if cancelled {
-                STATUS_CANCELLED
-            } else if ok {
-                STATUS_OK
-            } else {
-                STATUS_ERROR
-            };
-            Ok(status)
-        })();
-        *lock(&self.current) = None;
-        result
+    fn request(&self, flag: &Arc<AtomicBool>) -> Rpc<execution::Request<'_>> {
+        self.executor.request(flag).ok_or_else(|| (INVALID_REQUEST, "the server is shutting down".into()))
     }
 
-    pub(super) fn compile(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+    /// Re-check target URIs after waiting for the executor. A debug launch
+    /// must use exactly the model against which its compilation ran.
+    fn build(
+        self: &Arc<Self>,
+        flag: &Arc<AtomicBool>,
+        origin: &Value,
+        command: Command,
+        resolve: impl FnOnce(&Model) -> Result<Operation, String>,
+    ) -> Rpc<(u8, Option<Arc<Model>>)> {
+        let request = self.request(flag)?;
+        if flag.load(Ordering::SeqCst) {
+            return Ok((STATUS_CANCELLED, None));
+        }
+        let model = self.model_fresh()?;
+        let tasks = Tasks {
+            server: self.clone(),
+            model: model.clone(),
+            origin: origin.clone(),
+            cancelled: flag.clone(),
+            state: Mutex::default(),
+        };
+        let operation = resolve(&model)
+            .unwrap_or_else(|message| Operation::Rejected { command, error: CommandError::usage(message) });
+        let outcome = request
+            .execute(&model.project, operation, Arc::new(move |e| tasks.on(e)))
+            .map_err(|e| internal(e.message))?;
+        let status = match outcome {
+            _ if flag.load(Ordering::SeqCst) => STATUS_CANCELLED,
+            Outcome::Cancelled => STATUS_CANCELLED,
+            Outcome::NoTests => {
+                self.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(origin));
+                STATUS_OK
+            }
+            Outcome::Succeeded => STATUS_OK,
+            Outcome::Failed => STATUS_ERROR,
+            Outcome::Error(error) => {
+                self.log_message(MSG_ERROR, error.message.clone(), Some(origin));
+                self.notify(
+                    "build/showMessage",
+                    json!({"type": MSG_ERROR, "originId": origin, "message": error.message}),
+                );
+                STATUS_ERROR
+            }
+        };
+        Ok((status, Some(model)))
+    }
+
+    pub(super) fn compile_for_debug(
+        self: &Arc<Self>,
+        flag: &Arc<AtomicBool>,
+        origin: &Value,
+        target: &TargetRef,
+        tests: bool,
+    ) -> Rpc<(u8, Option<Arc<Model>>)> {
+        self.build(flag, origin, Command::Compile, |model| {
+            let mut target = current_targets(model, std::slice::from_ref(target))?;
+            target[0].test = tests;
+            Ok(compile_targets(target, true))
+        })
+    }
+
+    pub(super) fn compile(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         let refs = Self::refs(&*self.model_fresh()?, &params["targets"], true)?;
         // Nothing to compile (Metals pings with an empty compile): no need to wait for a build.
         if refs.is_empty() {
             return Ok(json!({"originId": origin, "statusCode": STATUS_OK}));
         }
-        let status = self.build(key, flag, &origin, "compile", |b| {
-            // The build's own model (it may have reloaded): a target gone since is an error.
-            let refs = current_targets(b.model, &refs)?;
-            let tests: BTreeSet<String> = refs.iter().filter(|r| r.test).map(|r| r.variant.clone()).collect();
-            let mains: BTreeSet<String> =
-                refs.iter().filter(|r| !r.test && !tests.contains(&r.variant)).map(|r| r.variant.clone()).collect();
-            let mut ok = true;
-            for (set, with_tests) in [(tests, true), (mains, false)] {
-                if set.is_empty() || b.flag.load(Ordering::SeqCst) {
-                    continue;
-                }
-                let scope = compile::Scope { tests: with_tests, runtime: false };
-                ok &= compile::compile(b.tc, &b.model.graph, &set, scope, b.handle).map_err(|e| e.to_string())?;
-            }
-            Ok(ok)
+        let (status, _) = self.build(flag, &origin, Command::Compile, |model| {
+            Ok(compile_targets(current_targets(model, &refs)?, false))
         })?;
         Ok(json!({"originId": origin, "statusCode": status}))
     }
 
-    pub(super) fn test(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+    pub(super) fn test(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         let model = self.model_fresh()?;
         let refs = Self::refs(&model, &params["targets"], true)?;
@@ -516,172 +454,37 @@ impl Server {
                 "the scala-test selection names no current build target (re-run test discovery)".into(),
             ));
         }
-        let status = self.build(key, flag, &origin, "test", |b| {
-            let variants: BTreeSet<String> = current_targets(b.model, &refs)?
+        let (status, _) = self.build(flag, &origin, Command::Test, |model| {
+            let runs = current_targets(model, &refs)?
                 .into_iter()
                 .map(|r| r.variant)
-                .filter(|v| !only_listed || selection.contains_key(v))
+                .filter_map(|id| match selection.get(&id) {
+                    Some(runs) => Some((id, runs.clone())),
+                    None if only_listed => None,
+                    None => Some((id, vec![TestRun::default()])),
+                })
                 .collect();
-            let testing::PreparedTests { variants: with_tests, runner_cp } =
-                testing::prepare_tests(b.tc, &variants, b.reporter, |_| {}).map_err(|e| e.to_string())?;
-            let scope = compile::Scope { tests: true, runtime: true };
-            if !compile::compile(b.tc, &b.model.graph, &variants, scope, b.handle).map_err(|e| e.to_string())? {
-                return Ok(false);
-            }
-            if with_tests.is_empty() {
-                b.server.log_message(MSG_INFO, "no test sources in the selected targets".into(), Some(&origin));
-                return Ok(true);
-            }
-            let mut ok = true;
-            for v in with_tests {
-                if b.flag.load(Ordering::SeqCst) {
-                    return Ok(false);
-                }
-                let runs = selection.get(&v.id).cloned().unwrap_or_else(|| vec![TestRun::default()]);
-                for (i, run) in runs.into_iter().enumerate() {
-                    if b.flag.load(Ordering::SeqCst) {
-                        return Ok(false);
-                    }
-                    let opts = testing::TestOptions {
-                        filters: run.suites,
-                        test_names: run.tests,
-                        framework_args: framework_args.clone(),
-                        timeout: Some(std::time::Duration::from_secs(DEFAULT_TEST_TIMEOUT_SECS)),
-                        // Each run keeps its own report: an earlier failure must not be overwritten.
-                        report_name: (i > 0).then(|| format!("junit-{}.xml", i + 1)),
-                        ..Default::default()
-                    };
-                    ok &= testing::run_tests(b.tc, &[v], &runner_cp, &opts, b.reporter, b.cancel);
-                }
-            }
-            Ok(ok)
+            Ok(Operation::Test { runs, framework_args })
         })?;
         Ok(json!({"originId": origin, "statusCode": status}))
     }
 
-    pub(super) fn run(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+    pub(super) fn run(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         // Checked now for a quick answer, and again against the build's own model.
         run_spec(&*self.model_fresh()?, params)?;
-        let status = self.build(key, flag, &origin, "run", |b| {
-            let spec = run_spec(b.model, params).map_err(|(_, m)| m)?;
-            let v = &spec.variant;
-            let target_set: BTreeSet<String> = [v.id.clone()].into();
-            let scope = compile::Scope { tests: false, runtime: true };
-            if !compile::compile(b.tc, &b.model.graph, &target_set, scope, b.handle).map_err(|e| e.to_string())? {
-                return Ok(false);
-            }
-            let mut command =
-                testing::main_command(b.tc, v, &spec.main, &spec.jvm_options, &spec.args).map_err(|e| e.to_string())?;
-            command.envs(spec.env).current_dir(spec.cwd);
-            b.program = Some(Program { command, task: format!("{}#run", v.id), main: spec.main });
-            Ok(true)
+        let (status, _) = self.build(flag, &origin, Command::Run, |model| {
+            run_spec(model, params).map(Operation::Run).map_err(|(_, message)| message)
         })?;
         Ok(json!({"originId": origin, "statusCode": status}))
     }
 
-    fn launch(&self, program: Program, tasks: &Arc<Tasks>) -> bool {
-        let Program { command, task, main } = program;
-        tasks.on(&Event::TaskStart { task: task.clone() });
-        let started = std::time::Instant::now();
-        let result =
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run_program(command, &main, tasks, &task)))
-                .unwrap_or_else(|_| Err("internal error in run".into()));
-        let (status, message) = match &result {
-            Ok(0) => (TaskStatus::Ok, None),
-            Ok(code) => (TaskStatus::Failed, Some(format!("exited with code {code}"))),
-            Err(e) => (TaskStatus::Crashed, Some(e.clone())),
-        };
-        let status = if tasks.cancelled.load(Ordering::SeqCst) { TaskStatus::Cancelled } else { status };
-        if let Some(m) = &message {
-            tasks.on(&Event::Log { task: task.clone(), level: "error".into(), message: format!("{main} {m}") });
-        }
-        tasks.on(&Event::TaskEnd {
-            task,
-            status,
-            duration_ms: started.elapsed().as_millis() as u64,
-            message,
-            compiled_sources: None,
-        });
-        status == TaskStatus::Ok
-    }
-
-    /// Runs a program like `scpm run`, its output becoming `build/logMessage`s. Returns its
-    /// exit code (-1 if it was killed).
-    ///
-    /// The run ends when the JVM exits. Background processes it started may keep its output
-    /// open: after a grace period they are stopped with its process group.
-    fn run_program(
-        &self,
-        mut cmd: std::process::Command,
-        main: &str,
-        tasks: &Arc<Tasks>,
-        task: &str,
-    ) -> Result<i32, String> {
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("cannot start java: {e}"))?;
-        *lock(&self.program) = Some(child.id());
-        // A cancel that came before the program was registered.
-        if tasks.cancelled.load(Ordering::SeqCst) {
-            scpm_jvm::worker::kill_process_group(child.id());
-        }
-        let pipes: Vec<(Box<dyn Read + Send>, &str)> = vec![
-            (Box::new(child.stdout.take().expect("piped")), "info"),
-            (Box::new(child.stderr.take().expect("piped")), "error"),
-        ];
-        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        for (pipe, level) in pipes {
-            let (tasks, task, done) = (tasks.clone(), task.to_string(), done_tx.clone());
-            std::thread::spawn(move || {
-                // Byte lines decoded lossily: one invalid UTF-8 line mustn't stop forwarding (and
-                // close the pipe on the program).
-                for line in BufReader::new(pipe).split(b'\n') {
-                    let Ok(line) = line else { break };
-                    let line = String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
-                    tasks.on(&Event::Log { task: task.clone(), level: level.into(), message: line });
-                }
-                let _ = done.send(());
-            });
-        }
-        drop(done_tx);
-        let status = child.wait().map_err(|e| e.to_string());
-        // Output still in the pipes is read; a background process holding them open is not
-        // waited for.
-        let drained = |limit: std::time::Duration| {
-            let deadline = std::time::Instant::now() + limit;
-            (0..2).all(|_| done_rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok())
-        };
-        if !drained(OUTPUT_GRACE) {
-            scpm_jvm::worker::kill_process_group(child.id());
-            self.log_message(
-                MSG_WARNING,
-                format!("{main} exited, but a process it started kept its output open; stopped it"),
-                None,
-            );
-            drained(OUTPUT_GRACE);
-        }
-        *lock(&self.program) = None;
-        Ok(status?.code().unwrap_or(-1))
-    }
-
-    pub(super) fn clean_cache(self: &Arc<Self>, params: &Value, key: &str, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+    pub(super) fn clean_cache(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
         let model = self.model_fresh()?;
         let refs = Self::refs(&model, &params["targets"], true)?;
-        let _guard = lock(&self.build_lock);
-        if flag.load(Ordering::SeqCst) {
-            return Ok(json!({"cleaned": false}));
-        }
-        self.register(key, Arc::new(CancelToken::new()))?;
-        let targets: Vec<_> = refs.iter().map(|r| OutputTarget { variant: &r.variant, test: r.test }).collect();
-        let result = query::clean(&model.ws, &targets, flag);
-        *lock(&self.current) = None;
+        let request = self.request(flag)?;
+        let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
+        let result = request.clean(&model.project, &targets);
         Ok(match result.map_err(|e| internal(e.message))? {
             CleanOutcome::CancelledBeforeStart => json!({"cleaned":false}),
             CleanOutcome::Cancelled { failures } => {

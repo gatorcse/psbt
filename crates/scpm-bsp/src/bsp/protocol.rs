@@ -4,10 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use scpm_build::report::{Diagnostic, Position, Range, Severity};
+use scpm_api::{Diagnostic, Position, Range, Severity};
 use scpm_fs::lock;
 
 use super::{INTERNAL_ERROR, Server};
+
+pub(super) fn error_reply(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
 
 pub(super) fn internal(e: impl std::fmt::Display) -> (i64, String) {
     (INTERNAL_ERROR, e.to_string())

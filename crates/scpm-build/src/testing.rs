@@ -131,7 +131,7 @@ pub struct PreparedTests<'a> {
     pub runner_cp: Vec<PathBuf>,
 }
 
-pub fn prepare_tests<'a>(
+fn prepare_tests<'a>(
     tc: &'a Toolchain,
     selected: &BTreeSet<String>,
     reporter: &Reporter,
@@ -149,6 +149,26 @@ pub fn prepare_tests<'a>(
     Ok(PreparedTests { variants, runner_cp })
 }
 
+/// Clear stale reports, discover tests and compile all requested targets once.
+/// None denotes a failed build. The worker detaches before any test JVM starts.
+pub fn compile_tests<'a>(
+    tc: &'a Toolchain,
+    graph: &Graph,
+    selected: &BTreeSet<String>,
+    session: &mut BuildSession<'_>,
+    cancel: &CancelToken,
+    on_helper: impl Fn(scpm_jvm::helpers::Helper),
+) -> Result<Option<PreparedTests<'a>>, CompileError> {
+    let prepared = prepare_tests(tc, selected, session.reporter(), &on_helper)?;
+    if cancel.is_cancelled() {
+        return Ok(None);
+    }
+    on_helper(scpm_jvm::helpers::Helper::CompileWorker);
+    let scope = compile::Scope { tests: true, runtime: true };
+    let compiled = compile::compile(tc, graph, selected, scope, &session.worker(tc))?;
+    Ok(compiled.then_some(prepared))
+}
+
 /// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
 ///
 /// Clears stale JUnit reports for `selected` before compiling so any subsequent failure leaves
@@ -163,13 +183,10 @@ pub fn compile_and_test(
     on_helper: impl Fn(scpm_jvm::helpers::Helper),
 ) -> Result<CompileAndTestOutcome, CompileError> {
     let filtered = !opts.filters.is_empty() || !opts.test_names.is_empty();
-    let PreparedTests { variants, runner_cp } = prepare_tests(tc, selected, session.reporter(), &on_helper)?;
-    on_helper(scpm_jvm::helpers::Helper::CompileWorker);
-    let scope = compile::Scope { tests: true, runtime: true };
-    let compiled = compile::compile(tc, graph, selected, scope, &session.worker(tc))?;
-    if !compiled {
+    let Some(PreparedTests { variants, runner_cp }) = compile_tests(tc, graph, selected, session, cancel, on_helper)?
+    else {
         return Ok(CompileAndTestOutcome::Failed);
-    }
+    };
     // Release the workspace build lock before spawning suspended debug test JVMs so other
     // commands in this workspace are not blocked while waiting for a debugger.
     if opts.debug {

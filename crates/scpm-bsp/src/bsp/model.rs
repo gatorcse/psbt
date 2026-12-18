@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use super::protocol::{internal, query_escape};
 use super::{MSG_ERROR, MSG_INFO, MSG_WARNING, Rpc, Server, Stamp};
-use scpm_api::project::{self, Project, ProjectError, Variant};
+use scpm_api::project::{self, Project, ProjectError};
 use scpm_fs::fs_util::sha256_hex;
 use scpm_fs::lock;
 use scpm_fs::uri::{dir_uri, file_uri};
@@ -37,20 +37,9 @@ pub(super) struct Model {
     signatures: BTreeMap<String, String>,
 }
 
-impl std::ops::Deref for Model {
-    type Target = Project;
-    fn deref(&self) -> &Project {
-        &self.project
-    }
-}
-
 impl Model {
     pub(super) fn target(&self, r: &TargetRef) -> project::Target<'_> {
         self.project.target(&r.variant, r.test).expect("targets are variants")
-    }
-
-    pub(super) fn variant(&self, r: &TargetRef) -> &Variant {
-        self.ws.variant(&r.variant).expect("targets are variants")
     }
 
     pub(super) fn uri(&self, variant: &str, test: bool) -> Option<&String> {

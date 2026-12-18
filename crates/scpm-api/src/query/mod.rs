@@ -19,7 +19,8 @@ pub use explain::{
     CredentialsInfo, Explanation, IgnoredSetting, MirrorInfo, ProxyInfo, RepoExplanation, SecretInfo, UserConfigInfo,
     explain as explain_workspace, render as render_explanation,
 };
-pub use output::{CleanOutcome, OutputTarget, cached_diagnostics, clean};
+pub(crate) use output::clean;
+pub use output::{CleanOutcome, OutputTarget, cached_diagnostics};
 pub use scpm_jvm::jdk::join_classpath;
 pub use scpm_model::lockfile::ClasspathKind;
 pub use scpm_model::workspace::Scope;

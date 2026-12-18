@@ -16,14 +16,13 @@ use scpm_model::lockfile::{ClasspathKind, LOCK_FILE, ProjectedLock};
 use scpm_model::workspace;
 use scpm_resolve::install;
 
-pub use scpm_model::workspace::Variant;
-use scpm_model::workspace::Workspace;
+use scpm_model::workspace::{Variant, Workspace};
 pub use targets::{Compiler, CompilerSettings, Dependency, Environment, Queries, Target, TestSuites};
 
 pub struct Project {
-    pub ws: Workspace,
-    pub graph: Graph,
-    pub lock: ProjectedLock,
+    pub(crate) ws: Workspace,
+    pub(crate) graph: Graph,
+    pub(crate) lock: ProjectedLock,
 }
 
 #[derive(Debug, thiserror::Error)]
