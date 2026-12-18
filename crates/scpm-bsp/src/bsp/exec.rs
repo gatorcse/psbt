@@ -313,6 +313,10 @@ fn compile_targets(refs: Vec<TargetRef>, runtime: bool) -> Operation {
 
 impl Server {
     fn request(&self, flag: &Arc<AtomicBool>) -> Rpc<execution::Request<'_>> {
+        #[cfg(test)]
+        if let Some(queued) = tests::QUEUED.take() {
+            queued.send(()).unwrap();
+        }
         self.executor.request(flag).ok_or_else(|| (INVALID_REQUEST, "the server is shutting down".into()))
     }
 
@@ -480,9 +484,13 @@ impl Server {
     }
 
     pub(super) fn clean_cache(self: &Arc<Self>, params: &Value, flag: &Arc<AtomicBool>) -> Rpc<Value> {
+        // A reload can replace the targets while cleanup is queued.
+        let request = self.request(flag)?;
+        if flag.load(Ordering::SeqCst) {
+            return Ok(json!({"cleaned":false}));
+        }
         let model = self.model_fresh()?;
         let refs = Self::refs(&model, &params["targets"], true)?;
-        let request = self.request(flag)?;
         let targets: Vec<_> = refs.iter().map(TargetRef::output).collect();
         let result = request.clean(&model.project, &targets);
         Ok(match result.map_err(|e| internal(e.message))? {
@@ -500,5 +508,63 @@ impl Server {
             }
             CleanOutcome::Finished { failures } => json!({"cleaned":false,"message":failures.join("; ")}),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bsp::model::test_model;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    // A one-shot signal on the cleanup thread makes a reload between dispatch
+    // and acquiring the executor deterministic without delaying other tests.
+    thread_local! {
+        pub(super) static QUEUED: std::cell::Cell<Option<mpsc::Sender<()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn queued_cleanup_validates_targets_against_the_reloaded_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let server = Arc::new(Server::new(root.clone(), Box::new(std::io::sink())));
+        let reload = |name: &str| {
+            std::fs::write(root.join("scpm.yaml"), format!("name: {name}\nscala: none\n")).unwrap();
+            let (model, cache) = test_model(&root);
+            *lock(&server.model) = Some(Arc::new(model));
+            *lock(&server.stamp_cache) = Some(cache);
+        };
+        reload("demo");
+        let uri = server.model_fresh().unwrap().uri("demo@jvm", false).unwrap().clone();
+        let output = root.join(".scpm").join("out").join("demo@jvm");
+        std::fs::create_dir_all(&output).unwrap();
+        let fingerprint = output.join("fingerprint");
+        std::fs::write(&fingerprint, "preserve me").unwrap();
+        let params = json!({"targets": [{"uri": uri}]});
+        let result = std::thread::scope(|scope| {
+            let busy = server.executor.request(&Arc::default()).unwrap();
+            let (tx, rx) = mpsc::channel();
+            let queued = scope.spawn(|| {
+                QUEUED.set(Some(tx));
+                server.clean_cache(&params, &Arc::default())
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            reload("renamed");
+            drop(busy);
+            queued.join().unwrap()
+        });
+        assert_eq!(result.unwrap_err(), (INVALID_PARAMS, format!("unknown build target `{uri}`")));
+        assert!(fingerprint.exists());
+    }
+
+    #[test]
+    fn cancelled_cleanup_skips_model_discovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Arc::new(Server::new(dir.path().to_owned(), Box::new(std::io::sink())));
+        let flag = Arc::new(AtomicBool::new(true));
+        let result = server.clean_cache(&json!({"targets": []}), &flag).unwrap();
+        assert_eq!(result, json!({"cleaned": false}));
+        assert_eq!(lock(&server.stamp_stats).load_calls, 0);
     }
 }
