@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use scpm_api::build::{Event, TaskStatus};
 pub(super) use scpm_api::execution::TestRun;
-use scpm_api::execution::{self, Operation, Outcome, RunSpec};
+use scpm_api::execution::{self, Command, Operation, Outcome, RunSpec};
 use scpm_api::query::{self, CleanOutcome, OutputTarget};
 use scpm_api::{CommandError, Diagnostic, Severity};
 use scpm_fs::lock;
@@ -322,6 +322,7 @@ impl Server {
         self: &Arc<Self>,
         flag: &Arc<AtomicBool>,
         origin: &Value,
+        command: Command,
         resolve: impl FnOnce(&Model) -> Result<Operation, String>,
     ) -> Rpc<(u8, Option<Arc<Model>>)> {
         let request = self.request(flag)?;
@@ -336,12 +337,11 @@ impl Server {
             cancelled: flag.clone(),
             state: Mutex::default(),
         };
-        let outcome = match resolve(&model) {
-            Ok(operation) => request
-                .execute(&model.project, operation, Arc::new(move |e| tasks.on(e)))
-                .map_err(|e| internal(e.message))?,
-            Err(message) => Outcome::Error(CommandError::usage(message)),
-        };
+        let operation = resolve(&model)
+            .unwrap_or_else(|message| Operation::Rejected { command, error: CommandError::usage(message) });
+        let outcome = request
+            .execute(&model.project, operation, Arc::new(move |e| tasks.on(e)))
+            .map_err(|e| internal(e.message))?;
         let status = match outcome {
             _ if flag.load(Ordering::SeqCst) => STATUS_CANCELLED,
             Outcome::Cancelled => STATUS_CANCELLED,
@@ -370,7 +370,7 @@ impl Server {
         target: &TargetRef,
         tests: bool,
     ) -> Rpc<(u8, Option<Arc<Model>>)> {
-        self.build(flag, origin, |model| {
+        self.build(flag, origin, Command::Compile, |model| {
             let mut target = current_targets(model, std::slice::from_ref(target))?;
             target[0].test = tests;
             Ok(compile_targets(target, true))
@@ -384,8 +384,9 @@ impl Server {
         if refs.is_empty() {
             return Ok(json!({"originId": origin, "statusCode": STATUS_OK}));
         }
-        let (status, _) =
-            self.build(flag, &origin, |model| Ok(compile_targets(current_targets(model, &refs)?, false)))?;
+        let (status, _) = self.build(flag, &origin, Command::Compile, |model| {
+            Ok(compile_targets(current_targets(model, &refs)?, false))
+        })?;
         Ok(json!({"originId": origin, "statusCode": status}))
     }
 
@@ -453,7 +454,7 @@ impl Server {
                 "the scala-test selection names no current build target (re-run test discovery)".into(),
             ));
         }
-        let (status, _) = self.build(flag, &origin, |model| {
+        let (status, _) = self.build(flag, &origin, Command::Test, |model| {
             let runs = current_targets(model, &refs)?
                 .into_iter()
                 .map(|r| r.variant)
@@ -472,7 +473,7 @@ impl Server {
         let origin = params.get("originId").cloned().unwrap_or(Value::Null);
         // Checked now for a quick answer, and again against the build's own model.
         run_spec(&*self.model_fresh()?, params)?;
-        let (status, _) = self.build(flag, &origin, |model| {
+        let (status, _) = self.build(flag, &origin, Command::Run, |model| {
             run_spec(model, params).map(Operation::Run).map_err(|(_, message)| message)
         })?;
         Ok(json!({"originId": origin, "statusCode": status}))

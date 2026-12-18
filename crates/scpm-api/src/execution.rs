@@ -8,7 +8,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use crate::project::Project;
 use scpm_build::compile;
 use scpm_build::session::BuildSession;
 use scpm_build::testing;
@@ -16,6 +15,7 @@ use scpm_build::toolchain::Toolchain;
 use scpm_fs::lock;
 
 use crate::build::{BuildServer, CancelToken, Event, TestRequest};
+use crate::project::Project;
 use crate::query::{self, CleanOutcome, OutputTarget};
 use crate::{CommandError, compile_error};
 use program::Program;
@@ -40,7 +40,20 @@ pub struct RunSpec {
     pub cwd: PathBuf,
 }
 
+/// The original command when a client's target lookup fails after refreshing.
+pub enum Command {
+    Compile,
+    Test,
+    Run,
+}
+
 pub enum Operation {
+    /// Record a rejected request against the refreshed project, including a
+    /// failed run log even though there are no valid targets left to execute.
+    Rejected {
+        command: Command,
+        error: CommandError,
+    },
     /// Runtime dependencies are needed before a debug launch.
     Compile {
         mains: BTreeSet<String>,
@@ -163,10 +176,10 @@ impl Request<'_> {
     /// Lock failures prevent a build from starting. Once started, even a failed
     /// operation produces a complete log and a typed outcome.
     pub fn execute(self, project: &Project, operation: Operation, listener: Listener) -> Result<Outcome, CommandError> {
-        let title = match operation {
-            Operation::Compile { .. } => "compile",
-            Operation::Test { .. } => "test",
-            Operation::Run(_) => "run",
+        let title = match &operation {
+            Operation::Compile { .. } | Operation::Rejected { command: Command::Compile, .. } => "compile",
+            Operation::Test { .. } | Operation::Rejected { command: Command::Test, .. } => "test",
+            Operation::Run(_) | Operation::Rejected { command: Command::Run, .. } => "run",
         };
         let flag = &self.active.flag;
         let Some(mut session) = self.executor.worker.session(&project.ws.root, title, flag)? else {
@@ -216,23 +229,23 @@ impl Active {
         let validate =
             |id: &String| project.ws.variant(id).ok_or_else(|| CommandError::usage(format!("unknown target `{id}`")));
         let tc = Toolchain::new(&project.ws, &project.lock).map_err(compile_error)?;
-        let reporter = session.reporter().clone();
-        let handle = session.worker(&tc);
-        let compile = |targets: &BTreeSet<String>, tests, runtime| {
+        let compile = |targets: &BTreeSet<String>, tests, runtime, handle: &_| {
             if self.flag.load(Ordering::SeqCst) {
                 return Ok(false);
             }
-            compile::compile(&tc, &project.graph, targets, compile::Scope { tests, runtime }, &handle)
+            compile::compile(&tc, &project.graph, targets, compile::Scope { tests, runtime }, handle)
                 .map_err(compile_error)
         };
         match operation {
+            Operation::Rejected { error, .. } => Err(error),
             Operation::Compile { mut mains, tests, runtime } => {
                 mains.iter().chain(&tests).try_for_each(|id| validate(id).map(drop))?;
+                let handle = session.worker(&tc);
                 mains.retain(|id| !tests.contains(id));
                 let mut ok = true;
                 for (targets, with_tests) in [(tests, true), (mains, false)] {
                     if !targets.is_empty() {
-                        ok &= compile(&targets, with_tests, runtime)?;
+                        ok &= compile(&targets, with_tests, runtime, &handle)?;
                     }
                 }
                 Ok(if ok { Next::Complete } else { Next::Failed })
@@ -240,13 +253,12 @@ impl Active {
             Operation::Test { mut runs, framework_args } => {
                 runs.keys().try_for_each(|id| validate(id).map(drop))?;
                 let selected = runs.keys().cloned().collect();
-                let testing::PreparedTests { variants, runner_cp } =
-                    testing::prepare_tests(&tc, &selected, &reporter, |_| {}).map_err(compile_error)?;
-                if !compile(&selected, true, true)? {
+                let Some(testing::PreparedTests { variants, runner_cp }) =
+                    testing::compile_tests(&tc, &project.graph, &selected, session, &self.tests, |_| {})
+                        .map_err(compile_error)?
+                else {
                     return Ok(Next::Failed);
-                }
-                // Detach the compile worker before invoking the test runner.
-                drop(handle);
+                };
                 if variants.is_empty() {
                     return Ok(Next::NoTests);
                 }
@@ -265,14 +277,14 @@ impl Active {
                         .options()?;
                         // Preserve earlier failures across multiple runner invocations.
                         opts.report_name = (i > 0).then(|| format!("junit-{}.xml", i + 1));
-                        ok &= testing::run_tests(&tc, &[v], &runner_cp, &opts, &reporter, &self.tests);
+                        ok &= testing::run_tests(&tc, &[v], &runner_cp, &opts, session.reporter(), &self.tests);
                     }
                 }
                 Ok(if ok { Next::Complete } else { Next::Failed })
             }
             Operation::Run(spec) => {
                 let v = validate(&spec.variant)?;
-                if !compile(&[v.id.clone()].into(), false, true)? {
+                if !compile(&[v.id.clone()].into(), false, true, &session.worker(&tc))? {
                     return Ok(Next::Failed);
                 }
                 let mut command =
@@ -287,6 +299,24 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_disappearing_target_still_leaves_one_complete_failed_log() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scpm.yaml"), "name: demo\nscala: none\n").unwrap();
+        let project = Project::fixture(dir.path());
+        let executor = Executor::new(false);
+        let request = executor.request(&Arc::new(AtomicBool::new(false))).unwrap();
+        let error = CommandError::usage("target disappeared");
+        let rejected = Operation::Rejected { command: Command::Test, error: error.clone() };
+        let outcome = request.execute(&project, rejected, Arc::new(|_| {})).unwrap();
+        assert!(matches!(outcome, Outcome::Error(e) if e == error));
+        let log = std::fs::read_to_string(project.root().join(".scpm/runs/latest.ndjson")).unwrap();
+        let events: Vec<Event> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert!(
+            matches!(events.as_slice(), [Event::RunStart {command,..}, Event::RunEnd {ok:false,..}] if command == "test")
+        );
+    }
 
     #[test]
     fn cancellation_is_bound_to_one_registration() {
