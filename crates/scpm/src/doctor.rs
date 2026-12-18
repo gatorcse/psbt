@@ -6,7 +6,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::explain::{self, SecretInfo};
+use scpm_api::query::{SecretInfo, explain_workspace};
 use scpm_fs::fs_util;
 use scpm_jvm::aot::{self, AotAvailability};
 use scpm_jvm::jdk;
@@ -464,7 +464,7 @@ fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
         checks.push(check);
     }
 
-    match explain::explain(&ws) {
+    match explain_workspace(&ws) {
         Ok(explanation) => {
             let mut proxy_errors = Vec::new();
             let mut cred_warnings = Vec::new();

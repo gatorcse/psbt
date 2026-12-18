@@ -4,6 +4,7 @@ pub mod deps;
 mod diagnostics;
 mod install;
 mod prepare;
+pub mod query;
 
 // The reporter is also used by the build engine, below the application layer.
 pub use scpm_build::report::{Diagnostic, ErrorKind, RunError as CommandError};

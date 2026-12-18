@@ -1,25 +1,10 @@
-//! Dependency, manifest, lockfile, workspace query, init, convert, import, why, and config handlers.
+//! Dependency, manifest, lockfile, init, convert and import handlers.
 
-use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
-
-use super::args::{
-    ClasspathKindArg, ConfigCommand, ConvertTarget, GraphFormat, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg,
-};
+use super::args::{ConvertTarget, ImportSource, SchemaFile, ScopeArgs, VersionSchemeArg};
 use super::{Failure, render};
 use scpm_model::config::{ModuleFile, WorkspaceFile};
-use scpm_model::filter;
-use scpm_model::workspace;
-use scpm_resolve::install;
-
-#[derive(Serialize)]
-struct LsRow {
-    id: String,
-    module: String,
-    dir: String,
-}
 
 pub(super) fn init(
     start: &Path,
@@ -114,67 +99,6 @@ pub(super) fn schema(file: SchemaFile) -> Result<(), Failure> {
     Ok(render::print_json(&schema)?)
 }
 
-pub(super) fn ls(start: &Path, filter: &[String], json: bool) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    let selected = filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?;
-    let rows: Vec<LsRow> = ws
-        .modules
-        .iter()
-        .flat_map(|m| m.variants.iter().map(move |v| (m, v)))
-        .filter(|(_, v)| selected.contains(&v.id))
-        .map(|(m, v)| LsRow { id: v.id.clone(), module: m.name.clone(), dir: m.dir.clone() })
-        .collect();
-    if json {
-        render::print_json(&rows)?;
-    } else {
-        let width = rows.iter().map(|r| r.id.len()).max().unwrap_or(0);
-        let mut out = io::stdout().lock();
-        for r in rows {
-            writeln!(out, "{:width$}  {}", r.id, r.dir)?;
-        }
-        out.flush()?;
-    }
-    Ok(())
-}
-
-pub(super) fn config(
-    start: &Path,
-    filter: &[String],
-    json: bool,
-    action: Option<ConfigCommand>,
-    targets: Vec<String>,
-) -> Result<(), Failure> {
-    match action {
-        Some(ConfigCommand::Explain) => {
-            let (ws, _) = super::load_quiet(start)?;
-            let explanation = crate::explain::explain(&ws)?;
-            if json {
-                render::print_json(&explanation)?;
-            } else {
-                let mut out = io::stdout().lock();
-                out.write_all(crate::explain::render(&explanation).as_bytes())?;
-                out.flush()?;
-            }
-            Ok(())
-        }
-        None => {
-            let (ws, graph) = super::load(start)?;
-            let mut selectors = filter.to_vec();
-            selectors.extend(targets);
-            let selected = filter::select(&ws, &graph, &selectors, &super::invocation_dir(start)?)?;
-            let variants: Vec<_> = ws.variants().filter(|v| selected.contains(&v.id)).collect();
-            if json {
-                render::print_json(&variants)?;
-            } else {
-                let mut out = io::stdout().lock();
-                out.write_all(serde_yaml_ng::to_string(&variants).expect("variants serialize").as_bytes())?;
-                out.flush()?;
-            }
-            Ok(())
-        }
-    }
-}
-
 pub(super) fn install_cmd(start: &Path, json: bool, request: scpm_api::InstallRequest) -> Result<(), Failure> {
     let report = scpm_api::install(start, request)?;
     if json {
@@ -183,146 +107,6 @@ pub(super) fn install_cmd(start: &Path, json: bool, request: scpm_api::InstallRe
         render::print_install_summary(&report.summary)?;
     }
     render::report_updated(&report.refreshed);
-    Ok(())
-}
-
-pub(super) fn why(
-    start: &Path,
-    filter: &[String],
-    json: bool,
-    artifact: String,
-    system: Option<String>,
-) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    if let Some(s) = &system {
-        super::check_system_name(s)?;
-    }
-    let selected: Vec<String> =
-        filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?.into_iter().collect();
-    // Query-only install: re-locks if stale, restores no JARs (graph needs POMs only,
-    // so `why --system S` works offline without cached JARs).
-    let install::Installed { lock, summary, outside_note, .. } =
-        scpm_build::toolchain::ensure_without_restore(&ws, &graph, false, system.as_deref())?;
-    render::report_ensure(&summary);
-    let install_notices = summary.notices;
-    let prior_notice = !install_notices.is_empty();
-    let mut report = crate::why::why(&ws, &graph, &lock, &artifact, &selected, prior_notice)?;
-    report.notices.extend(outside_note);
-    if json {
-        // The install before `why` may have taken the notice (printed on stderr); keep it here too.
-        report.notices.splice(0..0, install_notices);
-        report.warnings.splice(0..0, ws.warnings);
-        render::print_json(&report)?;
-    } else {
-        // Warnings were printed by `load` and `report_ensure` already.
-        for n in &report.notices {
-            eprintln!("note: {n}");
-        }
-        let mut out = io::stdout().lock();
-        if report.paths.is_empty() && report.unexplained.is_empty() && report.truncated.is_empty() {
-            writeln!(out, "`{artifact}` is not on any selected classpath")?;
-        }
-        for p in &report.paths {
-            writeln!(out, "{}", crate::why::format_path(p))?;
-        }
-        for t in &report.truncated {
-            writeln!(out, "{}", crate::why::format_truncated(t))?;
-        }
-        for u in &report.unexplained {
-            writeln!(
-                out,
-                "{}: {} is on the classpath, but the resolver reported no dependency chain to it",
-                u.variant,
-                u.artifacts.join(", ")
-            )?;
-        }
-        out.flush()?;
-    }
-    Ok(())
-}
-
-pub(super) fn classpath(
-    start: &Path,
-    filter: &[String],
-    json: bool,
-    target: String,
-    kind: ClasspathKindArg,
-    frozen: bool,
-    system: Option<String>,
-) -> Result<(), Failure> {
-    if let Some(s) = &system {
-        super::check_system_name(s)?;
-    }
-    let (ws, graph) = super::load(start)?;
-    let id = super::select_single_variant(&ws, &graph, Some(target), filter, start, "print the classpath of")?;
-    let lock = match &system {
-        Some(s) => {
-            let scpm_resolve::install::Installed { lock, summary, .. } =
-                scpm_build::toolchain::ensure_for(&ws, &graph, frozen, Some(s))?;
-            render::report_ensure(&summary);
-            lock
-        }
-        None => super::ensure_installed(&ws, &graph, frozen)?.0,
-    };
-    let files = install::classpath_files(&ws, &lock, &id, kind.into())?;
-    if json {
-        render::print_json(&files)?;
-    } else {
-        let mut out = io::stdout().lock();
-        writeln!(out, "{}", scpm_jvm::jdk::join_classpath(&files))?;
-        out.flush()?;
-    }
-    Ok(())
-}
-
-pub(super) fn graph(start: &Path, filter: &[String], json: bool, format: GraphFormat) -> Result<(), Failure> {
-    let (ws, graph) = super::load(start)?;
-    let selected = filter::select(&ws, &graph, filter, &super::invocation_dir(start)?)?;
-    let order: Vec<&String> = graph.order.iter().filter(|id| selected.contains(*id)).collect();
-    let edges: Vec<_> = graph.edges.iter().filter(|e| selected.contains(&e.from) && selected.contains(&e.to)).collect();
-    let format = if json { GraphFormat::Json } else { format };
-    let mut out = io::stdout().lock();
-    match format {
-        GraphFormat::Json => render::print_json(&serde_json::json!({"order": order, "edges": edges}))?,
-        GraphFormat::Text => {
-            for id in order {
-                let deps: Vec<String> = graph
-                    .dependencies_of(id)
-                    .filter(|e| selected.contains(&e.to))
-                    .map(|e| match e.scope {
-                        workspace::Scope::Compile => e.to.clone(),
-                        workspace::Scope::Test if e.target_test => format!("{} (test->test)", e.to),
-                        scope => {
-                            format!("{} ({})", e.to, serde_json::to_value(scope).expect("scope").as_str().unwrap_or(""))
-                        }
-                    })
-                    .collect();
-                if deps.is_empty() {
-                    writeln!(out, "{id}")?;
-                } else {
-                    writeln!(out, "{id} → {}", deps.join(", "))?;
-                }
-            }
-        }
-        GraphFormat::Dot => {
-            writeln!(out, "digraph scpm {{")?;
-            for id in order {
-                writeln!(out, "  \"{id}\";")?;
-            }
-            for e in edges {
-                let style = if e.target_test {
-                    " [style=dashed, label=\"test->test\"]"
-                } else if e.scope == workspace::Scope::Test {
-                    " [style=dashed]"
-                } else {
-                    ""
-                };
-                writeln!(out, "  \"{}\" -> \"{}\"{style};", e.from, e.to)?;
-            }
-            writeln!(out, "}}")?;
-        }
-    }
-    out.flush()?;
     Ok(())
 }
 

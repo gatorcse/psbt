@@ -838,6 +838,17 @@ impl Mcp {
     }
 }
 
+pub(crate) fn mcp_tool(cmd: StdCommand, tool: &str, args: Value, error: bool) -> Value {
+    let mut server = Mcp::spawn(cmd);
+    server.send(
+        serde_json::json!({"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":tool,"arguments":args}}),
+    );
+    let (reply, _) = server.read_until(1);
+    assert!(server.finish().success());
+    assert_eq!(reply["result"]["isError"], error, "{reply:#}");
+    reply["result"]["structuredContent"].clone()
+}
+
 impl Drop for Mcp {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
