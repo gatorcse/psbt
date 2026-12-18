@@ -32,10 +32,9 @@ pub use scpm_model::version_scheme::parse_scheme;
 pub use scpm_model::workspace::DepScope;
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scpm_model::config::MODULE_FILE;
 use scpm_model::coord::Coord;
 use scpm_model::diag::Diagnostics;
 use scpm_model::filter;
@@ -335,8 +334,8 @@ fn default_module<'a>(ws: &'a Workspace, cwd: &Path) -> Result<&'a Module, DepsE
     )))
 }
 
-pub(super) fn settings_manifest_path(ws: &Workspace) -> PathBuf {
-    ws.workspace_file.clone().unwrap_or_else(|| ws.root.join(MODULE_FILE))
+pub(super) fn catalog_key(name: &str) -> String {
+    if name == "default" { "catalog".into() } else { format!("catalogs.{name}") }
 }
 
 impl DepsError {

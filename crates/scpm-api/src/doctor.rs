@@ -422,7 +422,7 @@ fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
 
     if let Some(configured) = ws.config.toolchain.jdk.as_deref() {
         let res = jdk::check_toolchain_jdk(Some(configured));
-        let settings = ws.settings_file();
+        let settings = ws.setting_file("toolchain");
         let check = match res.message(settings) {
             None => Check::ok("jdk.toolchain", "jdk", format!("detected JDK matches `toolchain.jdk` (`{configured}`)")),
             Some(msg) => {

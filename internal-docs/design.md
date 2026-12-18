@@ -205,6 +205,8 @@ The explicitness concern ("A depends on B, here are all my projects") is kept tw
 1. **Inter-module edges are still declared explicitly** in the dependent's manifest, as pnpm does with `workspace:`.
 2. Members are an explicit glob list in the root (or a literal list if you prefer). `scpm graph` prints the resolved whole.
 
+**Delegated workspace declarations (#197).** The root `include` map assigns complete keys or named entries to local files. Each declaration has a single owner. Files are independently parsed and validated before expansion. Ownership paths are workspace-relative and appear in `config explain`. The same reads feed transaction snapshots, proposed edits and BSP invalidation. Lock identity depends on effective inputs, independent of file ownership. See [the include reference](../docs/configuration/workspace.md#include) for constraints and examples.
+
 **Single-module projects.** A lone `scpm.yaml` with no workspace file is a valid single-module project, just as a lone `package.json` is, with sources in `src/main/scala` and `src/test/scala` as sbt lays out a single project. Its `scpm.yaml` holds the workspace settings too:
 
 - Every workspace key except `modules` may appear in it (`catalog`, `catalogs`, `repositories`, `toolchain`, `lock`, `overrides`, `presets`, `policy`, …). `modules:` there is an error whose help points at `scpm convert workspace`.

@@ -211,7 +211,7 @@ fn declarations<'a>(
         if !found {
             let owner = unsupported.unwrap_or_else(|| {
                 if ws.config.overrides.contains_key(&coord.to_string()) {
-                    format!("{} (overrides)", ws.settings_file())
+                    format!("{} (overrides)", ws.setting_file("overrides"))
                 } else {
                     "no matching direct declaration in the selected scope".into()
                 }

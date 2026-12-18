@@ -172,7 +172,7 @@ impl Expansion {
             self.scala_origin = Some(ScalaOrigin::Preset(name.to_string()));
         }
         let owner = DeclarationOwner::Preset(name.to_owned());
-        self.effective.merge(own, ctx.ws_file.as_deref().expect("preset has a manifest"), &owner, None);
+        self.effective.merge(own, ctx.setting_path(&format!("presets.{name}")), &owner, None);
         self.add_variants(variants, owner);
     }
 
@@ -309,8 +309,9 @@ fn expand_module(
         base.platforms.iter().copied().collect::<BTreeSet<_>>().into_iter().collect()
     };
     let Some(specs) = base.scala.clone().map(OneOrMany::into_vec) else {
-        let toolchain = match ctx.root_module {
-            Some(_) => "`toolchain.scala`".to_string(),
+        let toolchain = match ctx.config.delegated_file("toolchain") {
+            Some(file) => format!("`toolchain.scala` in {file}"),
+            None if ctx.root_module.is_some() => "`toolchain.scala`".to_string(),
             None => format!("`toolchain.scala` in {WORKSPACE_FILE}"),
         };
         return Err(Diagnostic::new("no Scala version")
@@ -346,10 +347,9 @@ fn expand_module(
                 if entry.selector.matches(platform, scala.as_ref()) {
                     entry.matched = true;
                     for (owner, overlay) in &entry.overlays {
-                        let source = if *owner == DeclarationOwner::Module {
-                            &file
-                        } else {
-                            ctx.ws_file.as_ref().expect("preset has a manifest")
+                        let source = match owner {
+                            DeclarationOwner::Preset(name) => ctx.setting_path(&format!("presets.{name}")),
+                            _ => &file,
                         };
                         effective.merge(overlay.clone(), source, owner, Some(&entry.key));
                     }
@@ -721,7 +721,7 @@ pub(super) fn load_bundles(ctx: &mut Ctx, diags: &mut Diagnostics) {
         }
         for (key, declared) in bundle.members() {
             let declaration = DependencyDeclaration {
-                file: ctx.ws_file.clone().expect("bundle has a manifest"),
+                file: ctx.setting_path(&format!("bundles.{name}")).to_owned(),
                 owner: DeclarationOwner::Workspace,
                 selector: None,
                 scope: "bundles",

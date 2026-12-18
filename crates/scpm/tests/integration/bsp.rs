@@ -1849,3 +1849,29 @@ fn debug_session_cleaned_up_on_abnormal_eof() {
 
     drop(dap);
 }
+
+#[test]
+fn include_edit_invalidates_bsp_options_without_touching_root_or_module() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace("app");
+    let root = ws.path();
+    let manifest = root.join("scpm-workspace.yaml");
+    fs::write(&manifest, fs::read_to_string(&manifest).unwrap() + "include: {flags.yaml: [presets.shared]}\n").unwrap();
+    let app = root.join("modules/app/scpm.yaml");
+    fs::write(&app, fs::read_to_string(&app).unwrap() + "extends: [shared]\n").unwrap();
+    let flags = root.join("flags.yaml");
+    fs::write(&flags, "presets: {shared: {scalacOptions: [-deprecation]}}\n").unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    let mut c = Client::start(root, Daemon::Shared);
+    let target = c.target("app@jvm-3");
+    for flag in ["-deprecation", "-feature"] {
+        if flag == "-feature" {
+            fs::write(&flags, "presets: {shared: {scalacOptions: [-feature]}}\n").unwrap();
+        }
+        let options = c.ok("buildTarget/scalacOptions", json!({"targets":[target]}));
+        assert!(strings(&items(&options)[0]["options"]).contains(&flag.to_owned()), "{options}");
+    }
+    c.shutdown();
+}

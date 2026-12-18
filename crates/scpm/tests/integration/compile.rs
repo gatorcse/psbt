@@ -1085,7 +1085,7 @@ mod explicit_install {
             }
             let request = scpm_api::InstallRequest { frozen: true, ..Default::default() };
             let error = scpm_api::install(root, request).unwrap_err();
-            assert!(matches!(error, scpm_api::InstallError::ProjectJdk { file: "scpm.yaml", .. }));
+            assert!(matches!(error, scpm_api::InstallError::ProjectJdk { ref file, .. } if file == "scpm.yaml"));
             assert!(error.to_string().contains(message));
             for mode in [Frozen, Ci] {
                 for client in [Cli, Mcp] {

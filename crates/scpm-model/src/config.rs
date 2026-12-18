@@ -48,6 +48,7 @@ pub const CENTRAL_URL: &str = "https://repo1.maven.org/maven2/";
 /// `boms`, `tasks`, `$schema`) are the module's there, which for one module means the same.
 pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
     "scpm",
+    "include",
     "modules",
     "toolchain",
     "repositories",
@@ -67,6 +68,35 @@ pub const WORKSPACE_ONLY_KEYS: &[&str] = &[
 /// project's `ide` takes both.
 pub const WORKSPACE_IDE_KEYS: &[&str] = &["metals", "idea", "semanticdb"];
 
+/// Complete named entries can also be delegated independently.
+pub(crate) const NAMED_SETTINGS: &[&str] = &["catalogs", "bundles", "presets", "tasks", "pipelines"];
+pub(crate) const WHOLE_SETTINGS: &[&str] = &[
+    "organization",
+    "toolchain",
+    "repositories",
+    "catalog",
+    "boms",
+    "overrides",
+    "pipelineBase",
+    "policy",
+    "versioning",
+    "testWorkingDir",
+    "lock",
+    "ide",
+];
+
+fn include_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let keys = WHOLE_SETTINGS.iter().chain(NAMED_SETTINGS).collect::<Vec<_>>();
+    let named = format!(r"^({})\.[^.*?\[\]]+$", NAMED_SETTINGS.join("|"));
+    schemars::json_schema!({
+        "type": "object",
+        "additionalProperties": {
+            "type": "array", "minItems": 1, "uniqueItems": true,
+            "items": { "type": "string", "anyOf": [{"enum": keys}, {"pattern": named}] }
+        }
+    })
+}
+
 /// `scpm-workspace.yaml`: workspace-wide settings.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -77,6 +107,11 @@ pub struct WorkspaceFile {
     /// Pinned scpm version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scpm: Option<Ver>,
+    /// Local files and the complete workspace keys or named entries they own.
+    /// Paths are relative to the root manifest. Includes cannot be nested.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    #[schemars(schema_with = "include_schema")]
+    pub include: IndexMap<String, Vec<String>>,
     /// Globs of module directories (each containing `scpm.yaml`). `!` excludes.
     #[serde(default)]
     pub modules: Vec<String>,

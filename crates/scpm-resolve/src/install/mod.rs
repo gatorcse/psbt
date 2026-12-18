@@ -771,7 +771,7 @@ fn check_version_conflicts(
             Err(InstallError::Resolve(format!(
                 "versionScheme conflicts detected:\n  {}\n  help: add `{sample_mod}: {sample_ver}` to `overrides:` in {}, update the conflicting dependency, or set `policy.versionConflicts: warn`",
                 lines.join("\n  "),
-                ws.settings_file()
+                ws.setting_file("overrides")
             )))
         }
         scpm_model::config::VersionConflictPolicy::Warn => {

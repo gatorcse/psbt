@@ -179,6 +179,10 @@ impl Project {
         self.ws.settings_file()
     }
 
+    pub fn setting_file(&self, key: &str) -> &str {
+        self.ws.setting_file(key)
+    }
+
     pub fn lock_file(&self) -> PathBuf {
         self.root().join(LOCK_FILE)
     }
@@ -196,6 +200,7 @@ impl Project {
     pub fn manifest_and_lock_paths(&self, module_files: &[PathBuf]) -> Vec<PathBuf> {
         let ws = &self.ws;
         let mut files: Vec<PathBuf> = ws.workspace_file.iter().map(|f| ws.root.join(f)).collect();
+        files.extend(ws.config.include.keys().map(|file| ws.root.join(file)));
         files.extend(module_files.iter().cloned());
         files.extend(self.loaded_module_files());
         files.push(ws.root.join(LOCK_FILE));
