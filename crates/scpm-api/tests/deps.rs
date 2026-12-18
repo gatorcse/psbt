@@ -70,6 +70,7 @@ fn testkit_preview_and_commit_use_the_same_moves() {
     assert!(preview.get("install").is_none());
     assert!(helper.is_file());
     assert!(!root.join("core-testkit").exists());
+    assert!(!root.join(".scpm").exists());
 
     request.extraction.dry_run = false;
     request.no_install = true;
@@ -89,4 +90,26 @@ fn workspace_conversion_returns_diagnostic_context_to_rust_clients() {
     assert_eq!(error.kind, ErrorKind::Config);
     assert!(error.message.starts_with("the project does not load, so nothing was changed\nscpm.yaml:"));
     assert!(error.diagnostics.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn testkit_no_install_preserves_module_discovery_warnings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let helper = root.join("modules/core/src/test/java/Helper.java");
+    fs::create_dir_all(helper.parent().unwrap()).unwrap();
+    fs::write(root.join("scpm-workspace.yaml"), "modules: ['modules/*']\n").unwrap();
+    fs::write(root.join("modules/core/scpm.yaml"), "scala: none\n").unwrap();
+    fs::write(&helper, "class Helper {}\n").unwrap();
+    // A target component longer than NAME_MAX triggers a discovery warning
+    // without requiring special user permissions.
+    std::os::unix::fs::symlink("x".repeat(300), root.join("modules/unreadable")).unwrap();
+    let request = TestkitRequest {
+        extraction: ExtractTestkitOptions { module: "core".into(), all: true, ..Default::default() },
+        no_install: true,
+    };
+    let result = deps::convert_testkit(root, &request).unwrap();
+    let warnings = result.extraction.warnings;
+    assert_eq!(warnings.iter().filter(|w| w.contains("modules/unreadable")).count(), 1, "{warnings:?}");
 }

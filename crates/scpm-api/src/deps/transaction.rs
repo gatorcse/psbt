@@ -8,7 +8,7 @@ use std::sync::atomic::AtomicBool;
 use scpm_fs::journal::Writer;
 use scpm_model::graph::Graph;
 use scpm_model::workspace::{self, Workspace};
-use scpm_resolve::install::{InstallGuard, InstallSummary};
+use scpm_resolve::install::{InstallGuard, InstallSummary, Installed};
 
 use super::update::UpdateChange;
 use super::{DepsError, check_cancelled, ownership};
@@ -16,6 +16,14 @@ use super::{DepsError, check_cancelled, ownership};
 pub(super) struct CommitResult {
     pub(super) install: Option<InstallSummary>,
     pub(super) warnings: Vec<String>,
+}
+
+/// Publish the managed files for the same snapshot as the committed manifests.
+/// Borrow the writer guard through refresh so a newer edit cannot overtake us.
+pub(super) fn finish_install(_guard: &InstallGuard, ws: &Workspace, installed: Installed) -> InstallSummary {
+    let mut summary = installed.summary;
+    summary.warnings.splice(0..0, ws.warnings.iter().cloned());
+    crate::InstallReport::finish(ws, &installed.lock, summary, true).summary
 }
 
 /// Every read and every proposed edit belongs to one version of the workspace.
@@ -106,7 +114,8 @@ impl EditPlan {
 
     /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
     /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
-    /// failure or cancellation. Finish managed IDE updates once the transaction has committed.
+    /// failure or cancellation. After a successful install, refreshes managed IDE files before
+    /// releasing the guard and returns the install summary with the collected warnings.
     pub(super) fn commit_versions(
         self,
         workspace: &Workspace,
@@ -146,21 +155,12 @@ impl EditPlan {
             Ok((ws, Some(installed)))
         })();
 
-        let (new_ws, installed) = apply.map_err(|source| {
-            let mut failures = writer.undo_checked();
-            if let Some(change) = written_lock
-                && let Err(e) = guard.rollback_lockfile(change)
-            {
-                failures.push(e);
-            }
-            source.with_rollback_failures(failures)
-        })?;
-        drop(guard);
-        let Some(scpm_resolve::install::Installed { lock, mut summary, .. }) = installed else {
+        let (new_ws, installed) =
+            apply.map_err(|source| source.with_rollback(&guard, writer.undo_checked(), written_lock))?;
+        let Some(installed) = installed else {
             return Ok(CommitResult { install: None, warnings: new_ws.warnings });
         };
-        summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
-        let report = crate::InstallReport::finish(&new_ws, &lock, summary, true);
-        Ok(CommitResult { warnings: report.summary.warnings.clone(), install: Some(report.summary) })
+        let summary = finish_install(&guard, &new_ws, installed);
+        Ok(CommitResult { warnings: summary.warnings.clone(), install: Some(summary) })
     }
 }

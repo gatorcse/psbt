@@ -340,12 +340,12 @@ pub(super) fn settings_manifest_path(ws: &Workspace) -> PathBuf {
 impl DepsError {
     fn with_rollback(
         self,
-        root: &Path,
+        guard: &install::InstallGuard,
         mut failures: Vec<scpm_fs::journal::WriteError>,
         written_lock: Option<scpm_model::lockfile::LockfileChange>,
     ) -> Self {
         if let Some(change) = written_lock
-            && let Err(e) = install::rollback_lockfile(root, change)
+            && let Err(e) = guard.rollback_lockfile(change)
         {
             failures.push(e);
         }
@@ -514,11 +514,8 @@ mod tests {
             DepsError::Config(original.clone().into()),
             DepsError::from(install::InstallError::Workspace(original.clone().into())),
         ] {
-            let error = error.with_rollback(
-                Path::new("."),
-                vec![WriteError("newer save".into()), WriteError("disk full".into())],
-                None,
-            );
+            let error =
+                error.with_rollback_failures(vec![WriteError("newer save".into()), WriteError("disk full".into())]);
             let CommandError { kind: ErrorKind::Config, message, diagnostics: Some(diags), .. } =
                 CommandError::from(error)
             else {
