@@ -86,11 +86,11 @@ impl Active {
         }))
         .unwrap_or_else(|_| Err("internal error in run".into()));
         let (status, message) = match &result {
+            _ if self.flag.load(Ordering::SeqCst) => (TaskStatus::Cancelled, None),
             Ok(0) => (TaskStatus::Ok, None),
             Ok(code) => (TaskStatus::Failed, Some(format!("exited with code {code}"))),
             Err(e) => (TaskStatus::Crashed, Some(e.clone())),
         };
-        let status = if self.flag.load(Ordering::SeqCst) { TaskStatus::Cancelled } else { status };
         if let Some(m) = &message {
             listener(&Event::Log { task: task.clone(), level: "error".into(), message: format!("{main} {m}") });
         }

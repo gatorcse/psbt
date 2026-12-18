@@ -948,6 +948,12 @@ fn runs_programs_and_cancels_them() {
     let r = c.response(id);
     assert_eq!(r["error"]["code"], -32800, "{r}");
     assert!(cancelled_at.elapsed() < Duration::from_secs(15), "took {:?}", cancelled_at.elapsed());
+    let notes = c.take_notifications();
+    assert!(notes.iter().any(|n| n["method"] == "build/taskFinish" && n["params"]["status"] == 3), "{notes:#?}");
+    assert!(
+        !notes.iter().any(|n| n["method"] == "build/logMessage" && n["params"]["type"] == 1),
+        "a cancelled program should not log a failure: {notes:#?}"
+    );
     assert_eq!(compile_log(), while_running);
     c.shutdown();
 }
