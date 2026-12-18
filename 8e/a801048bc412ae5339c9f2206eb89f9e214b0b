@@ -1,0 +1,22 @@
+internal-docs/design.md
+  s_efd70dffe76476::t_b71d8a7ef87838 159
+crates/scpm-resolve/src/resolver/replay.rs
+  s_efd70dffe76476::t_4ec5d44539a256 31-36,44-45,196-205
+  s_efd70dffe76476::t_56ff68cee98f4d 206-207
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8ea801048bc412ae5339c9f2206eb89f9e214b0b",
+  "prompts": {},
+  "sessions": {
+    "s_efd70dffe76476": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2720c-31f8-77a3-bef1-e2bd692c91fd",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "Tristan Lohman <gatorcse@gmail.com>"
+    }
+  }
+}
