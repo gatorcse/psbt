@@ -6,6 +6,7 @@ mod dedupe;
 mod outdated;
 mod ownership;
 mod remove;
+mod scheme;
 mod transaction;
 mod update;
 
@@ -21,7 +22,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use scpm_model::config::{MODULE_FILE, VersionScheme};
+use scpm_model::config::MODULE_FILE;
 use scpm_model::coord::Coord;
 use scpm_model::diag::Diagnostics;
 use scpm_model::filter;
@@ -30,7 +31,6 @@ use scpm_model::lockfile::ClasspathKind;
 use scpm_model::platform::Platform;
 use scpm_model::selector::VariantSelector;
 use scpm_model::version::VersionSpec;
-use scpm_model::version_scheme;
 use scpm_model::workspace::{Module, Variant, Workspace};
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallError, classpath_request};
@@ -339,20 +339,11 @@ impl DepsError {
 }
 
 fn matches_dep_filter(coord: &Coord, filters: &[String]) -> bool {
-    if filters.is_empty() {
-        return true;
-    }
-    let full = coord.to_string();
-    let base = format!("{}:{}", coord.org, coord.name);
-    filters.iter().any(|f| {
-        let f_coord = f.split('@').next().unwrap_or(f);
-        f_coord == full || f_coord == base || coord.name == f_coord
-    })
+    filters.is_empty() || filters.iter().any(|f| matches_dep(coord, f.split('@').next().unwrap_or(f)))
 }
 
-pub(super) struct VariantMetadata {
-    pub(super) resolved_versions: HashMap<String, Vec<String>>,
-    pub(super) pom_schemes: HashMap<String, VersionScheme>,
+fn matches_dep(coord: &Coord, name: &str) -> bool {
+    name == coord.name || name == coord.to_string() || name == format!("{}:{}", coord.org, coord.name)
 }
 
 pub(super) struct ResolverCtx<'a> {
@@ -362,37 +353,28 @@ pub(super) struct ResolverCtx<'a> {
     pub(super) cancel: Option<&'a AtomicBool>,
 }
 
-/// Fetches resolved graph versions and POM `info.versionScheme` metadata for `selected` JVM
-/// variants (dependencies, BOMs, and compiler plugins).
-pub(super) fn collect_variant_metadata(
-    ws: &Workspace,
-    graph: &Graph,
-    selected: &BTreeSet<String>,
-    ctx: &ResolverCtx<'_>,
-    strict_errors: bool,
-    warnings: &mut Vec<String>,
-) -> Result<VariantMetadata, DepsError> {
-    let mut resolved_versions: HashMap<String, Vec<String>> = HashMap::new();
-    let mut pom_schemes: HashMap<String, VersionScheme> = HashMap::new();
-    let host = scpm_jvm::jdk::host().system.clone();
-    let jdk = ws
-        .config
+fn metadata_jdk(ws: &Workspace) -> String {
+    ws.config
         .lock
         .jdk
         .as_ref()
         .map(|v| v.0.clone())
         .or_else(|| ws.config.toolchain.jdk.as_deref().and_then(scpm_model::version::jdk_major))
-        .unwrap_or_else(|| "25".to_string());
-    let mut ingest = |dg: scpm_resolve::resolver::DependencyGraph| {
-        for node in dg.nodes {
-            resolved_versions.entry(node.module.clone()).or_default().push(node.version);
-            if let Some(raw) = &node.version_scheme
-                && let Some(parsed) = version_scheme::parse_scheme(raw)
-            {
-                pom_schemes.insert(node.module, parsed);
-            }
-        }
-    };
+        .unwrap_or_else(|| "25".to_string())
+}
+
+/// Keep dedupe's resolved targets separate from compatibility of declared versions.
+/// A classpath graph can evict the very version whose POM we need to check.
+fn resolved_versions(
+    ws: &Workspace,
+    graph: &Graph,
+    selected: &BTreeSet<String>,
+    ctx: &ResolverCtx<'_>,
+    warnings: &mut Vec<String>,
+) -> Result<HashMap<String, BTreeSet<String>>, DepsError> {
+    let mut versions: HashMap<String, BTreeSet<String>> = HashMap::new();
+    let host = scpm_jvm::jdk::host().system.clone();
+    let jdk = metadata_jdk(ws);
     for v in ws.variants() {
         if !selected.contains(&v.id) || v.platform != Platform::Jvm {
             continue;
@@ -406,20 +388,17 @@ pub(super) fn collect_variant_metadata(
         }
         for req in reqs {
             check_resolver_access(ctx.machine, ctx.repos, ctx.cancel)?;
-            match Resolver::shared()
-                .graph(ctx.machine, &req, &host, &jdk, ctx.repos, ctx.cache)
-                .map_err(|e| DepsError::Install(e.into()))
-            {
-                Ok(dg) => ingest(dg),
-                Err(e) if strict_errors => return Err(e),
-                Err(e) => warnings.push(format!(
-                    "could not inspect POM metadata for `{}` ({e}); compatibility falls back to `early-semver` unless `--scheme` is given",
-                    v.id
-                )),
+            match Resolver::shared().graph(ctx.machine, &req, &host, &jdk, ctx.repos, ctx.cache) {
+                Ok(dg) => {
+                    for node in dg.nodes {
+                        versions.entry(node.module).or_default().insert(node.version);
+                    }
+                }
+                Err(e) => warnings.push(format!("could not inspect resolved versions for `{}` ({e})", v.id)),
             }
         }
     }
-    Ok(VariantMetadata { resolved_versions, pom_schemes })
+    Ok(versions)
 }
 
 pub(super) fn fetch_common_versions<'a>(

@@ -395,7 +395,7 @@ pub(super) fn print_update(report: &crate::deps::UpdateReport) -> io::Result<()>
             c.to,
             c.file,
             c.source,
-            scpm_model::version_scheme::scheme_name(c.version_scheme),
+            c.scheme,
             c.variants.join(", ")
         )?;
     }
@@ -421,18 +421,18 @@ pub(super) fn print_outdated(report: &crate::deps::OutdatedReport) -> io::Result
     let w_latest = report.outdated.iter().map(|e| e.latest.as_deref().unwrap_or("-").len()).max().unwrap_or(6).max(6);
     writeln!(
         out,
-        "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:12}  SOURCE",
+        "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:22}  SOURCE",
         "DEPENDENCY", "CURRENT", "COMPATIBLE", "LATEST", "SCHEME"
     )?;
     for e in &report.outdated {
         writeln!(
             out,
-            "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:12}  {} ({})",
+            "{:w_coord$}  {:w_cur$}  {:w_compat$}  {:w_latest$}  {:22}  {} ({})",
             e.coord,
             e.current,
             e.compatible.as_deref().unwrap_or("-"),
             e.latest.as_deref().unwrap_or("-"),
-            scpm_model::version_scheme::scheme_name(e.version_scheme),
+            e.scheme.to_string(),
             e.source,
             e.scope
         )?;
@@ -453,12 +453,13 @@ pub(super) fn print_dedupe(report: &crate::deps::DedupeReport) -> io::Result<()>
     for c in &report.changes {
         writeln!(
             out,
-            "{prefix} {} {} → {} in {} ({}) for {}",
+            "{prefix} {} {} → {} in {} ({}, {}) for {}",
             c.coord,
             c.from,
             c.to,
             c.file,
             c.source,
+            c.scheme,
             c.variants.join(", ")
         )?;
     }

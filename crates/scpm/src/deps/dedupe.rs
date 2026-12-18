@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
@@ -9,13 +9,13 @@ use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
-use scpm_model::version_scheme::{self, scheme_name};
 use scpm_model::workspace::Workspace;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::ownership::{DepGroup, collect_dep_groups};
+use super::scheme::{Metadata, Scheme};
 use super::update::{UpdateChange, apply_version_update};
-use super::{DepsError, EditPlan, ResolverCtx, collect_variant_metadata, fetch_common_versions};
+use super::{DepsError, EditPlan, ResolverCtx, resolved_versions};
 
 #[derive(Debug, Clone, Default)]
 pub struct DedupeOptions {
@@ -34,7 +34,8 @@ pub struct DedupeConflict {
     pub coord: String,
     pub versions: Vec<String>,
     pub target: String,
-    pub version_scheme: VersionScheme,
+    #[serde(flatten)]
+    pub scheme: Scheme,
     pub message: String,
 }
 
@@ -105,11 +106,9 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let mut warnings = ws.warnings.clone();
 
     let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: None };
-    let meta = collect_variant_metadata(&ws, &graph, &selected, &rctx, false, &mut warnings)?;
-    let resolved_versions = meta.resolved_versions;
-    let pom_schemes = meta.pom_schemes;
+    let resolved_versions = resolved_versions(&ws, &graph, &selected, &rctx, &mut warnings)?;
+    let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.force);
 
-    let mut versions_cache = HashMap::new();
     let mut changes: Vec<UpdateChange> = Vec::new();
     let mut conflicts: Vec<DedupeConflict> = Vec::new();
     let mut skipped = false;
@@ -117,56 +116,78 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     for Bucket { artifacts, groups: bucket } in buckets(&groups) {
         let coord_str = bucket[0].coord.to_string();
         let mut versions: BTreeSet<String> = bucket.iter().map(|g| g.current.clone()).collect();
-        for g in &bucket {
-            for mm in &g.maven_modules {
-                if let Some(rvs) = resolved_versions.get(mm) {
-                    for rv in rvs {
-                        versions.insert(rv.clone());
-                    }
-                }
+        for module in &artifacts {
+            if let Some(resolved) = resolved_versions.get(*module) {
+                versions.extend(resolved.iter().cloned());
             }
         }
         if versions.len() <= 1 {
             continue;
         }
         let target = versions.iter().max_by_key(|v| MavenVersion::parse(v)).expect("non-empty").clone();
-        let pom_scheme = bucket.iter().flat_map(|g| g.maven_modules.iter()).find_map(|mm| pom_schemes.get(mm).copied());
-        let scheme = opts.scheme.or(pom_scheme).unwrap_or(VersionScheme::EarlySemver);
-
-        let incompat: Vec<String> = versions
-            .iter()
-            .filter(|v| *v != &target && !version_scheme::is_compatible(scheme, v, &target))
-            .cloned()
-            .collect();
-        if !incompat.is_empty() && !opts.force {
+        // Check each source version, including older declarations that lost
+        // reconciliation. The target's own POM cannot relax an older scheme.
+        let mut sources = Vec::new();
+        for &g in bucket.iter().filter(|g| g.current != target) {
+            let editable =
+                opts.filter.is_empty() || g.editable(&selected, !opts.dependencies.is_empty(), &mut warnings)?;
+            skipped |= !editable;
+            sources.push((g, editable));
+        }
+        // Protected sources constrain edits to other declarations, but don't
+        // require POM lookups if there is nothing to edit.
+        let has_edits = sources.iter().any(|(_, editable)| *editable);
+        let mut edits = Vec::new();
+        let mut conflict = None;
+        for (g, editable) in sources {
+            if !editable && (!has_edits || opts.force) {
+                continue;
+            }
+            let mut allowed = vec![target.clone()];
+            let scheme = metadata.restrict(g, &mut allowed, &mut warnings)?;
+            if allowed.is_empty() {
+                conflict.get_or_insert((g.current.clone(), scheme));
+            }
+            if editable {
+                edits.push((g, scheme));
+            }
+        }
+        if !opts.force && conflict.is_none() {
+            'resolved: for module in &artifacts {
+                for version in resolved_versions.get(*module).into_iter().flatten().filter(|v| *v != &target) {
+                    // Declarations were handled above, including any the filter protects.
+                    if bucket.iter().any(|g| g.current == *version && g.maven_modules.contains(*module)) {
+                        continue;
+                    }
+                    let scheme = metadata.scheme(module, version, &mut warnings)?;
+                    if !scheme.compatible(version, &target) {
+                        conflict = Some((version.clone(), scheme));
+                        break 'resolved;
+                    }
+                }
+            }
+        }
+        if !opts.force
+            && let Some((version, scheme)) = conflict
+        {
             conflicts.push(DedupeConflict {
                 coord: coord_str.clone(),
                 versions: versions.into_iter().collect(),
                 target: target.clone(),
-                version_scheme: scheme,
+                scheme,
                 message: format!(
-                    "`{coord_str}` has incompatible versions ({}) under `{}` (target `{target}`); pass `--force` to unify anyway",
-                    incompat.join(", "),
-                    scheme_name(scheme)
+                    "`{coord_str}` has incompatible versions ({version}) under {scheme} (target `{target}`); pass `--force` to unify anyway"
                 ),
             });
             continue;
         }
 
-        for g in bucket {
-            if g.current == target {
-                continue;
-            }
-            if !opts.filter.is_empty() && !g.editable(&selected, !opts.dependencies.is_empty(), &mut warnings)? {
-                skipped = true;
-                continue;
-            }
+        for (g, scheme) in edits {
             // A failed graph lookup can leave a declared target unverified. Only
             // skip metadata for a single artifact already resolved at this version.
             let needs_metadata = artifacts.len() > 1
                 || g.maven_modules.iter().any(|mm| !resolved_versions.get(mm).is_some_and(|vs| vs.contains(&target)));
-            if needs_metadata && !fetch_common_versions(&rctx, &g.maven_modules, &mut versions_cache)?.contains(&target)
-            {
+            if needs_metadata && !metadata.versions(g)?.contains(&target) {
                 let modules = g.maven_modules.iter().cloned().collect::<Vec<_>>().join(", ");
                 return Err(DepsError::Command(format!(
                     "cannot dedupe `{coord_str}` to {target}: version must be available for all affected artifacts ({modules})"
