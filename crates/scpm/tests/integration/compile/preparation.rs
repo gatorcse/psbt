@@ -115,8 +115,8 @@ fn mismatched_jdk_precedes_missing_current_and_stale_lock_checks() {
             _ => assert!(!lock.exists()),
         }
         let before = fs::read(&lock).ok();
-        let plan = BuildPlan::select(root, &[]).unwrap();
-        let error = plan.prepare(BuildRequest::Ci, None).unwrap_err().error;
+        let plan = BuildPlan::select(root, &[], BuildRequest::Ci).unwrap();
+        let error = plan.prepare(None).unwrap_err().error;
         assert!(matches!(error, InstallError::ProjectJdk { file: "scpm.yaml", .. }));
         for tool in ["compile", "test"] {
             let (doc, _) = cli(root, &[tool, "--frozen"], 1);
@@ -160,6 +160,22 @@ fn local_warnings_test_notices_and_managed_refresh() {
     let mismatch = "toolchain.jdk in scpm-workspace.yaml requires JDK 99";
     let bad = mcp(root, false, "compile", json!({"targets":["typo"]}), true);
     assert!(support::error_message(&bad, "usage").contains("typo"));
+    assert!(bad["notes"].is_null(), "{bad:#}");
+    let bad_test = mcp(root, false, "test", json!({"targets":["typo"]}), true);
+    assert!(bad_test["notes"].to_string().contains("workspace:test"), "{bad_test:#}");
+    for (args, expected) in [
+        (&["compile", "--tests"][..], 1),
+        (&["test"], 1),
+        (&["ci"], 1),
+        (&["compile"], 0),
+        (&["test", "--print-command"], 0),
+        (&["--json", "test"], 0),
+    ] {
+        let out = command(root, false).args(["-F", "typo"]).args(args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stderr.matches("scpm convert testkit").count(), expected, "{args:?}: {stderr}");
+    }
     assert!(!root.join("scpm-lock.yaml").exists());
     let strict = mcp(root, true, "test", json!({}), true);
     assert!(support::error_message(&strict, "command").contains(mismatch));

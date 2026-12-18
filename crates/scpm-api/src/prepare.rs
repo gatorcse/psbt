@@ -29,10 +29,20 @@ impl BuildRequest {
             Self::Ci => "ci",
         }
     }
+
+    fn test_dep_notice(self, ws: &Workspace) -> Option<String> {
+        match self {
+            Self::Compile { tests: true, .. } | Self::Test { preview: false, .. } | Self::Ci => {
+                workspace::test_dep_notice(ws)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct BuildPlan {
+    request: BuildRequest,
     workspace: Workspace,
     graph: Graph,
     selected: BTreeSet<String>,
@@ -60,21 +70,25 @@ pub struct PreparationError {
 }
 
 impl BuildPlan {
-    pub fn select(start: &Path, selectors: &[String]) -> Result<Self, PreparationError> {
+    pub fn select(start: &Path, selectors: &[String], request: BuildRequest) -> Result<Self, PreparationError> {
         let workspace = workspace::load(start).map_err(|error| PreparationError {
             error: error.into(),
             warnings: Vec::new(),
             test_dep_notice: None,
         })?;
         // A discovery warning may explain why the requested module wasn't found.
-        let fail = |error| PreparationError { error, warnings: workspace.warnings.clone(), test_dep_notice: None };
+        let fail = |error| PreparationError {
+            error,
+            warnings: workspace.warnings.clone(),
+            test_dep_notice: request.test_dep_notice(&workspace),
+        };
         let graph = Graph::build(&workspace).map_err(|error| fail(error.into()))?;
         let here = start
             .canonicalize()
             .map_err(|e| fail(InstallError::Usage(format!("cannot access {}: {e}", start.display()))))?;
         let selected = filter::select(&workspace, &graph, selectors, &here)
             .map_err(|e| fail(InstallError::Usage(e.to_string())))?;
-        Ok(Self { workspace, graph, selected })
+        Ok(Self { request, workspace, graph, selected })
     }
 
     pub fn root(&self) -> &Path {
@@ -85,11 +99,8 @@ impl BuildPlan {
         &self.selected
     }
 
-    pub fn prepare(
-        &self,
-        request: BuildRequest,
-        cancelled: Option<&AtomicBool>,
-    ) -> Result<PreparedBuild<'_>, PreparationError> {
+    pub fn prepare(&self, cancelled: Option<&AtomicBool>) -> Result<PreparedBuild<'_>, PreparationError> {
+        let request = self.request;
         let ws = &self.workspace;
         let frozen = match request {
             BuildRequest::Compile { frozen, .. } | BuildRequest::Test { frozen, .. } => {
@@ -97,12 +108,7 @@ impl BuildPlan {
             }
             BuildRequest::Ci => true,
         };
-        let test_dep_notice = match request {
-            BuildRequest::Compile { tests: true, .. }
-            | BuildRequest::Test { preview: false, .. }
-            | BuildRequest::Ci => workspace::test_dep_notice(ws),
-            _ => None,
-        };
+        let test_dep_notice = request.test_dep_notice(ws);
         let mut warnings = ws.warnings.clone();
         let installed = if cancelled.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             Err(InstallError::from(EngineError::Cancelled))

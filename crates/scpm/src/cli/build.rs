@@ -18,29 +18,33 @@ use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 
-fn preparation_error(failure: scpm_api::PreparationError) -> RunError {
+fn preparation_error(failure: scpm_api::PreparationError, json: bool) -> RunError {
+    if !json && let Some(notice) = failure.test_dep_notice {
+        eprintln!("note: {notice}");
+    }
     for warning in failure.warnings {
         eprintln!("warning: {warning}");
     }
     RunError::from(failure.error)
 }
 
-fn build_plan(start: &Path, filter: &[String], targets: Vec<String>) -> Result<BuildPlan, Failure> {
+fn build_plan(
+    start: &Path,
+    filter: &[String],
+    targets: Vec<String>,
+    request: BuildRequest,
+    json: bool,
+) -> Result<BuildPlan, Failure> {
     let mut selectors = filter.to_vec();
     selectors.extend(targets);
-    BuildPlan::select(start, &selectors).map_err(preparation_error).map_err(Failure::Report)
+    BuildPlan::select(start, &selectors, request).map_err(|err| Failure::Report(preparation_error(err, json)))
 }
 
-fn prepare(plan: &BuildPlan, request: BuildRequest, json: bool) -> Result<PreparedBuild<'_>, RunError> {
-    let result = plan.prepare(request, None);
-    let notice = match &result {
-        Ok(build) => &build.test_dep_notice,
-        Err(failure) => &failure.test_dep_notice,
-    };
-    if !json && let Some(notice) = notice {
+fn prepare(plan: &BuildPlan, json: bool) -> Result<PreparedBuild<'_>, RunError> {
+    let build = plan.prepare(None).map_err(|err| preparation_error(err, json))?;
+    if !json && let Some(notice) = &build.test_dep_notice {
         eprintln!("note: {notice}");
     }
-    let build = result.map_err(preparation_error)?;
     render::report_ensure(&build.install.summary);
     render::report_updated(&build.install.refreshed);
     Ok(build)
@@ -55,8 +59,8 @@ pub(super) fn compile(
     frozen: bool,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let plan = build_plan(start, filter, targets)?;
-    let build = prepare(&plan, BuildRequest::Compile { tests, frozen }, json).map_err(Failure::Report)?;
+    let plan = build_plan(start, filter, targets, BuildRequest::Compile { tests, frozen }, json)?;
+    let build = prepare(&plan, json).map_err(Failure::Report)?;
     let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
     let mut session = BuildSession::start(&ws.root, "compile", Mode::detect(json), use_daemon)?;
     let result = Toolchain::new(ws, &lock).and_then(|tc| {
@@ -84,8 +88,8 @@ pub(super) fn test(
     framework_args: Vec<String>,
     use_daemon: bool,
 ) -> Result<(), Failure> {
-    let plan = build_plan(start, filter, targets)?;
-    let build = prepare(&plan, BuildRequest::Test { preview: print_command, frozen }, json).map_err(Failure::Report)?;
+    let plan = build_plan(start, filter, targets, BuildRequest::Test { preview: print_command, frozen }, json)?;
+    let build = prepare(&plan, json).map_err(Failure::Report)?;
     let PreparedBuild { workspace: ws, graph, selected, lock, .. } = build;
     let mut extra_jvm_options = jvm_opts;
     if let Some(port) = debug {
@@ -123,10 +127,10 @@ pub(super) fn ci(start: &Path, filter: &[String], json: bool, timeout: u64) -> R
     // `CI=true` (Jenkins, TeamCity and Azure Pipelines don't): a shared daemon would idle on
     // after the build.
     let use_daemon = false;
-    let plan = build_plan(start, filter, Vec::new())?;
+    let plan = build_plan(start, filter, Vec::new(), BuildRequest::Ci, json)?;
     let started = std::time::Instant::now();
     // Config / credential errors exit 2 directly. Other failures belong to the run's single summary.
-    let installed = match prepare(&plan, BuildRequest::Ci, json) {
+    let installed = match prepare(&plan, json) {
         Err(error) if error.kind == ErrorKind::Config => return Err(Failure::Report(error)),
         result => result,
     };

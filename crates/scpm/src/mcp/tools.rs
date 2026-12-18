@@ -137,8 +137,8 @@ impl Server {
     where
         F: FnOnce(&Toolchain, &Graph, &BTreeSet<String>, &mut BuildSession) -> Result<bool, CommandError>,
     {
-        let plan = BuildPlan::select(&self.start, &string_array(args, "targets"))?;
-        let build = plan.prepare(request, Some(cancelled))?;
+        let plan = BuildPlan::select(&self.start, &string_array(args, "targets"), request)?;
+        let build = plan.prepare(Some(cancelled))?;
         let summary = &build.install.summary;
         let Some(mut session) =
             BuildSession::shared(plan.root(), request.command(), &self.slot, cancelled).map_err(compile_error)?
