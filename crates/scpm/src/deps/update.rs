@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -12,15 +12,13 @@ use scpm_model::filter;
 use scpm_model::graph::Graph;
 use scpm_model::lockfile::ProjectedLock;
 use scpm_model::version::VersionSpec;
-use scpm_model::version_scheme;
 use scpm_model::workspace::Workspace;
 use scpm_model::yaml_edit;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::ownership::{DepGroup, collect_dep_groups};
-use super::{
-    DepsError, EditPlan, ParsedDepArg, ResolverCtx, collect_variant_metadata, fetch_common_versions, parse_dep_arg,
-};
+use super::scheme::{Metadata, Scheme};
+use super::{DepsError, EditPlan, ParsedDepArg, ResolverCtx, matches_dep, parse_dep_arg};
 
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
@@ -44,7 +42,8 @@ pub struct UpdateChange {
     pub coord: String,
     pub from: String,
     pub to: String,
-    pub version_scheme: VersionScheme,
+    #[serde(flatten)]
+    pub scheme: Scheme,
 }
 
 #[derive(Debug, Serialize)]
@@ -61,87 +60,99 @@ pub struct UpdateReport {
     pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum Request {
+    Automatic,
+    Pin(String),
+}
+
+/// Bind arguments to actual declaration coordinates before looking up any
+/// metadata. A short name can select a cross-built coordinate as well.
+fn requests(groups: &[DepGroup], args: &[String]) -> Result<BTreeMap<String, Request>, DepsError> {
+    let mut requests = BTreeMap::new();
+    for raw in args {
+        let (name, request) = match parse_dep_arg(raw, true)? {
+            ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } => {
+                (coord.to_string(), Request::Pin(version))
+            }
+            ParsedDepArg::External { coord, spec: None } => (coord.to_string(), Request::Automatic),
+            ParsedDepArg::External { coord, spec: Some(other) } => {
+                return Err(DepsError::Usage(format!(
+                    "cannot update `{coord}` to `{other}`; specify an exact version or omit the version"
+                )));
+            }
+            ParsedDepArg::Workspace { module, .. } => {
+                return Err(DepsError::Usage(format!(
+                    "`{module}` is a workspace module; `scpm update` applies to external dependencies"
+                )));
+            }
+        };
+        let mut matched = false;
+        for g in groups.iter().filter(|g| matches_dep(&g.coord, &name)) {
+            matched = true;
+            if let Some(previous) = requests.insert(g.coord.to_string(), request.clone())
+                && previous != request
+            {
+                return Err(DepsError::Usage(format!(
+                    "conflicting update requests for `{}`; specify one exact version or request an automatic update",
+                    g.coord
+                )));
+            }
+        }
+        if !matched {
+            return Err(DepsError::Usage(format!(
+                "no matching dependencies found in the selected modules for `{raw}`"
+            )));
+        }
+    }
+    Ok(requests)
+}
+
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
     let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
     let cwd = start.canonicalize().map_err(|e| DepsError::Usage(format!("cannot access {}: {e}", start.display())))?;
     let selected = filter::select(&ws, &graph, &opts.filter, &cwd)?;
 
-    // Check if explicit pinned versions were passed (e.g. `org.typelevel::cats-core:2.13.0`).
-    let mut explicit_pins: BTreeMap<String, String> = BTreeMap::new();
-    let mut name_filters: Vec<String> = Vec::new();
-    for raw in &opts.dependencies {
-        match parse_dep_arg(raw, true)? {
-            ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } => {
-                explicit_pins.insert(coord.to_string(), version.clone());
-                name_filters.push(coord.to_string());
-            }
-            ParsedDepArg::External { coord, spec: Some(other) } => {
-                return Err(DepsError::Usage(format!(
-                    "cannot update `{coord}` to `{other}`; specify an exact version or omit the version"
-                )));
-            }
-            ParsedDepArg::External { coord, spec: None } => {
-                name_filters.push(coord.to_string());
-            }
-            ParsedDepArg::Workspace { module: m, .. } => {
-                return Err(DepsError::Usage(format!(
-                    "`{m}` is a workspace module; `scpm update` applies to external dependencies"
-                )));
-            }
-        }
-    }
-
-    let groups = collect_dep_groups(&ws, &selected, &name_filters);
-    if !name_filters.is_empty() && groups.is_empty() {
-        return Err(DepsError::Usage(format!(
-            "no matching dependencies found in the selected modules ({})",
-            name_filters.join(", ")
-        )));
-    }
-
+    let groups = collect_dep_groups(&ws, &selected, &[]);
+    let named = !opts.dependencies.is_empty();
+    let requests = requests(&groups, &opts.dependencies)?;
     let mut warnings = ws.warnings.clone();
-    // Skip protected settings in bulk without contacting repositories.
-    // For named requests check ownership only if a change is actually needed.
-    let mut candidates = Vec::new();
+    let mut automatic = Vec::new();
+    let mut proposals = Vec::new();
     for g in &groups {
-        if opts.filter.is_empty() || !name_filters.is_empty() || g.editable(&selected, false, &mut warnings)? {
-            candidates.push(g);
+        let request = if named {
+            let Some(request) = requests.get(&g.coord.to_string()) else { continue };
+            request
+        } else {
+            if !opts.filter.is_empty() && !g.editable(&selected, false, &mut warnings)? {
+                continue;
+            }
+            &Request::Automatic
+        };
+        match request {
+            Request::Automatic => automatic.push(g),
+            Request::Pin(version) if version != &g.current => proposals.push((g, version.clone(), Scheme::PIN)),
+            Request::Pin(_) => {}
         }
     }
-    let mut proposals = Vec::new();
-    if !explicit_pins.is_empty() {
-        for g in candidates {
-            let Some(new_ver) = explicit_pins.get(&g.coord.to_string()) else { continue };
-            if new_ver != &g.current {
-                proposals.push((g, new_ver.clone(), opts.scheme.unwrap_or(VersionScheme::EarlySemver)));
-            }
-        }
-    } else if !candidates.is_empty() {
+
+    // Fully pinned --no-install edits do not need repository access.
+    if !automatic.is_empty() {
         let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
         let cache = cache::cache_dir();
-        let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
-        let strict_schemes = !opts.latest && opts.scheme.is_none();
         let rctx = ResolverCtx { machine, repos: &repos, cache: &cache, cancel: opts.cancel.as_deref() };
-        let pom_schemes = if opts.scheme.is_some() {
-            HashMap::new()
-        } else {
-            collect_variant_metadata(&ws, &graph, &selected, &rctx, strict_schemes, &mut warnings)?.pom_schemes
-        };
-        for g in candidates {
-            let available = fetch_common_versions(&rctx, &g.maven_modules, &mut versions_cache)?;
-            let pom_scheme = g.maven_modules.iter().find_map(|mm| pom_schemes.get(mm).copied());
-            let scheme = opts.scheme.or(pom_scheme).unwrap_or(VersionScheme::EarlySemver);
-            let cand = version_scheme::pick_candidates(&available, &g.current, scheme, opts.pre);
-            let chosen = if opts.latest { cand.latest } else { cand.compatible };
-            if let Some(new_ver) = chosen {
-                proposals.push((g, new_ver, scheme));
+        let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.latest);
+        for g in automatic {
+            let (cand, scheme) = metadata.candidates(g, opts.pre, &mut warnings)?;
+            if let Some(version) = if opts.latest { cand.latest } else { cand.compatible } {
+                proposals.push((g, version, scheme));
             }
         }
     }
     let mut changes = Vec::new();
     for (g, version, scheme) in proposals {
-        if !opts.filter.is_empty() && !name_filters.is_empty() {
+        if !opts.filter.is_empty() && named {
             g.editable(&selected, true, &mut warnings)?;
         }
         apply_version_update(&ws, g, &version, scheme, &mut plan, &mut changes)?;
@@ -171,7 +182,7 @@ pub(super) fn apply_version_update(
     ws: &Workspace,
     g: &DepGroup,
     new_ver: &str,
-    scheme: VersionScheme,
+    scheme: Scheme,
     plan: &mut EditPlan,
     changes: &mut Vec<UpdateChange>,
 ) -> Result<(), DepsError> {
@@ -188,7 +199,7 @@ pub(super) fn apply_version_update(
         coord,
         from: g.current.clone(),
         to: new_ver.into(),
-        version_scheme: scheme,
+        scheme,
     });
     Ok(())
 }

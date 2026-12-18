@@ -280,7 +280,7 @@ pub(super) enum Command {
     },
     /// Update exact dependency versions within `versionScheme` compatibility bounds and re-lock.
     Update {
-        /// Specific coordinates to update (`org::name` or pinned `org::name:version`); default: all.
+        /// Mix automatic updates (`org::name`) and exact pins (`org::name:version`). Omit to update all.
         #[arg(value_name = "DEP")]
         dependencies: Vec<String>,
         /// Allow breaking/major updates beyond `versionScheme` compatibility bounds.
@@ -289,7 +289,7 @@ pub(super) enum Command {
         /// Include pre-release candidate versions (`-RC`, `-M`, `-alpha`, `-beta`).
         #[arg(long)]
         pre: bool,
-        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        /// Fallback when the current POM omits `info.versionScheme` (default `early-semver`).
         #[arg(long, value_enum, value_name = "SCHEME")]
         scheme: Option<VersionSchemeArg>,
         /// Edit manifests without re-locking or downloading artifacts.
@@ -307,7 +307,7 @@ pub(super) enum Command {
         /// Include pre-release candidate versions.
         #[arg(long)]
         pre: bool,
-        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        /// Fallback when the current POM omits `info.versionScheme` (default `early-semver`).
         #[arg(long, value_enum, value_name = "SCHEME")]
         scheme: Option<VersionSchemeArg>,
     },
@@ -322,7 +322,7 @@ pub(super) enum Command {
         /// Report divergent versions without modifying files (exits 1 if duplicates exist).
         #[arg(long)]
         check: bool,
-        /// Compatibility scheme when a dependency's POM omits `info.versionScheme`.
+        /// Fallback when the current POM omits `info.versionScheme` (default `early-semver`).
         #[arg(long, value_enum, value_name = "SCHEME")]
         scheme: Option<VersionSchemeArg>,
         /// Edit manifests without re-locking or downloading artifacts.

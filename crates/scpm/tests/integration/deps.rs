@@ -15,6 +15,7 @@ use crate::support::{Reply, Server};
 
 mod ownership;
 mod transactions;
+mod updates;
 mod variants;
 
 fn run(root: &Path, cache: &Path, args: &[&str]) -> Value {

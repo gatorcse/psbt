@@ -39,6 +39,8 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 | `update` | `dependencies?: string[]`, `targets?: string[]`, `latest?: boolean`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always`, `noInstall?: boolean`, `dryRun?: boolean` | Updates exact dependency versions (compatible by default; `latest` may cross `versionScheme` bounds) and re-locks unless `noInstall` or `dryRun` |
 | `outdated` | `dependencies?: string[]`, `targets?: string[]`, `pre?: boolean`, `scheme?: early-semver\|semver-spec\|pvp\|strict\|always` | Lists outdated dependencies with compatible (`versionScheme`) and latest versions |
 
+The `update` tool accepts automatic coordinates and exact pins together, for example `["org.typelevel::cats-core:2.13.0", "io.circe::circe-core"]`. Both `update` and `outdated` follow the [CLI compatibility rules](/cli/update#compatibility). The published POM scheme wins, followed by `scheme`, then `early-semver`. Check `schemeSource` in each result. Failed POM lookups block compatible updates and leave compatibility unavailable in `outdated`.
+
 ### JDK checks and IDE updates
 
 By default, `install` can update `scpm-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning.

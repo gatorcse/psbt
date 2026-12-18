@@ -62,6 +62,10 @@ pub(super) fn tools() -> Value {
         "type": "string",
         "description": "Edit `variants.<selector>`. Each target module must have a match, and targets must include every match."
     });
+    let scheme = json!({
+        "type": "string", "enum": ["early-semver", "semver-spec", "pvp", "strict", "always"],
+        "description": "Fallback when the current POM omits info.versionScheme. Defaults to early-semver. A failed lookup leaves compatibility unknown."
+    });
     let max = json!({"type": "integer", "minimum": 1, "description": "Cap on listed items (default 30)"});
     let read_only = json!({"readOnlyHint": true, "idempotentHint": true, "openWorldHint": false});
     let build =
@@ -118,11 +122,11 @@ pub(super) fn tools() -> Value {
          "annotations": write_destructive},
         {"name": "update", "description": "Update exact dependency versions within versionScheme compatibility bounds and re-lock.",
          "inputSchema": schema(json!({
-             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to update (`org::name` or `org::name:version`); default: all"},
+             "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Mix automatic updates (`org::name`) and exact pins (`org::name:version`) for different dependencies. Omit to update all."},
              "targets": targets,
              "latest": {"type": "boolean", "description": "Allow breaking/major updates beyond versionScheme bounds"},
              "pre": {"type": "boolean", "description": "Include pre-release candidate versions"},
-             "scheme": {"type": "string", "enum": ["early-semver", "semver-spec", "pvp", "strict", "always"]},
+             "scheme": scheme,
              "noInstall": {"type": "boolean", "description": "Edit manifests without re-locking"},
              "dryRun": {"type": "boolean", "description": "Preview updates without modifying files"}
          }), json!([])),
@@ -132,7 +136,7 @@ pub(super) fn tools() -> Value {
              "dependencies": {"type": "array", "items": {"type": "string"}, "description": "Coordinates to check; default: all"},
              "targets": targets,
              "pre": {"type": "boolean", "description": "Include pre-release candidate versions"},
-             "scheme": {"type": "string", "enum": ["early-semver", "semver-spec", "pvp", "strict", "always"]}
+             "scheme": scheme
          }), json!([])),
          "annotations": read_only},
     ])
