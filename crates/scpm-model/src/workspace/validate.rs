@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use indexmap::IndexMap;
 use serde_yaml_ng::Value;
 
-use crate::config::ModuleFile;
+use crate::config::{ModuleFile, Repository};
 use crate::coord::Coord;
 use crate::diag::{Diagnostic, Diagnostics, closest};
 use crate::platform::Platform;
@@ -82,6 +82,21 @@ pub(super) fn unknown_preset(name: &str, known: &[&str]) -> Diagnostic {
 
 pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
     let config = ctx.config;
+    let mut repository_ids = BTreeSet::new();
+    for (index, repository) in config.repositories.iter().enumerate() {
+        let id = match repository {
+            Repository::Named(name) => name,
+            Repository::Full(def) => &def.id,
+        };
+        let message = if id.trim().is_empty() {
+            "repository id must not be blank".to_owned()
+        } else if !repository_ids.insert(id) {
+            format!("duplicate repository id `{id}`")
+        } else {
+            continue;
+        };
+        diags.push(ctx.in_ws(Diagnostic::new(message).at_key(format!("repositories[{index}]"))));
+    }
     for (key, version) in &config.overrides {
         if let Err(e) = Coord::parse(key) {
             diags.push(ctx.in_ws(Diagnostic::new(e.to_string()).at_key(format!("overrides.{key}"))));

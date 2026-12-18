@@ -22,6 +22,8 @@ repositories:
       - org.apache.kafka
 ```
 
+Each repository needs a unique, nonblank ID. The built-in `central` entry uses the ID `central`.
+
 ### Exclusive `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 
 Both keys match group-id prefixes at dot boundaries (`com.example` covers `com.example` and `com.example.*`, not `com.examples`):

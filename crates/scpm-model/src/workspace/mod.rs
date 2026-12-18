@@ -953,6 +953,19 @@ mod tests {
     }
 
     #[test]
+    fn repository_ids_are_nonblank_and_unique_including_builtin_names() {
+        for (id, expected) in
+            [("central", "duplicate repository id `central`"), ("  ", "repository id must not be blank")]
+        {
+            let (_tmp, ws) = single(&format!(
+                "scala: 3.9.0\nrepositories: [central, {{id: '{id}', url: 'https://repo.example/'}}]\n"
+            ));
+            let err = ws.unwrap_err().to_string();
+            assert!(err.contains(expected) && err.contains("repositories[1]"), "{err}");
+        }
+    }
+
+    #[test]
     fn single_module_typos_are_matched_against_both_files_keys() {
         for (yaml, expect) in [
             ("scala: 3.9.0\nrepositores: [central]\n", "did you mean `repositories`?"),
