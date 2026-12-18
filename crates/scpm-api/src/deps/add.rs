@@ -83,6 +83,13 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
         if opts.catalog.is_some()
             && let ParsedDepArg::External { coord, spec } = &arg
         {
+            if let Some(other) = spec
+                && !matches!(other, VersionSpec::Exact { .. })
+            {
+                return Err(DepsError::Usage(format!(
+                    "cannot use `{other}` with `--catalog`; pass an exact version or omit it"
+                )));
+            }
             let index = *catalog_args.entry(coord.clone()).or_insert(parsed_args.len());
             if let Some(ParsedDepArg::External { spec: prior, .. }) = parsed_args.get_mut(index) {
                 if prior.is_some() && spec.is_some() && prior != spec {
@@ -144,9 +151,10 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                             let has_list = local
                                 .and_then(|t| scope.entries(t).get("bundles"))
                                 .is_some_and(|s| s.version().is_none());
-                            let inherited = target.variants.iter().any(|v| {
-                                v.dependencies.iter().any(|d| d.bundle().is_some() && d.scope.key() == scope.key())
-                            });
+                            let inherited = target
+                                .variants
+                                .iter()
+                                .any(|v| v.bundle_selections.keys().any(|s| s.key() == scope.key()));
                             if has_list || inherited {
                                 return Err(DepsError::Usage(format!(
                                     "cannot replace `{}.bundles` with a sibling dependency while it selects workspace bundles",
@@ -186,11 +194,7 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
                                 if cat == "default" { "catalog".to_string() } else { format!("catalog:{cat}") };
                             (cat_ref, Some((cat.clone(), version)))
                         }
-                        (Some(_), Some(other)) => {
-                            return Err(DepsError::Usage(format!(
-                                "cannot use `{other}` with `--catalog`; pass an exact version or omit it"
-                            )));
-                        }
+                        (Some(_), Some(_)) => unreachable!("catalog arguments were validated before planning"),
                         (Some(cat), None) => {
                             let existing = if cat == "default" {
                                 ws.config.catalog.get(&coord_str)

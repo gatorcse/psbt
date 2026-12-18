@@ -104,17 +104,24 @@ pub fn set_entry(text: &str, path: &[&str], key: &str, value: &str) -> Result<St
 ///
 /// If removing `key` leaves its parent mapping (and ancestor mappings along `path`) empty, those
 /// empty mapping headers are removed too so `scpm.yaml` does not end up with `dependencies:`
-/// parsing as `null`. An empty `!replace` mapping must remain to suppress inherited entries.
+/// parsing as `null`. Empty `!replace` mappings and sequences must remain to suppress inherited entries.
 pub fn remove_entry(text: &str, path: &[&str], key: &str) -> Result<Option<String>, EditError> {
     let raw = parse_root_mapping(text)?;
-    if lookup_value(&raw, path).and_then(|v| lookup_key(v, key)).is_none() {
+    let Some(parent) = lookup_value(&raw, path) else { return Ok(None) };
+    if lookup_key(parent, key).is_none() {
         return Ok(None);
     }
+    let suppress_inherited = matches!(parent.get(key), Some(Value::Tagged(tag))
+        if tag.tag == "replace" && tag.value.is_sequence());
     let mut lines: Vec<String> = text.split_inclusive('\n').map(String::from).collect();
     let len = lines.len();
     let changed = remove_with_prune(&mut lines, 0, len, path, key)?;
     if !changed {
         return Ok(None);
+    }
+    if suppress_inherited {
+        let len = lines.len();
+        set_in_lines(&mut lines, 0, len, 0, path, key, "!replace []", detect_eol(text))?;
     }
     let out = lines.concat();
     verify_edit(text, &raw, &out, path.first().copied())?;
@@ -912,6 +919,18 @@ variants:
             assert!(removed.contains("# targets"), "{removed}");
             let added = set_entry(&removed, path, "g:b", "1.0.0").unwrap();
             assert!(added.contains("dependencies: !replace {g:b: 1.0.0}"), "{added}");
+        }
+    }
+
+    #[test]
+    fn removing_a_replacement_sequence_still_suppresses_inherited_members() {
+        for text in [
+            "testDependencies:\n  bundles: !replace [local]\n",
+            "testDependencies:\n  bundles: !replace\n    - local\n",
+            "testDependencies: {bundles: !replace [local]}\n",
+        ] {
+            let out = remove_entry(text, &["testDependencies"], "bundles").unwrap().unwrap();
+            assert!(out.contains("bundles: !replace []"), "{out}");
         }
     }
 

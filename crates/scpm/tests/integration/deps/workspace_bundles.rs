@@ -142,7 +142,12 @@ catalog:
 catalogs:
   legacy:
     org.fix:lib: 1.0.0
+presets:
+  shared:
+    dependencies:
+      bundles: [empty]
 bundles:
+  empty: {}
   unused: [org.fix:keep]
   common:
     org.fix:api: 1.0.0 # shared
@@ -194,6 +199,8 @@ bundles:
     assert_eq!(fs::read_to_string(&file).unwrap(), expected.replace("  org.fix:unused: 1.0.0\n", ""));
     let config = call(&mut mcp, 3, "config", json!({}));
     assert_eq!(config["structuredContent"]["variants"], cli(&["config"]));
+    module(root, "one", "extends: [shared]\n");
+    scpm_cmd(root, cache.path()).args(["add", "bundles", "-F", "one", "--no-install"]).assert().code(2);
     module(root, "one", "dependencies:\n  bundles: workspace:*\n");
     assert_eq!(cli(&["config", "-F", "one"])[0]["workspaceDependencies"][0]["module"], "bundles");
     cli(&["remove", "bundles", "-F", "one", "--no-install"]);

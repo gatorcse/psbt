@@ -1060,6 +1060,16 @@ variants:
         let rendered = render_module_yaml_with_header(&testkit, None);
         let reparsed: ModuleFile = serde_yaml_ng::from_str(&rendered).unwrap();
         assert!(!reparsed.dependencies.contains_key("bundles"));
+        let edited = plan_source_manifest_edit(text, &raw, "testkit", true).unwrap();
+        fs::write(root.join("core/scpm.yaml"), &edited).unwrap();
+        fs::create_dir(root.join("testkit")).unwrap();
+        fs::write(root.join("testkit/scpm.yaml"), rendered).unwrap();
+        let settings = root.join("scpm-workspace.yaml");
+        fs::write(&settings, fs::read_to_string(&settings).unwrap().replace("[core]", "[core, testkit]")).unwrap();
+        let after = workspace::load(root).unwrap();
+        for v in &after.module("core").unwrap().variants {
+            assert!(!v.dependencies.iter().any(|d| d.bundle() == Some("inherited")), "{edited}");
+        }
         for (selector, name) in [("jvm-3", "other"), ("jvm-2.13", "test")] {
             assert_eq!(
                 reparsed.variants[selector].dependencies["bundles"],
