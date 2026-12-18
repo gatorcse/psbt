@@ -360,6 +360,33 @@ fn why_explains_any_system_from_the_resolvers_graph() {
     assert_eq!(base["paths"][0]["chain"], serde_json::json!(["org.fix:app:1.0", "org.fix:base:1.0"]), "{base}");
 }
 
+#[test]
+fn why_preserves_exclusions_on_each_path_to_a_shared_module() {
+    let mut repo = Repo::default();
+    repo.module("org.fix:left:1.0", &["org.fix:bridge:1.0"], &[], &[])
+        .module("org.fix:right:1.0", &["org.fix:bridge:1.0"], &[], &[])
+        .module("org.fix:bridge:1.0", &["org.fix:leaf:1.0"], &[], &[])
+        .module("org.fix:leaf:1.0", &[], &[], &[]);
+    let server = Server::maven(repo.files, None);
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(ws.path().join("scpm.yaml"), format!(
+        "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\ndependencies:\n  org.fix:left: {{version: '1.0', exclude: [org.fix:leaf, org.fix:other]}}\n  org.fix:right: '1.0'\n",
+        server.url("/maven")
+    )).unwrap();
+    json_install(ws.path(), cache.path());
+    let out = scpm(ws.path(), cache.path()).args(["--json", "why", "org.fix:leaf"]).assert().success();
+    let report: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(
+        report["paths"],
+        serde_json::json!([{
+            "variant":"app@jvm", "declaredBy":"app@jvm",
+            "chain":["org.fix:right:1.0","org.fix:bridge:1.0","org.fix:leaf:1.0"]
+        }]),
+        "{report}"
+    );
+}
+
 /// `scpm ide metals-v2` fetches missing sources jars through the resolver: base publishes one,
 /// the others don't, which is no error (sources are optional).
 #[test]
@@ -784,7 +811,7 @@ fn mapped_native_jar_403_omits_while_401_fails() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver};
+    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -808,7 +835,7 @@ fn mapped_native_jar_403_omits_while_401_fails() {
     let repos = [ScpmRepo { id: "local".into(), url: server.url("/maven"), ..ScpmRepo::central() }];
     let machine = Machine::none();
     let req = ResolveRequest {
-        dependencies: vec!["org.fix:nat:1.0".into()],
+        roots: vec![RootDependency::new("org.fix:nat", "1.0")],
         natives: vec![NativeSpec {
             module: "org.fix:nat".into(),
             versions: None,
@@ -841,7 +868,7 @@ fn multiple_native_rows_pick_first_matching_interval() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver};
+    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
     use std::collections::BTreeMap;
 
     let mut r = Repo::default();
@@ -850,7 +877,7 @@ fn multiple_native_rows_pick_first_matching_interval() {
     let repos = [ScpmRepo { id: "local".into(), url: server.url("/maven"), ..ScpmRepo::central() }];
     let machine = Machine::none();
     let req = ResolveRequest {
-        dependencies: vec!["org.fix:nat:2.0".into()],
+        roots: vec![RootDependency::new("org.fix:nat", "2.0")],
         natives: vec![
             NativeSpec {
                 module: "org.fix:nat".into(),
@@ -930,7 +957,7 @@ fn list_versions_handles_404_401_403_refresh_and_group_routing() {
 
     // Refresh updates versions even immediately after reading.
     assert_eq!(Resolver::shared().list_versions(&machine, "org.fix:lib", &repos, cache.path()).unwrap(), ["1.0.0"]);
-    *body.lock().unwrap() = meta_xml(&["1.0.0", "1.1.0"]);
+    *body.lock().unwrap() = meta_xml(&["1.1.0", "1.0.0", "1.1.0"]);
     assert_eq!(
         Resolver::shared().list_versions_with_refresh(&machine, "org.fix:lib", &repos, cache.path(), true).unwrap(),
         ["1.0.0", "1.1.0"]
@@ -953,7 +980,7 @@ fn concurrent_requests_match_isolated_results() {
     use scpm_model::natives::NativeSpec;
     use scpm_resolve::machine::Machine;
     use scpm_resolve::repo::Repo as ScpmRepo;
-    use scpm_resolve::resolver::{ResolveRequest, Resolver};
+    use scpm_resolve::resolver::{ResolveRequest, Resolver, RootDependency};
     use std::collections::BTreeMap;
 
     let server = fixture();
@@ -968,9 +995,13 @@ fn concurrent_requests_match_isolated_results() {
         ]),
         written: false,
     };
-    let req_app =
-        ResolveRequest { dependencies: vec!["org.fix:app:1.0".into()], natives: vec![nat_spec], ..Default::default() };
-    let req_hello = ResolveRequest { dependencies: vec!["com.example:hello:1.0".into()], ..Default::default() };
+    let req_app = ResolveRequest {
+        roots: vec![RootDependency::new("org.fix:app", "1.0")],
+        natives: vec![nat_spec],
+        ..Default::default()
+    };
+    let req_hello =
+        ResolveRequest { roots: vec![RootDependency::new("com.example:hello", "1.0")], ..Default::default() };
     let systems = vec!["linux-x86_64".into(), "macos-aarch64".into(), "windows-x86_64".into()];
 
     let cache_batch = tempfile::tempdir().unwrap();

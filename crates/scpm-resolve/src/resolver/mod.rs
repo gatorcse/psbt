@@ -18,13 +18,47 @@ use serde::{Deserialize, Serialize};
 use crate::machine::Machine;
 use crate::repo::Repo;
 
+/// A dependency after Scala/platform suffix expansion. Exclusions use Maven module names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RootDependency {
+    pub module: String,
+    pub version: String,
+    pub transitive: bool,
+    pub classifier: Option<String>,
+    pub artifact_type: Option<String>,
+    pub exclusions: Vec<String>,
+}
+
+impl RootDependency {
+    pub fn new(module: impl Into<String>, version: impl Into<String>) -> Self {
+        Self {
+            module: module.into(),
+            version: version.into(),
+            transitive: true,
+            classifier: None,
+            artifact_type: None,
+            exclusions: Vec::new(),
+        }
+    }
+}
+
+impl ResolveRequest {
+    /// Parse plain helper coordinates only at the boot and debugger input boundary.
+    pub fn helpers(coordinates: &[String], transitive: bool) -> Result<Self, ResolverError> {
+        let mut request = Self::default();
+        for coordinate in coordinates {
+            let (org, name, version) =
+                engine::coordinate_parts(coordinate).map_err(|e| ResolverError::Setup(e.message))?;
+            request.roots.push(RootDependency { transitive, ..RootDependency::new(format!("{org}:{name}"), version) });
+        }
+        Ok(request)
+    }
+}
+
 /// One resolution request.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ResolveRequest {
-    /// Dependencies in `org:name:version[,exclude=org%x][,classifier=…][,type=…]` syntax.
-    pub dependencies: Vec<String>,
-    /// Dependencies fetched without their own dependencies (intransitive).
-    pub intransitive: Vec<String>,
+    pub roots: Vec<RootDependency>,
     pub boms: Vec<String>,
     /// Forced versions, `org:name:version`.
     pub forced: Vec<String>,
@@ -63,28 +97,12 @@ pub struct ResolvedArtifact {
     pub url: String,
 }
 
-/// A root dependency string's parts: `(org, name, classifier, type)`.
-fn dependency_parts(dep: &str) -> (&str, &str, Option<&str>, Option<&str>) {
-    let mut params = dep.split(',');
-    let mut coord = params.next().unwrap_or_default().split(':');
-    let (org, name) = (coord.next().unwrap_or_default(), coord.next().unwrap_or_default());
-    let (mut classifier, mut kind) = (None, None);
-    for p in params {
-        if let Some(c) = p.strip_prefix("classifier=") {
-            classifier = Some(c);
-        } else if let Some(t) = p.strip_prefix("type=") {
-            kind = Some(t);
-        }
-    }
-    (org, name, classifier, kind)
-}
-
 /// Artifact types kept: defaults plus whatever the roots declare, so `sources`/`javadoc`
 /// classifiers and types such as `exe` or `aar` are not dropped.
 pub(crate) fn artifact_types(req: &ResolveRequest) -> Vec<String> {
     let mut types: Vec<String> = ["jar", "bundle", "test-jar"].map(String::from).to_vec();
-    for dep in req.dependencies.iter().chain(&req.intransitive) {
-        let (_, _, classifier, kind) = dependency_parts(dep);
+    for dep in &req.roots {
+        let (classifier, kind) = (dep.classifier.as_deref(), dep.artifact_type.as_deref());
         let implied = match classifier {
             Some("sources") => Some("src"),
             Some("javadoc") => Some("doc"),
@@ -136,16 +154,20 @@ pub struct SourcesFetch {
     pub failed: BTreeMap<String, String>,
 }
 
-/// A request's dependency graph on one system: its roots (`org:name`), each module's selected
-/// version, and every kept edge with the version it asked for.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+/// Selected versions are per module. Explanations must also distinguish the
+/// paths on which that module has different exclusions or transitivity.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DependencyGraph {
-    #[serde(default)]
-    pub roots: Vec<String>,
-    #[serde(default)]
     pub nodes: Vec<GraphNode>,
-    #[serde(default)]
-    pub edges: Vec<GraphEdge>,
+    contexts: Vec<PathNode>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+struct PathNode {
+    module: String,
+    root: bool,
+    // Index into this graph's contexts and the version requested on this edge.
+    parents: Vec<(usize, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -155,13 +177,6 @@ pub struct GraphNode {
     pub version: String,
     #[serde(default)]
     pub version_scheme: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct GraphEdge {
-    pub from: String,
-    pub to: String,
-    pub requested: String,
 }
 
 /// The result of walking chains to a module in [`DependencyGraph::chains_to`].
@@ -191,13 +206,13 @@ impl DependencyGraph {
     pub fn eviction(&self, from: &str, to: &str) -> Option<(&str, &str)> {
         let resolved = self.nodes.iter().find(|n| n.module == to)?.version.as_str();
         let mut evicted: Option<&str> = None;
-        for e in &self.edges {
-            if e.from == from && e.to == to && !e.requested.is_empty() {
-                if e.requested == resolved {
-                    return None;
-                }
-                if evicted.is_none() {
-                    evicted = Some(e.requested.as_str());
+        for node in self.contexts.iter().filter(|node| node.module == to) {
+            for (parent, requested) in &node.parents {
+                if self.contexts[*parent].module == from && !requested.is_empty() {
+                    if requested == resolved {
+                        return None;
+                    }
+                    evicted.get_or_insert(requested);
                 }
             }
         }
@@ -211,21 +226,15 @@ impl DependencyGraph {
     pub fn chains_to(&self, module: &str) -> Chains {
         let version: BTreeMap<&str, &str> =
             self.nodes.iter().map(|n| (n.module.as_str(), n.version.as_str())).collect();
-        let mut parents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for e in &self.edges {
-            let list = parents.entry(e.to.as_str()).or_default();
-            if !list.contains(&e.from.as_str()) {
-                list.push(e.from.as_str());
-            }
-        }
         let coord = |m: &str| format!("{m}:{}", version.get(m).copied().unwrap_or("?"));
         let mut out = Chains::default();
         #[allow(clippy::too_many_arguments)]
         fn walk<'a>(
-            at: &'a str,
+            at: usize,
+            suffix: usize,
+            chains: &mut BTreeMap<(usize, &'a str), (usize, bool)>,
             path: &mut Vec<&'a str>,
-            graph: &DependencyGraph,
-            parents: &BTreeMap<&'a str, Vec<&'a str>>,
+            graph: &'a DependencyGraph,
             out: &mut Chains,
             coord: &dyn Fn(&str) -> String,
             budget: &mut usize,
@@ -235,22 +244,26 @@ impl DependencyGraph {
                 return;
             }
             *budget -= 1;
-            path.push(at);
-            let all = parents.get(at).map(Vec::as_slice).unwrap_or_default();
-            if graph.roots.iter().any(|r| r == at) || all.is_empty() {
+            let node = &graph.contexts[at];
+            path.push(&node.module);
+            // Intern each visible suffix once, even across different exclusion
+            // contexts. Count each chain once beyond the display cap as well.
+            let next_id = chains.len() + 1;
+            let (id, counted) = chains.entry((suffix, &node.module)).or_insert((next_id, false));
+            let id = *id;
+            if (node.root || node.parents.is_empty()) && !*counted {
+                *counted = true;
                 if out.chains.len() < DependencyGraph::MAX_CHAINS {
-                    let chain: Vec<String> = path.iter().rev().map(|m| coord(m)).collect();
-                    if !out.chains.contains(&chain) {
-                        out.chains.push(chain);
-                    }
+                    out.chains.push(path.iter().rev().map(|m| coord(m)).collect());
                 } else {
                     out.omitted += 1;
                 }
             }
-            let mut ups: Vec<&str> = all.iter().copied().filter(|p| !path.contains(p)).collect();
-            ups.sort_by_key(|p| !graph.roots.iter().any(|r| r == p));
-            for up in ups {
-                walk(up, path, graph, parents, out, coord, budget);
+            for &(up, _) in &node.parents {
+                if path.contains(&graph.contexts[up].module.as_str()) {
+                    continue;
+                }
+                walk(up, id, chains, path, graph, out, coord, budget);
                 if out.step_limit_hit {
                     break;
                 }
@@ -259,7 +272,15 @@ impl DependencyGraph {
         }
         if version.contains_key(module) {
             let mut budget = Self::MAX_STEPS;
-            walk(module, &mut Vec::new(), self, &parents, &mut out, &coord, &mut budget);
+            let mut chains = BTreeMap::new();
+            for (id, node) in self.contexts.iter().enumerate() {
+                if node.module == module {
+                    walk(id, 0, &mut chains, &mut Vec::new(), self, &mut out, &coord, &mut budget);
+                    if out.step_limit_hit {
+                        break;
+                    }
+                }
+            }
         }
         out
     }
@@ -406,18 +427,29 @@ mod tests {
     #[test]
     fn why_chains_come_from_the_graph() {
         let node = |m: &str, v: &str| GraphNode { module: m.into(), version: v.into(), version_scheme: None };
-        let edge = |f: &str, t: &str, r: &str| GraphEdge { from: f.into(), to: t.into(), requested: r.into() };
-        let g = DependencyGraph {
-            roots: vec!["g:a".into(), "g:b".into()],
-            nodes: vec![node("g:a", "1"), node("g:b", "1"), node("g:c", "2"), node("g:d", "3")],
-            edges: vec![
+        fn graph(roots: Vec<String>, nodes: Vec<GraphNode>, edges: Vec<(String, String, String)>) -> DependencyGraph {
+            let mut contexts: Vec<_> = nodes
+                .iter()
+                .map(|n| PathNode { module: n.module.clone(), root: roots.contains(&n.module), parents: Vec::new() })
+                .collect();
+            let id = |name: &str| nodes.iter().position(|n| n.module == name).unwrap();
+            for (from, to, requested) in edges {
+                contexts[id(&to)].parents.push((id(&from), requested));
+            }
+            DependencyGraph { nodes, contexts }
+        }
+        let edge = |f: &str, t: &str, r: &str| (f.to_string(), t.to_string(), r.to_string());
+        let g = graph(
+            vec!["g:a".into(), "g:b".into()],
+            vec![node("g:a", "1"), node("g:b", "1"), node("g:c", "2"), node("g:d", "3")],
+            vec![
                 edge("g:a", "g:c", "2"),
                 edge("g:b", "g:c", "1"),
                 edge("g:b", "g:a", "1"),
                 edge("g:c", "g:d", "3"),
                 edge("g:d", "g:c", "2"),
             ],
-        };
+        );
         assert_eq!(
             g.chains_to("g:d"),
             Chains {
@@ -439,8 +471,10 @@ mod tests {
         let wide_roots: Vec<String> = (0..65).map(|i| format!("g:r{i:02}")).collect();
         let mut wide_nodes: Vec<GraphNode> = wide_roots.iter().map(|r| node(r, "1")).collect();
         wide_nodes.push(node("g:leaf", "1"));
-        let wide_edges: Vec<GraphEdge> = wide_roots.iter().map(|r| edge(r, "g:leaf", "1")).collect();
-        let wide = DependencyGraph { roots: wide_roots, nodes: wide_nodes, edges: wide_edges };
+        let wide_edges: Vec<_> = wide_roots.iter().map(|r| edge(r, "g:leaf", "1")).collect();
+        let mut wide = graph(wide_roots, wide_nodes, wide_edges);
+        // The same visible chains can arise from another effective request.
+        wide.contexts.push(wide.contexts.last().unwrap().clone());
         let wide_res = wide.chains_to("g:leaf");
         assert_eq!(wide_res.chains.len(), DependencyGraph::MAX_CHAINS);
         assert_eq!(wide_res.omitted, 15);
@@ -462,7 +496,7 @@ mod tests {
         for p in &previous {
             edges.push(edge(p, "g:t", "1"));
         }
-        let layered = DependencyGraph { roots: vec!["g:r".into()], nodes, edges };
+        let layered = graph(vec!["g:r".into()], nodes, edges);
         let started = std::time::Instant::now();
         let layered_res = layered.chains_to("g:t");
         assert_eq!(layered_res.chains, vec![vec!["g:r:1", "g:t:1"]]);
@@ -527,15 +561,25 @@ mod tests {
     #[test]
     fn artifact_types_follow_the_roots() {
         let req = ResolveRequest {
-            dependencies: vec![
-                "org.slf4j:slf4j-api:2.0.17,classifier=sources".into(),
-                "com.google.protobuf:protoc:3.25.1,classifier=linux-x86_64,type=exe".into(),
-                "g:bom:1,type=pom".into(),
+            roots: vec![
+                RootDependency {
+                    classifier: Some("sources".into()),
+                    ..RootDependency::new("org.slf4j:slf4j-api", "2.0.17")
+                },
+                RootDependency {
+                    classifier: Some("linux-x86_64".into()),
+                    artifact_type: Some("exe".into()),
+                    ..RootDependency::new("com.google.protobuf:protoc", "3.25.1")
+                },
+                RootDependency { artifact_type: Some("pom".into()), ..RootDependency::new("g:bom", "1") },
+                RootDependency {
+                    transitive: false,
+                    classifier: Some("javadoc".into()),
+                    ..RootDependency::new("g:a", "1")
+                },
             ],
-            intransitive: vec!["g:a:1,classifier=javadoc".into()],
             ..Default::default()
         };
         assert_eq!(artifact_types(&req), ["jar", "bundle", "test-jar", "src", "exe", "doc"]);
-        assert_eq!(dependency_parts("g:a:1,exclude=x%y,classifier=c,type=t"), ("g", "a", Some("c"), Some("t")));
     }
 }

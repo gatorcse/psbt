@@ -45,6 +45,21 @@ fn worker_dep_coord(artifact_prefix: &str) -> String {
         .to_string()
 }
 
+fn add_debug_central(repos: &mut Vec<Repo>, machine: &scpm_resolve::machine::Machine) {
+    if repos.iter().any(|r| r.url == repo::CENTRAL_URL && !r.is_scoped()) {
+        return;
+    }
+    // Match machine mirrors against Central's normal name before assigning
+    // the routing ID. A workspace can already own that name on another URL.
+    let mut central = machine.apply(vec![Repo::central()]).pop().expect("one repository");
+    let mut suffix = 0;
+    while repos.iter().any(|r| r.id == central.id) {
+        suffix += 1;
+        central.id = format!("debug-central-{suffix}");
+    }
+    repos.push(central);
+}
+
 fn debug_adapter_deps() -> Vec<String> {
     vec![
         DEBUG_ADAPTER_COORD.to_string(),
@@ -480,14 +495,8 @@ impl Server {
             }
         }
         let (mut repos, machine) = install::repositories(&model.ws).map_err(|e| e.to_string())?;
-        if !repos.iter().any(|r| r.url == repo::CENTRAL_URL && !r.is_scoped()) {
-            repos.extend(machine.apply(vec![Repo {
-                id: "central".into(),
-                url: repo::CENTRAL_URL.into(),
-                ..Default::default()
-            }]));
-        }
-        let req = ResolveRequest { dependencies: deps.to_vec(), ..Default::default() };
+        add_debug_central(&mut repos, machine);
+        let req = ResolveRequest::helpers(deps, true).map_err(|e| e.to_string())?;
         let host = scpm_jvm::jdk::host().system.clone();
         let cache_dir = scpm_fs::cache::cache_dir();
         let results = scpm_resolve::resolver::Resolver::shared()
@@ -741,6 +750,20 @@ impl Server {
 mod tests {
     use super::*;
     use crate::bsp::model::test_model;
+
+    #[test]
+    fn debugger_fallback_avoids_workspace_repository_ids() {
+        let machine = scpm_resolve::machine::Machine::none();
+        let mut repos = vec![
+            Repo { url: "https://internal.example/".into(), ..Repo::central() },
+            Repo { id: "debug-central-1".into(), url: "https://other.example/".into(), ..Repo::central() },
+        ];
+        add_debug_central(&mut repos, &machine);
+        add_debug_central(&mut repos, &machine);
+        assert_eq!(repos.len(), 3);
+        assert_eq!(repos[2].id, "debug-central-2");
+        assert_eq!(repos[2].url, repo::CENTRAL_URL);
+    }
 
     #[test]
     fn test_launch_config_prefers_test_target_and_uses_display_root() {

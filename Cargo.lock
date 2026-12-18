@@ -1390,7 +1390,7 @@ dependencies = [
 [[package]]
 name = "rustier"
 version = "0.2.0"
-source = "git+https://github.com/gatorcse/rustier.git?rev=0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d#0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d"
+source = "git+https://github.com/gatorcse/rustier.git?rev=ed045366922fdf488ea9766455eaad7ce621d076#ed045366922fdf488ea9766455eaad7ce621d076"
 dependencies = [
  "futures-util",
  "rustier-cache",
@@ -1404,7 +1404,7 @@ dependencies = [
 [[package]]
 name = "rustier-cache"
 version = "0.2.0"
-source = "git+https://github.com/gatorcse/rustier.git?rev=0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d#0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d"
+source = "git+https://github.com/gatorcse/rustier.git?rev=ed045366922fdf488ea9766455eaad7ce621d076#ed045366922fdf488ea9766455eaad7ce621d076"
 dependencies = [
  "base64",
  "flate2",
@@ -1426,7 +1426,7 @@ dependencies = [
 [[package]]
 name = "rustier-core"
 version = "0.2.0"
-source = "git+https://github.com/gatorcse/rustier.git?rev=0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d#0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d"
+source = "git+https://github.com/gatorcse/rustier.git?rev=ed045366922fdf488ea9766455eaad7ce621d076#ed045366922fdf488ea9766455eaad7ce621d076"
 dependencies = [
  "html-escape",
  "quick-xml",
@@ -1437,7 +1437,7 @@ dependencies = [
 [[package]]
 name = "rustier-versions"
 version = "0.2.0"
-source = "git+https://github.com/gatorcse/rustier.git?rev=0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d#0f4eb7352587e7270dfa3a15a50d6e9ebddd1f7d"
+source = "git+https://github.com/gatorcse/rustier.git?rev=ed045366922fdf488ea9766455eaad7ce621d076#ed045366922fdf488ea9766455eaad7ce621d076"
 
 [[package]]
 name = "rustix"
