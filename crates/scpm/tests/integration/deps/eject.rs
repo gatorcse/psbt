@@ -157,6 +157,7 @@ fn eject_rejects_non_catalog_owners_without_touching_an_earlier_request() {
         let error = deps::eject(ws.path(), &opts).unwrap_err();
         assert!(matches!(error, deps::DepsError::Usage(_)), "{error}");
         assert!(error.to_string().contains(reason), "{error}");
+        assert!(error.to_string().contains("requires a direct catalog reference"), "{error}");
         assert_eq!(fs::read_to_string(&manifest).unwrap(), original);
     }
 }

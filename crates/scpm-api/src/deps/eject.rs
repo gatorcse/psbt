@@ -216,7 +216,10 @@ fn declarations<'a>(
                     "no matching direct declaration in the selected scope".into()
                 }
             });
-            return Err(DepsError::Usage(format!("cannot eject `{coord}` for {}: {owner}", module.name)));
+            return Err(DepsError::Usage(format!(
+                "cannot eject `{coord}` for {}: {owner}. Eject requires a direct catalog reference in the module manifest.",
+                module.name
+            )));
         }
     }
     if scopes.len() > 1 {
