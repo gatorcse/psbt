@@ -7,9 +7,7 @@ use scpm_fs::cache;
 use scpm_model::config::{VersionConflictPolicy, VersionScheme};
 use scpm_model::filter;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
 use scpm_model::semver::MavenVersion;
-use scpm_model::workspace::Workspace;
 use scpm_resolve::install::{self, InstallSummary};
 
 use super::ownership::{DepGroup, collect_dep_groups};
@@ -51,8 +49,6 @@ pub struct DedupeReport {
     pub install: Option<InstallSummary>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
-    #[serde(skip)]
-    pub(crate) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 /// Keep disjoint Scala binary lines independent. A shared declaration can
@@ -83,6 +79,7 @@ fn buckets(groups: &[DepGroup]) -> impl Iterator<Item = Bucket<'_>> {
     by_coord.into_values().flatten()
 }
 
+/// Reconcile compatible declarations. In check mode inspect the returned report’s ok field for drift.
 pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsError> {
     let (ws, mut plan) = EditPlan::load(start)?;
     let graph = Graph::build(&ws)?;
@@ -97,11 +94,10 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
             conflicts: Vec::new(),
             install: None,
             warnings: ws.warnings,
-            refresh: None,
         });
     }
 
-    let (repos, machine) = install::repositories(&ws).map_err(DepsError::Install)?;
+    let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
     let mut warnings = ws.warnings.clone();
 
@@ -206,18 +202,10 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     plan.verify_versions(&ws, &changes)?;
     if opts.check {
         let ok = changes.is_empty() && conflicts.is_empty() && !skipped;
-        return Ok(DedupeReport { ok, dry_run: true, changes, conflicts, install: None, warnings, refresh: None });
+        return Ok(DedupeReport { ok, dry_run: true, changes, conflicts, install: None, warnings });
     }
     if opts.dry_run || changes.is_empty() {
-        return Ok(DedupeReport {
-            ok: true,
-            dry_run: opts.dry_run,
-            changes,
-            conflicts,
-            install: None,
-            warnings,
-            refresh: None,
-        });
+        return Ok(DedupeReport { ok: true, dry_run: opts.dry_run, changes, conflicts, install: None, warnings });
     }
     let committed = plan.commit_versions(&ws, opts.no_install, None, &changes)?;
     for c in &conflicts {
@@ -236,6 +224,5 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
         conflicts,
         install: committed.install,
         warnings: commit_warnings,
-        refresh: committed.refresh,
     })
 }

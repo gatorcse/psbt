@@ -294,7 +294,7 @@ impl Server {
     }
 
     fn add_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let opts = crate::deps::AddOptions {
+        let opts = scpm_api::deps::AddOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
@@ -304,13 +304,12 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::add(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::add(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn remove_dependency(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let opts = crate::deps::RemoveOptions {
+        let opts = scpm_api::deps::RemoveOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             scope: args["scope"].as_str().map(str::parse).transpose().map_err(ToolError::usage)?,
@@ -320,14 +319,13 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::remove(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::remove(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
-        let opts = crate::deps::UpdateOptions {
+        let scheme = args["scheme"].as_str().and_then(scpm_api::deps::parse_scheme);
+        let opts = scpm_api::deps::UpdateOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             latest: args["latest"].as_bool().unwrap_or(false),
@@ -337,21 +335,20 @@ impl Server {
             dry_run: args["dryRun"].as_bool().unwrap_or(false),
             cancel: Some(cancelled.clone()),
         };
-        let mut report = crate::deps::update(&self.start, &opts)?;
-        scpm_ide::ide::refresh_for_report(report.refresh.take(), report.install.as_mut(), &mut report.warnings);
+        let report = scpm_api::deps::update(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 
     fn outdated(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
-        let scheme = args["scheme"].as_str().and_then(scpm_model::version_scheme::parse_scheme);
-        let opts = crate::deps::OutdatedOptions {
+        let scheme = args["scheme"].as_str().and_then(scpm_api::deps::parse_scheme);
+        let opts = scpm_api::deps::OutdatedOptions {
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             pre: args["pre"].as_bool().unwrap_or(false),
             scheme,
             cancel: Some(cancelled.clone()),
         };
-        let report = crate::deps::outdated(&self.start, &opts)?;
+        let report = scpm_api::deps::outdated(&self.start, &opts)?;
         Ok(serde_json::to_value(report)?)
     }
 }

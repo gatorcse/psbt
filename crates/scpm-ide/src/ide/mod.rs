@@ -76,23 +76,6 @@ pub fn refresh_during_bsp_import(ws: &Workspace, lock: &ProjectedLock) -> Refres
     refresh_with(ws, lock, RefreshOptions { idea: false })
 }
 
-/// Refreshes IDE files after a dependency command and appends any warnings to `install` and
-/// `warnings`.
-pub fn refresh_for_report(
-    target: Option<(Workspace, ProjectedLock)>,
-    install: Option<&mut scpm_resolve::install::InstallSummary>,
-    warnings: &mut Vec<String>,
-) {
-    let Some((ws, lock)) = target else { return };
-    let refreshed = refresh(&ws, &lock);
-    if !refreshed.warnings.is_empty() {
-        if let Some(summary) = install {
-            summary.warnings.extend(refreshed.warnings.iter().cloned());
-        }
-        warnings.extend(refreshed.warnings);
-    }
-}
-
 /// Which IDE files [`refresh_with`] may touch.
 #[derive(Debug, Clone, Copy)]
 struct RefreshOptions {

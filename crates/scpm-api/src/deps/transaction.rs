@@ -7,7 +7,6 @@ use std::sync::atomic::AtomicBool;
 
 use scpm_fs::journal::Writer;
 use scpm_model::graph::Graph;
-use scpm_model::lockfile::ProjectedLock;
 use scpm_model::workspace::{self, Workspace};
 use scpm_resolve::install::{InstallGuard, InstallSummary};
 
@@ -17,7 +16,6 @@ use super::{DepsError, check_cancelled, ownership};
 pub(super) struct CommitResult {
     pub(super) install: Option<InstallSummary>,
     pub(super) warnings: Vec<String>,
-    pub(super) refresh: Option<(Workspace, ProjectedLock)>,
 }
 
 /// Every read and every proposed edit belongs to one version of the workspace.
@@ -108,8 +106,7 @@ impl EditPlan {
 
     /// Applies buffered file edits transactionally with [`Writer`], reloads the workspace, and runs
     /// `install` unless `no_install` is true. Rolls back all edits (and any updated lockfile) on
-    /// failure or cancellation. Returns the reloaded workspace and host-projected lockfile so callers
-    /// can refresh IDE files outside `deps`.
+    /// failure or cancellation. Finish managed IDE updates once the transaction has committed.
     pub(super) fn commit_versions(
         self,
         workspace: &Workspace,
@@ -158,12 +155,12 @@ impl EditPlan {
             }
             source.with_rollback_failures(failures)
         })?;
+        drop(guard);
         let Some(scpm_resolve::install::Installed { lock, mut summary, .. }) = installed else {
-            return Ok(CommitResult { install: None, warnings: new_ws.warnings, refresh: None });
+            return Ok(CommitResult { install: None, warnings: new_ws.warnings });
         };
         summary.warnings.splice(0..0, new_ws.warnings.iter().cloned());
-        let warnings = summary.warnings.clone();
-        let refresh = Some((new_ws, lock));
-        Ok(CommitResult { install: Some(summary), warnings, refresh })
+        let report = crate::InstallReport::finish(&new_ws, &lock, summary, true);
+        Ok(CommitResult { warnings: report.summary.warnings.clone(), install: Some(report.summary) })
     }
 }

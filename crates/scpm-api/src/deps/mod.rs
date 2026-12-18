@@ -1,7 +1,12 @@
-//! Dependency maintenance commands (`add`, `remove`, `update`, `outdated`, `dedupe`) and shared
-//! MCP write-tool implementations (design §5.4, §5.5, §9.3).
+//! Dependency maintenance and project conversion operations.
+//!
+//! Pass the invocation directory as the starting point for workspace and filter resolution.
+//! A successful edit includes any requested installation and managed IDE refresh.
+//! Previews leave the workspace untouched. With installation disabled an edit still
+//! validates the new manifests, but skips lockfile updates and IDE generation.
 
 mod add;
+mod convert;
 mod dedupe;
 mod outdated;
 mod ownership;
@@ -10,12 +15,18 @@ mod scheme;
 mod transaction;
 mod update;
 
-pub(crate) use add::{AddOptions, AddReport, add};
-pub(crate) use dedupe::{DedupeOptions, DedupeReport, dedupe};
-pub(crate) use outdated::{OutdatedOptions, OutdatedReport, outdated};
-pub(crate) use remove::{RemoveOptions, RemoveReport, remove};
-pub(crate) use update::{UpdateOptions, UpdateReport, update};
+pub use add::{AddChange, AddOptions, AddReport, add};
+pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
+pub use outdated::{OutdatedEntry, OutdatedOptions, OutdatedReport, outdated};
+pub use remove::{RemoveChange, RemoveOptions, RemoveReport, remove};
+pub use update::{UpdateChange, UpdateOptions, UpdateReport, update};
 
+pub use convert::{TestkitReport, TestkitRequest, convert_testkit, convert_workspace};
+pub use scheme::Scheme;
+pub use scpm_import::convert::{ConvertOptions, ConvertReport};
+pub use scpm_import::testkit::{ExtractTestkitOptions, ExtractTestkitReport};
+pub use scpm_model::config::VersionScheme;
+pub use scpm_model::version_scheme::parse_scheme;
 pub use scpm_model::workspace::DepScope;
 
 use std::collections::{BTreeSet, HashMap};
@@ -46,8 +57,10 @@ pub enum DepsError {
     Usage(String),
     #[error(transparent)]
     Config(#[from] Diagnostics),
+    #[error("{context}\n{diagnostics}")]
+    ConversionConfig { context: String, diagnostics: Diagnostics },
     #[error(transparent)]
-    Install(#[from] InstallError),
+    Install(#[from] crate::InstallError),
     #[error("{0}")]
     Command(String),
     #[error("{source}\n{detail}")]
@@ -55,12 +68,17 @@ pub enum DepsError {
 }
 
 /// Both adapters must retain the classification and context of a failed rollback.
-impl From<DepsError> for scpm_api::CommandError {
+impl From<DepsError> for crate::CommandError {
     fn from(e: DepsError) -> Self {
         match e {
             DepsError::Usage(m) => Self::usage(m),
             DepsError::Config(d) => d.into(),
-            DepsError::Install(e) => scpm_api::InstallError::from(e).into(),
+            DepsError::ConversionConfig { context, diagnostics } => {
+                let mut error = Self::from(diagnostics);
+                error.message = format!("{context}\n{}", error.message);
+                error
+            }
+            DepsError::Install(e) => e.into(),
             DepsError::Command(m) => Self::new(m),
             DepsError::Rollback { source, detail } => {
                 let mut error = Self::from(*source);
@@ -73,6 +91,12 @@ impl From<DepsError> for scpm_api::CommandError {
                 error
             }
         }
+    }
+}
+
+impl From<InstallError> for DepsError {
+    fn from(error: InstallError) -> Self {
+        Self::Install(error.into())
     }
 }
 
@@ -182,7 +206,7 @@ pub(super) fn check_resolver_access(
     cancel: Option<&AtomicBool>,
 ) -> Result<(), DepsError> {
     check_cancelled(cancel)?;
-    machine.check_proxies(repos).map_err(|e| DepsError::Install(e.into()))
+    machine.check_proxies(repos).map_err(|e| DepsError::from(InstallError::from(e)))
 }
 
 /// A manifest edit applies to the entire YAML block. Never narrow its
@@ -196,7 +220,7 @@ struct EditTarget<'a> {
 /// Catalog rows have no module or overlay. Module rows name the exact
 /// selector (when present) and the variants covered by that block.
 #[derive(Debug, Clone, Default, serde::Serialize)]
-pub(crate) struct EditLocation {
+pub struct EditLocation {
     pub module: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
@@ -314,7 +338,7 @@ pub(super) fn settings_manifest_path(ws: &Workspace) -> PathBuf {
 }
 
 impl DepsError {
-    pub(crate) fn with_rollback(
+    fn with_rollback(
         self,
         root: &Path,
         mut failures: Vec<scpm_fs::journal::WriteError>,
@@ -414,7 +438,7 @@ pub(super) fn fetch_common_versions<'a>(
                 check_resolver_access(ctx.machine, ctx.repos, ctx.cancel)?;
                 let fetched = Resolver::shared()
                     .list_versions_with_refresh(ctx.machine, mm, ctx.repos, ctx.cache, true)
-                    .map_err(|e| DepsError::Install(e.into()))?;
+                    .map_err(|e| DepsError::from(InstallError::from(e)))?;
                 versions_cache.insert(mm.clone(), fetched.clone());
                 fetched
             }
@@ -479,5 +503,31 @@ mod tests {
         );
         assert!(parse_dep_arg("org.typelevel::cats-core:^2.13.0", true).is_err());
         assert!(parse_dep_arg("org.typelevel::cats-core@^2.13.0", true).is_err());
+    }
+
+    #[test]
+    fn rollback_keeps_the_original_configuration_diagnostic_and_classification() {
+        use crate::{CommandError, ErrorKind};
+        use scpm_fs::journal::WriteError;
+        let original = scpm_model::diag::Diagnostic::new("invalid version").in_file("scpm.yaml");
+        for error in [
+            DepsError::Config(original.clone().into()),
+            DepsError::from(install::InstallError::Workspace(original.clone().into())),
+        ] {
+            let error = error.with_rollback(
+                Path::new("."),
+                vec![WriteError("newer save".into()), WriteError("disk full".into())],
+                None,
+            );
+            let CommandError { kind: ErrorKind::Config, message, diagnostics: Some(diags), .. } =
+                CommandError::from(error)
+            else {
+                panic!("lost config error")
+            };
+            assert_eq!(message, format!("{}\n{}", original, diags.0[1]));
+            assert_eq!(diags.0[0], original);
+            assert!(diags.0[1].message.contains("newer save"));
+            assert!(diags.0[1].message.contains("disk full"));
+        }
     }
 }

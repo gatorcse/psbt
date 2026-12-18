@@ -84,9 +84,9 @@ impl From<CommandError> for ToolError {
     }
 }
 
-impl From<crate::deps::DepsError> for ToolError {
-    fn from(error: crate::deps::DepsError) -> Self {
-        let incomplete_rollback = matches!(error, crate::deps::DepsError::Rollback { .. });
+impl From<scpm_api::deps::DepsError> for ToolError {
+    fn from(error: scpm_api::deps::DepsError) -> Self {
+        let incomplete_rollback = matches!(error, scpm_api::deps::DepsError::Rollback { .. });
         Self { error: error.into(), partial: None, incomplete_rollback }
     }
 }

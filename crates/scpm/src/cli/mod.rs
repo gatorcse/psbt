@@ -144,22 +144,12 @@ impl From<scpm_build::worktree::WorktreeError> for Failure {
     }
 }
 
-impl From<crate::deps::DepsError> for Failure {
-    fn from(e: crate::deps::DepsError) -> Self {
-        Self::Report(e.into())
-    }
-}
-
-impl From<scpm_import::convert::ConvertError> for Failure {
-    fn from(e: scpm_import::convert::ConvertError) -> Self {
-        let message = e.to_string();
-        match e {
-            scpm_import::convert::ConvertError::Project(d) | scpm_import::convert::ConvertError::Invalid(d) => {
-                Failure::config_with_context(message, d)
-            }
-            scpm_import::convert::ConvertError::Io(_) => Failure::command(message),
-            scpm_import::convert::ConvertError::Usage(_) => Failure::usage(message),
+impl From<scpm_api::deps::DepsError> for Failure {
+    fn from(e: scpm_api::deps::DepsError) -> Self {
+        if let scpm_api::deps::DepsError::ConversionConfig { context, .. } = &e {
+            eprintln!("error: {context}");
         }
+        Self::Report(e.into())
     }
 }
 
@@ -367,30 +357,4 @@ pub(super) fn install_quietly(ws: &Workspace, graph: &Graph, frozen: bool) -> Re
     let scpm_resolve::install::Installed { lock, summary, .. } = scpm_build::toolchain::ensure(ws, graph, frozen)?;
     render::report_ensure(&summary);
     Ok(lock)
-}
-
-#[test]
-fn rollback_keeps_the_original_configuration_diagnostic_and_classification() {
-    use crate::deps::DepsError;
-    use scpm_fs::journal::WriteError;
-    let original = scpm_model::diag::Diagnostic::new("invalid version").in_file("scpm.yaml");
-    for error in [
-        DepsError::Config(original.clone().into()),
-        DepsError::Install(install::InstallError::Workspace(original.clone().into())),
-    ] {
-        let error = error.with_rollback(
-            Path::new("."),
-            vec![WriteError("newer save".into()), WriteError("disk full".into())],
-            None,
-        );
-        let Failure::Report(CommandError { kind: ErrorKind::Config, message, diagnostics: Some(diags), .. }) =
-            Failure::from(error)
-        else {
-            panic!("lost config error")
-        };
-        assert_eq!(message, format!("{}\n{}", original, diags.0[1]));
-        assert_eq!(diags.0[0], original);
-        assert!(diags.0[1].message.contains("newer save"));
-        assert!(diags.0[1].message.contains("disk full"));
-    }
 }
