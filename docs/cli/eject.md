@@ -25,7 +25,7 @@ With no version argument, the new pin equals the current catalog value. An expli
 
 ## Results
 
-`--dry-run` validates the planned manifests without writing them. `--json` reports the old `catalog`, `from` and `to` versions, `module`, `file`, YAML mapping `path`, affected `variants` and any `warnings`. The [MCP](/ide/mcp) `eject` tool accepts the same dependency syntax and returns the same report.
+`--dry-run` validates the planned manifests without writing them. `--json` reports the catalog name (`catalog`), previous version (`from`), new pin (`to`), `module`, `file`, YAML mapping `path`, affected `variants` and any `warnings`. The [MCP](/ide/mcp) `eject` tool accepts the same dependency syntax and returns the same report.
 
 By default, scpm applies the changes together and installs dependencies. If installation fails, [rollback](/guide/dependencies#rollback) covers the batch. With `--no-install`, scpm validates and writes only the manifests. Run `scpm install` later to update the lock.
 

@@ -591,18 +591,8 @@ fn set_in_flow(
     path: &[&str],
     key: &str,
     new_scalar: &str,
-    eol: &str,
 ) -> Result<(), EditError> {
-    let line_eol = if line.ends_with("\r\n") {
-        "\r\n"
-    } else if line.ends_with('\n') {
-        "\n"
-    } else {
-        ""
-    };
-    let body = &line[..line.len() - line_eol.len()];
-    let rest = &body[rest_start..];
-    let Some((prefix, inner, suffix)) = split_flow_mapping(rest) else {
+    let Some((prefix, inner, _)) = split_flow_mapping(&line[rest_start..]) else {
         return Err(EditError("cannot edit multi-line flow mapping".into()));
     };
     let items = parse_flow_entries(inner)?;
@@ -615,7 +605,7 @@ fn set_in_flow(
             let (tag, _) = split_replace(&item.value);
             line.replace_range(start + tag.len()..start + item.value.len(), new_scalar);
         } else {
-            set_in_flow(line, start, &path[1..], key, new_scalar, eol)?;
+            set_in_flow(line, start, &path[1..], key, new_scalar)?;
         }
         return Ok(());
     }
@@ -631,14 +621,7 @@ fn set_in_flow(
     } else {
         ", "
     };
-    *line = format!(
-        "{}{}{existing}{sep}{leaf}{}{}{}",
-        &body[..rest_start],
-        prefix,
-        &inner[existing.len()..],
-        suffix,
-        if line_eol.is_empty() { eol } else { line_eol }
-    );
+    line.insert_str(rest_start + prefix.len() + existing.len(), &format!("{sep}{leaf}"));
     Ok(())
 }
 
@@ -748,7 +731,7 @@ fn set_in_lines(
     if let Some(entry) = entries.iter().find(|e| e.key == head) {
         let (_, trimmed_rest) = split_replace(entry.rest.trim());
         if trimmed_rest.starts_with('{') {
-            return set_in_flow(&mut lines[entry.start], entry.val_col, &path[1..], key, new_scalar, eol);
+            return set_in_flow(&mut lines[entry.start], entry.val_col, &path[1..], key, new_scalar);
         }
         if !trimmed_rest.is_empty() && !trimmed_rest.starts_with('#') {
             return Err(EditError(format!("`{head}` is a scalar (`{trimmed_rest}`), expected a mapping")));
@@ -909,6 +892,15 @@ variants:
             let src = format!("dependencies:\n  g:a: {header}\n    classifier: tests\n");
             let err = set_entry(&src, &["dependencies"], "g:a", "2.0.0").unwrap_err();
             assert_eq!(err.0, "`g:a` is a block value, expected a scalar");
+        }
+    }
+
+    #[test]
+    fn adding_to_a_flow_map_preserves_the_original_line_ending() {
+        for eol in ["", "\n", "\r\n"] {
+            let src = format!("dependencies: {{g:a: 1.0.0  }} # keep{eol}");
+            let updated = set_entry(&src, &["dependencies"], "g:b", "2.0.0").unwrap();
+            assert_eq!(updated, format!("dependencies: {{g:a: 1.0.0, g:b: 2.0.0  }} # keep{eol}"));
         }
     }
 
