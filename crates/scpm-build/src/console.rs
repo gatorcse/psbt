@@ -434,7 +434,7 @@ mod tests {
             [
                 "-deprecation",
                 "-sourceroot",
-                root.to_str().unwrap(),
+                &scpm_jvm::worker::java_path(root),
                 &format!("-Xplugin:{}", tc.file("com.example:plugin_3:1.0.0").unwrap().display()),
                 "-java-output-version",
                 "21",

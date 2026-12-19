@@ -261,7 +261,10 @@ impl Paths {
 
     fn project(&self, path: &Path) -> String {
         let path = &Self::absolute(path);
-        if let Ok(rel) = path.strip_prefix(&self.root) {
+        if let Ok(rel) = path
+            .strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(scpm_fs::fs_util::without_verbatim_prefix(self.root.clone())))
+        {
             return format!("$PROJECT_DIR$/{}", slash_path(rel));
         }
         if let Some(rel) = self.home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {

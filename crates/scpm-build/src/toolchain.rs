@@ -228,7 +228,7 @@ fn scala3_source_root(root: &Path, options: &mut Vec<String>) {
         i += 1;
     }
     if !found {
-        options.extend(["-sourceroot".into(), root.display().to_string()]);
+        options.extend(["-sourceroot".into(), worker::java_path(root)]);
     }
 }
 
@@ -368,12 +368,13 @@ mod tests {
 
     #[test]
     fn scala3_source_root_defaults_to_workspace_and_respects_explicit_paths() {
-        let root = std::env::current_dir().unwrap();
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let plain = scpm_fs::fs_util::without_verbatim_prefix(root.clone());
         let mut options = vec!["-deprecation".to_string()];
         scala3_source_root(&root, &mut options);
-        assert_eq!(options, ["-deprecation", "-sourceroot", root.to_str().unwrap()]);
+        assert_eq!(options, ["-deprecation", "-sourceroot", plain.to_str().unwrap()]);
 
-        let custom = root.join("module sources");
+        let custom = plain.join("module sources");
         for mut options in [
             vec!["-sourceroot:module sources".into()],
             vec!["-sourceroot".into(), "module sources".into()],

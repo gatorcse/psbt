@@ -79,15 +79,20 @@ class CachesSuite extends munit.FunSuite:
     val external = dir.resolve("old-other")
     val analysis = emptyAnalysis(old)
     val setup = analysis.getMiniSetup
-    for path <- List(old, old.resolve("src"), external) do
-      val args = Array("-sourceroot", path.toString, "-other", old.toString)
+    def dotted(root: Path) = root.resolve(".").resolve("src").toString + java.io.File.separator
+    for (path, expected) <- List(
+        old.toString -> fresh.toString,
+        old.resolve("src").toString -> fresh.resolve("src").toString,
+        dotted(old) -> dotted(fresh),
+        external.toString -> external.toString
+    ) do
+      val args = Array("-sourceroot", path, "-other", old.toString)
       val input = AnalysisContents.create(analysis.getAnalysis, setup.withOptions(setup.options.withScalacOptions(args)))
       val stored = ZincCompiler.mapSourceRoot(input, Map("WS" -> old.toString), writing = true)
       def read(root: Path) =
         ZincCompiler.mapSourceRoot(stored, Map("WS" -> root.toString), writing = false)
           .getMiniSetup.options.scalacOptions.toList
-      val expected = if path == external then external else fresh.resolve(old.relativize(path))
-      assertEquals(read(fresh), List("-sourceroot", expected.toString, "-other", old.toString))
+      assertEquals(read(fresh), List("-sourceroot", expected, "-other", old.toString))
       assertEquals(read(old), args.toList)
   }
 

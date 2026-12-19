@@ -189,13 +189,17 @@ object ZincCompiler:
     val args = options.scalacOptions
     roots.get("WS") match
       case Some(root) if args.contains("-sourceroot") =>
-        val workspace = Path.of(root)
-        val marker = Path.of("${WS}")
-        val (from, to) = if writing then (workspace, marker) else (marker, workspace)
+        val marker = "${WS}"
+        val (from, to) = if writing then (root, marker) else (marker, root)
+        // Zinc compares the literal arguments. Path.relativize would discard "." components
+        // and trailing separators, invalidating even a second build in the same workspace.
+        def prefix(dir: String): String = dir.stripSuffix(java.io.File.separator) + java.io.File.separator
+        val fromPrefix = prefix(from)
         val mapped = args.clone()
         for i <- 1 until args.length if args(i - 1) == "-sourceroot" do
-          val path = Path.of(args(i))
-          if path.startsWith(from) then mapped(i) = to.resolve(from.relativize(path)).toString
+          val path = args(i)
+          if path == from then mapped(i) = to
+          else if path.startsWith(fromPrefix) then mapped(i) = prefix(to) + path.stripPrefix(fromPrefix)
         AnalysisContents.create(contents.getAnalysis, setup.withOptions(options.withScalacOptions(mapped)))
       case _ => contents
 
