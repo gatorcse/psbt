@@ -26,7 +26,9 @@ pub(super) fn portable_scalac_options(root: &Path, options: &[String]) -> Vec<St
     let mut normalize_next = false;
     for opt in options {
         if normalize_next {
-            out.push(portable_path(root, Path::new(opt)));
+            // The worker sees plain drive paths even when the canonical root is verbatim.
+            let plain_root = fs_util::without_verbatim_prefix(root.to_owned());
+            out.push(portable_path(&plain_root, &fs_util::without_verbatim_prefix(PathBuf::from(opt))));
             normalize_next = false;
             continue;
         }
@@ -301,6 +303,13 @@ pub(super) fn hash_workspace_option_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn java_source_root_is_portable_against_a_canonical_workspace() {
+        let root = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let opts = ["-sourceroot".into(), scpm_jvm::worker::java_path(&root)];
+        assert_eq!(portable_scalac_options(&root, &opts), ["-sourceroot", "${WS}"]);
+    }
 
     #[test]
     fn portable_paths_and_scalac_options_normalize_workspace_roots() {

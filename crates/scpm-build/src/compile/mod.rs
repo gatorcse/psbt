@@ -241,7 +241,10 @@ fn plan(tc: &Toolchain, node: &Node, upstream: &[String], tools: &str) -> Result
         scalac_options,
         javac_options,
         java_home: None,
-        root_paths: BTreeMap::from([("WS".into(), ws.root.clone()), ("CACHE".into(), cache)]),
+        root_paths: BTreeMap::from([
+            ("WS".into(), fs_util::without_verbatim_prefix(ws.root.clone())),
+            ("CACHE".into(), cache),
+        ]),
         upstream_analyses,
     };
     let fingerprint_file = out.fingerprint_for(node.test);

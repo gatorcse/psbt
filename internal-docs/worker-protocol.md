@@ -79,7 +79,7 @@ belong to. Unknown fields must be ignored by both sides (forward compatibility).
 | `classpath` | string[]? | Dependency jars plus upstream modules' classes dirs, in order. Excludes the scala library (added from `scalaLibraryClasspath`) and `classesDir` (the worker puts it first). |
 | `classesDir` | string | Output directory. Created if missing. |
 | `analysisFile` | string | Zinc analysis store path. Missing → full compile. |
-| `scalacOptions` | string[]? | |
+| `scalacOptions` | string[]? | The client passes Scala 3 `-sourceroot` and its absolute path as separate arguments. The worker maps workspace-local source roots through `${WS}` in saved compiler options. |
 | `javacOptions` | string[]? | |
 | `javaHome` | string? | For javac; defaults to the worker's JVM. |
 | `rootPaths` | object? | Portable-analysis markers, e.g. `{"WS": "/abs/ws", "CACHE": "/abs/coursier/cache"}`. When present, analysis is written with paths relative to these roots (`${WS}/src/A.scala`); paths under no root stay absolute. Events always carry absolute paths. |

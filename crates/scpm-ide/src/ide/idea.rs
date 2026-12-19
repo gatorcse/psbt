@@ -261,7 +261,10 @@ impl Paths {
 
     fn project(&self, path: &Path) -> String {
         let path = &Self::absolute(path);
-        if let Ok(rel) = path.strip_prefix(&self.root) {
+        if let Ok(rel) = path
+            .strip_prefix(&self.root)
+            .or_else(|_| path.strip_prefix(scpm_fs::fs_util::without_verbatim_prefix(self.root.clone())))
+        {
             return format!("$PROJECT_DIR$/{}", slash_path(rel));
         }
         if let Some(rel) = self.home.as_ref().and_then(|h| path.strip_prefix(h).ok()) {
@@ -614,7 +617,12 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
             primary_modules.into_iter().map(|(name, (c, r))| (name, scope(c, r))).collect();
         let opts = compiler_options(tc, v, false)?;
         if v.scala.is_some() {
-            let params = profile_params(&opts);
+            let mut params = profile_params(&opts);
+            for i in 1..params.len() {
+                if params[i - 1] == "-sourceroot" {
+                    params[i] = paths.project(Path::new(&params[i]));
+                }
+            }
             let plugins: Vec<String> = opts.plugins.iter().map(|p| slash_path(p)).collect();
             profiles.entry((params, plugins)).or_default().push(m.name.clone());
         }
