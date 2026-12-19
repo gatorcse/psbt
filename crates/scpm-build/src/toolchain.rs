@@ -167,6 +167,9 @@ pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<Compi
     let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     // Relative `-Xplugin:` paths resolve against the workspace root (daemon and foreground alike).
     let mut scalac = absolute_plugins(&ws.root, &v.scalac_options);
+    if v.scala.as_ref().is_some_and(|s| s.binary == "3") {
+        scala3_source_root(&ws.root, &mut scalac);
+    }
     let plugins: Vec<PathBuf> = vlock
         .compiler_plugins()
         .into_iter()
@@ -202,13 +205,38 @@ pub fn compiler_options(tc: &Toolchain, v: &Variant, test: bool) -> Result<Compi
     Ok(CompilerOptions { scalac, javac, release, plugins, semanticdb })
 }
 
-/// SemanticDB output for one Scala version: files go to `<out>/META-INF/semanticdb/`, named by
-/// their path relative to the workspace root (the layout Metals reads; the target root is set
-/// explicitly because the compiler runs in the daemon's directory).
+/// Scala 3 embeds source paths in TASTy and its Zinc API. Its default root is the compiler's
+/// working directory, which differs between the daemon and one-shot workers. Keep the two-token
+/// form for portable fingerprints, Zinc analysis and BSP path rewriting.
+fn scala3_source_root(root: &Path, options: &mut Vec<String>) {
+    let mut found = false;
+    let mut i = 0;
+    while i < options.len() {
+        if let Some(path) = options[i].strip_prefix("-sourceroot:") {
+            let path = path.to_owned();
+            options[i] = "-sourceroot".into();
+            options.insert(i + 1, path);
+        }
+        if options[i] == "-sourceroot" {
+            found = true;
+            i += 1;
+            if let Some(path) = options.get_mut(i) {
+                let absolute = scpm_fs::fs_util::without_verbatim_prefix(root.join(path.as_str()));
+                *path = absolute.display().to_string();
+            }
+        }
+        i += 1;
+    }
+    if !found {
+        options.extend(["-sourceroot".into(), root.display().to_string()]);
+    }
+}
+
+/// SemanticDB output goes to `<out>/META-INF/semanticdb/`. Scala 3 already has a source root.
 fn semanticdb_options(tc: &Toolchain, scala: &str, root: &Path, out: &Path) -> Result<Vec<String>, CompileError> {
     let (root, out) = (root.display().to_string(), out.display().to_string());
     if scpm_model::coord::scala_binary_version(scala) == "3" {
-        return Ok(vec!["-Xsemanticdb".into(), "-sourceroot".into(), root, "-semanticdb-target".into(), out]);
+        return Ok(vec!["-Xsemanticdb".into(), "-semanticdb-target".into(), out]);
     }
     let boot = install::semanticdb_boot(scala)
         .ok_or_else(|| CompileError::Setup(format!("no SemanticDB plugin is published for Scala {scala}")))?;
@@ -337,6 +365,25 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scala3_source_root_defaults_to_workspace_and_respects_explicit_paths() {
+        let root = std::env::current_dir().unwrap();
+        let mut options = vec!["-deprecation".to_string()];
+        scala3_source_root(&root, &mut options);
+        assert_eq!(options, ["-deprecation", "-sourceroot", root.to_str().unwrap()]);
+
+        let custom = root.join("module sources");
+        for mut options in [
+            vec!["-sourceroot:module sources".into()],
+            vec!["-sourceroot".into(), "module sources".into()],
+            vec!["-sourceroot".into(), custom.display().to_string()],
+        ] {
+            options.push("-feature".into());
+            scala3_source_root(&root, &mut options);
+            assert_eq!(options, ["-sourceroot", custom.to_str().unwrap(), "-feature"]);
+        }
+    }
 
     #[test]
     fn relative_plugin_paths_resolve_against_the_workspace() {

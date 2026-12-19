@@ -63,7 +63,8 @@ final class ZincCompiler(jdkFeatureOf: Option[String] => String = ZincCompiler.j
         if !kept then result(CompileStatus.Cancelled)
         else if !zincResult.hasModified then result(CompileStatus.Ok, noop = true)
         else
-          analyses.write(analysisFile, AnalysisContents.create(zincResult.analysis, zincResult.setup))
+          val contents = AnalysisContents.create(zincResult.analysis, zincResult.setup)
+          analyses.write(analysisFile, ZincCompiler.mapSourceRoot(contents, params.rootPaths, writing = true))
           result(CompileStatus.Ok, compiled = compiledSources.count)
       catch
         case _: xsbti.CompileCancelled               => result(CompileStatus.Cancelled)
@@ -109,7 +110,7 @@ final class ZincCompiler(jdkFeatureOf: Option[String] => String = ZincCompiler.j
       emit
     )
     val classesDir = Path.of(params.classesDir)
-    val previous = analyses.read(analysisFile)
+    val previous = analyses.read(analysisFile).map(ZincCompiler.mapSourceRoot(_, params.rootPaths, writing = false))
     // Without an analysis nothing knows which class files are stale, so start from an empty
     // directory. The old one is moved aside, not deleted, until the run is known to be kept.
     val outputDir = ZincCompiler.movable(classesDir)
@@ -176,6 +177,28 @@ final class ZincCompiler(jdkFeatureOf: Option[String] => String = ZincCompiler.j
   end run
 
 object ZincCompiler:
+  // Zinc compares raw compiler options before checking source changes. Keep the workspace
+  // source root portable in cached analysis, but always pass a real path to the compiler.
+  private[worker] def mapSourceRoot(
+      contents: AnalysisContents,
+      roots: Map[String, String],
+      writing: Boolean
+  ): AnalysisContents =
+    val setup = contents.getMiniSetup
+    val options = setup.options
+    val args = options.scalacOptions
+    roots.get("WS") match
+      case Some(root) if args.contains("-sourceroot") =>
+        val workspace = Path.of(root)
+        val marker = Path.of("${WS}")
+        val (from, to) = if writing then (workspace, marker) else (marker, workspace)
+        val mapped = args.clone()
+        for i <- 1 until args.length if args(i - 1) == "-sourceroot" do
+          val path = Path.of(args(i))
+          if path.startsWith(from) then mapped(i) = to.resolve(from.relativize(path)).toString
+        AnalysisContents.create(contents.getAnalysis, setup.withOptions(options.withScalacOptions(mapped)))
+      case _ => contents
+
   /** Feature/major version of the JDK compiling the target (`25` from `25.0.5`, `8` from `1.8.0`). */
   def jdkFeature(javaHome: Option[String]): String =
     javaHome

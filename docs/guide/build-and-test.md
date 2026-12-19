@@ -27,6 +27,8 @@ Changed variants compile via Zinc `2.1.0` inside `compile-worker` (running on th
 - `.scpm/out/<variant>/test-classes`
 - `.scpm/out/<variant>/analysis.zip`
 
+For Scala 3, scpm sets `-sourceroot` to the workspace root so source paths stay consistent across directories and worker modes. To choose a different root, set `scalacOptions: [-sourceroot, src]`. Relative paths for this option resolve from the workspace root. The same setting controls the paths recorded in SemanticDB when enabled.
+
 ## Testing (`scpm test`)
 
 `scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory by default (set `testWorkingDir: workspace` in `scpm-workspace.yaml` or `scpm.yaml` to run in the workspace root, matching sbt's `Test / fork := false` default):

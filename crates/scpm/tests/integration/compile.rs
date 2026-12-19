@@ -220,6 +220,44 @@ fn compiles_cross_built_and_java_modules_then_skips_unchanged_ones() {
 }
 
 #[test]
+fn scala3_body_edits_across_worker_directories_preserve_the_downstream_api() {
+    if !prerequisites() {
+        return;
+    }
+    let ws = locked_workspace();
+    let root = ws.path();
+    let greeting = root.join("modules/util/src/main/scala/util/Greeting.scala");
+    let write = |method: &str, message: &str| {
+        fs::write(
+            &greeting,
+            format!("package util\nobject Greeting {{ def {method}(names: List[String]): String = \"{message}\" }}\n"),
+        )
+        .unwrap();
+    };
+    write("hello", "first");
+    let (ok, doc) = compile_json(root, &["app"]);
+    assert!(ok, "{doc:#}");
+    // The daemon runs outside the workspace. Start a one-shot worker inside it, keeping
+    // the workspace, classpath and public API identical.
+    write("hello", "second");
+    let mut cmd = cold_scpm(root);
+    cmd.current_dir(root);
+    let (ok, doc) = json_doc(cmd, &["app"]);
+    assert!(ok, "{doc:#}");
+    let compiled = |task: &str| {
+        let entry = doc["tasks"].as_array().unwrap().iter().find(|t| t["task"] == task).unwrap();
+        entry["compiledSources"].as_u64().unwrap()
+    };
+    assert_eq!(compiled("util@jvm-3#compile"), 1, "{doc:#}");
+    assert_eq!(compiled("app@jvm-3#compile"), 0, "{doc:#}");
+
+    write("renamed", "third");
+    let (ok, doc) = compile_json(root, &["app"]);
+    assert!(!ok, "{doc:#}");
+    assert!(statuses(&doc).contains(&("app@jvm-3#compile".into(), "failed".into())), "{doc:#}");
+}
+
+#[test]
 fn reports_diagnostics_and_skips_dependents() {
     if !prerequisites() {
         return;

@@ -72,6 +72,25 @@ class CachesSuite extends munit.FunSuite:
     val setup = MiniSetup.of(sbt.internal.inc.CompileOutput(dir), options, "3.9.0", CompileOrder.Mixed, true, Array())
     AnalysisContents.create(sbt.internal.inc.Analysis.empty, setup)
 
+  dir.test("relocating cached analysis rewrites only workspace source roots, without mutating the cache") { dir =>
+    import xsbti.compile.AnalysisContents
+    val old = dir.resolve("old")
+    val fresh = dir.resolve("fresh")
+    val external = dir.resolve("old-other")
+    val analysis = emptyAnalysis(old)
+    val setup = analysis.getMiniSetup
+    for path <- List(old, old.resolve("src"), external) do
+      val args = Array("-sourceroot", path.toString, "-other", old.toString)
+      val input = AnalysisContents.create(analysis.getAnalysis, setup.withOptions(setup.options.withScalacOptions(args)))
+      val stored = ZincCompiler.mapSourceRoot(input, Map("WS" -> old.toString), writing = true)
+      def read(root: Path) =
+        ZincCompiler.mapSourceRoot(stored, Map("WS" -> root.toString), writing = false)
+          .getMiniSetup.options.scalacOptions.toList
+      val expected = if path == external then external else fresh.resolve(old.relativize(path))
+      assertEquals(read(fresh), List("-sourceroot", expected.toString, "-other", old.toString))
+      assertEquals(read(old), args.toList)
+  }
+
   dir.test("AnalysisCache deletes the analysis file when writing it fails") { dir =>
     val file = Files.writeString(dir.resolve("analysis.zip"), "an older analysis")
     val analyses = AnalysisCache()

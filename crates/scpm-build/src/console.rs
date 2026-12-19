@@ -433,6 +433,8 @@ mod tests {
             tail,
             [
                 "-deprecation",
+                "-sourceroot",
+                root.to_str().unwrap(),
                 &format!("-Xplugin:{}", tc.file("com.example:plugin_3:1.0.0").unwrap().display()),
                 "-java-output-version",
                 "21",

@@ -148,6 +148,12 @@ fn strings(v: &Value) -> Vec<String> {
     v.as_array().map(|a| a.iter().map(|s| s.as_str().unwrap().to_string()).collect()).unwrap_or_default()
 }
 
+fn check_util_options(dir: &Path) {
+    let options = strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]);
+    let root = scpm_fs::fs_util::without_verbatim_prefix(dir.canonicalize().unwrap());
+    assert_eq!(options, ["-deprecation", "-sourceroot", root.to_str().unwrap()]);
+}
+
 fn read(dir: &Path, rel: &str) -> String {
     fs::read_to_string(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"))
 }
@@ -326,7 +332,7 @@ fn mbt_json_regeneration_is_a_noop_when_nothing_changed() {
     fs::write(&util, text).unwrap();
     let err = stderr_with(scpm_with_cache(ws.path(), cache.path()), &["install"]);
     assert!(err.contains("updated .metals/mbt.json"), "{err}");
-    assert_eq!(strings(&mbt(ws.path())["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
+    check_util_options(ws.path());
     // Frozen installs never touch IDE files.
     fs::remove_file(&path).unwrap();
     fs::write(&path, "{}").unwrap();
@@ -358,8 +364,10 @@ fn compile_refreshes_ide_files_without_fetching_sources() {
         .clone();
     let err = String::from_utf8(out).unwrap();
     assert!(err.contains("updated"), "{err}");
-    assert_eq!(strings(&mbt(dir)["namespaces"]["util@jvm-3"]["scalacOptions"]), ["-deprecation"]);
-    assert!(read(dir, ".idea/scala_compiler.xml").contains("<parameter value=\"-deprecation\" />"));
+    check_util_options(dir);
+    let xml = read(dir, ".idea/scala_compiler.xml");
+    assert!(xml.contains("<parameter value=\"-deprecation\" />"));
+    assert!(xml.contains("<parameter value=\"$PROJECT_DIR$/\" />"));
     assert!(!dir.join(".scpm/ide/no-sources").exists(), "no sources fetch was attempted");
     assert_eq!(read(dir, "scpm-lock.yaml"), lock);
 }
