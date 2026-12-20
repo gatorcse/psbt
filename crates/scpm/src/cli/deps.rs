@@ -174,26 +174,35 @@ pub(super) fn eject(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn update(
     start: &Path,
     filter: Vec<String>,
     json: bool,
-    dependencies: Vec<String>,
-    latest: bool,
-    pre: bool,
-    scheme: Option<VersionSchemeArg>,
-    no_install: bool,
-    dry_run: bool,
+    args: super::args::UpdateArgs,
 ) -> Result<(), Failure> {
+    let pins = match (args.id, args.from, args.to, args.batch) {
+        (None, None, None, None) => None,
+        (Some(id), Some(from), Some(to), None) => Some(vec![scpm_api::deps::TargetedPin { id, from, to }]),
+        (None, None, None, Some(file)) => {
+            let path = start.join(file);
+            let data =
+                std::fs::read(&path).map_err(|e| Failure::command(format!("cannot read {}: {e}", path.display())))?;
+            Some(
+                serde_json::from_slice(&data)
+                    .map_err(|e| Failure::usage(format!("invalid batch in {}: {e}", path.display())))?,
+            )
+        }
+        _ => return Err(Failure::usage("use --id, --from and --to together, or --batch FILE alone".into())),
+    };
     let opts = scpm_api::deps::UpdateOptions {
-        dependencies,
+        dependencies: args.dependencies,
+        pins,
         filter,
-        latest,
-        pre,
-        scheme: scheme.map(Into::into),
-        no_install,
-        dry_run,
+        latest: args.latest,
+        pre: args.pre,
+        scheme: args.scheme.map(Into::into),
+        no_install: args.no_install,
+        dry_run: args.dry_run,
         cancel: None,
     };
     let report = scpm_api::deps::update(start, &opts)?;
@@ -201,6 +210,16 @@ pub(super) fn update(
         render::print_json(&report)?;
     } else {
         render::print_update(&report)?;
+    }
+    Ok(())
+}
+
+pub(super) fn inventory(start: &Path, filter: &[String], json: bool, locked: bool) -> Result<(), Failure> {
+    let report = scpm_api::deps::inventory(start, filter, locked)?;
+    if json {
+        render::print_json(&report)?;
+    } else {
+        render::print_inventory(&report)?;
     }
     Ok(())
 }

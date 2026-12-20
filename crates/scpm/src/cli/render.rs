@@ -433,6 +433,43 @@ fn version_source(source: &str, bundles: &[String]) -> String {
     }
 }
 
+pub(super) fn print_inventory(report: &scpm_api::deps::Inventory) -> io::Result<()> {
+    use scpm_api::deps::Resolution;
+    for w in &report.warnings {
+        eprintln!("warning: {w}");
+    }
+    let mut out = io::stdout().lock();
+    let status = match report.resolution {
+        Resolution::Missing => "missing",
+        Resolution::Stale => "stale",
+        Resolution::Current { .. } => "current",
+    };
+    writeln!(out, "scpm-lock.yaml {status}")?;
+    for dep in &report.dependencies {
+        writeln!(
+            out,
+            "{}  {}  {} ({})",
+            dep.coord,
+            dep.current.as_deref().unwrap_or("bom"),
+            dep.file,
+            dep.path.join(".")
+        )?;
+    }
+    for (variant, deps) in &report.workspace_dependencies {
+        for dep in deps {
+            writeln!(
+                out,
+                "{}  workspace:{}  {} ({})",
+                dep.module,
+                if dep.test { "test" } else { "*" },
+                variant,
+                dep.scope.key()
+            )?;
+        }
+    }
+    out.flush()
+}
+
 pub(super) fn print_outdated(report: &scpm_api::deps::OutdatedReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");

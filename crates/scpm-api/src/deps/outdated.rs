@@ -26,6 +26,7 @@ pub struct OutdatedOptions {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OutdatedEntry {
+    pub id: String,
     pub coord: String,
     pub maven_modules: Vec<String>,
     pub scope: String,
@@ -92,6 +93,7 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
         } else {
             for (scope, consumers) in g.scopes {
                 outdated_list.push(OutdatedEntry {
+                    id: g.target.id(&g.coord),
                     coord: g.coord.to_string(),
                     maven_modules: consumers.maven_modules.into_iter().collect(),
                     scope: scope.to_owned(),

@@ -293,6 +293,7 @@ impl Server {
     fn update(&self, args: &Value, cancelled: &Arc<AtomicBool>) -> Result<Value, ToolError> {
         let scheme = args["scheme"].as_str().and_then(scpm_api::deps::parse_scheme);
         let opts = scpm_api::deps::UpdateOptions {
+            pins: None,
             dependencies: string_array(args, "dependencies"),
             filter: string_array(args, "targets"),
             latest: args["latest"].as_bool().unwrap_or(false),

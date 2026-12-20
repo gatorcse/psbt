@@ -4,6 +4,8 @@ Check configured dependencies, compiler plugins, and BOMs against configured rep
 
 Like [update](/cli/update#compatibility), scpm prefers the current POM's `info.versionScheme`, then `--scheme`, then `early-semver`. If the POM lookup fails, scpm warns and can still show the latest version. It omits the compatible suggestion and reports `schemeSource: unavailable` in JSON.
 
+Each JSON suggestion has the same version owner `id` as [`scpm deps`](/cli/deps). Multiple scopes can report the same ID. Pass it and the expected current version to [`scpm update`](/cli/update#targeted-updates) to change only that owner.
+
 ## Examples
 
 ```bash

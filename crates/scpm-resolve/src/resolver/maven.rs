@@ -22,7 +22,7 @@ pub(crate) fn path(key: &str) -> Option<String> {
 }
 
 /// Validated components of a v1 Maven lock key.
-pub(super) struct MavenParts<'a> {
+pub struct MavenParts<'a> {
     pub group: &'a str,
     pub artifact: &'a str,
     pub version: &'a str,
@@ -30,7 +30,7 @@ pub(super) struct MavenParts<'a> {
     pub ext: &'a str,
 }
 
-pub(super) fn parts(key: &str) -> Option<MavenParts<'_>> {
+pub fn parts(key: &str) -> Option<MavenParts<'_>> {
     let (coords, ext) = match key.split_once('@') {
         Some((c, e)) => (c, e),
         None => (key, "jar"),

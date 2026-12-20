@@ -77,6 +77,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - Cross-building to Scala.js and Scala Native: `js` and `native` platforms, linking in the worker.
 - [x] `scpm console [target]` (`#47`): interactive Scala REPL on a variant's compile/runtime classpath (with `--tests` for test classpath). (Formatting and linting are delegated to `mise` + native `scalafmt` / external `scalafix` consuming `scpm` SemanticDB and JSON metadata.)
 - [x] Dependency maintenance (`#44`): `scpm add|remove|update|outdated|dedupe` and `versionScheme` conflict checks (`policy.versionConflicts`).
+- [x] [Offline inventory](../docs/cli/deps.md) (`#243`) and [targeted updates](../docs/cli/update.md#targeted-updates) (`#245`). Stable IDs connect declarations, outdated suggestions and guarded edits. The v1 lock supplies selected artifacts without resolving.
 - [x] MCP write tools (`#44`): `add_dependency`, `remove_dependency`, `update`, `outdated`.
 - [x] `scpm import sbt` (`#48`): imports sbt 1.x/2.x multi-module layouts, cross-Scala variants, dependencies/scopes, `scalacOptions`/`javacOptions`, compiler plugins, repositories, overrides, catalogs, and common sbt plugin mappings, with warnings for unsupported custom settings/tasks.
 - [x] Renovate preset (`renovate/default.json` JSONata manager) plus lock fix-up GitHub Action (`#44`, design §5.8).

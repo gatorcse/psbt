@@ -5,6 +5,7 @@
 
 mod engine;
 pub(crate) mod maven;
+pub use maven::{MavenParts, parts as maven_parts};
 mod merge;
 pub(crate) mod replay;
 mod routing;

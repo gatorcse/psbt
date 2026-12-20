@@ -217,6 +217,10 @@ If a dependency edit fails or is cancelled, scpm checks each manifest and lockfi
 
 If scpm reports an incomplete rollback, review the listed files, reconcile any dependency and catalog changes, then run `scpm install`. For cancelled MCP requests, check the server's stderr. The checks are best effort, so avoid editing the same files during a dependency command.
 
+## Dependency inventory for automation
+
+Use [`scpm deps --json`](/cli/deps) to enumerate declarations, owners and concrete Maven modules offline. To update one pin or a reviewed group of pins, use [targeted updates](/cli/update#targeted-updates). These commands handle catalog references and cross-built variants without requiring a bot to parse YAML.
+
 ## Renovate automation
 
 The shareable Renovate JSONata preset (`renovate/default.json`) finds exact versions in `scpm.yaml` and `scpm-workspace.yaml`, including catalog entries and literal bundle members. Renovate reads each file independently. For cross-built dependencies (`::` or `:::`), keep a Scala version in the same file, such as `toolchain.scala` for workspace bundles or `scala` or `variants.<scala>` for module dependencies. To refresh lockfiles on Renovate PRs, use the composite action in `.github/actions/lock-fixup/action.yml`.
