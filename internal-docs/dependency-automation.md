@@ -1,0 +1,50 @@
+# Dependency automation
+
+[Workstream #257](https://github.com/gatorcse/psbt/issues/257) tracks delivery. The [project roadmap](roadmap.md) sets priorities across scpm. Rustier has its own release cycle.
+
+Downstream tools should be able to inspect dependencies, check for updates and change a version without a JDK, compilation, project code execution or a second manifest parser. Inspection works offline. Release discovery and refreshing the lock may contact repositories.
+
+## The contract between tools
+
+| Owner | Responsibility |
+| --- | --- |
+| Rustier | Maven resolution, path-specific evidence, repository routing and release discovery |
+| scpm | Workspace inputs, declaration ownership, cross-build eligibility, compatibility and project policy, guarded YAML edits and lockfile writes |
+| [scpm-actions](https://github.com/gatorcse/scpm-actions) | Shared TypeScript CLI client, GitHub snapshot and PR logic, thin Actions |
+| [Dependabot](dependabot.md) | Ruby adapter in dependabot-core, ignore rules, groups, cooldowns and hosted updater integration |
+
+First-party Actions run the project's scpm on PATH, including through mise, or an explicitly configured executable. Provisioning belongs in a separate setup step. An Action update must never silently replace the project's toolchain. Keep scpm-api inside scpm. Dependabot runs a trusted pinned helper from its updater image and must check support for older manifests and locks.
+
+## What already works
+
+[#250](https://github.com/gatorcse/psbt/pull/250) delivered [inventory #243](https://github.com/gatorcse/psbt/issues/243) and [guarded edits #245](https://github.com/gatorcse/psbt/issues/245). The [Renovate preset](../docs/guide/dependencies.md#renovate-automation) remains available.
+
+Consider a catalog pin used by both `cats-core_2.13` and `cats-core_3`, plus a different test pin for the same coordinate.
+
+1. [`deps --json`](../docs/cli/deps.md) reports two editable IDs. The catalog ID identifies the owner file, YAML path and coordinate. It survives formatting and version changes. Its consumers identify both concrete Maven modules. A move to another owner can change the ID.
+2. [`outdated --json`](../docs/cli/outdated.md) checks eligibility across consumers. Group repeated suggestions by ID and check that their current and compatible versions agree. Skip an owner if compatibility is unknown. Keep the independent test pin separate.
+3. Pass a strict array of `{id, from, to}` objects to [`update --batch`](../docs/cli/update.md#targeted-updates). Preview with `--dry-run --json`, then apply the same batch. Explicit targets bypass automatic compatibility selection. Reload and replan if the expected version changed. Include the regenerated lock and check `deps --locked --json` before opening the PR.
+
+A BOM import owns an editable pin. Its managed member has null ID and current version. A local `bom` marker, a managed request for 1.0 and a test runtime selection of 2.0 describe different stages. The v1 inventory exposes the marker and selection. Inferring the winning BOM or a parent edge from classpath order would give misleading results.
+
+## Delivery order
+
+### 1. Publish the shared contracts
+
+Split [#254](https://github.com/gatorcse/psbt/issues/254) into inventory and standalone errors first, then outdated, update and batch input. Generate JSON Schemas from Rust types in versioned paths under `schema/api`. Check drift, compatibility, actual CLI documents, exit codes and semantic guarantees in CI. Preserve `deps` schema version 1 and version the strict batch array externally.
+
+Version contracts independently. Existing readers must understand new output, and newer writers must continue to accept existing inputs. Ignore additive output fields. Define which values can expand. A breaking change requires a new contract version and, from scpm 1.0, a major release to change the default incompatibly. Add negotiation when a second version needs it.
+
+Pin schemas in the TypeScript client, generate types and validate at runtime. Determine support before any write. Test the oldest supported, stable and development scpm binaries. Refresh pinned schemas through reviewed PRs. Release the Actions independently.
+
+### 2. Ship the two Actions
+
+Start [dependency submission #246](https://github.com/gatorcse/psbt/issues/246) while the first schemas stabilize. Require a current v1 lock. Convert selected artifacts to concrete Maven package URLs, retaining distinct selections and accounting for systems and classifiers. Exclude workspace references. Label scope and directness only with evidence. Compiler plugins need separate treatment, and the inventory omits boot closures. Add commit, ref and a stable workflow correlator in the GitHub wrapper. Test against a local endpoint. [Submission](https://docs.github.com/en/rest/dependency-graph/dependency-submission) supports review and alerts where advisory coverage exists.
+
+Build [grouped updates #247](https://github.com/gatorcse/psbt/issues/247) on the same client once the write contracts stabilize. Default to one PR per owner. Refresh matching PRs on reruns, skip no-ops and test retries without live writes. This can ship independently of submission. Integrate [release-age policy and security exemptions #53](https://github.com/gatorcse/psbt/issues/53) when available. Keep optional migrations and binary compatibility analysis outside the JVM-free path.
+
+### In parallel
+
+- [Lockfile graphs #244](https://github.com/gatorcse/psbt/issues/244). Compare representations now. Rustier Phase 6A supplies evidence per occurrence. scpm owns sharing across variants, classpaths and systems, serialization and migration. See [design §5.4](design.md#proposed-shared-dependency-graphs-244) for sizing and constraints. Add precise snapshot edges later without blocking either Action.
+- [Native Dependabot #248](https://github.com/gatorcse/psbt/issues/248). Resolve the [upstream questions](dependabot.md#questions-for-upstream) before substantial adapter work. Hosted availability and security-fix PRs are separate milestones.
+- [Version candidates #256](https://github.com/gatorcse/psbt/issues/256). If 1.5 is cooling down and 1.4 is ignored, the bot may need 1.3. Investigate a query for eligible releases across all consumers, including evidence for missing timestamps and repository failures. Keep the syntax open. Other consumers could include Renovate and Scala Steward.
