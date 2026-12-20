@@ -96,9 +96,9 @@ fn expand(mut input: &str, vars: &Vars<'_>, shell: bool) -> String {
         return input.to_owned();
     }
     let pairs: [(&str, Option<String>); 13] = [
-        ("${outDir}", Some(vars.out_dir.display().to_string())),
-        ("${moduleDir}", Some(vars.module_dir.display().to_string())),
-        ("${workspaceRoot}", Some(vars.workspace_root.display().to_string())),
+        ("${outDir}", Some(worker::java_path(vars.out_dir))),
+        ("${moduleDir}", Some(worker::java_path(vars.module_dir))),
+        ("${workspaceRoot}", Some(worker::java_path(vars.workspace_root))),
         ("${name}", Some(vars.name.to_string())),
         ("${organization}", vars.organization.map(str::to_string)),
         ("${version}", vars.version.map(str::to_string)),
@@ -106,7 +106,7 @@ fn expand(mut input: &str, vars: &Vars<'_>, shell: bool) -> String {
         ("${platform}", Some(vars.platform.to_string())),
         ("${scalaVersion}", vars.scala_version.map(str::to_string)),
         ("${scalaBinaryVersion}", vars.scala_binary.map(str::to_string)),
-        ("${depfile}", vars.depfile.map(|p| p.display().to_string())),
+        ("${depfile}", vars.depfile.map(worker::java_path)),
         ("${compileClasspath}", vars.compile_classpath.clone()),
         ("${upstreamResourceDirs}", vars.upstream_resource_dirs.clone()),
     ];
@@ -127,8 +127,13 @@ fn expand(mut input: &str, vars: &Vars<'_>, shell: bool) -> String {
                 (true, Some(q)) => format!("{q}{}{q}", shell_quote(s)),
             };
             if token == "${inputs}" {
-                let sep = if shell && cfg!(windows) && quote.is_some() { "\" \"" } else { " " };
-                let paths = vars.inputs.iter().map(|p| render(&p.to_string_lossy())).collect::<Vec<_>>();
+                // Close and reopen the caller's quotes between distinct arguments.
+                let sep = match quote {
+                    Some('"') => "\" \"",
+                    Some('\'') => "' '",
+                    _ => " ",
+                };
+                let paths = vars.inputs.iter().map(|p| render(&worker::java_path(p))).collect::<Vec<_>>();
                 result.push_str(&paths.join(sep));
                 input = &input[end + 1..];
                 continue;
@@ -162,7 +167,7 @@ fn expand_argv(args: &[String], vars: &Vars<'_>) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     for arg in args {
         if arg == "${inputs}" {
-            out.extend(vars.inputs.iter().map(|p| p.display().to_string()));
+            out.extend(vars.inputs.iter().map(|p| worker::java_path(p)));
         } else {
             out.push(expand_scalar(arg, vars));
         }

@@ -17,6 +17,7 @@ use cache::{
 use outputs::sync_dir;
 use process::{ExecOutcome, build_vars, expand_scalar, run_external, run_tool};
 use scpm_fs::fs_util;
+use scpm_jvm::worker::java_path;
 use scpm_model::graph::Graph;
 use scpm_model::workspace::{Generator, GeneratorKind, Variant, Workspace};
 use sha2::{Digest, Sha256};
@@ -72,6 +73,7 @@ pub fn run_generator(
 ) -> Result<bool, CompileError> {
     let task = key.task();
     let started = Instant::now();
+    reporter.emit(Event::TaskStart { task: task.clone() });
     let result = if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         Ok(ExecOutcome::Cancelled)
     } else {
@@ -125,7 +127,6 @@ fn generate(
     {
         return Ok(ExecOutcome::UpToDate);
     }
-    reporter.emit(Event::TaskStart { task: task.clone() });
     let staging_parent = tc.ws.root.join(".scpm/gen/.staging");
     fs::create_dir_all(&staging_parent)
         .map_err(|e| CompileError::Setup(format!("cannot create {}: {e}", staging_parent.display())))?;
@@ -149,9 +150,9 @@ fn generate(
     };
     let mut env_pairs: Vec<(String, String)> =
         gen_cfg.env.iter().map(|(k, v)| (k.clone(), expand_scalar(v, &vars))).collect();
-    env_pairs.push(("SCPM_GEN_OUT".into(), staging_dir.display().to_string()));
-    env_pairs.push(("SCPM_MODULE_DIR".into(), module_dir.display().to_string()));
-    env_pairs.push(("SCPM_WORKSPACE_ROOT".into(), tc.ws.root.display().to_string()));
+    env_pairs.push(("SCPM_GEN_OUT".into(), java_path(&staging_dir)));
+    env_pairs.push(("SCPM_MODULE_DIR".into(), java_path(&module_dir)));
+    env_pairs.push(("SCPM_WORKSPACE_ROOT".into(), java_path(&tc.ws.root)));
 
     let exec_result = match &gen_cfg.kind {
         GeneratorKind::Run(cmd) => run_external(cmd, &vars, &cwd, &env_pairs, &task, reporter, cancel),
@@ -175,7 +176,7 @@ fn generate(
             let deps = read_and_hash_depfile(&tc.ws.root, &cwd, df)
                 .map_err(|e| CompileError::Setup(format!("{task}: {e}")))?;
             // Don't leave the depfile inside the generated source/resource root.
-            if df.starts_with(&staging_dir) {
+            if PathBuf::from(java_path(df)).starts_with(java_path(&staging_dir)) {
                 let _ = fs::remove_file(df);
             }
             deps

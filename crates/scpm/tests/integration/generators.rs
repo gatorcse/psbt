@@ -303,13 +303,14 @@ generators:
   jsondep:
     cwd: extra
     depfile: json.d
-    inputs: ['root.txt']
-    run: 'j=$(cat j.txt) && mkdir -p "${{outDir}}/a" && (test -f ${{depfile}} || printf "{{\"inputs\":[\"j.txt\"]}}\n" > ${{depfile}}) && printf "package a; public class JsonDep {{ public static String V = \"%s\"; }}\n" "$j" > "${{outDir}}/a/JsonDep.java"'
+    inputs: ['root.txt', 'second file.txt']
+    run: 'set -- "${{inputs}}" && test "$#" -eq 2 && j=$(cat j.txt) && mkdir -p "${{outDir}}/a" && (test -f ${{depfile}} || printf "{{\"inputs\":[\"j.txt\"]}}\n" > ${{depfile}}) && printf "package a; public class JsonDep {{ public static String V = \"%s\"; }}\n" "$j" > "${{outDir}}/a/JsonDep.java"'
 "#,
                     uncached_log.display(),
                 ),
             ),
             ("modules/app/root.txt", "root"),
+            ("modules/app/second file.txt", "second"),
             ("modules/app/extra/inc.txt", "d1"),
             ("modules/app/extra/j.txt", "j1"),
             (
