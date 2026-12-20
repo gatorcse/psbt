@@ -5,6 +5,9 @@ source graph three ways, checks the results and reports each operation separatel
 It targets local development on POSIX machines. The first validation machine ran macOS
 on Apple Silicon. See [#111](https://github.com/gatorcse/psbt/issues/111) for the scope.
 
+[20 December 2026 results on Apple M2 Pro](results/2026-12-20-m2-pro/README.md)
+include the raw observations, generated tables, environment and limitations.
+
 ## Reproduce a run
 
 Start in a clean checkout with the repository's mise tools installed, Git,
