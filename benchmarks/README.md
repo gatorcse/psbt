@@ -8,6 +8,9 @@ on Apple Silicon. See [#111](https://github.com/gatorcse/psbt/issues/111) for th
 [20 December 2026 results on Apple M2 Pro](results/2026-12-20-m2-pro/README.md)
 include the raw observations, generated tables, environment and limitations.
 
+For the independent offline [lock graph size experiment](lock_graphs/README.md),
+see the comparison of graph sharing across variants, classpaths and systems.
+
 ## Reproduce a run
 
 Start in a clean checkout with the repository's mise tools installed, Git,
