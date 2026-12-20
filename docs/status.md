@@ -66,11 +66,12 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **IDE session verification (`#49`)**: Real interactive GUI verification in IntelliJ IDEA (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (plus Metals `--watch` in `#93`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain
-- **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter, SARIF, and Dependency Submission (`#52`).
+- **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter and SARIF (`#52`).
+- **Dependency automation** includes planned Actions for [dependency submission](https://github.com/gatorcse/psbt/issues/246) and [grouped update PRs](https://github.com/gatorcse/psbt/issues/247). [Native Dependabot support](https://github.com/gatorcse/psbt/issues/248) requires separate upstream approval.
 - **Supply-chain policy & self-bootstrap**: `scpm audit` (`--fix`), `policy.minimumReleaseAge`, and workspace `scpm:` pin re-exec (`#53`). (These `policy.minimumReleaseAge*`/`policy.securityBypass` and `scpm:` keys are currently rejected at load time.)
 
 ### Phase 4 — Release Management
-- **`scpm change`, `scpm version`, `scpm publish`**: MiMa / tasty-mima compatibility checks, workspace version propagation, keyless Sigstore signing on by default (plus PGP where Central requires it), per-group signature verification policies, and `scpm upgrade` (`#54`). (`versioning:` is currently rejected at load time; `publish:` and `versionScheme:` are stored but not yet acted on.)
+- **`scpm change`, `scpm version`, `scpm publish`**: MiMa / tasty-mima compatibility checks, workspace version propagation, keyless Sigstore signing on by default (plus PGP where Central requires it), and per-group signature verification policies (`#54`). (`versioning:` is currently rejected at load time; `publish:` and `versionScheme:` are stored but not yet acted on.)
 
 ### Phase 5 — Ecosystem & Future
 - Optional **Web UI** for watching shared daemons, worktrees, and build diagnostics (`#29`).

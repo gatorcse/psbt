@@ -810,7 +810,7 @@ Prior art:
 - **scala-steward**: `updates.cooldown.minimumAge` with `skipForVulnerabilityCheck = true` (the default). Updates that fix a known OSV vulnerability skip the cooldown.
 - **aube**: no advisory bypass at all.
 
-scpm follows pnpm: **the bypass is explicit (`scpm audit --fix`) and always written down.** Resolution never calls an advisory database by default. A network lookup inside `install` would make locking depend on OSV's availability and on when an advisory happened to be published, and the lock should depend only on its inputs and the repositories. The scala-steward behaviour (security updates skip the cooldown automatically) lives in the update bot (§5.8), which runs `audit --fix` itself.
+scpm follows pnpm: **the bypass is explicit (`scpm audit --fix`) and always written down.** Resolution never calls an advisory database by default. A network lookup inside `install` would make locking depend on OSV's availability and on when an advisory happened to be published, and the lock should depend only on its inputs and the repositories. The [planned update Action](dependency-automation.md#2-ship-the-two-actions) can request an explicit exemption by running `scpm audit --fix` once #53 lands.
 
 ```yaml
 policy:
@@ -826,7 +826,7 @@ policy:
 How it works:
 
 0. `scpm audit` sends every locked artifact to OSV in one `querybatch` request and only reports. When `install` rejects a version for being too young, the error suggests `scpm audit --fix` but doesn't look anything up itself.
-1. `scpm audit --fix` (or the update bot, §5.8) finds the **smallest version that the advisory lists as fixed** for each vulnerable locked artifact.
+1. `scpm audit --fix` finds the **smallest version that the advisory lists as fixed** for each vulnerable locked artifact.
 2. If the age gate blocks that version, scpm adds an **exact-version** exemption with the advisory ID and an expiry, then updates the lock. The exemption never covers a package glob or a range, so a later malicious release isn't exempted too.
 3. The exemption shows up in the PR diff, where a reviewer sees *why* a 3-hour-old jar is being pulled.
 4. A one-off override for local experiments is `scpm add … --allow-young`. It is never valid with `--frozen`.
