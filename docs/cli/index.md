@@ -97,7 +97,7 @@ Options:
 
 ## Versioned JSON contracts
 
-Pin schemas from the same release tag under [`schema/api`](https://github.com/gatorcse/psbt/tree/main/schema/api). The [dependency inventory](/cli/deps) uses `deps/v1.json`. A standalone error after argument parsing uses `error/v1.json`. Both return `schemaVersion: 1` and have independent version histories. A build summary or MCP response has its own format.
+Use the release tag matching your scpm executable. In the [development schema directory](https://github.com/gatorcse/psbt/tree/main/schema/api), switch from `main` to that tag before copying files from `schema/api`. The [dependency inventory](/cli/deps) uses `deps/v1.json`. A standalone error after argument parsing uses `error/v1.json`. Both return `schemaVersion: 1` and have independent version histories. A build summary or MCP response has its own format.
 
 Select the schema using the command, `ok` and `schemaVersion`. Ignore additional output fields. Reject unknown versions and unknown values of closed enums such as resolution status and error kind. Treat scope strings on dependency consumers as open-ended. Leave unfamiliar scopes unclassified.
 
