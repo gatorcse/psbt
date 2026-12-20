@@ -606,6 +606,7 @@ fn json_errors_are_structured() {
     let out = scpm(dir.path()).args(["--json", "ls"]).assert().code(2).get_output().stdout.clone();
     let v: Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(v["ok"], false);
+    support::cli_contract("error/v1.json").validate(&v).unwrap();
     let message = support::error_message(&v, "config");
     assert!(message.starts_with("modules/a/scpm.yaml:"), "{message}");
     assert!(message.contains("unknown value"));
@@ -725,6 +726,16 @@ fn committed_schemas_are_up_to_date() {
             generated == committed,
             "schema/{file} is stale; regenerate with `cargo run -- schema {kind} > schema/{file}`"
         );
+    }
+}
+
+#[test]
+fn committed_cli_contracts_are_up_to_date() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/api");
+    for (name, schema) in scpm_api::contracts::schemas() {
+        let committed = fs::read_to_string(root.join(name)).unwrap();
+        let generated = format!("{}\n", serde_json::to_string_pretty(&schema).unwrap());
+        assert_eq!(committed, generated, "schema/api/{name} is stale, run mise run schemas");
     }
 }
 

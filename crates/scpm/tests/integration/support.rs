@@ -9,6 +9,13 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+/// Validate real CLI documents against the schema an external client pins.
+pub fn cli_contract(name: &str) -> jsonschema::Validator {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/api").join(name);
+    let schema = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+}
+
 /// Decode the same non-task error in CLI documents and MCP structuredContent.
 #[track_caller]
 pub fn error_message<'a>(doc: &'a serde_json::Value, expected_kind: &str) -> &'a str {

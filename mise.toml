@@ -64,6 +64,7 @@ run = """
 for k in workspace module single-module user-config; do
   cargo run -q -p scpm -- schema "$k" >| "schema/$k.json"
 done
+cargo run -q -p scpm-api --example api_schemas
 """
 
 [tasks.lint-ci]

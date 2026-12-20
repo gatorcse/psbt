@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 /// One problem, pointing at a file (and position, when known).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Diagnostic {
     #[serde(skip_serializing_if = "Option::is_none", serialize_with = "ser_opt_path")]
@@ -175,7 +175,7 @@ impl fmt::Display for Diagnostic {
 }
 
 /// A non-empty collection of diagnostics, returned when configuration is invalid.
-#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, schemars::JsonSchema)]
 #[serde(transparent)]
 pub struct Diagnostics(pub Vec<Diagnostic>);
 

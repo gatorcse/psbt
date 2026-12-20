@@ -226,7 +226,7 @@ impl Variant {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum Scope {
     Compile,
@@ -308,7 +308,7 @@ impl FromStr for DepScope {
 }
 
 /// One step in the provenance chain for a dependency's resolved version.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum VersionSource {
     /// The applicable BOM supplies this version during resolution.
@@ -409,7 +409,7 @@ impl Dependency {
 }
 
 /// A dependency on another module in the workspace (`util: workspace:*` or `util: workspace:test`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceDependency {
     pub scope: Scope,

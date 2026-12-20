@@ -1,10 +1,12 @@
 use super::*;
+use crate::support::cli_contract;
 use serde_json::json;
 
 fn reject(root: &Path, cache: &Path, args: &[&str], code: i32) -> String {
     let output = scpm_cmd(root, cache).arg("--json").args(args).output().unwrap();
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    cli_contract("error/v1.json").validate(&value).unwrap();
     assert_eq!(value["ok"], false);
     if code == 2 {
         assert_eq!(value["error"]["kind"], "usage");
@@ -38,6 +40,7 @@ fn offline_inventory_groups_cross_builds_and_distinguishes_managed_members() {
     };
     let out = read();
     let report = json_out(&out);
+    cli_contract("deps/v1.json").validate(&report).unwrap();
     assert_eq!(out.stdout, read().stdout);
     assert_eq!(report["schemaVersion"], 1);
     assert_eq!(report["resolution"], json!({"status":"missing"}));
@@ -142,6 +145,8 @@ fn inventory_checks_lock_inputs_offline_and_batch_failure_rolls_back() {
     let before = fs::read(&lock).unwrap();
     let empty = root.join("empty");
     let report = run(root, &empty, &["deps", "--locked"]);
+    let contract = cli_contract("deps/v1.json");
+    contract.validate(&report).unwrap();
     assert_eq!(report["resolution"]["status"], "current");
     assert_eq!(report["resolution"]["variants"]["app@jvm"]["runtimeClasspath"], json!(["g:a:1.0.0", "g:b:1.0.0"]));
     assert_eq!(
@@ -156,7 +161,9 @@ fn inventory_checks_lock_inputs_offline_and_batch_failure_rolls_back() {
     assert_eq!(fs::read_to_string(&file).unwrap(), original);
     assert_eq!(fs::read(&lock).unwrap(), before);
     fs::write(&file, original.replace("1.0.0", "1.1.0")).unwrap();
-    assert_eq!(run(root, &empty, &["deps"])["resolution"], json!({"status":"stale"}));
+    let stale = run(root, &empty, &["deps"]);
+    contract.validate(&stale).unwrap();
+    assert_eq!(stale["resolution"], json!({"status":"stale"}));
     assert!(reject(root, &empty, &["deps", "--locked"], 1).contains("stale"));
     assert_eq!(fs::read(&lock).unwrap(), before);
 }
@@ -245,4 +252,37 @@ fn locked_inventory_honors_the_same_native_mapping_version_as_frozen_install() {
     let report = run(root, &root.join("empty-cache"), &["deps", "--locked"]);
     assert_eq!(report["resolution"]["status"], "current");
     assert_eq!(fs::read_to_string(file).unwrap(), older);
+}
+
+#[test]
+fn inventory_contract_accepts_extensions_but_rejects_invalid_selections() {
+    let schema = cli_contract("deps/v1.json");
+    let mut doc = json!({
+        "ok": true, "schemaVersion": 1, "futureField": true,
+        "dependencies": [], "workspaceDependencies": {},
+        "resolution": {
+            "status": "current", "systems": ["linux-x64", "windows-x64"],
+            "artifacts": {"g:a:1": {"group":"g", "artifact":"a", "version":"1", "extension":"jar"}},
+            "variants": {"app@jvm": {
+                "inputsHash": "hash", "futureVariantField": {},
+                "compileClasspath": [{"artifact":"g:a:1", "systems":["linux-x64"]}],
+                "runtimeClasspath": {"bySystem": {"linux-x64":["g:a:1", {"module":"lib@jvm"}], "windows-x64":[]}},
+                "testCompileClasspath": [], "testRuntimeClasspath": []
+            }}
+        }
+    });
+    schema.validate(&doc).unwrap();
+    for (pointer, invalid) in [
+        ("/ok", json!(false)),
+        ("/schemaVersion", json!(2)),
+        ("/resolution/status", json!("future")),
+        ("/resolution/variants/app@jvm/compileClasspath/0", json!({"artifact":"g:a:1"})),
+        ("/resolution/artifacts/g:a:1/version", json!(1)),
+    ] {
+        let mut changed = doc.clone();
+        *changed.pointer_mut(pointer).unwrap() = invalid;
+        assert!(!schema.is_valid(&changed), "{pointer}");
+    }
+    doc["resolution"].as_object_mut().unwrap().remove("variants");
+    assert!(!schema.is_valid(&doc));
 }

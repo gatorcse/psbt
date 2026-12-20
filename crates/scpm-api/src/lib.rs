@@ -1,6 +1,7 @@
 //! Application operations shared by scpm frontends.
 
 pub mod build;
+pub mod contracts;
 pub mod daemon;
 pub mod deps;
 mod diagnostics;

@@ -95,6 +95,14 @@ Options:
 | `2` | Invalid configuration (YAML/schema/validation diagnostics, credential clash) or invalid CLI usage (bad filter, unknown system, ambiguous target) |
 | `1..=255` | Passed through from the child JVM process in `scpm run` and `scpm console` |
 
+## Versioned JSON contracts
+
+Use the release tag matching your scpm executable. In the [development schema directory](https://github.com/gatorcse/psbt/tree/main/schema/api), switch from `main` to that tag before copying files from `schema/api`. The [dependency inventory](/cli/deps) uses `deps/v1.json`. A standalone error after argument parsing uses `error/v1.json`. Both return `schemaVersion: 1` and have independent version histories. A build summary or MCP response has its own format.
+
+Select the schema using the command, `ok` and `schemaVersion`. Ignore additional output fields. Reject unknown versions and unknown values of closed enums such as resolution status and error kind. Treat scope strings on dependency consumers as open-ended. Leave unfamiliar scopes unclassified.
+
+Older binaries may omit the version on errors. Check the exit code and report the failure even when the payload is unsupported. A supported inventory alone says nothing about support for writes. Before editing, verify the executable against a tested release and preview the exact [guarded update](/cli/update#targeted-updates). If support is unknown, stop before writing.
+
 ## `--json` error envelope
 
 With `--json`, normal commands write one JSON document to stdout. This includes `scpm run --print-command`, `scpm test --print-command` and `scpm ide bsp`.

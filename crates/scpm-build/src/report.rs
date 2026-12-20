@@ -174,7 +174,7 @@ type Listener = Box<dyn Fn(&Event) + Send + Sync>;
 const MAX_BUFFERED_LINES: usize = 5_000;
 
 /// Classification of a failure outside a build task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum ErrorKind {
     Config,
@@ -183,7 +183,7 @@ pub enum ErrorKind {
 }
 
 /// A non-task failure, shared by standalone command errors and build summaries.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, schemars::JsonSchema)]
 pub struct RunError {
     pub kind: ErrorKind,
     pub message: String,

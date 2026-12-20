@@ -1,0 +1,117 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ErrorResponse",
+  "description": "Failure reported by a standalone command after argument parsing.",
+  "type": "object",
+  "properties": {
+    "error": {
+      "$ref": "#/$defs/RunError"
+    },
+    "ok": {
+      "type": "boolean",
+      "const": false
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "const": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "ok",
+    "schemaVersion",
+    "error"
+  ],
+  "$defs": {
+    "Diagnostic": {
+      "description": "One problem, pointing at a file (and position, when known).",
+      "type": "object",
+      "properties": {
+        "column": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "file": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "help": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Dotted key path inside the file, e.g. `dependencies.org.typelevel::cats-core`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "line": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "message"
+      ]
+    },
+    "Diagnostics": {
+      "description": "A non-empty collection of diagnostics, returned when configuration is invalid.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Diagnostic"
+      }
+    },
+    "ErrorKind": {
+      "description": "Classification of a failure outside a build task.",
+      "type": "string",
+      "enum": [
+        "config",
+        "usage",
+        "command"
+      ]
+    },
+    "RunError": {
+      "description": "A non-task failure, shared by standalone command errors and build summaries.",
+      "type": "object",
+      "properties": {
+        "diagnostics": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Diagnostics"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/ErrorKind"
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "message"
+      ]
+    }
+  }
+}
