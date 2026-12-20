@@ -280,7 +280,7 @@ fn cache_false_and_depfiles_makefile_and_json() {
     if !prerequisites() {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new().prefix("generator with spaces ").tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let uncached_log = dir.path().join("uncached.log");
     write_files(
@@ -295,15 +295,16 @@ mainClass: a.Main
 generators:
   always:
     cache: false
-    run: 'echo run >> {} && mkdir -p "${{outDir}}/a" && printf "package a; public class Always {{ public static int N = 1; }}\n" > "${{outDir}}/a/Always.java"'
+    run: 'echo run >> "{}" && mkdir -p ${{outDir}}/a && printf "package a; public class Always {{ public static int N = 1; }}\n" > "${{outDir}}/a/Always.java"'
   makedep:
     depfile: "${{outDir}}/deps.d"
     inputs: ['root.txt']
     run: 'inc=$(cat extra/inc.txt) && mkdir -p "${{outDir}}/a" && printf "%s/a/Dep.java: extra/inc.txt\n" "${{outDir}}" > "${{depfile}}" && printf "package a; public class Dep {{ public static String V = \"%s\"; }}\n" "$inc" > "${{outDir}}/a/Dep.java"'
   jsondep:
+    cwd: extra
     depfile: json.d
     inputs: ['root.txt']
-    run: 'j=$(cat extra/j.txt) && mkdir -p "${{outDir}}/a" && printf "{{\"inputs\":[\"extra/j.txt\"]}}\n" > "${{depfile}}" && printf "package a; public class JsonDep {{ public static String V = \"%s\"; }}\n" "$j" > "${{outDir}}/a/JsonDep.java"'
+    run: 'j=$(cat j.txt) && mkdir -p "${{outDir}}/a" && (test -f ${{depfile}} || printf "{{\"inputs\":[\"j.txt\"]}}\n" > ${{depfile}}) && printf "package a; public class JsonDep {{ public static String V = \"%s\"; }}\n" "$j" > "${{outDir}}/a/JsonDep.java"'
 "#,
                     uncached_log.display(),
                 ),
@@ -339,7 +340,8 @@ generators:
     assert_eq!(task_status(&doc3, "app#gen:makedep"), "ok");
     assert_eq!(task_status(&doc3, "app#gen:jsondep"), "upToDate");
 
-    // Modifying the file discovered via JSON manifest invalidates jsondep only.
+    // The JSON manifest lists j.txt relative to cwd: extra. The command deliberately
+    // leaves its existing depfile untouched when the list of dependencies is unchanged.
     fs::write(dir.path().join("modules/app/extra/j.txt"), "j2").unwrap();
     let (ok4, doc4) = compile_json(dir.path(), cache.path(), &["--no-daemon"]);
     assert!(ok4);
@@ -793,4 +795,25 @@ fn generator_config_validation_diagnostics() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(expected), "case {name}: expected {expected:?} in:\n{stderr}");
     }
+}
+
+#[test]
+fn idea_root_module_keeps_the_child_modules_generated_sources_visible() {
+    if !prerequisites() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    write_files(
+        dir.path(),
+        &[
+            ("scpm-workspace.yaml", "modules: ['.', lib]\nrepositories: []\n"),
+            ("scpm.yaml", "name: parent\nscala: none\n"),
+            ("lib/scpm.yaml", "scala: none\ngenerators:\n  emit:\n    run: echo hi\n"),
+        ],
+    );
+    scpm(dir.path(), cache.path()).args(["ide", "idea", "--no-sources"]).assert().success();
+    let iml = fs::read_to_string(dir.path().join(".idea/modules/parent.iml")).unwrap();
+    assert!(!iml.contains(r#"<excludeFolder url="file://$MODULE_DIR$/../../.scpm""#), "{iml}");
+    assert!(iml.contains(r#"<excludeFolder url="file://$MODULE_DIR$/../../.scpm/gen/.staging""#), "{iml}");
 }

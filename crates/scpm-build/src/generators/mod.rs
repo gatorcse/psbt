@@ -139,7 +139,6 @@ fn generate(
         let p = PathBuf::from(expand_scalar(tmpl, &vars));
         if p.is_absolute() { p } else { module_dir.join(p) }
     });
-    let previous_depfile = depfile_path.as_ref().and_then(|p| fs::metadata(p).ok()?.modified().ok());
     if let Some(parent) = depfile_path.as_ref().and_then(|p| p.parent()) {
         fs::create_dir_all(parent).map_err(|e| CompileError::Setup(format!("{}: {e}", parent.display())))?;
     }
@@ -171,10 +170,9 @@ fn generate(
 
     let depfile_deps = match &depfile_path {
         Some(df) => {
-            if previous_depfile.is_some() && fs::metadata(df).ok().and_then(|m| m.modified().ok()) == previous_depfile {
-                return Err(CompileError::Setup(format!("{task}: generator did not refresh {}", df.display())));
-            }
-            let deps = read_and_hash_depfile(&tc.ws.root, &module_dir, df)
+            // A tool may leave a byte-identical manifest untouched. Validate its contents
+            // on every successful run, including filesystems with coarse timestamps.
+            let deps = read_and_hash_depfile(&tc.ws.root, &cwd, df)
                 .map_err(|e| CompileError::Setup(format!("{task}: {e}")))?;
             // Don't leave the depfile inside the generated source/resource root.
             if df.starts_with(&staging_dir) {

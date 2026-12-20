@@ -83,25 +83,18 @@ pub(super) fn build_vars<'a>(
 }
 
 pub(super) fn expand_scalar(input: &str, vars: &Vars<'_>) -> String {
-    let mut out = expand_scalar_without_inputs(input, vars);
-    if out.contains("${inputs}") {
-        let joined = vars.inputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" ");
-        out = out.replace("${inputs}", &joined);
-    }
-    out
+    expand(input, vars, false)
 }
 
 fn expand_shell(input: &str, vars: &Vars<'_>) -> String {
-    let mut out = expand_scalar_without_inputs(input, vars);
-    if out.contains("${inputs}") {
-        let quoted = vars.inputs.iter().map(|p| shell_quote(&p.display().to_string())).collect::<Vec<_>>().join(" ");
-        out = out.replace("${inputs}", &quoted);
-    }
-    out
+    expand(input, vars, true)
 }
 
-fn expand_scalar_without_inputs(input: &str, vars: &Vars<'_>) -> String {
-    let mut out = input.to_string();
+// Expand only the original template. A substituted path may itself contain a placeholder.
+fn expand(mut input: &str, vars: &Vars<'_>, shell: bool) -> String {
+    if !input.contains("${") {
+        return input.to_owned();
+    }
     let pairs: [(&str, Option<String>); 13] = [
         ("${outDir}", Some(vars.out_dir.display().to_string())),
         ("${moduleDir}", Some(vars.module_dir.display().to_string())),
@@ -117,14 +110,52 @@ fn expand_scalar_without_inputs(input: &str, vars: &Vars<'_>) -> String {
         ("${compileClasspath}", vars.compile_classpath.clone()),
         ("${upstreamResourceDirs}", vars.upstream_resource_dirs.clone()),
     ];
-    for (pat, val) in pairs {
-        if let Some(v) = val
-            && out.contains(pat)
+    let mut result = String::with_capacity(input.len());
+    let mut quote = None;
+    let mut escaped = false;
+    while let Some(ch) = input.chars().next() {
+        if !escaped
+            && ch == '$'
+            && let Some(end) = input.find('}')
         {
-            out = out.replace(pat, &v);
+            let token = &input[..=end];
+            let render = |s: &str| match (shell, quote) {
+                (false, _) => s.to_owned(),
+                (true, None) => shell_quote(s),
+                (true, Some(_)) if cfg!(windows) => s.replace('"', "\\\""),
+                // Leave the enclosing quotes, insert one shell word, then resume them.
+                (true, Some(q)) => format!("{q}{}{q}", shell_quote(s)),
+            };
+            if token == "${inputs}" {
+                let sep = if shell && cfg!(windows) && quote.is_some() { "\" \"" } else { " " };
+                let paths = vars.inputs.iter().map(|p| render(&p.to_string_lossy())).collect::<Vec<_>>();
+                result.push_str(&paths.join(sep));
+                input = &input[end + 1..];
+                continue;
+            }
+            if let Some((_, Some(value))) = pairs.iter().find(|(name, _)| *name == token) {
+                result.push_str(&render(value));
+                input = &input[end + 1..];
+                continue;
+            }
         }
+        if shell {
+            if escaped {
+                escaped = false;
+            } else if !cfg!(windows) && ch == '\\' && quote != Some('\'') {
+                escaped = true;
+            } else if ch == '"' || (!cfg!(windows) && ch == '\'') {
+                if quote == Some(ch) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(ch);
+                }
+            }
+        }
+        result.push(ch);
+        input = &input[ch.len_utf8()..];
     }
-    out
+    result
 }
 
 fn expand_argv(args: &[String], vars: &Vars<'_>) -> Vec<String> {
@@ -192,7 +223,7 @@ pub(super) fn run_external(
         }
     };
     cmd.current_dir(cwd).envs(env_pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    let (outcome, _stderr) = spawn_and_wait(cmd, task, reporter, cancel, false)?;
+    let (outcome, _stderr) = spawn_and_wait(cmd, task, reporter, cancel, Attempt::Plain)?;
     Ok(outcome)
 }
 
@@ -217,7 +248,12 @@ pub(super) fn run_tool(
     let expanded_jvm: Vec<String> = tool.jvm_options.iter().map(|o| expand_scalar(o, vars)).collect();
     let expanded_args = expand_argv(args, vars);
 
-    let plan = aot::prepare_tool_cache(&tool.boot_name, &java, &flags, &expanded_jvm, &abs_cp, &tool.main_class, false);
+    // Never key a long-lived archive on the random staging directory or a changing input list.
+    let plan = if stable_aot_options(&tool.jvm_options) {
+        aot::prepare_tool_cache(&tool.boot_name, &java, &flags, &expanded_jvm, &abs_cp, &tool.main_class, false)
+    } else {
+        None
+    };
 
     let build_cmd = |aot_args: &[String]| {
         let mut cmd = Command::new(&java.path);
@@ -236,11 +272,12 @@ pub(super) fn run_tool(
     if let Some(ref plan) = plan {
         if let Some(existing) = &plan.existing {
             let aot_args = aot::aot_jvm_args(&existing.path);
-            let (outcome, stderr_lines) = spawn_and_wait(build_cmd(&aot_args), task, reporter, cancel, false)?;
+            let (outcome, stderr_lines) =
+                spawn_and_wait(build_cmd(&aot_args), task, reporter, cancel, Attempt::Cached)?;
             match outcome {
                 ExecOutcome::Failed(_) if aot::is_aot_failure(&stderr_lines) => {
                     aot::invalidate_cache(existing);
-                    let (retry_outcome, _) = spawn_and_wait(build_cmd(&[]), task, reporter, cancel, false)?;
+                    let (retry_outcome, _) = spawn_and_wait(build_cmd(&[]), task, reporter, cancel, Attempt::Plain)?;
                     return Ok(retry_outcome);
                 }
                 other => return Ok(other),
@@ -248,14 +285,25 @@ pub(super) fn run_tool(
         }
         if let Some(tmp_path) = &plan.train_tmp {
             let aot_args = [format!("-XX:AOTCacheOutput={}", tmp_path.display())];
-            let (outcome, _) = spawn_and_wait(build_cmd(&aot_args), task, reporter, cancel, true)?;
+            let (outcome, _) = spawn_and_wait(build_cmd(&aot_args), task, reporter, cancel, Attempt::Training)?;
             aot::finish_tool_training(plan, matches!(outcome, ExecOutcome::Ok));
             return Ok(outcome);
         }
     }
 
-    let (outcome, _) = spawn_and_wait(build_cmd(&[]), task, reporter, cancel, false)?;
+    let (outcome, _) = spawn_and_wait(build_cmd(&[]), task, reporter, cancel, Attempt::Plain)?;
     Ok(outcome)
+}
+
+fn stable_aot_options(options: &[String]) -> bool {
+    !options.iter().any(|opt| ["${outDir}", "${depfile}", "${inputs}"].iter().any(|key| opt.contains(key)))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Attempt {
+    Plain,
+    Cached,
+    Training,
 }
 
 fn spawn_and_wait(
@@ -263,7 +311,7 @@ fn spawn_and_wait(
     task: &str,
     reporter: &Arc<Reporter>,
     cancel: Option<&AtomicBool>,
-    filter_aot_noise: bool,
+    attempt: Attempt,
 ) -> Result<(ExecOutcome, Vec<String>), CompileError> {
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
@@ -295,7 +343,7 @@ fn spawn_and_wait(
     };
 
     let t_out = read_stream(Box::new(stdout), captured_stdout.clone(), false);
-    let t_err = read_stream(Box::new(stderr), captured_stderr.clone(), filter_aot_noise);
+    let t_err = read_stream(Box::new(stderr), captured_stderr.clone(), attempt == Attempt::Training);
 
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
@@ -323,11 +371,14 @@ fn spawn_and_wait(
     if status.success() {
         Ok((ExecOutcome::Ok, err_lines))
     } else {
-        for line in &out_lines {
-            reporter.emit(Event::Log { task: task.to_string(), level: "info".into(), message: line.clone() });
-        }
-        for line in &err_lines {
-            reporter.emit(Event::Log { task: task.to_string(), level: "error".into(), message: line.clone() });
+        // Only the final attempt should produce user-visible failure diagnostics.
+        if attempt != Attempt::Cached || !aot::is_aot_failure(&err_lines) {
+            for line in &out_lines {
+                reporter.emit(Event::Log { task: task.to_string(), level: "info".into(), message: line.clone() });
+            }
+            for line in &err_lines {
+                reporter.emit(Event::Log { task: task.to_string(), level: "error".into(), message: line.clone() });
+            }
         }
         let msg = match status.code() {
             Some(c) => format!("exited with code {c}"),
@@ -341,4 +392,17 @@ fn kill_child_tree(child: &mut Child) {
     jdk::kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aot_requires_stable_jvm_options() {
+        assert!(stable_aot_options(&["-Xmx256m".into(), "-Dmodule=${moduleDir}".into()]));
+        for option in ["-Doutput=${outDir}/data", "-Ddep=${depfile}", "-Dlist=${inputs}"] {
+            assert!(!stable_aot_options(&[option.into()]));
+        }
+    }
 }

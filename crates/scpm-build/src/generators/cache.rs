@@ -386,7 +386,7 @@ pub(super) fn write_stamp(stamps_dir: &Path, stamp_path: &Path, stamp: &GenStamp
 
 /// Parses a Makefile `.d` depfile or JSON manifest (`["a", ...]` or `{"inputs": ["a", ...]}`)
 /// and hashes each referenced dependency file.
-pub(super) fn read_and_hash_depfile(root: &Path, module_dir: &Path, path: &Path) -> Result<Vec<DepfileEntry>, String> {
+pub(super) fn read_and_hash_depfile(root: &Path, cwd: &Path, path: &Path) -> Result<Vec<DepfileEntry>, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("reading configured depfile {}: {e}", path.display()))?;
     let raw_paths =
         super::depfile::parse_depfile(&text).map_err(|e| format!("parsing depfile {}: {e}", path.display()))?;
@@ -394,12 +394,8 @@ pub(super) fn read_and_hash_depfile(root: &Path, module_dir: &Path, path: &Path)
     let mut out = Vec::new();
     for raw in raw_paths {
         let p = PathBuf::from(&raw);
-        let resolved = if p.is_absolute() {
-            p
-        } else {
-            let in_mod = module_dir.join(&p);
-            if in_mod.exists() { in_mod } else { root.join(&p) }
-        };
+        // Keep tracking the same location even when the input is missing.
+        let resolved = cwd.join(p);
         let norm = portable_path(root, &resolved);
         if !seen.insert(norm.clone()) {
             continue;

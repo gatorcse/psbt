@@ -137,13 +137,13 @@ generators:
     args: ["--out", "${outDir}", "--name", "${name}"]
 ```
 
-Each generator needs exactly one of `run` and `tool` after presets and variants are applied. An argument list invokes the program directly. A string invokes a shell. Commands run in the module directory by default. A Maven tool has its own classpath under `boot` in the lockfile. Its dependencies stay off the application classpath.
+Each generator needs exactly one of `run` and `tool` after presets and variants are applied. An argument list invokes the program directly. A string invokes a shell. Use the argument list form when possible. In a shell command scpm quotes substitutions such as `${outDir}` and expands `${inputs}` to separate arguments. Commands run in the module directory by default. A Maven tool has its own classpath under `boot` in the lockfile. Its dependencies stay off the application classpath.
 
 Write the complete output tree into `${outDir}`. After the command succeeds, scpm updates changed files and removes stale files under `.scpm/gen/<module>/<generator>/`. A failed command leaves the last successful output in place. The compiler, Metals, IntelliJ and BSP use these directories automatically.
 
 By default, variants share one execution per module. Set `perVariant: true` for variant-specific output. For example, a cross-build can pass `${scalaBinaryVersion}` to generate different sources under `.scpm/gen/<module>/@<variant>/<generator>/`.
 
-List the files that influence the result in `inputs`, including any scripts. Globs are relative to the module. Prefix a pattern with `!` to exclude files. Use `depfile: "${outDir}/inputs.json"` to report additional inputs discovered at runtime. Write a JSON array of paths or a Makefile dependency rule to `${depfile}`. Set `cache: false` if inputs such as an external database cannot be tracked.
+List the files that influence the result in `inputs`, including any scripts. Globs are relative to the module. Prefix a pattern with `!` to exclude files. Use `depfile: "${outDir}/inputs.json"` to report additional inputs discovered at runtime. Write a JSON array of paths or a Makefile dependency rule to `${depfile}`. A relative depfile location resolves from the module directory. Relative paths inside the file resolve from the command’s working directory (`cwd`). Set `cache: false` if inputs such as an external database cannot be tracked.
 
 Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` include `${outDir}` (staged output directory), `${inputs}`, `${moduleDir}`, `${workspaceRoot}`, `${name}`, `${variant}`, `${platform}`, `${scalaVersion}`, `${scalaBinaryVersion}`, `${organization}`, `${version}`, `${depfile}`, `${compileClasspath}`, and `${upstreamResourceDirs}`. Generated processes also receive `SCPM_GEN_OUT`, `SCPM_MODULE_DIR`, and `SCPM_WORKSPACE_ROOT` environment variables.
 

@@ -641,25 +641,7 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
             javac_options.push((m.name.clone(), join_javac_options(extra_javac)));
         }
         let excludes = if m.dir == "." {
-            if v.generators.is_empty() {
-                [".scpm", ".metals", ".bsp", ".idea"].iter().map(|d| root.join(d)).collect()
-            } else {
-                [
-                    ".scpm/out",
-                    ".scpm/runs",
-                    ".scpm/logs",
-                    ".scpm/ide",
-                    ".scpm/idea-out",
-                    ".scpm/gen/.staging",
-                    ".scpm/gen/.stamps",
-                    ".metals",
-                    ".bsp",
-                    ".idea",
-                ]
-                .iter()
-                .map(|d| root.join(d))
-                .collect()
-            }
+            ws.ide_root_excludes().iter().copied().chain([".idea"]).map(|d| root.join(d)).collect()
         } else {
             Vec::new()
         };

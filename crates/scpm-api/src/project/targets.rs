@@ -67,22 +67,7 @@ impl<'a> Target<'a> {
     /// Workspace-relative paths. IntelliJ applies excludes only below a module base directory.
     pub fn output_paths(&self) -> Vec<PathBuf> {
         if self.ws.module(&self.variant.module).is_some_and(|m| m.dir == ".") {
-            let dirs: &[&str] = if self.ws.variants().any(|v| !v.generators.is_empty()) {
-                &[
-                    ".scpm/out",
-                    ".scpm/runs",
-                    ".scpm/logs",
-                    ".scpm/ide",
-                    ".scpm/idea-out",
-                    ".scpm/gen/.staging",
-                    ".scpm/gen/.stamps",
-                    ".metals",
-                    ".bsp",
-                ]
-            } else {
-                &[".scpm", ".metals", ".bsp"]
-            };
-            dirs.iter().map(PathBuf::from).collect()
+            self.ws.ide_root_excludes().iter().map(PathBuf::from).collect()
         } else {
             vec![OutLayout::relative_variant_dir(&self.variant.id)]
         }

@@ -464,6 +464,25 @@ pub fn test_dep_notice(ws: &Workspace) -> Option<String> {
 }
 
 impl Workspace {
+    /// Root-level IDE exclusions must leave every module's generated sources visible.
+    pub fn ide_root_excludes(&self) -> &'static [&'static str] {
+        if self.variants().any(|v| !v.generators.is_empty()) {
+            &[
+                ".scpm/out",
+                ".scpm/runs",
+                ".scpm/logs",
+                ".scpm/ide",
+                ".scpm/idea-out",
+                ".scpm/gen/.staging",
+                ".scpm/gen/.stamps",
+                ".metals",
+                ".bsp",
+            ]
+        } else {
+            &[".scpm", ".metals", ".bsp"]
+        }
+    }
+
     pub fn variants(&self) -> impl Iterator<Item = &Variant> {
         self.modules.iter().flat_map(|m| m.variants.iter())
     }
