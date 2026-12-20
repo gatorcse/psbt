@@ -139,7 +139,7 @@ fn prepare_tests<'a>(
 ) -> Result<PreparedTests<'a>, CompileError> {
     // Include targets whose last test disappeared, even if discovery fails.
     clear_reports_of(&tc.ws.root, selected.iter().map(String::as_str), reporter);
-    let variants = with_tests(tc, selected)?;
+    let variants = test_candidates(tc, selected, true)?;
     let runner_cp = if variants.is_empty() {
         Vec::new()
     } else {
@@ -159,14 +159,21 @@ pub fn compile_tests<'a>(
     cancel: &CancelToken,
     on_helper: impl Fn(scpm_jvm::helpers::Helper),
 ) -> Result<Option<PreparedTests<'a>>, CompileError> {
-    let prepared = prepare_tests(tc, selected, session.reporter(), &on_helper)?;
+    let mut prepared = prepare_tests(tc, selected, session.reporter(), &on_helper)?;
     if cancel.is_cancelled() {
         return Ok(None);
     }
     on_helper(scpm_jvm::helpers::Helper::CompileWorker);
     let scope = compile::Scope { tests: true, runtime: true };
     let compiled = compile::compile(tc, graph, selected, scope, &session.worker(tc))?;
-    Ok(compiled.then_some(prepared))
+    if !compiled {
+        return Ok(None);
+    }
+    // A generator may legitimately produce zero test sources.
+    if prepared.variants.iter().any(|v| v.has_test_source_generator()) {
+        prepared.variants = with_tests(tc, selected)?;
+    }
+    Ok(Some(prepared))
 }
 
 /// Compiles `selected` (with test sources and runtime dependencies) and runs their tests.
@@ -212,9 +219,19 @@ pub fn runner_classpath(tc: &Toolchain) -> Result<Vec<PathBuf>, CompileError> {
 
 /// Variants among `targets` that have test sources.
 pub fn with_tests<'a>(tc: &'a Toolchain, targets: &BTreeSet<String>) -> Result<Vec<&'a Variant>, CompileError> {
+    test_candidates(tc, targets, false)
+}
+
+fn test_candidates<'a>(
+    tc: &'a Toolchain,
+    targets: &BTreeSet<String>,
+    before_generation: bool,
+) -> Result<Vec<&'a Variant>, CompileError> {
     let mut found = Vec::new();
     for v in targets.iter().filter_map(|id| tc.ws.variant(id)) {
-        if !crate::compile::source_files(&tc.ws.root, &v.test_sources)?.is_empty() {
+        if (before_generation && v.has_test_source_generator())
+            || !crate::compile::source_files(&tc.ws.root, &v.all_test_sources())?.is_empty()
+        {
             found.push(v);
         }
     }
@@ -434,7 +451,7 @@ fn fork_runner(
         let reporter = reporter.clone();
         let cases = cases.clone();
         let task = task.to_string();
-        let roots: Vec<PathBuf> = v.test_sources.iter().chain(&v.sources).cloned().collect();
+        let roots: Vec<PathBuf> = v.all_test_sources().into_iter().chain(v.all_sources()).collect();
         let ws_root = tc.ws.root.clone();
         move |e: Value| {
             let Ok(event) = serde_json::from_value::<TestEvent>(e) else { return };

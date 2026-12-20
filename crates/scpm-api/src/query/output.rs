@@ -45,8 +45,8 @@ pub(crate) fn clean(
         return Ok(CleanOutcome::CancelledBeforeStart);
     };
     Ok(collect_results(targets.iter().map(|target| {
-        let out = VariantOut::new(&ws.root, target.variant);
-        output::clean_target(&out, target.test, Some(cancelled))
+        let v = ws.variant(target.variant).expect("validated target");
+        output::clean_variant(&ws.root, v, target.test, cancelled)
     })))
 }
 

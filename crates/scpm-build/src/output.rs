@@ -23,7 +23,8 @@ pub fn variant_diagnostics(root: &Path, variant: &Variant) -> Vec<Diagnostic> {
     let tests = read_cached_diagnostics(&out, true);
     // Scan only when there are test diagnostics to show. An unreadable source
     // directory is not evidence that the last test disappeared.
-    if tests.is_empty() || crate::compile::source_files(root, &variant.test_sources).is_ok_and(|files| files.is_empty())
+    if tests.is_empty()
+        || crate::compile::source_files(root, &variant.all_test_sources()).is_ok_and(|files| files.is_empty())
     {
         return diagnostics;
     }
@@ -49,7 +50,25 @@ pub enum CleanOutcome {
 /// Remove a target's outputs, including reports, under the caller's workspace lock.
 /// Continue after individual failures so the client can report every affected path.
 pub fn clean_target(out: &VariantOut, test: bool, cancelled: Option<&AtomicBool>) -> CleanOutcome {
-    let paths = compiled_files(out, test).chain([out.classes_for(test)]).chain(test.then(|| out.test_reports()));
+    remove_outputs(target_outputs(out, test), cancelled)
+}
+
+fn target_outputs(out: &VariantOut, test: bool) -> impl Iterator<Item = PathBuf> {
+    compiled_files(out, test).chain([out.classes_for(test)]).chain(test.then(|| out.test_reports()))
+}
+
+/// Clean exactly the requested scope, including the matching generator stamps.
+pub fn clean_variant(root: &Path, v: &Variant, test: bool, cancelled: &AtomicBool) -> CleanOutcome {
+    let out = VariantOut::new(root, &v.id);
+    let generated = v.generators.iter().filter(|g| g.is_test() == test).flat_map(|g| {
+        let id = crate::generators::GenKey::for_variant(v, g).stamp_id();
+        [root.join(&g.output_dir), root.join(".scpm/gen/.stamps").join(format!("{id}.json"))]
+    });
+    let paths = target_outputs(&out, test).chain(generated);
+    remove_outputs(paths, Some(cancelled))
+}
+
+fn remove_outputs(paths: impl Iterator<Item = PathBuf>, cancelled: Option<&AtomicBool>) -> CleanOutcome {
     let mut failed = Vec::new();
     for p in paths {
         if cancelled.is_some_and(|c| c.load(Ordering::SeqCst)) {

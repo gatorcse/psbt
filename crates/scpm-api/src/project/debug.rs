@@ -227,11 +227,11 @@ pub fn spec(cfg: &Launch<'_>) -> Result<DebugSpec, ProjectError> {
         let opts = compiler_options(tc, m, test)?;
         let out_dir = VariantOut::new(&model.ws.root, &m.id).classes_for(test);
         let (res, src_dirs, name) = if test {
-            (&m.test_resources, &m.test_sources, format!("{}:test", m.id))
+            (m.all_test_resources(), m.all_test_sources(), format!("{}:test", m.id))
         } else {
-            (&m.resources, &m.sources, m.id.clone())
+            (m.all_resources(), m.all_sources(), m.id.clone())
         };
-        push_resources(res, &mut unmanaged_entries);
+        push_resources(&res, &mut unmanaged_entries);
         modules.push(ModuleSpec {
             name,
             scala_version: m.scala.as_ref().map(|s| s.full.clone()),

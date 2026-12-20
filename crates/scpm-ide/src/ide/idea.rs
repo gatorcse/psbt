@@ -389,16 +389,26 @@ struct ModuleXml<'a> {
 
 /// A variant's source and resource directories, absolute, with their `sourceFolder` attributes.
 fn source_folders(root: &Path, v: &Variant) -> Vec<(PathBuf, &'static str)> {
+    use scpm_model::config::GeneratorOutputKind;
     let mut folders = Vec::new();
     for (dirs, attrs) in [
-        (&v.sources, "isTestSource=\"false\""),
-        (&v.test_sources, "isTestSource=\"true\""),
-        (&v.resources, "type=\"java-resource\""),
-        (&v.test_resources, "type=\"java-test-resource\""),
+        (v.sources.as_slice(), "isTestSource=\"false\""),
+        (v.test_sources.as_slice(), "isTestSource=\"true\""),
+        (v.resources.as_slice(), "type=\"java-resource\""),
+        (v.test_resources.as_slice(), "type=\"java-test-resource\""),
     ] {
         for d in dirs {
             folders.push((root.join(d), attrs));
         }
+    }
+    for g in &v.generators {
+        let attrs = match g.output_kind {
+            GeneratorOutputKind::Sources => "isTestSource=\"false\" generated=\"true\"",
+            GeneratorOutputKind::TestSources => "isTestSource=\"true\" generated=\"true\"",
+            GeneratorOutputKind::Resources => "type=\"java-resource\" generated=\"true\"",
+            GeneratorOutputKind::TestResources => "type=\"java-test-resource\" generated=\"true\"",
+        };
+        folders.push((root.join(&g.output_dir), attrs));
     }
     folders
 }
@@ -602,9 +612,9 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
                             let mod_out = VariantOut::new(root, module);
                             let mut roots = vec![mod_out.classes_for(*test)];
                             let (label, res_dirs) = if *test {
-                                (format!("{module}:test"), &up.test_resources)
+                                (format!("{module}:test"), up.all_test_resources())
                             } else {
-                                (module.clone(), &up.resources)
+                                (module.clone(), up.all_resources())
                             };
                             roots.extend(res_dirs.iter().map(|r| root.join(r)));
                             module_libraries.push((label, roots, entry_scope(e)));
@@ -631,7 +641,25 @@ pub fn generate(tc: &Toolchain, opts: &Options) -> Result<Summary, IdeError> {
             javac_options.push((m.name.clone(), join_javac_options(extra_javac)));
         }
         let excludes = if m.dir == "." {
-            [".scpm", ".metals", ".bsp", ".idea"].iter().map(|d| root.join(d)).collect()
+            if v.generators.is_empty() {
+                [".scpm", ".metals", ".bsp", ".idea"].iter().map(|d| root.join(d)).collect()
+            } else {
+                [
+                    ".scpm/out",
+                    ".scpm/runs",
+                    ".scpm/logs",
+                    ".scpm/ide",
+                    ".scpm/idea-out",
+                    ".scpm/gen/.staging",
+                    ".scpm/gen/.stamps",
+                    ".metals",
+                    ".bsp",
+                    ".idea",
+                ]
+                .iter()
+                .map(|d| root.join(d))
+                .collect()
+            }
         } else {
             Vec::new()
         };

@@ -14,6 +14,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - Default `catalog:` and named `catalogs:`, workspace and module `boms:`, and exact `overrides:`
 - `workspace:*` inter-module dependencies
 - Four dependency scopes: `dependencies`, `providedDependencies`, `runtimeDependencies`, `testDependencies`, plus `compilerPlugins`
+- Declarative per-module code and resource generators (`generators:`) supporting both external `run:` commands and locked Maven/Coursier `tool:` JARs (pinned in `scpm-lock.yaml` `boot:`, JDK 25+ Leyden AOT cached), Rust SHA-256 input fingerprinting, optional `cache: false` / `.d` & JSON depfiles, `.scpm/gen/` staging/pruning, and automatic source/resource registration in Metals, IntelliJ, and BSP
 - JSON Schema generation via `scpm schema <workspace|module|single-module|user-config>`
 
 ### Dependency Locking & Restore
@@ -61,8 +62,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 - **Windows parity**: Named-pipe shared daemon transport and Windows CI/release artifacts (`#40`). Today Windows runs cold foreground workers.
 
 ### Phase 2 — Daily Driver
-- **Declarative per-module code generators (`generators:`)**: Out-of-process `run:` / `tool:` code generation with Rust input hashing, `.scpm/gen/` outputs, and IDE integration (`#51`)—replacing the legacy `tasks:`/`pipelines:`/`generatedSources:` placeholders.
-- **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`). (`scpm add|remove|update|outdated|dedupe` `#44`, `scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have landed.)
+- **Scala.js & Scala Native**: `platforms: [js, native]` are currently rejected at load time (`#46`). (`generators:` `#51`, `scpm add|remove|update|outdated|dedupe` `#44`, `scpm console` `#47`, `scpm worktree` `#45`, and `scpm import sbt` `#48` have landed.)
 - **IDE session verification (`#49`)**: Real interactive GUI verification in IntelliJ IDEA (BSP import and `.idea/`), Metals v1 over BSP, and Metals v2 editor sessions (plus Metals `--watch` in `#93`).
 
 ### Phase 3 — Remote Compile Cache & Supply Chain
@@ -82,7 +82,7 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 Following the **"Cargo for Scala" paired with `mise`** model, these areas are deliberately left to `mise` and standalone tools rather than built into `scpm`:
 
 - **JDK & `scpm` installation**: Delegated to `mise` (`#39`, `#42`)—`toolchain.jdk` will enforce the version, not download JDKs.
-- **Repo-wide shell tasks & CI orchestration (`tasks:`, `pipelines:`, `pipelineBase:`, `scpm pipeline`)**: Delegated to `mise` (`#51`, `#52`). Legacy `tasks`/`pipelines`/`generatedSources` keys remain rejected at load time until `#51` replaces them with `generators:`.
+- **Repo-wide shell tasks & CI orchestration (`tasks:`, `pipelines:`, `pipelineBase:`, `scpm pipeline`)**: Delegated to `mise` (`#51`, `#52`); legacy keys point users to `mise` / `generators:`.
 - **Formatting & linting (`scalafmt`, `scalafix`)**: Delegated to `mise` and standalone tools consuming `scpm`'s SemanticDB and `--json` metadata (`#47`).
 - **Bespoke `setup-scpm` GitHub Action**: Replaced by `jdx/mise-action` + `actions/cache` once `scpm` lands in the `mise` / Aqua registry (`#42`).
 

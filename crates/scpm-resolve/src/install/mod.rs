@@ -600,7 +600,7 @@ struct StalePlan {
     stale: Vec<String>,
     boot_names: BTreeSet<String>,
     boot_inputs: Option<String>,
-    missing_boot: Vec<BootSpec>,
+    missing_boot: BTreeMap<String, ResolveRequest>,
     removed: Vec<String>,
     relocks: bool,
 }
@@ -691,16 +691,22 @@ fn find_stale(
             .chain(semanticdb_roots(env.ws)?)
             .collect()
     };
-    let boot_inputs = (!boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
+    let mut missing_boot = plan::tool_roots(env.ws);
+    let boot_inputs = (!boot.is_empty() || !missing_boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
     let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
-    let boot_names: BTreeSet<String> = boot.iter().map(|b| b.name.clone()).collect();
-    let missing_boot: Vec<BootSpec> =
-        boot.into_iter().filter(|b| boot_inputs_changed || !env.previous.boot.contains_key(&b.name)).collect();
+    let boot_names = boot.iter().map(|b| b.name.clone()).chain(missing_boot.keys().cloned()).collect();
+    let needs_boot = |name: &str| boot_inputs_changed || !env.previous.boot.contains_key(name);
+    missing_boot.retain(|name, _| needs_boot(name));
+    let mut missing_labels: Vec<_> = missing_boot.keys().cloned().collect();
+    for spec in boot.into_iter().filter(|spec| needs_boot(&spec.name)) {
+        missing_labels.push(spec.frozen_label.unwrap_or_else(|| spec.name.clone()));
+        missing_boot.insert(spec.name, ResolveRequest::helpers(&spec.roots, spec.transitive)?);
+    }
     let removed: Vec<String> = env.previous.variants.keys().filter(|id| !hashes.contains_key(*id)).cloned().collect();
 
     if env.opts.frozen && (!stale.is_empty() || !missing_boot.is_empty() || !removed.is_empty()) {
         let mut what = stale.clone();
-        what.extend(missing_boot.iter().map(|b| b.frozen_label.clone().unwrap_or_else(|| b.name.clone())));
+        what.extend(missing_labels);
         what.extend(removed.iter().map(|id| format!("{id} (removed)")));
         return Err(InstallError::Stale(what));
     }
@@ -853,16 +859,11 @@ fn resolve_and_build_lock(
             plugin_requests.insert(id.clone(), req);
         }
     }
-    let boot_requests: BTreeMap<String, ResolveRequest> = plan
-        .missing_boot
-        .iter()
-        .map(|b| {
-            let mut req = ResolveRequest::helpers(&b.roots, b.transitive)?;
-            req.jdk_version = Some(env.ctx.jdk.clone());
-            labels.push((req.clone(), format!("boot entry {}", b.name)));
-            Ok((b.name.clone(), req))
-        })
-        .collect::<Result<_, crate::resolver::ResolverError>>()?;
+    let mut boot_requests = plan.missing_boot.clone();
+    for (name, req) in &mut boot_requests {
+        req.jdk_version = Some(env.ctx.jdk.clone());
+        labels.push((req.clone(), format!("boot entry {name}")));
+    }
 
     let all: Vec<&ResolveRequest> =
         requests.values().chain(plugin_requests.values()).chain(boot_requests.values()).collect();
@@ -1058,7 +1059,7 @@ fn install_moving(
     let up_to_date = plan.hashes.len() - plan.stale.len();
     let summary = InstallSummary {
         relocked: plan.stale,
-        boot_relocked: plan.missing_boot.into_iter().map(|b| b.name).collect(),
+        boot_relocked: plan.missing_boot.into_keys().collect(),
         removed: plan.removed,
         up_to_date,
         lockfile_written,

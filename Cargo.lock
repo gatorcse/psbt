@@ -1646,6 +1646,7 @@ dependencies = [
 name = "scpm-build"
 version = "0.1.0"
 dependencies = [
+ "globset",
  "ignore",
  "libc",
  "scpm-fs",
@@ -1735,6 +1736,7 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_yaml_ng",
+ "sha2",
  "strsim",
  "tempfile",
  "thiserror",

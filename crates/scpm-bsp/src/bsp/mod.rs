@@ -354,11 +354,13 @@ impl Server {
             "workspace/buildTargets" => Ok(json!({"targets": self.model_fresh()?.targets})),
             "workspace/reload" => self.reload(flag),
             "buildTarget/sources" => self.per_target(params, |m, r| {
-                let dirs = m.target(r).sources();
-                let sources: Vec<Value> = dirs
+                let target = m.target(r);
+                let dirs = target.sources();
+                let mut sources: Vec<Value> = dirs
                     .iter()
                     .map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2, "generated": false}))
                     .collect();
+                sources.extend(target.generated_sources().map(|d| json!({"uri": dir_uri(&m.display_root.join(d)), "kind": 2, "generated": true})));
                 Ok(json!({"target": {"uri": r.uri}, "sources": sources}))
             }),
             "buildTarget/resources" => self.per_target(params, |m, r| {

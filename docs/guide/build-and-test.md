@@ -29,6 +29,14 @@ Changed variants compile via Zinc `2.1.0` inside `compile-worker` (running on th
 
 For Scala 3, scpm sets `-sourceroot` to the workspace root so source paths stay consistent across directories and worker modes. To choose a different root, set `scalacOptions: [-sourceroot, src]`. Relative paths for this option resolve from the workspace root. The same setting controls the paths recorded in SemanticDB when enabled.
 
+### Code & resource generators (`generators:`)
+
+Declare [generators](/configuration/module#generators-generatordef) in `scpm.yaml` to produce sources or resources before compilation. Use `run` for an external command or `tool` for a Maven tool. scpm locks tool dependencies under `boot` and can reuse a Leyden AOT cache on JDK 25 and later.
+
+When a module or its dependents compile, scpm checks the generator configuration, inputs, locked artifacts and upstream resources in Rust. A cache hit skips the command and its JVM. Set `cache: false` for a generator that must run on every build.
+
+The generator writes a complete tree to `${outDir}`. On success, scpm replaces each changed file atomically, preserves unchanged files and removes stale outputs. The generated directories appear in Metals, IntelliJ and BSP.
+
 ## Testing (`scpm test`)
 
 `scpm test` compiles main and test sources and runs each selected variant's tests in a **forked JVM** with the module directory as its working directory by default (set `testWorkingDir: workspace` in `scpm-workspace.yaml` or `scpm.yaml` to run in the workspace root, matching sbt's `Test / fork := false` default):

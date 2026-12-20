@@ -358,6 +358,9 @@ impl std::ops::Deref for Slot<'_> {
 }
 
 impl<'a> WorkerHandle<'a> {
+    pub(crate) fn cancellation(&self) -> &AtomicBool {
+        &self.slot.cancelled
+    }
     pub(crate) fn owned(tc: &'a Toolchain<'a>, reporter: Arc<Reporter>, use_daemon: bool) -> Self {
         Self::attach(tc, reporter, Slot::Owned(Box::new(WorkerSlot::new(use_daemon))))
     }

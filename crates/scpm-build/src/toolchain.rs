@@ -301,8 +301,8 @@ pub(crate) fn push_classpath_entry(
             if !out.resources_manifest_for(*test).is_file()
                 && let Some(up) = tc.ws.variant(module)
             {
-                let res = if *test { &up.test_resources } else { &up.resources };
-                cp.extend(existing_resource_dirs(&tc.ws.root, res));
+                let res = if *test { up.all_test_resources() } else { up.all_resources() };
+                cp.extend(existing_resource_dirs(&tc.ws.root, &res));
             }
         }
         ClasspathEntry::Artifact(key) => cp.push(tc.file(key)?),
@@ -347,13 +347,13 @@ fn runtime_entries(tc: &Toolchain, v: &Variant, test: bool) -> Result<(Vec<PathB
         required.push(cp.len());
         cp.push(out.test_classes());
         if !out.test_resources_manifest().is_file() {
-            cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+            cp.extend(existing_resource_dirs(&ws.root, &v.all_test_resources()));
         }
     }
     required.push(cp.len());
     cp.push(out.classes());
     if !out.resources_manifest().is_file() {
-        cp.extend(existing_resource_dirs(&ws.root, &v.resources));
+        cp.extend(existing_resource_dirs(&ws.root, &v.all_resources()));
     }
     let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;
     for entry in kind.entries(vlock) {

@@ -250,7 +250,7 @@ impl Project {
 }
 
 fn has_test_target(ws: &Workspace, v: &Variant, observed: &mut HashMap<PathBuf, bool>) -> bool {
-    let mut any = false;
+    let mut any = v.has_test_source_generator();
     for d in &v.test_sources {
         let dir = ws.root.join(d);
         let exists = dir.is_dir();

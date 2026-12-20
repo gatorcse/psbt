@@ -15,7 +15,7 @@ status-level = "pass"
 final-status-level = "flaky"
 
 [[profile.default.overrides]]
-filter = 'binary(integration) & (test(/^(bsp|compile|deps|ide|install|resolver|worktree)::/) | test(=import::live_sbt_e2e_import))'
+filter = 'binary(integration) & (test(/^(bsp|compile|deps|generators|ide|install|resolver|worktree)::/) | test(=import::live_sbt_e2e_import))'
 test-group = 'jvm'
 
 # Quick local iteration profile (`cargo nextest run -P fast`) that inherits the
