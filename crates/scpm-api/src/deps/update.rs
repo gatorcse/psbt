@@ -3,10 +3,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use scpm_fs::cache;
 use scpm_model::config::VersionScheme;
+use scpm_model::coord::Coord;
 use scpm_model::diag::slash_path;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
@@ -19,9 +20,20 @@ use super::ownership::{DepGroup, collect_dep_groups};
 use super::scheme::{Metadata, Scheme};
 use super::{DepsError, EditPlan, MetadataContext, ParsedDepArg, matches_dep, parse_dep_arg};
 
+/// An exact update guarded by the version that the caller reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetedPin {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
     pub dependencies: Vec<String>,
+    /// Distinguish an empty batch (invalid) from no selectors (update all).
+    pub pins: Option<Vec<TargetedPin>>,
     pub filter: Vec<String>,
     pub latest: bool,
     pub pre: bool,
@@ -34,6 +46,7 @@ pub struct UpdateOptions {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateChange {
+    pub id: String,
     pub file: String,
     pub path: Vec<String>,
     pub variants: Vec<String>,
@@ -65,6 +78,20 @@ enum Request {
     Pin(String),
 }
 
+fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
+    match spec {
+        VersionSpec::Exact { version }
+            if !version.is_empty()
+                && !version.contains(char::is_whitespace)
+                && !version.contains([':', '@', '/', '\\'])
+                && !matches!(version.as_str(), "." | "..") =>
+        {
+            Ok(version)
+        }
+        other => Err(DepsError::Usage(format!("cannot update `{coord}` to `{other}`, specify an exact version"))),
+    }
+}
+
 /// Bind arguments to actual declaration coordinates before looking up any
 /// metadata. A short name can select a cross-built coordinate as well.
 fn requests(
@@ -77,15 +104,10 @@ fn requests(
     let mut requests = BTreeMap::new();
     for raw in args {
         let (name, request) = match parse_dep_arg(raw, true)? {
-            ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } => {
-                (coord.to_string(), Request::Pin(version))
+            ParsedDepArg::External { coord, spec: Some(spec) } => {
+                (coord.to_string(), Request::Pin(exact_pin(&coord, spec)?))
             }
             ParsedDepArg::External { coord, spec: None } => (coord.to_string(), Request::Automatic),
-            ParsedDepArg::External { coord, spec: Some(other) } => {
-                return Err(DepsError::Usage(format!(
-                    "cannot update `{coord}` to `{other}`; specify an exact version or omit the version"
-                )));
-            }
             ParsedDepArg::Workspace { module, .. } => {
                 return Err(DepsError::Usage(format!(
                     "`{module}` is a workspace module; `scpm update` applies to external dependencies"
@@ -122,6 +144,59 @@ fn requests(
     Ok(requests)
 }
 
+/// Validate the entire batch against the same snapshot before planning any writes.
+fn targeted_pins(
+    groups: &[DepGroup],
+    pins: &[TargetedPin],
+    opts: &UpdateOptions,
+    selected: &std::collections::BTreeSet<String>,
+    warnings: &mut Vec<String>,
+) -> Result<BTreeMap<usize, String>, DepsError> {
+    if pins.is_empty() {
+        return Err(DepsError::Usage("an update batch must contain at least one pin".into()));
+    }
+    if !opts.dependencies.is_empty() || opts.latest || opts.pre || opts.scheme.is_some() {
+        return Err(DepsError::Usage(
+            "targeted pins cannot be combined with coordinates, --latest, --pre or --scheme".into(),
+        ));
+    }
+    let mut by_id = BTreeMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        let id = group.target.id(&group.coord);
+        if by_id.insert(id.clone(), index).is_some() {
+            return Err(DepsError::Usage(format!("ambiguous declaration `{id}`")));
+        }
+    }
+    let mut targets = BTreeMap::new();
+    for pin in pins {
+        let Some(&index) = by_id.get(&pin.id) else {
+            return Err(DepsError::Usage(format!(
+                "unknown or excluded declaration `{}`; refresh with `scpm deps --json`",
+                pin.id
+            )));
+        };
+        let g = &groups[index];
+        if !opts.filter.is_empty() {
+            g.editable(selected, true, warnings)?;
+        }
+        if pin.from != g.current {
+            return Err(DepsError::Usage(format!(
+                "stale update for `{}` in {}: expected `{}`, found `{}`",
+                g.coord,
+                slash_path(&g.target.file),
+                pin.from,
+                g.current
+            )));
+        }
+        let version = exact_pin(&g.coord, super::parse_external_version(&pin.to)?)?;
+        if targets.get(&index).is_some_and(|previous| previous != &version) {
+            return Err(DepsError::Usage(format!("conflicting pins for `{}`", pin.id)));
+        }
+        targets.insert(index, version);
+    }
+    Ok(targets)
+}
+
 /// Apply explicit pins and compatible updates, preserving ownership of shared declarations.
 pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsError> {
     let (ws, mut plan) = EditPlan::load(start)?;
@@ -132,6 +207,17 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     let groups = collect_dep_groups(&ws, &selected, &[]);
     let named = !opts.dependencies.is_empty();
     let mut warnings = ws.warnings.clone();
+    if let Some(pins) = &opts.pins {
+        let targets = targeted_pins(&groups, pins, opts, &selected, &mut warnings)?;
+        let mut changes = Vec::new();
+        for (index, version) in targets {
+            let group = &groups[index];
+            if version != group.current {
+                apply_version_update(&ws, group, &version, Scheme::PIN, &mut plan, &mut changes)?;
+            }
+        }
+        return finish_update(&ws, plan, opts, changes, warnings);
+    }
     let requests = requests(&groups, &opts.dependencies, &ws, &selected, &mut warnings)?;
     let mut automatic = Vec::new();
     let mut proposals = vec![None; groups.len()];
@@ -176,11 +262,21 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         }
         apply_version_update(&ws, g, &version, scheme, &mut plan, &mut changes)?;
     }
-    plan.verify_versions(&ws, &changes)?;
+    finish_update(&ws, plan, opts, changes, warnings)
+}
+
+fn finish_update(
+    ws: &Workspace,
+    plan: EditPlan,
+    opts: &UpdateOptions,
+    changes: Vec<UpdateChange>,
+    warnings: Vec<String>,
+) -> Result<UpdateReport, DepsError> {
+    plan.verify_versions(ws, &changes)?;
     if changes.is_empty() || opts.dry_run {
         return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings });
     }
-    let committed = plan.commit_versions(&ws, opts.no_install, opts.cancel.as_deref(), &changes)?;
+    let committed = plan.commit_versions(ws, opts.no_install, opts.cancel.as_deref(), &changes)?;
     let mut commit_warnings = committed.warnings;
     for w in warnings {
         if !commit_warnings.contains(&w) {
@@ -204,6 +300,7 @@ pub(super) fn apply_version_update(
     let updated = yaml_edit::set_entry(plan.text(&file)?, &path, &coord, new_ver)?;
     plan.set(&file, updated)?;
     changes.push(UpdateChange {
+        id: g.target.id(&g.coord),
         file: slash_path(&g.target.file),
         path: g.target.path.clone(),
         source: g.target.source.clone(),

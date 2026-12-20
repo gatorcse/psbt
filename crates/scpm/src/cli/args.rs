@@ -26,6 +26,40 @@ pub(super) struct Cli {
 }
 
 #[derive(Debug, clap::Args)]
+pub(super) struct UpdateArgs {
+    /// Target one version owner from `scpm deps --json` (requires --from and --to).
+    #[arg(long)]
+    pub(super) id: Option<String>,
+    /// Expected current version of the targeted declaration.
+    #[arg(long)]
+    pub(super) from: Option<String>,
+    /// New exact version of the targeted declaration.
+    #[arg(long)]
+    pub(super) to: Option<String>,
+    /// Read a JSON array of {id, from, to} pins from a file relative to -C.
+    #[arg(long, value_name = "FILE")]
+    pub(super) batch: Option<PathBuf>,
+    /// Mix automatic updates (`org::name`) and exact pins (`org::name:version`). Omit to update all.
+    #[arg(value_name = "DEP")]
+    pub(super) dependencies: Vec<String>,
+    /// Allow breaking/major updates beyond `versionScheme` compatibility bounds.
+    #[arg(long)]
+    pub(super) latest: bool,
+    /// Include pre-release candidate versions (`-RC`, `-M`, `-alpha`, `-beta`).
+    #[arg(long)]
+    pub(super) pre: bool,
+    /// Fallback when the current POM omits `info.versionScheme` (default `early-semver`).
+    #[arg(long, value_enum, value_name = "SCHEME")]
+    pub(super) scheme: Option<VersionSchemeArg>,
+    /// Edit manifests without re-locking or downloading artifacts.
+    #[arg(long)]
+    pub(super) no_install: bool,
+    /// Show planned updates without writing any files.
+    #[arg(long)]
+    pub(super) dry_run: bool,
+}
+
+#[derive(Debug, clap::Args)]
 pub(super) struct TestArgs {
     /// Module names or variant ids; shorthand for `-F`.
     pub(super) targets: Vec<String>,
@@ -308,25 +342,12 @@ pub(super) enum Command {
     /// Replace direct catalog references with exact module-local pins.
     Eject(EjectArgs),
     /// Update exact dependency versions within `versionScheme` compatibility bounds and re-lock.
-    Update {
-        /// Mix automatic updates (`org::name`) and exact pins (`org::name:version`). Omit to update all.
-        #[arg(value_name = "DEP")]
-        dependencies: Vec<String>,
-        /// Allow breaking/major updates beyond `versionScheme` compatibility bounds.
+    Update(UpdateArgs),
+    /// List dependency declarations and any current locked selections offline.
+    Deps {
+        /// Require a current scpm-lock.yaml without resolving or downloading.
         #[arg(long)]
-        latest: bool,
-        /// Include pre-release candidate versions (`-RC`, `-M`, `-alpha`, `-beta`).
-        #[arg(long)]
-        pre: bool,
-        /// Fallback when the current POM omits `info.versionScheme` (default `early-semver`).
-        #[arg(long, value_enum, value_name = "SCHEME")]
-        scheme: Option<VersionSchemeArg>,
-        /// Edit manifests without re-locking or downloading artifacts.
-        #[arg(long)]
-        no_install: bool,
-        /// Show planned updates without writing any files.
-        #[arg(long)]
-        dry_run: bool,
+        locked: bool,
     },
     /// Check configured dependencies for newer compatible and latest versions.
     Outdated {

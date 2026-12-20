@@ -15,6 +15,7 @@ use crate::support::{Reply, Server};
 
 mod eject;
 mod includes;
+mod inventory;
 mod ownership;
 mod settings;
 mod transactions;

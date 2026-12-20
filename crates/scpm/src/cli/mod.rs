@@ -211,9 +211,8 @@ fn run(cli: Cli) -> Result<(), Failure> {
             deps::remove(&start, cli.filter, cli.json, dependencies, scope, variant, prune_catalog, no_install, dry_run)
         }
         Command::Eject(args) => deps::eject(&start, cli.filter, cli.json, args),
-        Command::Update { dependencies, latest, pre, scheme, no_install, dry_run } => {
-            deps::update(&start, cli.filter, cli.json, dependencies, latest, pre, scheme, no_install, dry_run)
-        }
+        Command::Update(args) => deps::update(&start, cli.filter, cli.json, args),
+        Command::Deps { locked } => deps::inventory(&start, &cli.filter, cli.json, locked),
         Command::Outdated { dependencies, pre, scheme } => {
             deps::outdated(&start, cli.filter, cli.json, dependencies, pre, scheme)
         }

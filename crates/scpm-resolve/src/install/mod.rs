@@ -638,6 +638,30 @@ fn reject_unsupported_platforms(ws: &Workspace) -> Result<(), InstallError> {
     Ok(())
 }
 
+/// Check application and plugin classpaths without restoring artifacts or consulting
+/// machine credentials. Compiler and helper boot closures are outside this inventory.
+/// Like a frozen install, honor the recorded native mappings until an explicit re-lock.
+pub fn variant_inputs_current(ws: &Workspace, graph: &Graph, lock: &Lockfile) -> Result<bool, InstallError> {
+    let ctx = lock_context(ws, lock, false, false).ctx;
+    let repos = repo::repositories(&ws.repositories())?;
+    Ok(ctx.systems == lock.systems
+        && ctx.jdk == lock.jdk
+        && ws.variants().count() == lock.variants.len()
+        && ws.variants().all(|v| {
+            lock.variants.get(&v.id).is_some_and(|l| {
+                l.inputs_hash == inputs_hash(ws, graph, v, &repos, &ctx)
+                    && l.classpaths().iter().all(|cp| {
+                        if let Classpath::BySystem(entries) = cp
+                            && !entries.keys().eq(lock.systems.iter())
+                        {
+                            return false;
+                        }
+                        cp.artifact_keys().all(|key| lock.artifacts.contains_key(key))
+                    })
+            })
+        }))
+}
+
 /// Computes variant and boot staleness, checks frozen-mode/downgrade/credential preconditions,
 /// and surfaces system-set notes.
 fn find_stale(

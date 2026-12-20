@@ -28,7 +28,15 @@ pub(super) struct VersionTarget {
 }
 
 impl VersionTarget {
-    fn of(ws: &Workspace, v: &Variant, dep: &Dependency) -> Self {
+    // A version bump (or a formatting edit) must not change the identity.
+    // Encode the tuple structurally so delimiters in keys and paths cannot alias.
+    pub(super) fn id(&self, coord: &Coord) -> String {
+        let key =
+            serde_json::to_vec(&(slash_path(&self.file), &self.path, coord.to_string())).expect("strings serialize");
+        format!("dep1-{}", scpm_fs::fs_util::sha256_hex(&key))
+    }
+
+    pub(super) fn of(ws: &Workspace, v: &Variant, dep: &Dependency) -> Self {
         if let Some(VersionSource::Catalog { name, .. }) = dep.source.last() {
             let (path, source) = if name == "default" {
                 (vec!["catalog".into()], "catalog".into())
@@ -75,7 +83,15 @@ pub(super) struct DepGroup {
     pub scopes: BTreeMap<&'static str, ScopeConsumers>,
 }
 
-fn roots(ws: &Workspace) -> impl Iterator<Item = (&Variant, &Dependency)> {
+pub(super) fn maven_module(v: &Variant, dep: &Dependency) -> String {
+    let artifact = match &v.scala {
+        Some(s) => dep.coord.artifact_name(&s.full, v.platform),
+        None => dep.coord.name.clone(),
+    };
+    format!("{}:{}", dep.coord.org, artifact)
+}
+
+pub(super) fn roots(ws: &Workspace) -> impl Iterator<Item = (&Variant, &Dependency)> {
     ws.variants().flat_map(|v| v.dependencies.iter().chain(&v.compiler_plugins).chain(&v.boms).map(move |d| (v, d)))
 }
 
@@ -159,11 +175,7 @@ pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, de
         g.variants.insert(v.id.clone());
         g.bundles.extend(dep.bundle().map(str::to_owned));
         if selected.contains(&v.id) {
-            let artifact = match &v.scala {
-                Some(s) => dep.coord.artifact_name(&s.full, v.platform),
-                None => dep.coord.name.clone(),
-            };
-            let module = format!("{}:{}", dep.coord.org, artifact);
+            let module = maven_module(v, dep);
             g.maven_modules.insert(module.clone());
             let scope = g.scopes.entry(dep.declaration.scope).or_default();
             scope.maven_modules.insert(module);

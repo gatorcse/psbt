@@ -36,6 +36,7 @@ Commands:
   remove     Remove dependencies from module manifests and update the lockfile
   eject      Replace direct catalog references with exact module-local pins
   update     Update exact dependency versions within `versionScheme` compatibility bounds and re-lock
+  deps       List dependency declarations and any current locked selections offline
   outdated   Check configured dependencies for newer compatible and latest versions
   dedupe     Collapse divergent dependency versions across workspace declarations and evicted dependencies
   help       Print this message or the help of the given subcommand(s)
@@ -80,6 +81,7 @@ Options:
 | [`scpm remove`](/cli/remove) | Remove dependencies from module manifests and update the lockfile |
 | [`scpm eject`](/cli/eject) | Replace direct catalog references with exact module-local pins |
 | [`scpm update`](/cli/update) | Update exact dependency versions within `versionScheme` compatibility bounds and re-lock |
+| [`scpm deps`](/cli/deps) | List dependency declarations and any current locked selections offline |
 | [`scpm outdated`](/cli/outdated) | Check configured dependencies for newer compatible and latest versions |
 | [`scpm dedupe`](/cli/dedupe) | Collapse divergent dependency versions across workspace declarations and evicted dependencies |
 <!-- END:CLI:command-table -->
