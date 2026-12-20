@@ -236,7 +236,7 @@ pub(crate) fn build(
             depends_on.extend(upstream);
             let v_out = VariantOut::new(&ws.root, &v.id);
             let (dirs, out) =
-                if test { (&v.test_sources, v_out.test_classes()) } else { (&v.sources, v_out.classes()) };
+                if test { (v.all_test_sources(), v_out.test_classes()) } else { (v.all_sources(), v_out.classes()) };
             let (main_classes, test_classes) = if test {
                 let suites = read_cached_discovered_tests(&ws.root, tc.lock, v)
                     .into_iter()

@@ -532,6 +532,28 @@ pub(super) fn semanticdb_roots(ws: &Workspace) -> Result<Vec<BootSpec>, InstallE
         .collect()
 }
 
+pub(super) fn tool_roots(ws: &Workspace) -> BTreeMap<String, ResolveRequest> {
+    let mut tools = BTreeMap::new();
+    for v in ws.variants() {
+        for g in &v.generators {
+            if let scpm_model::workspace::GeneratorKind::Tool(tool) = &g.kind {
+                tools.entry(tool.boot_name.clone()).or_insert_with(|| ResolveRequest {
+                    roots: vec![RootDependency {
+                        module: format!("{}:{}", tool.coord.org, artifact_name(v, &tool.coord)),
+                        version: tool.version.clone(),
+                        transitive: tool.transitive,
+                        classifier: tool.classifier.clone(),
+                        exclusions: tool.exclude.clone(),
+                        artifact_type: None,
+                    }],
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    tools
+}
+
 pub(super) fn bom_string(v: &Variant, bom: &Dependency) -> String {
     format!("{}:{}:{}", bom.coord.org, artifact_name(v, &bom.coord), bom.version)
 }

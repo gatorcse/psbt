@@ -201,6 +201,26 @@ fn prune_unused_catalog_entries(
                     }
                 }
             }
+            for gen_def in mf.generators.values() {
+                if let Some(tool) = &gen_def.tool
+                    && let Some(raw_coord) = tool.coord.as_deref()
+                {
+                    let Ok((coord_str, embedded_ver)) = workspace::split_tool_coord(raw_coord) else { continue };
+                    let ver_str = tool.version.as_ref().map(|v| v.as_str()).or(embedded_ver);
+                    if let Some(ver_str) = ver_str
+                        && let Ok(VersionSpec::Catalog { catalog }) = VersionSpec::parse(ver_str)
+                    {
+                        match catalog {
+                            None => {
+                                used_default.insert(coord_str.to_string());
+                            }
+                            Some(name) => {
+                                used_named.entry(name).or_default().insert(coord_str.to_string());
+                            }
+                        }
+                    }
+                }
+            }
         };
     for m in &ws.modules {
         let p = ws.root.join(workspace::module_file(m));

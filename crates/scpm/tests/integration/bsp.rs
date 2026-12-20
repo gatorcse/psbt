@@ -16,7 +16,7 @@ use crate::{compile::compiled_app, fixture_lock, shared_daemon, support, test_ca
 
 /// Which compile daemon a test's server uses.
 #[derive(Clone, Copy)]
-enum Daemon {
+pub(super) enum Daemon {
     /// The warm daemon shared by the tests (see `shared_daemon`).
     Shared,
     /// None: the server starts its own cold worker.
@@ -107,7 +107,7 @@ pub(super) fn assert_cached_classpath(ws: &Path, cache: &Path, jar: &Path) {
 }
 
 /// A BSP client driving `scpm bsp` in a workspace.
-struct Client {
+pub(super) struct Client {
     child: Child,
     stdin: Option<ChildStdin>,
     rx: Receiver<Value>,
@@ -121,7 +121,7 @@ struct Client {
 impl Client {
     /// Starts the server with the workspace as working directory (as BSP clients do) and
     /// initializes it.
-    fn start(ws: &Path, daemons: Daemon) -> Client {
+    pub(super) fn start(ws: &Path, daemons: Daemon) -> Client {
         Client::start_as(ws, daemons, "scpm-test")
     }
 
@@ -216,13 +216,13 @@ impl Client {
         }
     }
 
-    fn request(&mut self, method: &str, params: Value) -> Value {
+    pub(super) fn request(&mut self, method: &str, params: Value) -> Value {
         let id = self.send_request(method, params);
         self.response(id)
     }
 
     /// The result of a request that must succeed.
-    fn ok(&mut self, method: &str, params: Value) -> Value {
+    pub(super) fn ok(&mut self, method: &str, params: Value) -> Value {
         let r = self.request(method, params);
         assert!(r.get("error").is_none(), "{method}: {r}\nstderr:\n{}", self.stderr_text());
         r["result"].clone()
@@ -274,7 +274,7 @@ impl Client {
     }
 
     /// `build/shutdown` then `build/exit`; the server must exit 0.
-    fn shutdown(mut self) {
+    pub(super) fn shutdown(mut self) {
         assert_eq!(self.ok("build/shutdown", Value::Null), Value::Null);
         self.notify("build/exit", Value::Null);
         drop(self.stdin.take());

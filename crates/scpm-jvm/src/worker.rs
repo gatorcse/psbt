@@ -132,7 +132,7 @@ fn parse_size_min(s: &str, min_bytes: u64) -> Option<u64> {
 
 /// JVM flags for helper processes: keep HotSpot's own output off stdout (the protocol
 /// channel), exit on OOM, and silence JDK 24+ warnings that would otherwise fill stderr.
-fn helper_jvm_flags(java: &Java) -> Vec<&'static str> {
+pub fn helper_jvm_flags(java: &Java) -> Vec<&'static str> {
     let mut flags = vec![
         "-XX:+ExitOnOutOfMemoryError",
         "-XX:+DisplayVMOutputToStderr",

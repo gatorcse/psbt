@@ -176,9 +176,9 @@ impl Tasks {
         {
             let mut state = lock(&self.state);
             state.ids.remove(task);
-            // Only compile tasks repeat across passes; a variant's test task legitimately runs
-            // once per runner request (per-suite selections), and each run is reported.
-            if task.ends_with("#compile") || task.ends_with("#test-compile") {
+            // Compile and generator tasks repeat across passes; a variant's test task legitimately
+            // runs once per runner request (per-suite selections), and each run is reported.
+            if task.ends_with("#compile") || task.ends_with("#test-compile") || task.contains("#gen:") {
                 state.finished.insert(task.to_string());
             }
         }

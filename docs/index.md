@@ -32,7 +32,7 @@ features:
 ---
 
 ::: warning Early Work in Progress
-`scpm` is pre-alpha and **not ready for production use**. There are no prebuilt releases yet—you currently build it from a git checkout—and several major features (Scala.js/Native, declarative `generators:`, `scpm publish`, and remote compile cache) are not implemented yet. See [Current Status & Roadmap](/status) before relying on it.
+`scpm` is pre-alpha and **not ready for production use**. There are no prebuilt releases yet—you currently build it from a git checkout—and several major features (Scala.js/Native, `scpm publish`, and remote compile cache) are not implemented yet. See [Current Status & Roadmap](/status) before relying on it.
 :::
 
 ## A quick look
@@ -77,4 +77,5 @@ testDependencies:
 | Shared Unix compile daemon + JDK 25 Leyden AOT cache | Implemented | [Daemon & AOT](/guide/daemon) |
 | `scpm ci`, `scpm doctor`, `--json`, GitHub annotations, JUnit XML | Implemented | [CI & Reporting](/guide/ci), [scpm doctor](/cli/doctor) |
 | Metals v2 (`mbt.json`), IntelliJ (`.idea/`), BSP 2.1.0, MCP server | Implemented (early) | [IDEs & Agents](/ide/) |
-| Scala.js/Native, `generators:`, `scpm publish`, remote compile cache | Planned | [Status & Roadmap](/status) |
+| Source and resource generators | Available | [Generators](/configuration/module#generators-generatordef) |
+| Scala.js/Native, `scpm publish`, remote compile cache | Planned | [Status & Roadmap](/status) |

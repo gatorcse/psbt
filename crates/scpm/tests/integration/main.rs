@@ -4,6 +4,7 @@ mod compile;
 mod deps;
 mod fetch;
 mod fixture_lock;
+mod generators;
 mod ide;
 mod import;
 mod install;

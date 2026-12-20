@@ -37,19 +37,16 @@ ide:
 | `catalog` | map&lt;string, string \| integer&gt; | `{}` | The default catalog, referenced as `catalog:`. |
 | `catalogs` | map&lt;string, map&lt;string, string \| integer&gt;&gt; | `{}` | Named catalogs, referenced as `catalog:<name>`. |
 | `ide` | WorkspaceIde | — | IDE project files that a non-frozen `scpm install` keeps up to date (design §10). |
-| `include` | map&lt;string, (`organization` \| `toolchain` \| `repositories` \| `catalog` \| `boms` \| `overrides` \| `pipelineBase` \| `policy` \| `versioning` \| `testWorkingDir` \| `lock` \| `ide` \| `catalogs` \| `bundles` \| `presets` \| `settings` \| `tasks` \| `pipelines` \| any)[]&gt; | — | Local files and the complete workspace keys or named entries they own. Paths are relative to the root manifest. Includes cannot be nested. |
+| `include` | map&lt;string, (`organization` \| `toolchain` \| `repositories` \| `catalog` \| `boms` \| `overrides` \| `policy` \| `versioning` \| `testWorkingDir` \| `lock` \| `ide` \| `catalogs` \| `bundles` \| `presets` \| `settings` \| any)[]&gt; | — | Local files and the complete workspace keys or named entries they own. Paths are relative to the root manifest. Includes cannot be nested. |
 | `lock` | LockSettings | `{}` | — |
 | `modules` | string[] | `[]` | Globs of module directories (each containing `scpm.yaml`). `!` excludes. |
 | `organization` | string | — | Default organization (groupId) for modules. |
 | `overrides` | map&lt;string, string \| integer&gt; | `{}` | Forced versions applied workspace-wide. |
-| `pipelineBase` | string | — | <Badge type="danger" text="Superseded (#51)" /> — |
-| `pipelines` | map&lt;string, string[]&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> — |
 | `policy` | Policy | `{}` | — |
 | `presets` | map&lt;string, ModuleFile&gt; | `{}` | Named fragments that modules merge in with `extends:`. |
 | `repositories` | (`central` \| RepositoryDef)[] | `[]` | Maven repositories, in resolution order. Defaults to `[central]`. |
 | `scpm` | string \| integer | — | <Badge type="warning" text="Planned (Phase 3)" /> Pinned scpm version. |
 | `settings` | map&lt;string, Settings&gt; | — | Named settings. Consumers request individual keys with `use`. |
-| `tasks` | map&lt;string, TaskDef&gt; | `{}` | <Badge type="danger" text="Superseded (#51)" /> Task defaults inherited by every module. |
 | `testWorkingDir` | `module` \| `workspace` | — | Default working directory for forked test JVMs: `module` (default) or `workspace` (workspace root). Modules and variants may override. |
 | `toolchain` | Toolchain | `{}` | — |
 | `versioning` | Versioning | — | <Badge type="warning" text="Planned (Phase 4)" /> — |

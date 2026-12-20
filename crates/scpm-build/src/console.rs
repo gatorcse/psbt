@@ -93,13 +93,13 @@ pub(crate) fn project_classpath(tc: &Toolchain, v: &Variant, tests: bool) -> Res
             cp.push(tc_dir);
         }
         if !v_out.test_resources_manifest().is_file() {
-            cp.extend(existing_resource_dirs(&ws.root, &v.test_resources));
+            cp.extend(existing_resource_dirs(&ws.root, &v.all_test_resources()));
         }
     }
     required.push(cp.len());
     cp.push(v_out.classes());
     if !v_out.resources_manifest().is_file() {
-        cp.extend(existing_resource_dirs(&ws.root, &v.resources));
+        cp.extend(existing_resource_dirs(&ws.root, &v.all_resources()));
     }
 
     let vlock = tc.lock.variant(&v.id).ok_or_else(|| InstallError::Stale(vec![v.id.clone()]))?;

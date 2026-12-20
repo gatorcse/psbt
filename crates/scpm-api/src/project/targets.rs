@@ -55,21 +55,26 @@ impl<'a> Target<'a> {
         if self.test { &self.variant.test_sources } else { &self.variant.sources }
     }
 
-    pub fn resources(&self) -> &'a [PathBuf] {
-        if self.test { &self.variant.test_resources } else { &self.variant.resources }
+    pub fn generated_sources(&self) -> impl Iterator<Item = &PathBuf> {
+        use scpm_model::config::GeneratorOutputKind::{Sources, TestSources};
+        self.variant.generated_dirs(if self.test { TestSources } else { Sources })
+    }
+
+    pub fn resources(&self) -> Vec<PathBuf> {
+        if self.test { self.variant.all_test_resources() } else { self.variant.all_resources() }
     }
 
     /// Workspace-relative paths. IntelliJ applies excludes only below a module base directory.
     pub fn output_paths(&self) -> Vec<PathBuf> {
         if self.ws.module(&self.variant.module).is_some_and(|m| m.dir == ".") {
-            [".scpm", ".metals", ".bsp"].into_iter().map(PathBuf::from).collect()
+            self.ws.ide_root_excludes().iter().map(PathBuf::from).collect()
         } else {
             vec![OutLayout::relative_variant_dir(&self.variant.id)]
         }
     }
 
     pub fn contains_source(&self, canonical_file: &Path) -> bool {
-        self.sources().iter().any(|d| {
+        self.sources().iter().chain(self.generated_sources()).any(|d| {
             let dir = self.ws.root.join(d);
             canonical_file.starts_with(&dir) || dir.canonicalize().is_ok_and(|c| canonical_file.starts_with(c))
         })
