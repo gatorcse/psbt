@@ -638,19 +638,9 @@ fn reject_unsupported_platforms(ws: &Workspace) -> Result<(), InstallError> {
     Ok(())
 }
 
-fn native_mapping_changed(lock: &Lockfile, variant: &VariantLock) -> bool {
-    let table = &scpm_model::natives::BUILT_IN;
-    lock.native_mappings.is_some_and(|n| {
-        n < table.version
-            && variant
-                .classpaths()
-                .iter()
-                .any(|c| c.artifact_keys().any(|k| scpm_model::natives::touched(table, n, table.version, k)))
-    })
-}
-
 /// Check application and plugin classpaths without restoring artifacts or consulting
 /// machine credentials. Compiler and helper boot closures are outside this inventory.
+/// Like a frozen install, honor the recorded native mappings until an explicit re-lock.
 pub fn variant_inputs_current(ws: &Workspace, graph: &Graph, lock: &Lockfile) -> Result<bool, InstallError> {
     let ctx = lock_context(ws, lock, false, false).ctx;
     let repos = repo::repositories(&ws.repositories())?;
@@ -660,7 +650,6 @@ pub fn variant_inputs_current(ws: &Workspace, graph: &Graph, lock: &Lockfile) ->
         && ws.variants().all(|v| {
             lock.variants.get(&v.id).is_some_and(|l| {
                 l.inputs_hash == inputs_hash(ws, graph, v, &repos, &ctx)
-                    && !native_mapping_changed(lock, l)
                     && l.classpaths().iter().all(|cp| {
                         if let Classpath::BySystem(entries) = cp
                             && !entries.keys().eq(lock.systems.iter())
@@ -693,7 +682,12 @@ fn find_stale(
     // mapping changed since (design §5.4).
     if !env.opts.frozen {
         for (id, l) in &env.previous.variants {
-            let mapping_changed = native_mapping_changed(env.previous, l);
+            let mapping_changed = env.previous.native_mappings.is_some_and(|n| {
+                n < table.version
+                    && l.classpaths()
+                        .iter()
+                        .any(|c| c.artifact_keys().any(|k| scpm_model::natives::touched(table, n, table.version, k)))
+            });
             if hashes.contains_key(id) && !stale.contains(id) && mapping_changed {
                 stale.push(id.clone());
             }

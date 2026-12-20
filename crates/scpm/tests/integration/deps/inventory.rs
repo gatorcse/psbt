@@ -222,3 +222,27 @@ fn batch_relocks_both_pins_together() {
     let current = cli(&["deps", "--locked"]);
     assert_eq!(current["resolution"]["variants"]["app@jvm"]["compileClasspath"], json!(["g:a:1.1.0", "g:b:1.1.0"]));
 }
+
+#[test]
+fn locked_inventory_honors_the_same_native_mapping_version_as_frozen_install() {
+    let mut repo = Repo::default();
+    repo.module("org.lwjgl:lwjgl:3.3.0", &[], None);
+    let server = Server::maven(repo.files, None);
+    let ws = tempfile::tempdir().unwrap();
+    let root = ws.path();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(root.join("scpm.yaml"), format!(
+        "name: app\nscala: none\nrepositories: [{{id: local, url: '{}'}}]\ndependencies:\n  org.lwjgl:lwjgl: {{version: 3.3.0, natives: {{}}}}\n",
+        server.url("/maven")
+    )).unwrap();
+    run(root, cache.path(), &["install"]);
+    let file = root.join("scpm-lock.yaml");
+    let mut lock: serde_yaml_ng::Value = serde_yaml_ng::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    lock["nativeMappings"] = 0.into();
+    let older = serde_yaml_ng::to_string(&lock).unwrap();
+    fs::write(&file, &older).unwrap();
+    run(root, cache.path(), &["install", "--frozen"]);
+    let report = run(root, &root.join("empty-cache"), &["deps", "--locked"]);
+    assert_eq!(report["resolution"]["status"], "current");
+    assert_eq!(fs::read_to_string(file).unwrap(), older);
+}

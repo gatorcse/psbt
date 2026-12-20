@@ -29,7 +29,7 @@ scpm deps --json | jq '.dependencies[] | select(.id != null) |
 
 ## Locked selections
 
-`resolution.status` is `missing`, `stale` or `current`. Missing or stale locks yield declarations alone. Use `--locked` to fail in either case. Unreadable or invalid lockfiles produce an error. Freshness covers the entire workspace's variant inputs even with `-F`. It does not check compiler boot closures or verify downloaded files.
+`resolution.status` is `missing`, `stale` or `current`. Missing or stale locks yield declarations alone. Use `--locked` to fail in either case. Unreadable or invalid lockfiles produce an error. Freshness covers the entire workspace's variant inputs even with `-F`. Like a frozen install, it uses the native mappings recorded in the lock. It does not check compiler boot closures or verify downloaded files.
 
 When current, `resolution.variants` gives the selected variants' ordered [classpaths](/guide/lockfile), including compiler plugins. Look up each artifact key in `resolution.artifacts` for its group, artifact, selected version, classifier (when present) and extension. This includes transitive artifacts. A selected version can differ from a declaration's `current`.
 
