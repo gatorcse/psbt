@@ -39,7 +39,7 @@ pub struct Lockfile {
     pub artifacts: BTreeMap<String, ArtifactLock>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VariantLock {
     pub inputs_hash: String,
@@ -141,7 +141,7 @@ impl FromStr for ClasspathKind {
 }
 
 /// An artifact key, or a reference to an upstream workspace variant.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 pub enum ClasspathEntry {
     Artifact(String),
@@ -183,7 +183,7 @@ impl LockEntry {
 /// A locked classpath (design §5.4, "Lock format"): one ordered list whose entries carry
 /// `systems` when they aren't on every system, or, only when the per-system orders can't be
 /// merged into one, a list per system.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(from = "ClasspathRepr", into = "ClasspathRepr")]
 pub enum Classpath {
     List(Vec<LockEntry>),
@@ -252,21 +252,21 @@ impl Classpath {
 }
 
 /// How a classpath is written: a list, or `{bySystem: {<system>: [...]}}`.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum ClasspathRepr {
     List(Vec<EntryRepr>),
     BySystem(BySystemRepr),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct BySystemRepr {
     by_system: BTreeMap<String, Vec<ClasspathEntry>>,
 }
 
 /// An entry as written: a plain key, `{module}`, or `{artifact, systems}`.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum EntryRepr {
     Artifact(String),
@@ -274,7 +274,7 @@ enum EntryRepr {
     Scoped(ScopedRepr),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ModuleRepr {
     module: String,
@@ -282,7 +282,7 @@ struct ModuleRepr {
     test: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct ScopedRepr {
     artifact: String,

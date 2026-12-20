@@ -28,7 +28,7 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Failure::Report(error)) => {
             if json {
-                let doc = serde_json::json!({"ok": false, "error": error});
+                let doc = scpm_api::contracts::ErrorResponse::new(&error);
                 render::print_json(&doc).unwrap_or_else(render::report_write_error);
             } else {
                 let github = is_ci && Mode::detect(false) == Mode::Github;

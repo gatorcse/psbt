@@ -14,10 +14,12 @@ use serde::Serialize;
 use super::DepsError;
 use super::ownership::{VersionTarget, maven_module, roots};
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Inventory {
+    #[schemars(extend("const" = true))]
     pub ok: bool,
+    #[schemars(extend("const" = 1))]
     pub schema_version: u32,
     pub dependencies: Vec<Declaration>,
     pub workspace_dependencies: BTreeMap<String, Vec<WorkspaceDependency>>,
@@ -26,7 +28,7 @@ pub struct Inventory {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct Declaration {
     /// Only editable owners have an ID. A managed member has no local pin.
     pub id: Option<String>,
@@ -38,7 +40,7 @@ pub struct Declaration {
     pub consumers: Vec<Consumer>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Consumer {
     pub variant: String,
@@ -55,7 +57,7 @@ pub struct Consumer {
 
 /// Maven coordinates for a selected artifact, keyed once regardless of how many
 /// classpaths reference it. Consumers never have to parse a lock key.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct SelectedArtifact {
     pub group: String,
     pub artifact: String,
@@ -65,7 +67,7 @@ pub struct SelectedArtifact {
     pub extension: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum Resolution {
     Missing,

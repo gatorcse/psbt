@@ -34,6 +34,7 @@ scpm-import.workspace = true
 assert_cmd.workspace = true
 dirs.workspace = true
 insta.workspace = true
+jsonschema.workspace = true
 predicates.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

@@ -1,0 +1,477 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Inventory",
+  "type": "object",
+  "properties": {
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Declaration"
+      }
+    },
+    "ok": {
+      "type": "boolean",
+      "const": true
+    },
+    "resolution": {
+      "$ref": "#/$defs/Resolution"
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "const": 1,
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "workspaceDependencies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/WorkspaceDependency"
+        }
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "schemaVersion",
+    "dependencies",
+    "workspaceDependencies",
+    "resolution"
+  ],
+  "$defs": {
+    "BySystemRepr": {
+      "type": "object",
+      "properties": {
+        "bySystem": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "array",
+            "items": {
+              "$ref": "#/$defs/ClasspathEntry"
+            }
+          }
+        }
+      },
+      "required": [
+        "bySystem"
+      ]
+    },
+    "Classpath": {
+      "description": "A locked classpath (design §5.4, \"Lock format\"): one ordered list whose entries carry\n`systems` when they aren't on every system, or, only when the per-system orders can't be\nmerged into one, a list per system.",
+      "anyOf": [
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/EntryRepr"
+          }
+        },
+        {
+          "$ref": "#/$defs/BySystemRepr"
+        }
+      ]
+    },
+    "ClasspathEntry": {
+      "description": "An artifact key, or a reference to an upstream workspace variant.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "module": {
+              "type": "string"
+            },
+            "test": {
+              "type": "boolean"
+            }
+          },
+          "required": [
+            "module"
+          ]
+        }
+      ]
+    },
+    "Consumer": {
+      "type": "object",
+      "properties": {
+        "classifier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "mavenModule": {
+          "type": "string"
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "type": "string"
+        },
+        "source": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/VersionSource"
+          }
+        },
+        "type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "variant",
+        "scope",
+        "mavenModule",
+        "file",
+        "path",
+        "source"
+      ]
+    },
+    "Declaration": {
+      "type": "object",
+      "properties": {
+        "consumers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Consumer"
+          }
+        },
+        "coord": {
+          "type": "string"
+        },
+        "current": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "file": {
+          "type": "string"
+        },
+        "id": {
+          "description": "Only editable owners have an ID. A managed member has no local pin.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "source": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "coord",
+        "file",
+        "path",
+        "source",
+        "current",
+        "consumers"
+      ]
+    },
+    "EntryRepr": {
+      "description": "An entry as written: a plain key, `{module}`, or `{artifact, systems}`.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "$ref": "#/$defs/ModuleRepr"
+        },
+        {
+          "$ref": "#/$defs/ScopedRepr"
+        }
+      ]
+    },
+    "ModuleRepr": {
+      "type": "object",
+      "properties": {
+        "module": {
+          "type": "string"
+        },
+        "test": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "module"
+      ]
+    },
+    "Resolution": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "missing"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "status": {
+              "type": "string",
+              "const": "stale"
+            }
+          },
+          "required": [
+            "status"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "artifacts": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/SelectedArtifact"
+              }
+            },
+            "status": {
+              "type": "string",
+              "const": "current"
+            },
+            "systems": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "variants": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/VariantLock"
+              }
+            }
+          },
+          "required": [
+            "status",
+            "systems",
+            "variants",
+            "artifacts"
+          ]
+        }
+      ]
+    },
+    "Scope": {
+      "type": "string",
+      "enum": [
+        "compile",
+        "provided",
+        "runtime",
+        "test"
+      ]
+    },
+    "ScopedRepr": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "type": "string"
+        },
+        "systems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "artifact",
+        "systems"
+      ]
+    },
+    "SelectedArtifact": {
+      "description": "Maven coordinates for a selected artifact, keyed once regardless of how many\nclasspaths reference it. Consumers never have to parse a lock key.",
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "type": "string"
+        },
+        "classifier": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "extension": {
+          "type": "string"
+        },
+        "group": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "group",
+        "artifact",
+        "version",
+        "extension"
+      ]
+    },
+    "VariantLock": {
+      "type": "object",
+      "properties": {
+        "compileClasspath": {
+          "$ref": "#/$defs/Classpath"
+        },
+        "compilerPlugins": {
+          "$ref": "#/$defs/Classpath"
+        },
+        "inputsHash": {
+          "type": "string"
+        },
+        "runtimeClasspath": {
+          "$ref": "#/$defs/Classpath"
+        },
+        "testCompileClasspath": {
+          "$ref": "#/$defs/Classpath"
+        },
+        "testRuntimeClasspath": {
+          "$ref": "#/$defs/Classpath"
+        }
+      },
+      "required": [
+        "inputsHash",
+        "compileClasspath",
+        "runtimeClasspath",
+        "testCompileClasspath",
+        "testRuntimeClasspath"
+      ]
+    },
+    "VersionSource": {
+      "description": "One step in the provenance chain for a dependency's resolved version.",
+      "oneOf": [
+        {
+          "description": "The applicable BOM supplies this version during resolution.",
+          "type": "object",
+          "properties": {
+            "declared": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "bom"
+            }
+          },
+          "required": [
+            "kind",
+            "declared"
+          ]
+        },
+        {
+          "description": "Declared directly on the module/variant (or workspace BOM).",
+          "type": "object",
+          "properties": {
+            "declared": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "inline"
+            }
+          },
+          "required": [
+            "kind",
+            "declared"
+          ]
+        },
+        {
+          "description": "Version written on a bundle member, or \"catalog\" for a coordinate-only list.",
+          "type": "object",
+          "properties": {
+            "declared": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "bundle"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "declared"
+          ]
+        },
+        {
+          "description": "Resolved from a workspace catalog (`default` or a named catalog).",
+          "type": "object",
+          "properties": {
+            "declared": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "catalog"
+            },
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "kind",
+            "name",
+            "declared"
+          ]
+        }
+      ]
+    },
+    "WorkspaceDependency": {
+      "description": "A dependency on another module in the workspace (`util: workspace:*` or `util: workspace:test`).",
+      "type": "object",
+      "properties": {
+        "module": {
+          "type": "string"
+        },
+        "scope": {
+          "$ref": "#/$defs/Scope"
+        },
+        "test": {
+          "description": "When `true` (`workspace:test` in `testDependencies`), also depends on the target module's\ntest outputs (`test-classes`, `testResources`) and test/provided dependencies.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "scope",
+        "module"
+      ]
+    }
+  }
+}
