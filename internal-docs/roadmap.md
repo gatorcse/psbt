@@ -6,6 +6,8 @@
 
 Workspace configuration ownership is tracked in [#195](https://github.com/gatorcse/psbt/issues/195). [Root file delegation](../docs/configuration/workspace.md#include) covers #197. [Named settings](../docs/configuration/workspace.md#settings) and [explicit module and variant selections](../docs/configuration/module.md#use) cover #198.
 
+For performance comparisons with sbt and Bleep, follow the [JVM benchmark methodology](../benchmarks/README.md) tracked in [#111](https://github.com/gatorcse/psbt/issues/111).
+
 Each phase must be useful on its own and has an explicit exit criterion. Rough sizes assume
 one to two people.
 
