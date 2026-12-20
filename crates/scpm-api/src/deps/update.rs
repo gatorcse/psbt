@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use scpm_fs::cache;
 use scpm_model::config::VersionScheme;
+use scpm_model::coord::Coord;
 use scpm_model::diag::slash_path;
 use scpm_model::filter;
 use scpm_model::graph::Graph;
@@ -77,6 +78,20 @@ enum Request {
     Pin(String),
 }
 
+fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
+    match spec {
+        VersionSpec::Exact { version }
+            if !version.is_empty()
+                && !version.contains(char::is_whitespace)
+                && !version.contains([':', '@', '/', '\\'])
+                && !matches!(version.as_str(), "." | "..") =>
+        {
+            Ok(version)
+        }
+        other => Err(DepsError::Usage(format!("cannot update `{coord}` to `{other}`, specify an exact version"))),
+    }
+}
+
 /// Bind arguments to actual declaration coordinates before looking up any
 /// metadata. A short name can select a cross-built coordinate as well.
 fn requests(
@@ -89,15 +104,10 @@ fn requests(
     let mut requests = BTreeMap::new();
     for raw in args {
         let (name, request) = match parse_dep_arg(raw, true)? {
-            ParsedDepArg::External { coord, spec: Some(VersionSpec::Exact { version }) } => {
-                (coord.to_string(), Request::Pin(version))
+            ParsedDepArg::External { coord, spec: Some(spec) } => {
+                (coord.to_string(), Request::Pin(exact_pin(&coord, spec)?))
             }
             ParsedDepArg::External { coord, spec: None } => (coord.to_string(), Request::Automatic),
-            ParsedDepArg::External { coord, spec: Some(other) } => {
-                return Err(DepsError::Usage(format!(
-                    "cannot update `{coord}` to `{other}`; specify an exact version or omit the version"
-                )));
-            }
             ParsedDepArg::Workspace { module, .. } => {
                 return Err(DepsError::Usage(format!(
                     "`{module}` is a workspace module; `scpm update` applies to external dependencies"
@@ -135,13 +145,13 @@ fn requests(
 }
 
 /// Validate the entire batch against the same snapshot before planning any writes.
-fn targeted_pins<'a>(
+fn targeted_pins(
     groups: &[DepGroup],
-    pins: &'a [TargetedPin],
+    pins: &[TargetedPin],
     opts: &UpdateOptions,
     selected: &std::collections::BTreeSet<String>,
     warnings: &mut Vec<String>,
-) -> Result<BTreeMap<usize, &'a str>, DepsError> {
+) -> Result<BTreeMap<usize, String>, DepsError> {
     if pins.is_empty() {
         return Err(DepsError::Usage("an update batch must contain at least one pin".into()));
     }
@@ -178,17 +188,11 @@ fn targeted_pins<'a>(
                 g.current
             )));
         }
-        if pin.to.is_empty()
-            || pin.to.contains(char::is_whitespace)
-            || pin.to.contains([':', '@', '/', '\\'])
-            || matches!(pin.to.as_str(), "." | "..")
-            || !matches!(VersionSpec::parse(&pin.to), Ok(VersionSpec::Exact { .. }))
-        {
-            return Err(DepsError::Usage(format!("expected an exact version for `{}`, got `{}`", g.coord, pin.to)));
-        }
-        if targets.insert(index, pin.to.as_str()).is_some_and(|previous| previous != pin.to) {
+        let version = exact_pin(&g.coord, super::parse_external_version(&pin.to)?)?;
+        if targets.get(&index).is_some_and(|previous| previous != &version) {
             return Err(DepsError::Usage(format!("conflicting pins for `{}`", pin.id)));
         }
+        targets.insert(index, version);
     }
     Ok(targets)
 }
@@ -209,7 +213,7 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
         for (index, version) in targets {
             let group = &groups[index];
             if version != group.current {
-                apply_version_update(&ws, group, version, Scheme::PIN, &mut plan, &mut changes)?;
+                apply_version_update(&ws, group, &version, Scheme::PIN, &mut plan, &mut changes)?;
             }
         }
         return finish_update(&ws, plan, opts, changes, warnings);

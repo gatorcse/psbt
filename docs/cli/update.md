@@ -23,7 +23,7 @@ scpm update --batch pins.json --dry-run --json
 scpm update --batch pins.json --json
 ```
 
-Each object must have exactly three string fields, `id`, `from` and `to`. Targeted pins are explicit. Do not mix them with coordinate arguments, `--latest`, `--pre` or `--scheme`. The same filter restrictions as ordinary updates apply. An empty batch, unknown ID, changed old version, conflicting pin or invalid target fails before writing. Identical entries count once.
+Each object must have exactly three string fields, `id`, `from` and `to`. Targeted pins are explicit. Do not mix them with coordinate arguments, `--latest`, `--pre` or `--scheme`. The same filter restrictions as ordinary updates apply. An unreadable or empty batch, unknown ID, changed old version, conflicting pin or invalid target fails before writing with exit code 2 and JSON error kind `usage`. Identical entries count once.
 
 A successful batch re-locks once. If installation fails, scpm rolls back the edits. Use `--no-install` for offline manifest-only changes. Each reported change includes its owner ID.
 

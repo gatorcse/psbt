@@ -6,6 +6,9 @@ fn reject(root: &Path, cache: &Path, args: &[&str], code: i32) -> String {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     let value: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(value["ok"], false);
+    if code == 2 {
+        assert_eq!(value["error"]["kind"], "usage");
+    }
     value["error"]["message"].as_str().unwrap().to_owned()
 }
 
@@ -95,6 +98,11 @@ fn scoped_pins_check_the_whole_batch_before_writing() {
     let two = json!({"id":second,"from":"2.1.0","to":"2.2.0"});
     let batch = root.join("batch.json");
     let args = ["update", "--batch", "batch.json", "--no-install"];
+    assert!(reject(root, &cache, &args, 2).contains("batch.json"));
+    for invalid in ["..", "bad/version", "two words", "catalog", "1.+"] {
+        reject(root, &cache, &["update", "--no-install", &format!("g:a@{invalid}")], 2);
+        reject(root, &cache, &["update", "--no-install", "--id", first, "--from", "1.0.0", "--to", invalid], 2);
+    }
     for invalid in [
         json!([]),
         json!([one,{"id":second,"from":"2.0.0","to":"2.2.0"}]),

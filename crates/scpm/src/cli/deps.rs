@@ -185,8 +185,8 @@ pub(super) fn update(
         (Some(id), Some(from), Some(to), None) => Some(vec![scpm_api::deps::TargetedPin { id, from, to }]),
         (None, None, None, Some(file)) => {
             let path = start.join(file);
-            let data =
-                std::fs::read(&path).map_err(|e| Failure::command(format!("cannot read {}: {e}", path.display())))?;
+            let data = std::fs::read(&path)
+                .map_err(|e| Failure::usage(format!("cannot read batch {}: {e}", path.display())))?;
             Some(
                 serde_json::from_slice(&data)
                     .map_err(|e| Failure::usage(format!("invalid batch in {}: {e}", path.display())))?,
