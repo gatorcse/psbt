@@ -72,14 +72,15 @@ encoding experiment without repository access or the original validation
 workspaces. The upstream revisions identify the sources used for those local
 conversions.
 
-| Input | Upstream revision | Variants | Contexts |
+| Input | Upstream revision | Variants | Contexts across all five systems |
 | --- | --- | ---: | ---: |
 | `cats.json` | `f5b36d2` | 2 | 60 |
 | `cats-effect.json` | `afba151` | 7 | 160 |
 | `http4s.json` | `34e50a1` | 3 | 80 |
 
-The probe replayed Rustier metadata requests for each variant's four
-classpaths plus four boot closures per workspace on all five systems.
+Each context pairs one variant classpath or workspace boot closure with one
+system. For Cats, the probe replayed Rustier metadata requests for
+(2 variants × 4 classpaths + 4 boot closures) × 5 systems = 60 contexts.
 The selected module/version sets matched the existing locks. All five systems
 agreed in these examples. Each input records the original lock byte length,
 system names and graph groups. A node is a selected Maven coordinate paired
