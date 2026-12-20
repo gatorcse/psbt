@@ -94,7 +94,9 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
   - signed entries
   - portable Zinc analysis seeding (shared with `scpm worktree`)
 - Test sharding across matrix jobs, balanced by recorded duration; flaky retry reporting.
-- GitHub extras: Checks API reporter for more annotations than the workflow-command cap, SARIF output, Dependency Submission.
+- GitHub extras: Checks API reporter for more annotations than the workflow-command cap, SARIF output, [Dependency Submission #246](https://github.com/gatorcse/psbt/issues/246) from a current v1 lock for GitHub dependency review and alerts.
+- [Dependency automation](dependency-automation.md) ([#257](https://github.com/gatorcse/psbt/issues/257)). Publish [CLI contracts #254](https://github.com/gatorcse/psbt/issues/254) for external clients and investigate [candidate discovery #256](https://github.com/gatorcse/psbt/issues/256) with Rustier.
+- [Shared dependency graphs #244](https://github.com/gatorcse/psbt/issues/244) for offline explanations and richer snapshots. Compare encodings across variants, classpaths and systems before choosing a lock format (design §5.4).
 - `scpm audit` (OSV querybatch), `minimumReleaseAge` with exact-version, expiring CVE exemptions, and `scpm audit --fix`.
 - [x] Pure-Rust in-process resolver (`rustier`, `#127`, superseding the interim JVM resolver sidecar in design §5.2.1) and embedded helper JARs (`#97`, embedding `compile-worker` and `test-runner` directly in release binaries; Maven Central helper publishing `#60` closed as not planned).
 - [x] Universal lock (design §5.4, "Systems"): default since M2; built-in native mappings and hand-declared native classifier hints landed (`#63`).
@@ -112,7 +114,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
   - signs with PGP / Sigstore (`#54`), skipping unchanged/already-published modules automatically
   - targets Central Portal, GitHub Packages and Artifactory, with an atomic multi-module publish
 - `info.versionScheme` written to POMs automatically.
-- First-party update bot: `scpm upgrade` and the `scpm-upgrade` Action. It groups updates by catalog entry, applies Scalafix migrations, labels semver risk with MiMa, and bypasses the release-age gate for security fixes.
+- [First-party update bot #247](https://github.com/gatorcse/psbt/issues/247) in [scpm-actions](https://github.com/gatorcse/scpm-actions). Group by version owner and include the lock in each PR. Integrate explicit security exemptions (#53) and keep optional Scalafix migrations and MiMa risk analysis separate.
 
 **Exit:** a multi-module library publishes to Central from a GitHub Action using only scpm.
 
@@ -120,6 +122,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 
 - Config dependencies: presets and catalogs published as artifacts and pinned in the boot section of the lock.
 - scala-steward `BuildToolAlg` contribution for scpm.
+- [Native Dependabot version updates #248](https://github.com/gatorcse/psbt/issues/248). Coordinate with upstream early. Hosted availability depends on GitHub enablement.
 - Supply chain:
   - signature trust policy
   - a `paranoid` switch that turns on the strict settings together

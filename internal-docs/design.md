@@ -170,7 +170,7 @@ The existing scpm fetcher handles the entire projection if a repository needs cr
 | `scpm pipeline` all cache hits | No | Restore outputs + replay logs/annotations from the remote cache. |
 | `scpm compile` with changes | Yes | Daemon locally; foreground worker in CI. |
 | `scpm test` | Yes | Forked JVM per test run (needed for isolation anyway). |
-| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` | No | Pure Rust (in-process `rustier` graph/version queries for `why` and `outdated`). |
+| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` (§5.8) | No | Pure Rust (in-process `rustier` graph/version queries for `why` and `outdated`). |
 
 ---
 
@@ -607,9 +607,36 @@ Each variant locks four ordered classpaths:
 - **`inputsHash`** is a sha256 over every effective input that affects the variant's resolution, after presets and `variants` (§4.4): platform and full Scala version, dependencies of every scope (catalog references replaced by their entries), `compilerPlugins`, BOMs, overrides, repositories (ids, URLs and `groups`), the system set, `lock.jdk`, the configured native overrides (`natives:`, `lock.nativeClassifiers`; built-in mappings are versioned in the header instead, "Systems", below) and `policy.minimumReleaseAge` / `minimumReleaseAgeExclude`, plus what joint resolution consumes from each upstream variant in its workspace closure: its compile and runtime dependencies, BOMs and Scala version. An upstream variant's test or provided dependencies and compiler plugins don't affect downstream variants, so editing them re-locks only that variant.
 - A variant with `compilerPlugins` also has an ordered `compilerPlugins` list.
 
-**Artifacts** are keyed `group:artifact:version[:classifier][@type]`, with `@type` omitted for `jar`. Each file has one entry, shared by every variant that uses it, holding `repo`, `sha256` and `size`. The lock records no dependency graph between artifacts: it would depend on the order variants happened to be locked in, so `scpm why` asks coursier instead (below). Declared classifiers and types (`classifier: sources`, `type: exe`, `aar`, `test-jar`, `bundle`, …) are locked like any other file, and a direct dependency that resolves to no file is an error naming it, except a plain POM-packaged aggregator (no classifier or non-jar type, such as `groovy-all`), which contributes only its transitive artifacts. **IDE sources jars are not in the lock.** They are fetched on demand and verified against the repository's checksum.
+**Artifacts** are keyed `group:artifact:version[:classifier][@type]`, with `@type` omitted for `jar`. Each file has one entry, shared by every variant that uses it, holding `repo`, `sha256` and `size`. Version 1 records flattened classpaths. Today `scpm why` reconstructs paths with `rustier` (see the shared graph proposal below). Declared classifiers and types (`classifier: sources`, `type: exe`, `aar`, `test-jar`, `bundle`, …) are locked like any other file, and a direct dependency that resolves to no file is an error naming it, except a plain POM-packaged aggregator (no classifier or non-jar type, such as `groovy-all`), which contributes only its transitive artifacts. **IDE sources jars are not in the lock.** They are fetched on demand and verified against the repository's checksum.
 
 **Boot** records external compiler, bridge and helper runtime dependencies by reference to `artifacts`. The compile worker and test runner themselves ship with the binary (§5.2.1). Rustier is linked into scpm.
+
+#### Proposed shared dependency graphs ([#244](https://github.com/gatorcse/psbt/issues/244))
+
+The ordered classpaths answer *which files load, in what order?* A graph answers *who asked for this module and why did this version win?* Capture those facts from the same resolution that produces each classpath. Offline `why`, tree views, SBOMs and GitHub dependency snapshots can then use the reviewed lock even with an empty cache. Keep the existing artifact table, digest verification and classpath order authoritative for restore.
+
+**What to preserve.** For each root and parent → child relationship, retain the pre-management request when present, the effective request before reconciliation, the selection and any exceptional decision such as an override or eviction. A declaration of `bom`, a managed request of `1.4` and a selection of `1.6` are three different facts. Join declarations from the workspace by their effective inputs so moving an unchanged pin into a catalog does not invalidate the lock. Record the supplying BOM only when the resolver identifies it. [Rustier integration](../crates/scpm-resolve/src/resolver/mod.rs) already distinguishes path contexts, parent requests and managed versions. Coordinate this evidence with Rustier Phase 6A. A winning BOM group, artifact and version suffice where known. Leave the source unknown where attribution is unavailable. Omit solver traces and precomputed chains.
+
+**How to share data.** Resolve independently first. Share only equivalent results.
+
+1. Each variant has four ordered classpaths across the locked systems, usually 20 combinations. Keep plugin and boot closures distinct from application dependencies. A context identifies the variant and classpath (or a boot entry) and system.
+2. Group identical graphs, including their roots and request details. For overlapping graphs, store shared outgoing relationships once and encode only differences in the contexts that need them. For example, two variants might share the same runtime graph, tests add a framework, and only Linux adds a native classifier. A different selected version must replace the affected edge in that context, including any changed descendants. Support removals and an explicit empty child list.
+3. Keep distinct paths through the same module when exclusions or transitivity differ. A global union of children can invent a path from a root that excluded it. Preserve classifier/type distinctions, cycles and nodes without JARs. Reconstruct classpath order separately, including the existing per-system fallback when orders conflict.
+4. Use deterministic references and ordering. Avoid choosing the first variant as a base or renumbering unrelated nodes on insertion. Compare whole-graph sharing with common edges plus sparse differences. A change to one variant should leave unrelated sections stable.
+
+**Sizing experiment (2026-12-19).** An offline probe at `2847ecb` replayed the four classpath requests per variant and four boot closures per workspace through `rustier` on all five systems. The selected module/version sets matched the existing locks in all 300 contexts. These were local Scala 3 validation subsets of the projects below. Figures are uncompressed YAML bytes added to the unchanged v1 lock.
+
+| Workspace subset | Variants | v1 bytes | Whole graphs, compact | Shared edges, compact | Shared edges, full |
+|---|---:|---:|---:|---:|---:|
+| Cats | 2 | 14,811 | 4,064 (+27%) | 3,135 (+21%) | 8,121 (+55%) |
+| Cats Effect | 7 | 28,494 | 9,873 (+35%) | 5,895 (+21%) | 14,433 (+51%) |
+| http4s | 3 | 38,328 | 25,324 (+66%) | 9,311 (+24%) | 24,699 (+64%) |
+
+The sketch used the most frequent outgoing list per path node, grouped contexts with the same roots and exceptions, and recorded requested versions when they differed from the selection. It reconstructed the sampled reachable edges. Compact references used eight hex digits derived from existing coordinate keys, with a disambiguator for repeated path nodes. Full references spelled out the coordinates. These are sizing alternatives only. A production encoding must handle collisions, stable path identity and readable diffs.
+
+**Plan for roughly a quarter more space on similar workspaces with compact references.** All five systems agreed in these samples. Additional BOM provenance, policy explanations and divergent native graphs could increase the cost. Before selecting a schema, compare against naive duplication on large, cross-built, BOM-heavy and system-divergent fixtures. Measure bytes, parse/write time, peak memory and diff size after a bump or variant addition/removal. Verify lossless reconstruction against resolver output, byte stability across resolution orders and equivalence of partial and clean re-locks.
+
+**Migration.** Keep v1 readable. Readers must distinguish unavailable graph data from an empty graph. Use the existing resolver-backed `why` for legacy locks where appropriate. Offline inspection must never silently resolve. Specify a format version and explicit upgrade path before writing new data, including mixed fresh/stale variants, dangling references and unknown versions. Frozen operations must never rewrite a lock or discard newer graph data.
 
 #### Systems: a universal lock
 
@@ -783,7 +810,7 @@ Prior art:
 - **scala-steward**: `updates.cooldown.minimumAge` with `skipForVulnerabilityCheck = true` (the default). Updates that fix a known OSV vulnerability skip the cooldown.
 - **aube**: no advisory bypass at all.
 
-scpm follows pnpm: **the bypass is explicit (`scpm audit --fix`) and always written down.** Resolution never calls an advisory database by default. A network lookup inside `install` would make locking depend on OSV's availability and on when an advisory happened to be published, and the lock should depend only on its inputs and the repositories. The scala-steward behaviour (security updates skip the cooldown automatically) lives in the update bot (§5.8), which runs `audit --fix` itself.
+scpm follows pnpm: **the bypass is explicit (`scpm audit --fix`) and always written down.** Resolution never calls an advisory database by default. A network lookup inside `install` would make locking depend on OSV's availability and on when an advisory happened to be published, and the lock should depend only on its inputs and the repositories. The [planned update Action](dependency-automation.md#2-ship-the-two-actions) can request an explicit exemption by running `scpm audit --fix` once #53 lands.
 
 ```yaml
 policy:
@@ -799,7 +826,7 @@ policy:
 How it works:
 
 0. `scpm audit` sends every locked artifact to OSV in one `querybatch` request and only reports. When `install` rejects a version for being too young, the error suggests `scpm audit --fix` but doesn't look anything up itself.
-1. `scpm audit --fix` (or the update bot, §5.8) finds the **smallest version that the advisory lists as fixed** for each vulnerable locked artifact.
+1. `scpm audit --fix` finds the **smallest version that the advisory lists as fixed** for each vulnerable locked artifact.
 2. If the age gate blocks that version, scpm adds an **exact-version** exemption with the advisory ID and an expiry, then updates the lock. The exemption never covers a package glob or a range, so a later malicious release isn't exempted too.
 3. The exemption shows up in the PR diff, where a reviewer sees *why* a 3-hour-old jar is being pulled.
 4. A one-off override for local experiments is `scpm add … --allow-young`. It is never valid with `--frozen`.
@@ -856,34 +883,15 @@ The following proposed repository integrations would accelerate metadata and che
 - Search API for `outdated`.
 - Send a tool-specific User-Agent (Central asks tools to identify themselves, and rate-limits with 429).
 
-### 5.8 Keeping dependencies up to date (a scala-steward-style bot)
+### 5.8 Dependency inventory and automated updates
 
-What exists today:
+[Dependency automation](dependency-automation.md) connects offline inspection, repository queries and guarded edits. [#250](https://github.com/gatorcse/psbt/pull/250) shipped the inventory and targeted edits. The [Renovate preset and lock fix-up Action](../docs/guide/dependencies.md#renovate-automation) remain available.
 
-| Tool | Can it update an scpm workspace? |
-|---|---|
-| **pnpm** | Has no bot of its own: just `pnpm outdated` and `pnpm update -i`. pnpm users rely on Renovate or Dependabot, both of which understand pnpm catalogs. |
-| **Dependabot** | **No.** It added sbt in May 2026 (version updates only, no security PRs), but it has no custom, regex or plugin ecosystem. A new ecosystem means a PR to `dependabot-core` that GitHub has to accept. The Dependency Submission API gives Dependabot *alerts* (not PRs) from our lockfile. |
-| **Renovate** | **Mostly, today.** A regex or JSONata custom manager on `scpm.yaml` and the workspace catalog works with the `maven` datasource. JSONata can read the module's Scala version to build `cats-core_3` from `org.typelevel::cats-core`. The catch is the **lockfile**: regenerating it needs `postUpgradeTasks`, which require self-hosted Renovate or a paid Mend plan. The free hosted app can't run commands. |
-| **scala-steward** | **Not without a code PR.** Each build tool is a `BuildToolAlg` in scala-steward that runs the tool to extract dependencies, and there is no plugin interface. It's a small PR given `scpm deps --json`, and it would bring scala-steward's real advantage: **Scalafix migrations on version bumps**. |
+1. Read [`scpm deps --json`](../docs/cli/deps.md) to find effective declarations and their consumers. No lock, JDK, repository access or project code is needed. A current v1 lock adds selected artifacts by variant, classpath and system. Use `--locked` to require them. Parent edges need the graph evidence described in §5.4.
+2. Query [`scpm outdated --json`](../docs/cli/outdated.md) for compatible and latest releases. One catalog entry can supply multiple Scala suffixes. Distinct pins of the same coordinate can have different compatibility constraints.
+3. Preview and apply a [guarded update](../docs/cli/update.md#targeted-updates) using each owner's opaque ID, expected old version and exact target. scpm validates the batch before editing, refreshes the universal lock once and rolls back on installation failure. Explicit pins require the caller to check eligibility first.
 
-The manifest format already helps: every dependency is one `coord: version` line in YAML. Any bot can do a textual bump; the hard part is only the lockfile and the Scala suffix.
-
-**Recommendation: layer it.**
-
-1. **Phase 2: Renovate preset + lock fix-up action.**
-   - Publish a shareable Renovate preset (`github>scpm-build/renovate-config`) with the JSONata manager.
-   - Publish a small GitHub Action that runs on bot branches: `scpm install` (regenerates the lock), then `scpm audit`, then pushes a commit. This sidesteps `postUpgradeTasks`, so it works with the free hosted Renovate app.
-2. **Phase 3: Dependency Submission** from the lockfile, for Dependabot alerts and the dependency graph.
-3. **Phase 4: first-party `scpm upgrade` + `scpm-upgrade` GitHub Action.**
-   - Built on `scpm outdated --json`, which already knows the lock, catalogs, `versionScheme`, release-age policy and advisories.
-   - **Groups updates by catalog entry.** One catalog bump updates every module that uses it in one PR.
-   - **Applies Scalafix migrations**, reusing scala-steward's public migration list.
-   - **Labels PRs by semver risk**, using `versionScheme` and MiMa against the old version.
-   - **Security fixes skip the cooldown:** the bot runs `scpm audit --fix`, so the exemption entry appears in the PR diff (§5.6).
-   - **Opens PRs** with release notes and changelog links.
-   - Because it runs inside the tool, it handles the lock, provenance, and policy natively. No external bot can.
-4. **Any time: upstream a scala-steward `BuildToolAlg` for scpm.** It's cheap and reaches teams who already run steward.
+The [workstream tracker](https://github.com/gatorcse/psbt/issues/257) separates versioned CLI contracts, first-party GitHub Actions, shared lock graphs and [native Dependabot integration](dependabot.md). Submission and first-party update PRs can ship on lock v1.
 
 ### 5.9 Machine-local settings
 
@@ -1150,7 +1158,7 @@ Diagnostics carry Scala 3 error codes and structured actions (Scala 3's `-rewrit
   3. writes the full table to `$GITHUB_STEP_SUMMARY`;
   4. states "N more" explicitly;
   5. can optionally create a **Check Run** via the Checks API, which allows 50 annotations per update and multiple updates.
-- **Dependency Submission API**: upload a dependency snapshot from the lockfile, so GitHub's dependency graph and Dependabot alerts work for Scala. sbt only gets this through a separate action.
+- **Dependency Submission API** (#246). Submit a current locked Maven inventory for GitHub's dependency graph, review and alerts (§5.8). The initial snapshot works with v1. Shared graph data (§5.4) adds parent relationships.
 
 ### 9.3 MCP server (`scpm mcp`)
 
@@ -1482,7 +1490,7 @@ No longer needed — we chose exact versions only in manifests (§5.5), keeping 
    - map common sbt plugins (buildinfo, assembly, native-packager, scalajs-bundler, sbt-ci-release) to built-ins or script modules.
 7. **Mixed Java and Kotlin.** Java is free via Zinc. Kotlin is a real ask in mixed shops; bleep cites it as a reason it dropped Bloop. Plan for Kotlin in the worker protocol even if it's not implemented.
 8. **Scala.js and Scala Native linking.** These are long-running, memory-hungry tasks that belong in the worker too, with incremental linker state cached like Zinc analysis.
-9. **Dependency update automation.** This is the first thing people automate. See §5.8 for the Renovate preset, lock fix-up action, and first-party `scpm upgrade` bot.
+9. **Dependency update automation.** This is the first thing people automate. See §5.8 for the Renovate preset, lock fix-up Action and proposed first-party update bot.
 10. **Windows.** Unix sockets exist on Windows 10+, `fcntl` locking does not (coursier uses `LockFileEx` via the JDK there), and copy-on-write clones are only possible on ReFS. Decide early whether Windows is tier 1.
 11. **Tool version pinning and self-bootstrap (Phase 3).** `scpm: 0.4.2` in the workspace file means any `scpm` binary re-execs the pinned version (bleep does this; so do pnpm's `packageManager` field and Corepack). Distribute via mise, Homebrew, `curl | sh`, a GitHub Action, and `cs install`.
 12. **Telemetry.** None by default. Write local timing data to the event log instead. `scpm report --since 7d` gives people the performance insight without phoning home.
