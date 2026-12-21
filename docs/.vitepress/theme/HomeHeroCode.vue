@@ -38,7 +38,7 @@ function onTabKeydown(event: KeyboardEvent) {
         <span class="dot dot-yellow" />
         <span class="dot dot-green" />
       </div>
-      <div class="hero-tabs" role="tablist" aria-label="scpm quick look">
+      <div class="hero-tabs" role="tablist" aria-label="scpk quick look">
         <button
           id="hero-tab-yaml"
           ref="yamlTabRef"
@@ -51,7 +51,7 @@ function onTabKeydown(event: KeyboardEvent) {
           @click="selectTab('yaml')"
           @keydown="onTabKeydown"
         >
-          scpm.yaml
+          scpk.yaml
         </button>
         <button
           id="hero-tab-terminal"
@@ -96,15 +96,15 @@ function onTabKeydown(event: KeyboardEvent) {
       tabindex="0"
       class="hero-card-body"
     >
-      <pre><code><span class="cmd">$ scpm init hello &amp;&amp; cd hello</span>
-<span class="muted">created scpm.yaml, src/main/scala/Main.scala, src/test/scala/MainSuite.scala</span>
+      <pre><code><span class="cmd">$ scpk init hello &amp;&amp; cd hello</span>
+<span class="muted">created scpk.yaml, src/main/scala/Main.scala, src/test/scala/MainSuite.scala</span>
 
-<span class="cmd">$ scpm run -- you</span>
-<span class="ok">locked</span> <span class="muted">5 systems → scpm-lock.yaml</span>
+<span class="cmd">$ scpk run -- you</span>
+<span class="ok">locked</span> <span class="muted">5 systems → scpk-lock.yaml</span>
 <span class="ok">compiled</span> <span class="muted">hello@jvm-3 in 0.9s</span>
 Hello, you!
 
-<span class="cmd">$ scpm test</span>
+<span class="cmd">$ scpk test</span>
 <span class="ok">passed</span> <span class="muted">hello@jvm-3: 1 test</span></code></pre>
     </div>
   </div>

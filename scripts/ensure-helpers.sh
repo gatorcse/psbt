@@ -18,7 +18,7 @@ for arg in "$@"; do
 Usage: scripts/ensure-helpers.sh [--rebuild] [--print-env]
 
   --rebuild    Ignore cached/sibling helper JARs and rebuild locally with sbt.
-  --print-env  Print shell exports for SCPM_WORKER_JAR and SCPM_TEST_RUNNER_JAR
+  --print-env  Print shell exports for SCPK_WORKER_JAR and SCPK_TEST_RUNNER_JAR
                to stdout (for eval).
 EOF
       exit 0
@@ -35,11 +35,11 @@ root=$(cd "$script_dir/.." && pwd)
 jvm_dir="$root/worker/target/out/jvm"
 
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  default_cache="${HOME}/Library/Caches/scpm/dev-helpers"
+  default_cache="${HOME}/Library/Caches/scpk/dev-helpers"
 else
-  default_cache="${XDG_CACHE_HOME:-${HOME}/.cache}/scpm/dev-helpers"
+  default_cache="${XDG_CACHE_HOME:-${HOME}/.cache}/scpk/dev-helpers"
 fi
-cache_base="${SCPM_DEV_HELPERS_CACHE:-$default_cache}"
+cache_base="${SCPK_DEV_HELPERS_CACHE:-$default_cache}"
 
 shell_quote() {
   local escaped
@@ -66,16 +66,16 @@ find_jar() {
 
 valid_helpers_dir() {
   local dir=$1
-  find_jar "$dir" "scpm-compile-worker" >/dev/null || return 1
-  find_jar "$dir" "scpm-test-runner" >/dev/null || return 1
+  find_jar "$dir" "scpk-compile-worker" >/dev/null || return 1
+  find_jar "$dir" "scpk-test-runner" >/dev/null || return 1
 }
 
 emit_env() {
   local dir=$1 worker_jar runner_jar
-  worker_jar=$(find_jar "$dir" "scpm-compile-worker")
-  runner_jar=$(find_jar "$dir" "scpm-test-runner")
-  printf 'export SCPM_WORKER_JAR=%s\n' "$(shell_quote "$worker_jar")"
-  printf 'export SCPM_TEST_RUNNER_JAR=%s\n' "$(shell_quote "$runner_jar")"
+  worker_jar=$(find_jar "$dir" "scpk-compile-worker")
+  runner_jar=$(find_jar "$dir" "scpk-test-runner")
+  printf 'export SCPK_WORKER_JAR=%s\n' "$(shell_quote "$worker_jar")"
+  printf 'export SCPK_TEST_RUNNER_JAR=%s\n' "$(shell_quote "$runner_jar")"
 }
 
 worker_is_clean() {

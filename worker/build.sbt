@@ -1,4 +1,4 @@
-// The runtime dependencies of each helper live in deps/<helper>.txt so that the scpm CLI can
+// The runtime dependencies of each helper live in deps/<helper>.txt so that the scpk CLI can
 // resolve exactly the same classpath through Rustier. This build reads them from there.
 def runtimeDeps(helper: String): Seq[ModuleID] =
   IO.readLines(file(s"deps/$helper.txt")).map(_.trim).filter(_.nonEmpty).map { line =>
@@ -11,7 +11,7 @@ val workerDeps = runtimeDeps("compile-worker")
 def workerDepVersion(name: String): String =
   workerDeps.find(_.name == name).getOrElse(sys.error(s"deps/compile-worker.txt lacks $name")).revision
 
-ThisBuild / organization := "dev.scpm"
+ThisBuild / organization := "dev.scpk"
 ThisBuild / version := "0.1.0"
 ThisBuild / scalaVersion := workerDepVersion("scala3-library_3")
 ThisBuild / scalacOptions ++= Seq("-deprecation", "-feature", "-Wunused:all")
@@ -21,15 +21,15 @@ lazy val root = project
   .aggregate(compileWorker, testRunner)
   .settings(
     publish / skip := true,
-    // Copies scpm's own 2 helper JARs into target/embed-helpers/ for release embedding
-    // (SCPM_EMBED_HELPERS_DIR).
+    // Copies scpk's own 2 helper JARs into target/embed-helpers/ for release embedding
+    // (SCPK_EMBED_HELPERS_DIR).
     embedHelpers := Def.uncached {
       val conv = fileConverter.value
       val dir = baseDirectory.value / "target" / "embed-helpers"
       IO.delete(dir)
       val own = Seq(
-        "scpm-compile-worker.jar" -> conv.toPath((compileWorker / Compile / packageBin).value).toFile,
-        "scpm-test-runner.jar" -> conv.toPath((testRunner / Compile / packageBin).value).toFile
+        "scpk-compile-worker.jar" -> conv.toPath((compileWorker / Compile / packageBin).value).toFile,
+        "scpk-test-runner.jar" -> conv.toPath((testRunner / Compile / packageBin).value).toFile
       )
       for (name, jar) <- own do IO.copyFile(jar, dir / name)
       dir
@@ -37,14 +37,14 @@ lazy val root = project
   )
 
 lazy val embedHelpers =
-  taskKey[File]("Copies scpm's own 2 helper jars to target/embed-helpers/ for SCPM_EMBED_HELPERS_DIR")
+  taskKey[File]("Copies scpk's own 2 helper jars to target/embed-helpers/ for SCPK_EMBED_HELPERS_DIR")
 
 lazy val compileWorker = project
   .in(file("compile-worker"))
   .settings(
-    name := "scpm-compile-worker",
+    name := "scpk-compile-worker",
     Test / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "protocol-fixtures",
-    Compile / mainClass := Some("scpm.worker.Main"),
+    Compile / mainClass := Some("scpk.worker.Main"),
     libraryDependencies ++= workerDeps ++ Seq(
       "ch.epfl.scala" %% "scala-debug-adapter" % "4.2.13" % "provided",
       "com.github.plokhotnyuk.jsoniter-scala" %% "jsoniter-scala-macros" %
@@ -58,7 +58,7 @@ lazy val compileWorker = project
 lazy val testRunner = project
   .in(file("test-runner"))
   .settings(
-    name := "scpm-test-runner",
+    name := "scpk-test-runner",
     Test / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "protocol-fixtures",
     crossPaths := false,
     autoScalaLibrary := false,

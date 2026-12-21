@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prepares the release of scpm VERSION (e.g. 0.2.0) in this checkout: sets the version in
+# Prepares the release of scpk VERSION (e.g. 0.2.0) in this checkout: sets the version in
 # Cargo.toml and Cargo.lock. It commits nothing and pushes nothing; internal-docs/releasing.md
 # has the rest.
 set -euo pipefail
@@ -32,6 +32,6 @@ cat <<EOF
 Prepared v$version. Next:
   1. commit this on a branch, open a PR and merge it once CI is green;
   2. tag the merge commit on main and push the tag:
-       git tag -a v$version -m "scpm v$version" <commit> && git push origin v$version
+       git tag -a v$version -m "scpk v$version" <commit> && git push origin v$version
   3. the release workflow attaches everything to a draft release; check it, then publish it.
 EOF

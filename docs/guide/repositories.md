@@ -1,10 +1,10 @@
 # Repositories, Credentials & Proxies
 
-`scpm` separates **shared workspace configuration** (committed to git) from **machine-local configuration** (never committed).
+`scpk` separates **shared workspace configuration** (committed to git) from **machine-local configuration** (never committed).
 
 ## Repositories (`repositories:`)
 
-By default, workspaces resolve from Maven Central (`central`, `https://repo1.maven.org/maven2/`). Add custom Maven repositories in `scpm-workspace.yaml` (or single-module `scpm.yaml`):
+By default, workspaces resolve from Maven Central (`central`, `https://repo1.maven.org/maven2/`). Add custom Maven repositories in `scpk-workspace.yaml` (or single-module `scpk.yaml`):
 
 ```yaml
 repositories:
@@ -48,30 +48,30 @@ Plain `http://` repositories refuse to send credentials unless `allowInsecureCre
 
 Store developer-specific mirrors, personal credentials, and proxies in your user config file (never committed):
 
-- **Linux**: `~/.config/scpm/config.yaml`
-- **macOS**: `~/Library/Application Support/scpm/config.yaml`
-- **Windows**: `%APPDATA%\scpm\config.yaml`
-- **Override**: `$SCPM_CONFIG`
+- **Linux**: `~/.config/scpk/config.yaml`
+- **macOS**: `~/Library/Application Support/scpk/config.yaml`
+- **Windows**: `%APPDATA%\scpk\config.yaml`
+- **Override**: `$SCPK_CONFIG`
 
 See [User Config](/configuration/user-config) for the full schema (`credentials`, `mirrors`, `proxy`).
 
 ### Credential precedence
 
-For each repository download URL, `scpm` checks credentials in order:
+For each repository download URL, `scpk` checks credentials in order:
 1. Workspace `credentials` (skipped if the repository is redirected through a user-config mirror—mirrors use credentials matching the mirror URL, never the upstream repo's workspace credentials)
 2. User config `credentials` (longest matching scheme + host + port + path prefix)
 
-## Ignored foreign configs & `scpm config explain`
+## Ignored foreign configs & `scpk config explain`
 
-To guarantee reproducible builds across developer machines and CI, `scpm` intentionally isolates resolution and restores from external tool config files:
+To guarantee reproducible builds across developer machines and CI, `scpk` intentionally isolates resolution and restores from external tool config files:
 - `~/.m2/settings.xml` (`MAVEN_HOME`, `CS_MAVEN_HOME`)
 - Coursier credentials (`COURSIER_CREDENTIALS`, `credentials.properties`, `credentials/*.properties`)
 - Coursier `mirror.properties` (`COURSIER_MIRRORS`, `COURSIER_EXTRA_MIRRORS`)
 - Scala CLI config / secrets (`SCALA_CLI_CONFIG`)
 - Unsealed `COURSIER_*` / `CS_*` environment variables
 
-Run `scpm config explain` anytime to inspect exactly where each repository's URL, mirror, proxy, and credentials come from—and which foreign files or variables are being ignored:
+Run `scpk config explain` anytime to inspect exactly where each repository's URL, mirror, proxy, and credentials come from—and which foreign files or variables are being ignored:
 
 ```bash
-scpm config explain
+scpk config explain
 ```

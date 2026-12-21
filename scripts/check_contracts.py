@@ -1,4 +1,4 @@
-"""Conservative compatibility check for scpm's generated JSON Schema subset."""
+"""Conservative compatibility check for scpk's generated JSON Schema subset."""
 
 import json
 import re

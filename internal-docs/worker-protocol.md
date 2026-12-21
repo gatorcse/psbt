@@ -1,20 +1,20 @@
-# scpm worker protocol (v1)
+# scpk worker protocol (v1)
 
-The Rust CLI (`scpm`) talks to JVM helpers over **JSON lines**: one JSON object per line,
+The Rust CLI (`scpk`) talks to JVM helpers over **JSON lines**: one JSON object per line,
 UTF-8, `\n`-terminated. The helper reads requests on **stdin** and writes responses and
 notifications on **stdout**. **stderr** is for free-form logs only; the CLI captures it
-for `scpm daemon logs` and never parses it.
+for `scpk daemon logs` and never parses it.
 
-[Shared JSON lines](../worker/protocol-fixtures/) exercise both sides of the wire. Rust tests in [rpc.rs](../crates/scpm-jvm/src/rpc.rs) check outbound requests and decode the JVM replies. The Scala `ProtocolSuite` and Java `RunParamsTest` read the same files as test resources. Update the fixtures and both codecs together when the contract changes.
+[Shared JSON lines](../worker/protocol-fixtures/) exercise both sides of the wire. Rust tests in [rpc.rs](../crates/scpk-jvm/src/rpc.rs) check outbound requests and decode the JVM replies. The Scala `ProtocolSuite` and Java `RunParamsTest` read the same files as test resources. Update the fixtures and both codecs together when the contract changes.
 
 Two helpers speak this protocol.
 
 | Helper | Main class | Lifetime |
 |---|---|---|
-| `scpmd` (compile worker) | `scpm.worker.Main` | long-lived: many requests per process |
-| test runner | `scpm.testrunner.Main` | one process per test run (forked JVM, isolated classpath) |
+| `scpkd` (compile worker) | `scpk.worker.Main` | long-lived: many requests per process |
+| test runner | `scpk.testrunner.Main` | one process per test run (forked JVM, isolated classpath) |
 
-The shared daemon (`scpm daemon serve`) speaks the same protocol to its clients over a Unix
+The shared daemon (`scpk daemon serve`) speaks the same protocol to its clients over a Unix
 socket, renumbering request ids per client. A client that disconnects has its compiles
 cancelled; a client that stops reading its messages is disconnected. The daemon adds
 `daemon/status` (`{}` → status object) and `daemon/stop` (`{"force": false}` →
@@ -95,7 +95,7 @@ analysis nothing knows which class files are stale. A `failed` or `cancelled` co
 `classesDir` as it was before the request. A compile whose analysis cannot be written is answered
 `crashed` and deletes `analysisFile`, since its class files are already in place; the next
 compile is a full one. If `analysisFile` cannot be deleted, the worker ignores it until an
-analysis is written there again, and leaves a marker in a `.scpm-invalid` directory next to it (best
+analysis is written there again, and leaves a marker in a `.scpk-invalid` directory next to it (best
 effort) so a restarted worker ignores it too. That directory is reserved for the worker.
 
 `result`:
@@ -138,7 +138,7 @@ same way, without a response.
 
 ## Methods: test runner
 
-The test runner is started as `java -cp <runner jar + deps + test classpath> scpm.testrunner.Main`
+The test runner is started as `java -cp <runner jar + deps + test classpath> scpk.testrunner.Main`
 and receives exactly one `run` (or `discover`) request, then exits. The CLI keeps the runner's stdin open until
 it has the response, and may close it right after. End of input before the response means the
 CLI went away: the runner kills the processes its tests started, answers `crashed` (message
@@ -179,7 +179,7 @@ runner finds the suites a `run` would run, matching classes against the framewor
 fingerprints in the same priority order, but runs nothing: classes are loaded without being
 initialized. `result`: `{"status": "ok", "suites": [{"framework": "munit", "classes":
 ["app.MainSuite"]}]}` (only frameworks with suites, class names as frameworks expect them, i.e.
-Scala objects without their trailing `$`). `scpm bsp` uses it for `buildTarget/scalaTestClasses`.
+Scala objects without their trailing `$`). `scpk bsp` uses it for `buildTarget/scalaTestClasses`.
 
 If a test ends the JVM (`System.exit`), the runner still emits `test.suite.end` for the running
 suite, an `error` log naming it, and a `crashed` result with the counts so far and the message
@@ -242,13 +242,13 @@ The worker and test runner are plain jars, not fat jars. Their third-party depen
 are listed as Maven coordinates in `worker/deps/<helper>.txt`, one per line. The CLI
 resolves those coordinates in-process via `rustier`, pins them in the lockfile's `boot` section,
 and launches `java -cp <helper jar>:<deps> <main class>`. The helper jars themselves belong to
-the scpm binary: release builds embed `scpm`'s own 2 helper jars at build time
-(`SCPM_EMBED_HELPERS_DIR`) and materialize them atomically into
-`<cache>/scpm/helpers/<sha256>.jar` at runtime (zero network, design §5.2.1). During development
-the CLI finds them via `SCPM_WORKER_JAR` and `SCPM_TEST_RUNNER_JAR`, or in the sbt 2 output
+the scpk binary: release builds embed `scpk`'s own 2 helper jars at build time
+(`SCPK_EMBED_HELPERS_DIR`) and materialize them atomically into
+`<cache>/scpk/helpers/<sha256>.jar` at runtime (zero network, design §5.2.1). During development
+the CLI finds them via `SCPK_WORKER_JAR` and `SCPK_TEST_RUNNER_JAR`, or in the sbt 2 output
 directory of the repo checkout next to the binary:
-`worker/target/out/jvm/scala-*/scpm-compile-worker/scpm-compile-worker_3-*.jar` and
-`worker/target/out/jvm/u/scpm-test-runner/scpm-test-runner-*.jar` (ignore `*-tests.jar`).
+`worker/target/out/jvm/scala-*/scpk-compile-worker/scpk-compile-worker_3-*.jar` and
+`worker/target/out/jvm/u/scpk-test-runner/scpk-test-runner-*.jar` (ignore `*-tests.jar`).
 
 ### Required launch flags
 

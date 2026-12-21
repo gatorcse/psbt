@@ -136,13 +136,13 @@ def config(tree, tool, size, extra=False, comment=False):
         ]
     if extra:
         modules["app"][1].append(EXTRA)
-    if tool == "scpm":
+    if tool == "scpk":
         workspace = {
             "modules": list(modules),
             "toolchain": {"scala": SCALA},
             "repositories": [{"id": "local", "url": URL + "/"}],
         }
-        write(tree / "scpm-workspace.yaml", json.dumps(workspace))
+        write(tree / "scpk-workspace.yaml", json.dumps(workspace))
         for name, (deps, external) in modules.items():
 
             def coords(strings):
@@ -169,7 +169,7 @@ def config(tree, tool, size, extra=False, comment=False):
                     testDependencies=coords(tests),
                 )
             write(
-                tree / name / "scpm.yaml",
+                tree / name / "scpk.yaml",
                 json.dumps(doc) + ("\n# comment" if comment and name == "app" else ""),
             )
         return

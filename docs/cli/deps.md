@@ -1,11 +1,11 @@
-# `scpm deps`
+# `scpk deps`
 
 List the dependencies requested by the selected variants. This is an offline read. It needs no JDK, build, repository access, cached artifacts or lockfile. It never runs project code or repairs a lock.
 
 ```bash
-scpm deps
-scpm deps --json
-scpm deps -F core --locked --json
+scpk deps
+scpk deps --json
+scpk deps -F core --locked --json
 ```
 
 Use [`outdated`](/cli/outdated) to query repositories for newer versions and [`update`](/cli/update#targeted-updates) to change a pin.
@@ -23,7 +23,7 @@ Check `schemaVersion` (currently `1`) and ignore unfamiliar fields. An incompati
 For example, list the editable declarations and all the Maven modules that must share their version.
 
 ```bash
-scpm deps --json | jq '.dependencies[] | select(.id != null) |
+scpk deps --json | jq '.dependencies[] | select(.id != null) |
   {id, coord, current, modules: ([.consumers[].mavenModule] | unique)}'
 ```
 
@@ -41,13 +41,13 @@ A classpath list can contain artifact keys, workspace module references or objec
 ```text
 List dependency declarations and any current locked selections offline
 
-Usage: scpm deps [OPTIONS]
+Usage: scpk deps [OPTIONS]
 
 Options:
   -C, --dir <DIR>          Run as if started in this directory
-      --locked             Require a current scpm-lock.yaml without resolving or downloading
+      --locked             Require a current scpk-lock.yaml without resolving or downloading
       --json               Machine-readable JSON output (including errors)
-      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPK_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
   -h, --help               Print help
 ```

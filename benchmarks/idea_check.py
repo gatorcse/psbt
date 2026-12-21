@@ -122,7 +122,7 @@ def main():
     parser.add_argument("--trace", action="store_true")
     parser.add_argument("--idea-log", type=Path)
     parser.add_argument("--data", type=Path)
-    parser.add_argument("--tool", choices=["scpm", "sbt"], default="scpm")
+    parser.add_argument("--tool", choices=["scpk", "sbt"], default="scpk")
     parser.add_argument(
         "--plugin-repo",
         type=Path,
@@ -142,7 +142,7 @@ def main():
     jdk = Path(os.environ["JAVA_HOME"]).resolve()
     require_jdk(jdk)
 
-    binary = Path(os.environ["SCPM_BIN"]).resolve()
+    binary = Path(os.environ["SCPK_BIN"]).resolve()
     if any(c.isspace() for c in str(root)):
         parser.error("Use a private IDEA project path without whitespace")
     root.mkdir(parents=True)
@@ -159,11 +159,11 @@ def main():
             None,
             log,
         )
-        if args.tool == "scpm":
-            shutil.copyfile(args.data / "small.lock", b.tree / "scpm-lock.yaml")
+        if args.tool == "scpk":
+            shutil.copyfile(args.data / "small.lock", b.tree / "scpk-lock.yaml")
             b.measure("compile")
-            b.invoke(b.scpm + ["ide", "bsp"])
-            path = b.tree / ".bsp/scpm.json"
+            b.invoke(b.scpk + ["ide", "bsp"])
+            path = b.tree / ".bsp/scpk.json"
             info = json.loads(path.read_text())
             info["argv"] = [
                 sys.executable,

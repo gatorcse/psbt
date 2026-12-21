@@ -1838,7 +1838,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "scpm"
+name = "scpk"
 version = "0.1.0"
 dependencies = [
  "assert_cmd",
@@ -1849,15 +1849,15 @@ dependencies = [
  "jsonschema",
  "libc",
  "predicates",
- "scpm-api",
- "scpm-bsp",
- "scpm-build",
- "scpm-fs",
- "scpm-ide",
- "scpm-import",
- "scpm-jvm",
- "scpm-model",
- "scpm-resolve",
+ "scpk-api",
+ "scpk-bsp",
+ "scpk-build",
+ "scpk-fs",
+ "scpk-ide",
+ "scpk-import",
+ "scpk-jvm",
+ "scpk-model",
+ "scpk-resolve",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1867,19 +1867,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-api"
+name = "scpk-api"
 version = "0.1.0"
 dependencies = [
  "indexmap",
  "libc",
  "schemars",
- "scpm-build",
- "scpm-fs",
- "scpm-ide",
- "scpm-import",
- "scpm-jvm",
- "scpm-model",
- "scpm-resolve",
+ "scpk-build",
+ "scpk-fs",
+ "scpk-ide",
+ "scpk-import",
+ "scpk-jvm",
+ "scpk-model",
+ "scpk-resolve",
  "serde",
  "serde_json",
  "tempfile",
@@ -1887,28 +1887,28 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-bsp"
+name = "scpk-bsp"
 version = "0.1.0"
 dependencies = [
- "scpm-api",
- "scpm-fs",
+ "scpk-api",
+ "scpk-fs",
  "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "scpm-build"
+name = "scpk-build"
 version = "0.1.0"
 dependencies = [
  "globset",
  "ignore",
  "libc",
  "schemars",
- "scpm-fs",
- "scpm-jvm",
- "scpm-model",
- "scpm-resolve",
+ "scpk-fs",
+ "scpk-jvm",
+ "scpk-model",
+ "scpk-resolve",
  "serde",
  "serde_json",
  "sha2",
@@ -1917,7 +1917,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-fs"
+name = "scpk-fs"
 version = "0.1.0"
 dependencies = [
  "dirs",
@@ -1930,16 +1930,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-ide"
+name = "scpk-ide"
 version = "0.1.0"
 dependencies = [
  "dirs",
  "indexmap",
- "scpm-build",
- "scpm-fs",
- "scpm-jvm",
- "scpm-model",
- "scpm-resolve",
+ "scpk-build",
+ "scpk-fs",
+ "scpk-jvm",
+ "scpk-model",
+ "scpk-resolve",
  "serde",
  "serde_json",
  "tempfile",
@@ -1947,15 +1947,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-import"
+name = "scpk-import"
 version = "0.1.0"
 dependencies = [
  "globset",
  "ignore",
  "indexmap",
  "libc",
- "scpm-fs",
- "scpm-model",
+ "scpk-fs",
+ "scpk-model",
  "serde",
  "serde_json",
  "serde_yaml_ng",
@@ -1964,13 +1964,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-jvm"
+name = "scpk-jvm"
 version = "0.1.0"
 dependencies = [
  "ignore",
  "libc",
- "scpm-fs",
- "scpm-model",
+ "scpk-fs",
+ "scpk-model",
  "serde",
  "serde_json",
  "sha2",
@@ -1979,7 +1979,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-model"
+name = "scpk-model"
 version = "0.1.0"
 dependencies = [
  "globset",
@@ -1987,7 +1987,7 @@ dependencies = [
  "indexmap",
  "libc",
  "schemars",
- "scpm-fs",
+ "scpk-fs",
  "serde",
  "serde_json",
  "serde_path_to_error",
@@ -1999,7 +1999,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "scpm-resolve"
+name = "scpk-resolve"
 version = "0.1.0"
 dependencies = [
  "dirs",
@@ -2008,8 +2008,8 @@ dependencies = [
  "reqwest",
  "rustier",
  "schemars",
- "scpm-fs",
- "scpm-model",
+ "scpk-fs",
+ "scpk-model",
  "serde",
  "serde_json",
  "serde_path_to_error",

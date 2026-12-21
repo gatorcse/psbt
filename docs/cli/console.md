@@ -1,4 +1,4 @@
-# `scpm console`
+# `scpk console`
 
 Compile a single JVM Scala variant and its upstream workspace dependencies, then launch an interactive Scala REPL on its classpath in **your current working directory** (not the module directory and not `-C`), forwarding the REPL's exit code.
 
@@ -10,14 +10,14 @@ Compile a single JVM Scala variant and its upstream workspace dependencies, then
 
 ```bash
 # Single-module, single-variant project
-scpm console
+scpk console
 
 # Multi-module workspace
-scpm console app
-scpm console util@jvm-2.13
-scpm console app --tests
-scpm console app --debug=5005 --jvm-opt -Xmx1g
-scpm console app -- -color:never
+scpk console app
+scpk console util@jvm-2.13
+scpk console app --tests
+scpk console app --debug=5005 --jvm-opt -Xmx1g
+scpk console app -- -color:never
 ```
 
 ## Reference
@@ -26,7 +26,7 @@ scpm console app -- -color:never
 ```text
 Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s)
 
-Usage: scpm console [OPTIONS] [TARGET] [-- <ARGS>...]
+Usage: scpk console [OPTIONS] [TARGET] [-- <ARGS>...]
 
 Arguments:
   [TARGET]   Variant id or a module with a single variant; may be left out when there is only one module
@@ -38,7 +38,7 @@ Options:
       --json               Machine-readable JSON output (including errors)
       --jvm-opt <OPT>      Extra JVM option passed to the REPL JVM (repeatable)
       --debug[=<PORT>]     Start the REPL JVM with a JDWP debug agent suspended on PORT (default 5005, or 0 for an ephemeral port)
-      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPK_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --frozen             
   -h, --help               Print help

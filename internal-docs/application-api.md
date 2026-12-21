@@ -1,6 +1,6 @@
 # Application API
 
-A Rust client can depend on [scpm-api](../crates/scpm-api/src/lib.rs) by path.
+A Rust client can depend on [scpk-api](../crates/scpk-api/src/lib.rs) by path.
 The crate is internal and unpublished. Its requests use Rust types. A client
 does not have to construct CLI arguments, issue JSON-RPC calls or manage a lock.
 
@@ -8,7 +8,7 @@ does not have to construct CLI arguments, issue JSON-RPC calls or manage a lock.
 
 Pass a starting directory and the operation's options. For example, call
 `install`, then `deps::update`, then `build::execute` with `Operation::Test`.
-The [client integration test](../crates/scpm/tests/integration/compile/preparation.rs)
+The [client integration test](../crates/scpk/tests/integration/compile/preparation.rs)
 exercises this sequence and checks that the process stays quiet.
 
 - Explicit installation owns verification, system selection and the JDK check.
@@ -31,7 +31,7 @@ exercises this sequence and checks that the process stays quiet.
 
 ## CLI and MCP inventory
 
-Names in the last column are relative to `scpm_api`. A dash indicates that
+Names in the last column are relative to `scpk_api`. A dash indicates that
 the frontend has no such operation.
 
 | CLI | MCP tool or resource | Operation |
@@ -43,11 +43,11 @@ the frontend has no such operation.
 | `eject` | `eject` | `deps::eject` |
 | `update`, `outdated` | `update`, `outdated` | `deps::{update, outdated}` |
 | `dedupe` | — | `deps::dedupe` |
-| `ls` | `ls`, `scpm://workspace` | `query::list` |
+| `ls` | `ls`, `scpk://workspace` | `query::list` |
 | `config`, `graph`, `why` | `config`, `graph`, `why` | `query::{config, graph, why}` |
 | `config explain` | — | `query::explain` |
 | `classpath` | `classpath` | `query::classpath` with managed IDE refresh for CLI and skipped refresh for MCP |
-| — | `diagnostics`, `scpm://run/latest` | `diagnostics`, `query::latest_run` |
+| — | `diagnostics`, `scpk://run/latest` | `diagnostics`, `query::latest_run` |
 | `compile`, `test` | `compile`, `test` | `build::execute` |
 | `ci`, `test --print-command` | — | `build::execute`, `build::preview_test` |
 | `run`, `console` including previews | — | `launch::prepare` |
@@ -83,24 +83,24 @@ refresh the model before using target IDs. Resolve queued targets against the
 current project. An explicit empty list of test runs skips that target and
 preserves old reports. One default run requests all suites. The build engine
 owns cached diagnostics and output cleanup. The model calculates paths.
-Engine code imports `Toolchain` from `scpm_build::toolchain` and worker handles
-from `scpm_build::worker_slot`.
+Engine code imports `Toolchain` from `scpk_build::toolchain` and worker handles
+from `scpk_build::worker_slot`.
 
 ## Enforced dependencies
 
-[The architecture test](../crates/scpm-api/tests/architecture.rs) reads Cargo
+[The architecture test](../crates/scpk-api/tests/architecture.rs) reads Cargo
 metadata offline as part of the regular test suite. It checks normal
 dependencies by package name, including optional, renamed and target-specific
 dependencies. Tests may use engine crates as dev-dependencies for fixtures.
 Cargo rejects cycles in the resolved graph.
 
-- `scpm` may depend on `scpm-api`, `scpm-bsp` and `scpm-fs` within the workspace.
-  `scpm-bsp` may depend on `scpm-api` and `scpm-fs`.
-- The direct `scpm-fs` exception covers poisoned mutex recovery, protocol
+- `scpk` may depend on `scpk-api`, `scpk-bsp` and `scpk-fs` within the workspace.
+  `scpk-bsp` may depend on `scpk-api` and `scpk-fs`.
+- The direct `scpk-fs` exception covers poisoned mutex recovery, protocol
   stdout, JSON-RPC error envelopes, URI conversion and hashing for change
   detection. It has no workspace dependencies.
 - The API calls the domain crates. Domain crates cannot import frontends or
-  the API. Only `scpm-resolve` calls Rustier. Only the CLI uses Clap.
+  the API. Only `scpk-resolve` calls Rustier. Only the CLI uses Clap.
 
 When adding a frontend operation, update the inventory and exercise the
 library directly. Check the adapter's rendering, warnings, cancellation and

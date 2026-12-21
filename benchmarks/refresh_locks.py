@@ -20,9 +20,9 @@ def main():
     args = parser.parse_args()
     if args.output.exists():
         parser.error("Choose a new output directory")
-    if not os.getenv("SCPM_BIN") or not os.getenv("JAVA_HOME"):
-        parser.error("Set SCPM_BIN and JAVA_HOME")
-    binary = Path(os.environ["SCPM_BIN"]).resolve(strict=True)
+    if not os.getenv("SCPK_BIN") or not os.getenv("JAVA_HOME"):
+        parser.error("Set SCPK_BIN and JAVA_HOME")
+    binary = Path(os.environ["SCPK_BIN"]).resolve(strict=True)
     jdk = Path(os.environ["JAVA_HOME"]).resolve(strict=True)
     require_jdk(jdk)
     with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
@@ -40,10 +40,10 @@ def main():
         with mirror(repo, seed=args.data is None):
             for size in SIZES:
                 build = Build(
-                    base / size, "scpm", size, jdk, binary, checkout, sys.stderr.buffer
+                    base / size, "scpk", size, jdk, binary, checkout, sys.stderr.buffer
                 )
                 build.measure("resolve")
-                locks[size] = (build.tree / "scpm-lock.yaml").read_bytes()
+                locks[size] = (build.tree / "scpk-lock.yaml").read_bytes()
         args.output.mkdir(parents=True)
         for size, content in locks.items():
             (args.output / f"{size}.yaml").write_bytes(content)

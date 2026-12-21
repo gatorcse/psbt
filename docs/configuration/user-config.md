@@ -4,11 +4,11 @@ Machine-local settings (personal credentials, repository mirrors, and HTTP proxi
 
 | OS | Default path |
 |---|---|
-| Linux | `~/.config/scpm/config.yaml` |
-| macOS | `~/Library/Application Support/scpm/config.yaml` |
-| Windows | `%APPDATA%\scpm\config.yaml` |
+| Linux | `~/.config/scpk/config.yaml` |
+| macOS | `~/Library/Application Support/scpk/config.yaml` |
+| Windows | `%APPDATA%\scpk\config.yaml` |
 
-Set `SCPM_CONFIG=/path/to/config.yaml` to override the location. Run `scpm config explain` to verify which file is loaded and how each repository resolves.
+Set `SCPK_CONFIG=/path/to/config.yaml` to override the location. Run `scpk config explain` to verify which file is loaded and how each repository resolves.
 
 ```yaml
 credentials:
@@ -26,7 +26,7 @@ proxy:
 ```
 
 ::: warning Security Tips
-- Prefer `env:VAR` or `file:PATH` over literal secrets. If the user config contains literal secrets and is readable by group/others on Unix, `scpm` warns and suggests `chmod 600`.
+- Prefer `env:VAR` or `file:PATH` over literal secrets. If the user config contains literal secrets and is readable by group/others on Unix, `scpk` warns and suggests `chmod 600`.
 - Setting `proxy:` in user config **replaces** `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` environment variables. Only plain `http://host[:port]` proxy URLs (without proxy auth) are supported.
 :::
 

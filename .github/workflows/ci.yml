@@ -116,12 +116,12 @@ jobs:
       - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
         with:
           cache-key-suffix: test
-      # The tests' shared cache (~/.cache/scpm/test-cache: coursier-cache and fixture-locks),
+      # The tests' shared cache (~/.cache/scpk/test-cache: coursier-cache and fixture-locks),
       # kept between runs so release artifacts are downloaded once and fixture locks are reused.
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/scpm/test-cache
-          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpm/tests/**', 'crates/scpm-resolve/src/install/**', 'crates/scpm-model/src/lockfile.rs', 'crates/scpm-model/src/natives.rs', 'crates/scpm-model/src/system.rs', 'worker/deps/**') }}
+          path: ~/.cache/scpk/test-cache
+          key: test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-${{ hashFiles('Cargo.lock', 'crates/scpk/tests/**', 'crates/scpk-resolve/src/install/**', 'crates/scpk-model/src/lockfile.rs', 'crates/scpk-model/src/natives.rs', 'crates/scpk-model/src/system.rs', 'worker/deps/**') }}
           restore-keys: |
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-${{ matrix.shard }}-
             test-cache-v2-${{ runner.os }}-${{ runner.arch }}-
@@ -141,7 +141,7 @@ jobs:
         run: |
           tasks=(package)
           if [[ "${{ matrix.shard }}" == 1 ]]; then
-            tasks+=("compileWorker/testOnly scpm.worker.ProtocolSuite" "testRunner/testOnly scpm.testrunner.RunParamsTest")
+            tasks+=("compileWorker/testOnly scpk.worker.ProtocolSuite" "testRunner/testOnly scpk.testrunner.RunParamsTest")
           fi
           sbt --server -batch "${tasks[@]}"
           find target/out/jvm -type l -print0 | while IFS= read -r -d '' link; do
@@ -158,9 +158,9 @@ jobs:
           echo "hash=$(sha256sum "$jdk_home/release" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          path: ~/.cache/scpm/aot
+          path: ~/.cache/scpk/aot
           key: aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-${{ hashFiles('mise.toml', 'worker/**', '!worker/**/target/**', '!worker/.bsp/**') }}
           restore-keys: |
             aot-${{ runner.os }}-${{ runner.arch }}-${{ steps.jdk-id.outputs.hash }}-
             aot-${{ runner.os }}-${{ runner.arch }}-
-      - run: SCPM_AOT_DIR="$HOME/.cache/scpm/aot" cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4
+      - run: SCPK_AOT_DIR="$HOME/.cache/scpk/aot" cargo nextest run --no-fail-fast --partition count:${{ matrix.shard }}/4

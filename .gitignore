@@ -1,6 +1,6 @@
 /target
 **/target/
-.scpm/
+.scpk/
 .bsp/
 .metals/
 .idea/

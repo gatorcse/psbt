@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Synchronizes (or verifies with --check / --check-schemas) generated reference
- * sections in docs/ against ../schema/*.json and the compiled scpm binary's --help output.
+ * sections in docs/ against ../schema/*.json and the compiled scpk binary's --help output.
  */
 import fs from 'node:fs'
 import path from 'node:path'
@@ -20,7 +20,7 @@ const SCHEMAS_ONLY = args.has('--schemas-only') || args.has('--check-schemas')
 /** Keys accepted by the JSON schema but currently rejected at load time. */
 const PLANNED_KEYS = {
   workspace: {
-    scpm: { type: 'warning', label: 'Planned (Phase 3)' },
+    scpk: { type: 'warning', label: 'Planned (Phase 3)' },
     versioning: { type: 'warning', label: 'Planned (Phase 4)' },
     'policy.minimumReleaseAge': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.minimumReleaseAgeExclude': { type: 'warning', label: 'Planned (Phase 3)' },
@@ -183,11 +183,11 @@ function renderSchemaSections() {
   }
 }
 
-function findScpmBinary() {
+function findScpkBinary() {
   const candidates = [
-    process.env.SCPM_BIN ? path.resolve(process.env.SCPM_BIN) : null,
-    path.join(REPO_ROOT, 'target/debug/scpm'),
-    path.join(REPO_ROOT, 'target/release/scpm'),
+    process.env.SCPK_BIN ? path.resolve(process.env.SCPK_BIN) : null,
+    path.join(REPO_ROOT, 'target/debug/scpk'),
+    path.join(REPO_ROOT, 'target/release/scpk'),
   ].filter(Boolean)
   for (const bin of candidates) {
     if (fs.existsSync(bin)) return bin
@@ -195,7 +195,7 @@ function findScpmBinary() {
   return null
 }
 
-function runScpmHelp(bin, cmdArgs) {
+function runScpkHelp(bin, cmdArgs) {
   return execFileSync(bin, [...cmdArgs, '--help'], {
     cwd: REPO_ROOT,
     encoding: 'utf8',
@@ -261,12 +261,12 @@ const CLI_PAGES = [
 ]
 
 function renderCliSections(bin) {
-  const rootHelp = runScpmHelp(bin, [])
+  const rootHelp = runScpkHelp(bin, [])
   const subcommands = parseRootSubcommands(rootHelp)
   const indexTable = [
     '| Command | Summary |',
     '|---|---|',
-    ...subcommands.map((c) => `| [\`scpm ${c.name}\`](/cli/${c.name}) | ${escapeMdCell(c.desc)} |`),
+    ...subcommands.map((c) => `| [\`scpk ${c.name}\`](/cli/${c.name}) | ${escapeMdCell(c.desc)} |`),
   ].join('\n')
 
   const updates = {
@@ -278,8 +278,8 @@ function renderCliSections(bin) {
 
   for (const page of CLI_PAGES) {
     const blocks = page.calls.map((cmdArgs) => {
-      const heading = page.calls.length > 1 ? `### \`scpm ${cmdArgs.join(' ')} --help\`\n\n` : ''
-      const out = runScpmHelp(bin, cmdArgs)
+      const heading = page.calls.length > 1 ? `### \`scpk ${cmdArgs.join(' ')} --help\`\n\n` : ''
+      const out = runScpkHelp(bin, cmdArgs)
       return `${heading}\`\`\`text\n${out}\n\`\`\``
     })
     updates[page.file] = {
@@ -316,9 +316,9 @@ function main() {
   const updatesByFile = renderSchemaSections()
 
   if (!SCHEMAS_ONLY) {
-    const bin = findScpmBinary()
+    const bin = findScpkBinary()
     if (!bin) {
-      console.error('error: scpm binary not found (checked SCPM_BIN, target/debug/scpm, target/release/scpm). Build with `cargo build -p scpm` or run with --schemas-only / --check-schemas.')
+      console.error('error: scpk binary not found (checked SCPK_BIN, target/debug/scpk, target/release/scpk). Build with `cargo build -p scpk` or run with --schemas-only / --check-schemas.')
       process.exit(2)
     }
     const cliUpdates = renderCliSections(bin)

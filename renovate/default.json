@@ -1,13 +1,13 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "Shareable Renovate preset for scpm workspaces (scpm.yaml and scpm-workspace.yaml)",
+  "description": "Shareable Renovate preset for scpk workspaces (scpk.yaml and scpk-workspace.yaml)",
   "customManagers": [
     {
       "customType": "jsonata",
       "fileFormat": "yaml",
       "managerFilePatterns": [
-        "/(^|/)scpm\\.yaml$/",
-        "/(^|/)scpm-workspace\\.yaml$/"
+        "/(^|/)scpk\\.yaml$/",
+        "/(^|/)scpk-workspace\\.yaml$/"
       ],
       "datasourceTemplate": "maven",
       "matchStrings": [

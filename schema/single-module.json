@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "scpm single-module project",
-  "description": "A single-module project's `scpm.yaml`: the module's keys and the workspace's, except `modules`.",
+  "title": "scpk single-module project",
+  "description": "A single-module project's `scpk.yaml`: the module's keys and the workspace's, except `modules`.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -301,8 +301,8 @@
         "type": "string"
       }
     },
-    "scpm": {
-      "description": "Pinned scpm version.",
+    "scpk": {
+      "description": "Pinned scpk version.",
       "anyOf": [
         {
           "$ref": "#/$defs/Ver"
@@ -330,7 +330,7 @@
       }
     },
     "testDependencies": {
-      "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
+      "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpk convert testkit` is recommended).",
       "type": "object",
       "properties": {
         "bundles": {
@@ -517,7 +517,7 @@
           }
         },
         "natives": {
-          "description": "System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`),\nreplacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole\ninherited map); systems not listed get no native jar, and `{}`\nturns the mapping off.",
+          "description": "System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`),\nreplacing scpk's built-in mapping for it (and, in a preset or variant overlay, the whole\ninherited map); systems not listed get no native jar, and `{}`\nturns the mapping off.",
           "type": [
             "object",
             "null"
@@ -561,7 +561,7 @@
       ]
     },
     "GeneratorDef": {
-      "description": "Declarative out-of-process code or resource generator (`scpm.yaml` `generators:`).",
+      "description": "Declarative out-of-process code or resource generator (`scpk.yaml` `generators:`).",
       "type": "object",
       "properties": {
         "args": {
@@ -618,7 +618,7 @@
           ]
         },
         "perVariant": {
-          "description": "Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module\n(`.scpm/gen/<module>/<gen>/`).",
+          "description": "Run once per variant (`.scpk/gen/<module>/@<variant>/<gen>/`) instead of once per module\n(`.scpk/gen/<module>/<gen>/`).",
           "type": [
             "boolean",
             "null"
@@ -636,7 +636,7 @@
           ]
         },
         "tool": {
-          "description": "Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`).\nMutually exclusive with `run`.",
+          "description": "Locked Maven/Coursier JVM tool to execute (pinned in `scpk-lock.yaml` `boot:`).\nMutually exclusive with `run`.",
           "anyOf": [
             {
               "$ref": "#/$defs/ToolDef"
@@ -689,7 +689,7 @@
           ]
         },
         "nativeClassifiers": {
-          "description": "Native mappings for modules that arrive only transitively: each replaces scpm's built-in\nmapping for its module (`natives: {}` turns it off). Direct dependencies use `natives:`.",
+          "description": "Native mappings for modules that arrive only transitively: each replaces scpk's built-in\nmapping for its module (`natives: {}` turns it off). Direct dependencies use `natives:`.",
           "type": [
             "array",
             "null"
@@ -699,7 +699,7 @@
           }
         },
         "systems": {
-          "description": "The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every\nclasspath is locked for; each machine uses its own. Unset: scpm's default set, which the\nlock's header then records.",
+          "description": "The systems (OS and CPU architecture pairs, e.g. `linux-x86_64`, `macos-aarch64`) every\nclasspath is locked for; each machine uses its own. Unset: scpk's default set, which the\nlock's header then records.",
           "type": [
             "array",
             "null"
@@ -713,8 +713,8 @@
       "additionalProperties": false
     },
     "ModuleFile": {
-      "title": "scpm module",
-      "description": "`scpm.yaml`: one module. Also the shape of presets and of `variants` overrides.",
+      "title": "scpk module",
+      "description": "`scpk.yaml`: one module. Also the shape of presets and of `variants` overrides.",
       "type": "object",
       "properties": {
         "$schema": {
@@ -931,7 +931,7 @@
           }
         },
         "testDependencies": {
-          "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
+          "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpk convert testkit` is recommended).",
           "type": "object",
           "properties": {
             "bundles": {
@@ -1052,7 +1052,7 @@
       "type": "object",
       "properties": {
         "primary": {
-          "description": "The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
+          "description": "The variant `scpk ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
           "type": [
             "string",
             "null"
@@ -1387,7 +1387,7 @@
       "type": "object",
       "properties": {
         "idea": {
-          "description": "Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
+          "description": "Regenerate the IntelliJ project files (`scpk ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpk generated them before.",
           "type": [
             "boolean",
             "null"
@@ -1401,14 +1401,14 @@
           ]
         },
         "primary": {
-          "description": "The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
+          "description": "The variant `scpk ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
           "type": [
             "string",
             "null"
           ]
         },
         "semanticdb": {
-          "description": "Compile Scala sources with SemanticDB output (in each classes directory, under\n`META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename,\nimplementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they\nshare build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked\n`semanticdb-scalac` compiler plugin.",
+          "description": "Compile Scala sources with SemanticDB output (in each classes directory, under\n`META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename,\nimplementations and code lenses. `scpk compile` and `scpk bsp` both apply it, so they\nshare build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked\n`semanticdb-scalac` compiler plugin.",
           "type": [
             "boolean",
             "null"
@@ -1418,7 +1418,7 @@
       "additionalProperties": false
     },
     "TestWorkingDir": {
-      "description": "Working directory for forked test JVMs (`scpm test`, BSP, and IDE runners).",
+      "description": "Working directory for forked test JVMs (`scpk test`, BSP, and IDE runners).",
       "oneOf": [
         {
           "description": "Run tests with the module's directory as the working directory (default).",
@@ -1433,7 +1433,7 @@
       ]
     },
     "ToolDef": {
-      "description": "Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpm-lock.yaml` `boot:`).",
+      "description": "Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpk-lock.yaml` `boot:`).",
       "type": "object",
       "properties": {
         "classifier": {
@@ -1524,7 +1524,7 @@
       ]
     },
     "VersionConflictPolicy": {
-      "description": "How `scpm` handles evictions that violate an artifact's `info.versionScheme`.",
+      "description": "How `scpk` handles evictions that violate an artifact's `info.versionScheme`.",
       "oneOf": [
         {
           "description": "Fail the lock or update when an eviction violates `info.versionScheme` (default).",
@@ -1593,11 +1593,11 @@
       "additionalProperties": false
     },
     "WorkspaceIde": {
-      "description": "`ide` in the workspace file: which IDE files a non-frozen `scpm install` regenerates.",
+      "description": "`ide` in the workspace file: which IDE files a non-frozen `scpk install` regenerates.",
       "type": "object",
       "properties": {
         "idea": {
-          "description": "Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpm generated them before.",
+          "description": "Regenerate the IntelliJ project files (`scpk ide idea`) after every non-frozen install.\nWithout it, they are regenerated only when scpk generated them before.",
           "type": [
             "boolean",
             "null"
@@ -1611,7 +1611,7 @@
           ]
         },
         "semanticdb": {
-          "description": "Compile Scala sources with SemanticDB output (in each classes directory, under\n`META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename,\nimplementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they\nshare build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked\n`semanticdb-scalac` compiler plugin.",
+          "description": "Compile Scala sources with SemanticDB output (in each classes directory, under\n`META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename,\nimplementations and code lenses. `scpk compile` and `scpk bsp` both apply it, so they\nshare build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked\n`semanticdb-scalac` compiler plugin.",
           "type": [
             "boolean",
             "null"
