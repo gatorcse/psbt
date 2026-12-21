@@ -10,3 +10,6 @@ pub mod install;
 pub mod machine;
 pub mod repo;
 pub mod resolver;
+
+#[cfg(feature = "lock-graphs")]
+pub mod lock_graph;
