@@ -11,35 +11,36 @@ A fast, package-manager-first workspace tool for Scala
 Usage: scpk [OPTIONS] <COMMAND>
 
 Commands:
-  init       Start a single-module project (or with --workspace, a workspace with one app module), or add a module to the workspace around DIR. Never overwrites a file; needs no network
-  convert    Convert a project to another layout
-  import     Import an existing project from another build tool
-  ls         List modules and their variants
-  config     Print the resolved configuration of modules or variants
-  graph      Print the module graph
-  install    Lock stale variants and restore every locked artifact into the coursier cache
-  compile    Compile modules (and what they depend on). Unchanged variants are skipped without a JVM
-  test       Compile and run tests (forked JVM per variant; JUnit XML in .scpk/out/<id>/test-reports). Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root)
-  ci         What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build
-  run        Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would
-  console    Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s)
-  daemon     Manage the shared compile daemon
-  mcp        Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm)
-  bsp        Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpk.json`; `scpk ide bsp` writes that file)
-  why        Explain why an artifact is on the classpath (`org::name`, `org:name_3` or `name`)
-  classpath  Print a variant's classpath (installs first if the lockfile is stale)
-  schema     Print the JSON Schema of a configuration file
-  ide        Set up IDE integration (Metals v2, BSP, or native IntelliJ `.idea/` files). A non-frozen `scpk install` keeps generated files up to date
-  doctor     Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health
-  worktree   Manage git worktrees with copy-on-write seeding of `.scpk/out/` build outputs
-  add        Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
-  remove     Remove dependencies from module manifests and update the lockfile
-  eject      Replace direct catalog references with exact module-local pins
-  update     Update exact dependency versions within `versionScheme` compatibility bounds and re-lock
-  deps       List dependency declarations and any current locked selections offline
-  outdated   Check configured dependencies for newer compatible and latest versions
-  dedupe     Collapse divergent dependency versions across workspace declarations and evicted dependencies
-  help       Print this message or the help of the given subcommand(s)
+  init        Start a single-module project (or with --workspace, a workspace with one app module), or add a module to the workspace around DIR. Never overwrites a file; needs no network
+  convert     Convert a project to another layout
+  import      Import an existing project from another build tool
+  ls          List modules and their variants
+  config      Print the resolved configuration of modules or variants
+  graph       Print the module graph
+  install     Lock stale variants and restore every locked artifact into the coursier cache
+  compile     Compile modules (and what they depend on). Unchanged variants are skipped without a JVM
+  test        Compile and run tests (forked JVM per variant; JUnit XML in .scpk/out/<id>/test-reports). Tests run with the module directory as their working directory by default (`testWorkingDir: workspace` uses the workspace root)
+  ci          What CI runs: a frozen install (a missing or stale lock is an error), then compile every selected variant with its test sources and run its tests. Covers the whole workspace unless `-F` narrows it. Needs only a JDK when the lock is up to date: no `cs`. Compiles on a worker of its own, never the shared daemon, so nothing outlives the build
+  run         Compile a module and run its main class with the remaining arguments. The program runs in the current directory (not the module's, and not `-C`'s), like `java` would
+  console     Compile a module and start an interactive Scala REPL on its classpath. The REPL runs in the current directory (not the module's, and not `-C`'s)
+  daemon      Manage the shared compile daemon
+  mcp         Serve the Model Context Protocol on stdio for agents (keeps a compile worker warm)
+  bsp         Serve the Build Server Protocol on stdio, for IntelliJ, Metals v1 and other BSP clients (they start it through `.bsp/scpk.json`; `scpk ide bsp` writes that file)
+  why         Explain why an artifact is on the classpath (`org::name`, `org:name_3` or `name`)
+  classpath   Print a variant's classpath (installs first if the lockfile is stale)
+  schema      Print the JSON Schema of a configuration file
+  ide         Set up IDE integration (Metals v2, BSP, or native IntelliJ `.idea/` files). A non-frozen `scpk install` keeps generated files up to date
+  doctor      Check JDKs, Leyden AOT availability, caches, daemons, credentials, and workspace health
+  worktree    Manage git worktrees with copy-on-write seeding of `.scpk/out/` build outputs
+  add         Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
+  remove      Remove dependencies from module manifests and update the lockfile
+  eject       Replace direct catalog references with exact module-local pins
+  update      Update exact dependency versions within `versionScheme` compatibility bounds and re-lock
+  deps        List dependency declarations and any current locked selections offline
+  candidates  List compatible releases for every consumer of one editable dependency
+  outdated    Check configured dependencies for newer compatible and latest versions
+  dedupe      Collapse divergent dependency versions across workspace declarations and evicted dependencies
+  help        Print this message or the help of the given subcommand(s)
 
 Options:
   -C, --dir <DIR>          Run as if started in this directory
@@ -82,6 +83,7 @@ Options:
 | [`scpk eject`](/cli/eject) | Replace direct catalog references with exact module-local pins |
 | [`scpk update`](/cli/update) | Update exact dependency versions within `versionScheme` compatibility bounds and re-lock |
 | [`scpk deps`](/cli/deps) | List dependency declarations and any current locked selections offline |
+| [`scpk candidates`](/cli/candidates) | List compatible releases for every consumer of one editable dependency |
 | [`scpk outdated`](/cli/outdated) | Check configured dependencies for newer compatible and latest versions |
 | [`scpk dedupe`](/cli/dedupe) | Collapse divergent dependency versions across workspace declarations and evicted dependencies |
 <!-- END:CLI:command-table -->
@@ -102,6 +104,7 @@ Use the release tag matching your scpk executable. In the [development schema di
 | Document | Schema under `schema/api` |
 | --- | --- |
 | [Dependency inventory](/cli/deps), including `--locked` | `deps/v1.json` |
+| [Owner candidates](/cli/candidates) | `candidates/v1.json` |
 | [Available upgrades](/cli/outdated) | `outdated/v1.json` |
 | [Update preview or result](/cli/update) | `update/v1.json` |
 | Input to `update --batch` | `update-batch/v1.json` |

@@ -8,6 +8,8 @@ Each JSON suggestion has the same version owner `id` as [`scpk deps`](/cli/deps)
 
 The [v1 JSON contract](/cli/#versioned-json-contracts) reports only owners with suggestions. For a shared pin, `compatible` reflects the intersection of available versions and compatibility rules across consumers. The reported scheme is the one that limited selection. Treat missing `compatible` as no automatic upgrade, even if `latest` is present.
 
+For a bot that may ignore a suggested release, use [`scpk candidates`](/cli/candidates) with the owner ID to list all compatible upgrades.
+
 ## Examples
 
 ```bash

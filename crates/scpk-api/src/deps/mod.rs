@@ -6,6 +6,7 @@
 //! validates the new manifests, but skips lockfile updates and IDE generation.
 
 mod add;
+mod candidates;
 mod convert;
 mod dedupe;
 mod eject;
@@ -18,6 +19,7 @@ mod transaction;
 mod update;
 
 pub use add::{AddChange, AddOptions, AddReport, add};
+pub use candidates::{CandidateReport, candidates};
 pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
 pub use eject::{EjectChange, EjectOptions, EjectReport, eject};
 pub use inventory::{Consumer, Declaration, Inventory, Resolution, SelectedArtifact, inventory};

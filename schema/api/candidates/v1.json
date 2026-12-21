@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CandidateReport",
+  "type": "object",
+  "properties": {
+    "candidates": {
+      "description": "Compatible upgrades common to all consumers, newest Maven version first.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Candidate"
+      }
+    },
+    "coord": {
+      "type": "string"
+    },
+    "current": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "modules": {
+      "description": "Compatibility of each required concrete Maven module at the current pin.",
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/Scheme"
+      }
+    },
+    "ok": {
+      "type": "boolean",
+      "const": true
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "const": 1,
+      "minimum": 0
+    }
+  },
+  "required": [
+    "ok",
+    "schemaVersion",
+    "id",
+    "coord",
+    "current",
+    "modules",
+    "candidates"
+  ],
+  "$defs": {
+    "Candidate": {
+      "type": "object",
+      "properties": {
+        "releasedAt": {
+          "description": "UTC RFC 3339, newest publication across all consumers. Null when unknown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "releasedAt"
+      ]
+    },
+    "Scheme": {
+      "type": "object",
+      "properties": {
+        "schemeSource": {
+          "type": "string"
+        },
+        "versionScheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "versionScheme",
+        "schemeSource"
+      ]
+    },
+    "VersionScheme": {
+      "type": "string",
+      "enum": [
+        "early-semver",
+        "semver-spec",
+        "pvp",
+        "strict",
+        "always"
+      ]
+    }
+  }
+}

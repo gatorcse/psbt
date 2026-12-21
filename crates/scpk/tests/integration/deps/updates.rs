@@ -263,3 +263,89 @@ fn published_default_means_pvp_even_with_a_flag() {
     assert_eq!(change["versionScheme"], "pvp");
     assert_eq!(change["to"], "1.0.1");
 }
+
+#[test]
+fn candidates_apply_all_consumer_rules_and_support_guarded_fallback() {
+    let mut repo = Repo::default();
+    for suffix in ["2.13", "3"] {
+        for v in ["1.2.0", "1.3.0", "1.4.0", "1.5.0", "1.6.0-RC1", "2.0.0"] {
+            repo.module(
+                &format!("org.fix:lib_{suffix}:{v}"),
+                &[],
+                Some(if suffix == "3" { "early-semver" } else { "always" }),
+            );
+        }
+    }
+    repo.module("org.fix:lib_3:1.7.0", &[], None);
+    let (server, ws, cache) = project(
+        repo,
+        "scala: [2.13.16, 3.3.4]\ndependencies:\n  org.fix::lib: 1.2.0\ntestDependencies:\n  org.fix::lib: 2.0.0\n",
+    );
+    let cli = |args: &[&str]| run(ws.path(), cache.path(), args);
+    let inv = cli(&["deps"]);
+    let ids = inv["dependencies"].as_array().unwrap();
+    let owner = |pin: &str| ids.iter().find(|d| d["current"] == pin).unwrap()["id"].as_str().unwrap();
+    let id = owner("1.2.0");
+    let report = cli(&["candidates", id]);
+    crate::support::cli_contract("candidates/v1.json").validate(&report).unwrap();
+    assert_eq!(report["modules"]["org.fix:lib_3"]["versionScheme"], "early-semver");
+    assert_eq!(report["modules"]["org.fix:lib_2.13"]["versionScheme"], "always");
+    assert_eq!(
+        report["candidates"],
+        json!([
+            {"version":"1.5.0","releasedAt":null},
+            {"version":"1.4.0","releasedAt":null},
+            {"version":"1.3.0","releasedAt":null}
+        ])
+    );
+    assert_eq!(server.count("/maven/org/fix/lib_3/1.5.0/lib_3-1.5.0.pom"), 0);
+    assert_eq!(cli(&["candidates", id, "--pre"])["candidates"][0]["version"], "1.6.0-RC1");
+    assert_eq!(cli(&["candidates", owner("2.0.0")])["candidates"], json!([]));
+    for args in [vec!["candidates", "missing"], vec!["candidates", id, "-F", "app"]] {
+        scpk_cmd(ws.path(), cache.path()).args(args).assert().code(2);
+    }
+    // The adapter has independent age evidence (in days) for each artifact.
+    // The Scala 3 release is still cooling down and the next version is ignored.
+    let eligible = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|c| {
+            let v = c["version"].as_str().unwrap();
+            let age = if v == "1.5.0" { [10, 1] } else { [30, 28] };
+            (v != "1.4.0" && age.into_iter().all(|days| days >= 7)).then_some(v)
+        })
+        .unwrap();
+    assert_eq!(eligible, "1.3.0");
+    let args = ["update", "--id", id, "--from", "1.2.0", "--to", eligible, "--no-install"];
+    let updated = cli(&args);
+    assert_eq!(updated["changes"][0]["to"], eligible);
+    assert_eq!(
+        cli(&["deps"])["dependencies"].as_array().unwrap().iter().filter(|d| d["current"] == "2.0.0").count(),
+        1
+    );
+    scpk_cmd(ws.path(), cache.path()).args(args).assert().failure();
+}
+
+#[test]
+fn candidates_fail_closed_when_compatibility_or_metadata_is_unavailable() {
+    for unsupported in [false, true] {
+        let mut repo = Repo::default();
+        repo.module("org.fix:lib:1.0.0", &[], Some("unknown-scheme")).module("org.fix:lib:2.0.0", &[], None);
+        if !unsupported {
+            repo.files.insert("/maven/org/fix/lib/maven-metadata.xml".to_owned(), b"<broken".to_vec());
+        }
+        let (_server, ws, cache) = project(repo, "scala: none\ndependencies: {org.fix:lib: 1.0.0}\n");
+        let deps = run(ws.path(), cache.path(), &["deps"]);
+        let id = deps["dependencies"][0]["id"].as_str().unwrap();
+        let out = scpk_cmd(ws.path(), cache.path()).args(["--json", "candidates", id]).assert().code(1);
+        let body: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        crate::support::cli_contract("error/v1.json").validate(&body).unwrap();
+        assert!(
+            body["error"]["message"].as_str().unwrap().contains(if unsupported { "compatibility" } else { "metadata" }),
+            "{body}"
+        );
+        assert!(!body.to_string().contains("127.0.0.1"));
+        assert!(!ws.path().join("scpk-lock.yaml").exists());
+    }
+}

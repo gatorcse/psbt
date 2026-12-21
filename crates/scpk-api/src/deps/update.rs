@@ -81,7 +81,7 @@ enum Request {
     Pin(String),
 }
 
-fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
+pub(super) fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
     match spec {
         VersionSpec::Exact { version }
             if !version.is_empty()

@@ -219,6 +219,16 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Eject(args) => deps::eject(&start, cli.filter, cli.json, args),
         Command::Update(args) => deps::update(&start, cli.filter, cli.json, args),
         Command::Deps { locked } => deps::inventory(&start, &cli.filter, cli.json, locked),
+        Command::Candidates { id, pre } => {
+            reject_filter(&cli.filter, "candidates")?;
+            let report = scpk_api::deps::candidates(&start, &id, pre)?;
+            if cli.json {
+                render::print_json(&report)?;
+            } else {
+                render::print_candidates(&report)?;
+            }
+            Ok(())
+        }
         Command::Outdated { dependencies, pre, scheme } => {
             deps::outdated(&start, cli.filter, cli.json, dependencies, pre, scheme)
         }

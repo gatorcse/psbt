@@ -131,6 +131,25 @@ pub struct CandidateVersions {
     pub latest: Option<String>,
 }
 
+/// Newer same-flavor releases following the default prerelease policy.
+pub fn upgrades<'a>(
+    versions: &'a [String],
+    current: &str,
+    include_prerelease: bool,
+) -> impl Iterator<Item = (MavenVersion, &'a String)> {
+    let cur_mv = MavenVersion::parse(current);
+    let allow_pre = include_prerelease || is_prerelease(current);
+    let cur_flavor = flavor_suffix(current);
+
+    versions.iter().filter_map(move |v| {
+        if (!allow_pre && is_prerelease(v)) || cur_flavor != flavor_suffix(v) {
+            return None;
+        }
+        let mv = MavenVersion::parse(v);
+        (mv > cur_mv).then_some((mv, v))
+    })
+}
+
 /// Chooses the best `compatible` and `latest` candidate versions from `versions` for `current`.
 pub fn pick_candidates(
     versions: &[String],
@@ -138,24 +157,10 @@ pub fn pick_candidates(
     scheme: VersionScheme,
     include_prerelease: bool,
 ) -> CandidateVersions {
-    let cur_mv = MavenVersion::parse(current);
-    let allow_pre = include_prerelease || is_prerelease(current);
-    let cur_flavor = flavor_suffix(current);
-
     let mut compatible: Option<(MavenVersion, &String)> = None;
     let mut latest: Option<(MavenVersion, &String)> = None;
 
-    for v in versions {
-        if !allow_pre && is_prerelease(v) {
-            continue;
-        }
-        if cur_flavor != flavor_suffix(v) {
-            continue;
-        }
-        let mv = MavenVersion::parse(v);
-        if mv <= cur_mv {
-            continue;
-        }
+    for (mv, v) in upgrades(versions, current, include_prerelease) {
         if latest.as_ref().is_none_or(|(best, _)| mv > *best) {
             latest = Some((mv.clone(), v));
         }
