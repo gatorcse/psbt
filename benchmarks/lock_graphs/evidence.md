@@ -8,9 +8,11 @@ figure covered sorted roots and a subset of edge data. Today's installs still wr
 ## Reproduce
 
 From the repository root, build the CLI and measurement example. The regular CLI
-build leaves the `lock-graphs` feature off. The example and tests opt in.
+build leaves the `lock-graphs` feature off. The example and workspace tests opt in.
+When testing `scpm-resolve` alone, include the feature explicitly.
 
 ```sh
+mise exec -- cargo nextest run -p scpm-resolve --features lock-graphs
 mise exec -- cargo build --release -p scpm --bin scpm --example lock_graphs
 python3 -B benchmarks/lock_graphs/measure.py target/release
 ```
