@@ -23,6 +23,8 @@ pub struct CandidateReport {
     pub modules: BTreeMap<String, Scheme>,
     /// Compatible upgrades common to all consumers, newest Maven version first.
     pub candidates: Vec<Candidate>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -49,14 +51,15 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
     let ctx = MetadataContext { resolver: ResolverContext::new(machine, &repos, &cache), cancel: None };
     // Do not expose raw repository failures (URLs, credentials or machine paths).
     let mut metadata = Metadata::new(&ws, &ctx, None, false);
-    let common = metadata.versions(group).map_err(|e| diagnostic(e, "version metadata"))?;
+    let common = metadata.versions_with_context(group, |module, err| diagnostic(err, "version metadata", module))?;
     let mut modules = BTreeMap::new();
     for module in &group.maven_modules {
         if !metadata.has_versions(module) {
             return Err(DepsError::Command(format!("no version metadata available for {module}")));
         }
-        let scheme =
-            metadata.scheme(module, &group.current, &mut Vec::new()).map_err(|e| diagnostic(e, "compatibility"))?;
+        let scheme = metadata
+            .scheme(module, &group.current, &mut Vec::new())
+            .map_err(|e| diagnostic(e, "compatibility", module))?;
         modules.insert(module.clone(), scheme);
     }
     let mut eligible: Vec<_> = version_scheme::upgrades(&common, &group.current, pre)
@@ -78,12 +81,13 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
         current: group.current.clone(),
         modules,
         candidates,
+        warnings: ws.warnings,
     })
 }
 
 // Only rewrite resolver diagnostics that can contain repository URLs or paths.
 // Preserve the error variant, especially configuration and cancellation errors.
-fn diagnostic(mut error: DepsError, operation: &str) -> DepsError {
+fn diagnostic(mut error: DepsError, operation: &str, module: &str) -> DepsError {
     use scpk_resolve::resolver::ResolverError;
     match &mut error {
         DepsError::Install(crate::InstallError::Install(engine)) => {
@@ -92,11 +96,12 @@ fn diagnostic(mut error: DepsError, operation: &str) -> DepsError {
                     ResolverError::Setup(msg) => (msg, "check repository configuration"),
                     ResolverError::Failed(msg) => (msg, "check repository access, credentials and metadata"),
                 };
-                *message = format!("could not verify {operation}. {hint}");
+                *message = format!("could not verify {operation} for {module}. {hint}");
             }
         }
         DepsError::Command(message) => {
-            *message = format!("could not verify {operation}. Check the current POM and its info.versionScheme");
+            *message =
+                format!("could not verify {operation} for {module}. Check the current POM and its info.versionScheme");
         }
         _ => {}
     }

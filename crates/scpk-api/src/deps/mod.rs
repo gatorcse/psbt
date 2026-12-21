@@ -428,6 +428,7 @@ pub(super) fn fetch_common_versions<'a>(
     ctx: &MetadataContext<'_>,
     maven_modules: impl IntoIterator<Item = &'a String>,
     versions_cache: &mut HashMap<String, Vec<String>>,
+    on_failure: impl Fn(&str, DepsError) -> DepsError,
 ) -> Result<Vec<String>, DepsError> {
     let mut common: Option<Vec<String>> = None;
     for mm in maven_modules {
@@ -438,7 +439,7 @@ pub(super) fn fetch_common_versions<'a>(
                 let fetched = ctx
                     .resolver
                     .list_versions_with_refresh(mm, true)
-                    .map_err(|e| DepsError::from(InstallError::from(e)))?;
+                    .map_err(|e| on_failure(mm, DepsError::from(InstallError::from(e))))?;
                 versions_cache.insert(mm.clone(), fetched.clone());
                 fetched
             }

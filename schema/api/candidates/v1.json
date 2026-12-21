@@ -35,6 +35,12 @@
       "format": "uint32",
       "const": 1,
       "minimum": 0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
     }
   },
   "required": [

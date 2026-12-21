@@ -345,6 +345,7 @@ fn candidates_fail_closed_when_compatibility_or_metadata_is_unavailable() {
             body["error"]["message"].as_str().unwrap().contains(if unsupported { "compatibility" } else { "metadata" }),
             "{body}"
         );
+        assert!(body["error"]["message"].as_str().unwrap().contains("org.fix:lib"));
         assert!(!body.to_string().contains("127.0.0.1"));
         assert!(!ws.path().join("scpk-lock.yaml").exists());
     }

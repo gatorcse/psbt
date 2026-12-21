@@ -224,6 +224,17 @@ pub(super) fn inventory(start: &Path, filter: &[String], json: bool, locked: boo
     Ok(())
 }
 
+pub(super) fn candidates(start: &Path, filter: &[String], json: bool, id: &str, pre: bool) -> Result<(), Failure> {
+    super::reject_filter(filter, "candidates")?;
+    let report = scpk_api::deps::candidates(start, id, pre)?;
+    if json {
+        render::print_json(&report)?;
+    } else {
+        render::print_candidates(&report)?;
+    }
+    Ok(())
+}
+
 pub(super) fn outdated(
     start: &Path,
     filter: Vec<String>,
