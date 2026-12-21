@@ -9,7 +9,13 @@ description: >-
 
 # scpm Dev Loop
 
-Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier` for `crates/scpm/tests/integration/install.rs` Coursier-cache interop tests, `sbt` 2, `shellcheck`, `jactionlint`, `cargo-nextest`, `node` 26, `aube`, `cargo-about`). Prefer `mise trust --worktrees` once per repo so all worktrees trust `mise.toml`, with `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise ...` as fallback in untrusted or sandboxed worktrees.
+Run `mise status` in a new worktree to inspect the selected tools, skipped configs and lockfile offline. Set `MISE_PROMPT=0` in unattended shells so missing trust fails immediately.
+
+Tools are declared in `mise.toml` and resolved in `mise.lock` (Rust with `rustfmt`, `clippy`, and `mr_boxington = true`, `mr-boxington`, Java 25, `coursier` for `crates/scpm/tests/integration/install.rs` Coursier-cache interop tests, `sbt` 2, `shellcheck`, `arbitre`, `cargo-nextest`, `node` 26, `aube`, `cargo-about`). Prefer `mise trust --worktrees` once per repo so all worktrees trust `mise.toml`, with `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise ...` as fallback in untrusted or sandboxed worktrees.
+
+## Tool updates
+- Run `mise lock` after editing tool pins, or `mise lock --bump` to refresh floating versions. Check `mise lock --check` and include the lockfile in the change.
+- Preview the optional tool and GitHub Actions update groups with `MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run`. Keep Rust in sync with `rust-toolchain.toml` and cargo-about with both workflow pins.
 
 ## Commands
 - **`mise run` tasks (defined in `mise.toml`):**
@@ -18,7 +24,7 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - `mise run docs-check`: builds `scpm` (`cargo build -p scpm`) and runs `node docs/scripts/sync-reference.mjs --check`.
   - `mise run worker`: rebuilds JVM helper JARs in `worker/` (`sbt --server -batch package`).
   - `mise run schemas`: regenerates all four JSON schemas (`workspace`, `module`, `single-module`, `user-config`).
-  - `mise run lint-ci`: runs `jactionlint && shellcheck scripts/*.sh`.
+  - `mise run lint-ci`: runs `arbitre && shellcheck scripts/*.sh`.
 - **Pre-push details & test runner rules:**
   - `mise run test` (`cargo nextest run --no-fail-fast --status-level pass`) matches CI; `--status-level pass` ensures per-test pass counts and summaries print in non-TTY/background task logs; each test runs in its own process; `.config/nextest.toml` caps JVM-spawning suites `bsp::`, `compile::`, `deps::`, `ide::`, `import::`, `install::`, `resolver::`, `worktree::` in the `jvm` test-group at `max-threads = 6` while keeping fast pure-Rust tests `lib`, `cli::`, `fetch::`, `test_cache::`, `fixture_lock::` at full CPU parallelism.
   - Do **not** run raw `cargo test --no-fail-fast` for the full suite: `cargo test` ignores `.config/nextest.toml`'s `jvm` concurrency cap (`max-threads = 6`) and spawns simultaneous JVMs across all cores. Only if `nextest` is unavailable, pass `cargo test --no-fail-fast -- --test-threads=4`.
@@ -28,7 +34,7 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
   - All integration tests live in the single consolidated `integration` binary (`crates/scpm/tests/integration/main.rs`). During iteration, run only the relevant slice — e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass` or `cargo nextest run --lib --status-level pass` — and avoid re-running the full 251-test integration suite after docs, comment, or help-doc tweaks when no runtime logic changed.
   - To inspect stdout/stderr or `"skipping:"` lines on a targeted run, pass `--no-capture` or `--success-output final` to `cargo nextest run` (e.g. `cargo nextest run -E 'test(/^compile::/)' --status-level pass --success-output final`) rather than re-running the full suite under `cargo test -- --nocapture`.
   - `node docs/scripts/sync-reference.mjs --check` looks for `target/debug/scpm` (or `SCPM_BIN`), so use `mise run docs-check` (or run after `nextest` / `cargo build -p scpm`) rather than `--schemas-only` when CLI help text changed.
-- **Workflows & scripts:** Run `mise run lint-ci` (`jactionlint` checks `.github/workflows` from anywhere in the repo, plus `shellcheck scripts/*.sh`) before pushing changes to them.
+- **Workflows & scripts:** Run `mise run lint-ci` (`arbitre` checks `.github/workflows` from anywhere in the repo, plus `shellcheck scripts/*.sh`) before pushing changes to them.
 - **Timing claims:** Measure startup / cold vs. warm timings with `hyperfine`, not a single `time` invocation.
 
 ## Shared Test Cache (`SCPM_TEST_CACHE_DIR`)
@@ -51,14 +57,14 @@ Tools are pinned in `mise.toml` (Rust with `rustfmt`, `clippy`, and `mr_boxingto
 
 ## Cross-Worktree Rust Caching (`mr-boxington` / `mbx`)
 - `mr-boxington` (`mbx`) is configured project-scoped in `mise.toml` (`rust = { ..., mr_boxington = true }` and a pinned `mr-boxington` version):
-  - With `mise >= 2026.9.2` (enforced via `min_version` in `mise.toml`), `mise exec -- cargo ...` and plain `cargo` in an activated `mise` shell or shims automatically route through `mbx` (no manual `mbx setup` or `RUSTC_WRAPPER` needed).
+  - With `mise >= 2026.12.13` (enforced via `min_version` in `mise.toml`), `mise exec -- cargo ...` and plain `cargo` in an activated `mise` shell or shims automatically route through `mbx` (no manual `mbx setup` or `RUSTC_WRAPPER` needed).
   - Uses APFS reflinks on macOS for cross-worktree `target/` reuse with automatic LRU garbage collection and a cross-worktree build permit pool (no persistent daemon).
   - Preserves Rust incremental compilation — do **not** set `RUSTC_WRAPPER=sccache` alongside `mbx` so incremental builds stay enabled.
   - Compatible with `scpm`'s `checkout_ancestors` binary/checkout lookup and `.gitignore` (`/target` ignores symlinks).
   - Set `MBX_DISABLE=1` to bypass `mbx`; for a truly uncached diagnostic build, also point `CARGO_TARGET_DIR` at a fresh directory (e.g. `CARGO_TARGET_DIR=/tmp/scpm-uncached MBX_DISABLE=1 cargo ...`) so Cargo does not reuse previously restored artifacts in `target/`.
   - CI (`.github/workflows/ci.yml`) installs `mr-boxington` via `jdx/mise-action` and caches via `jdx/mr-boxington-action`.
   - In sandboxed environments, if `MISE_TRUSTED_CONFIG_PATHS=$PWD/mise.toml mise exec -- ...` fails with `Operation not permitted` writing mise trust state, set `MISE_STATE_DIR=/tmp/mise-state` (still never run `mise trust`).
-  - If `mbx[gc]` logs that free disk space is below `gc.min_free_size` (45 GiB default) and repeatedly evicts shared cache objects (causing unexpected full rebuilds), free disk space (`git worktree prune`, stale caches/targets) or lower `gc.min_free_size` in user `mbx` config.
+  - If `mbx[gc]` logs that free disk space is below `gc.min_free_size` (based on disk size) and repeatedly evicts shared cache objects (causing unexpected full rebuilds), preview evictions with `mbx gc --dry-run`. Free disk space or adjust `gc.min_free_size` in the user config.
 
 ## JSON Schemas
 After changing config structs in `crates/scpm-model/src/config.rs`, regenerate all four schemas (`mise run schemas`) or `committed_schemas_are_up_to_date` in `crates/scpm/tests/integration/cli.rs` will fail:

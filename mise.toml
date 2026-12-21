@@ -1,17 +1,25 @@
-min_version = "2026.9.2"
+min_version = "2026.12.13"
 
 [tools]
-rust = { version = "1.100.0", components = "rustfmt,clippy", mr_boxington = true }
-mr-boxington = "2.0.0"
+rust = { version = "1.100.1", components = "rustfmt,clippy", mr_boxington = true }
+mr-boxington = "2.4.0"
 java = "25"
 coursier = "2.1.27"
 sbt = "2.0.11"
 shellcheck = "0.11.0"
-jactionlint = "2.7.1"
+arbitre = "3.1.0"
 "aqua:nextest-rs/nextest/cargo-nextest" = "latest"
 node = "26"
 aube = "latest"
 "github:EmbarkStudios/cargo-about" = "0.9.3"
+
+# Opt in with MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run.
+# Rust and cargo-about have coordinated pins in other files.
+[upgrade_prs.groups.tools]
+tools = ["java", "node", "aube", "aqua:nextest-rs/nextest/cargo-nextest"]
+
+[upgrade_prs.groups.actions]
+github-actions = ["*"]
 
 [tasks.fmt-check]
 description = "Check Rust formatting"
@@ -69,4 +77,4 @@ cargo run -q -p scpm-api --example api_schemas
 
 [tasks.lint-ci]
 description = "Lint GitHub workflows and shell scripts"
-run = "jactionlint && shellcheck scripts/*.sh"
+run = "arbitre && shellcheck scripts/*.sh"
