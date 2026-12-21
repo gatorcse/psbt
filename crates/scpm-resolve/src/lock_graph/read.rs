@@ -174,14 +174,25 @@ impl Index {
     }
 
     pub(crate) fn retain(&self, names: impl Iterator<Item = String>) -> std::result::Result<Captures, LockError> {
-        let mut captures = Captures::new();
+        // Only expand groups that survive the edit, once per group. Validate
+        // each system once even when many classpaths share the same evidence.
+        let mut retained = BTreeMap::<usize, BTreeMap<&str, Vec<&str>>>::new();
         for name in names {
-            let systems = self.locations.get(&name).ok_or(Error::Invalid("missing retained context"))?;
-            let retained = systems
-                .iter()
-                .map(|(sys, &index)| Ok((sys.clone(), self.fetch(index, sys)?)))
-                .collect::<Result<_>>()?;
-            captures.insert(name, retained);
+            let (name, systems) =
+                self.locations.get_key_value(&name).ok_or(Error::Invalid("missing retained context"))?;
+            for (system, &index) in systems {
+                retained.entry(index).or_default().entry(system).or_default().push(name);
+            }
+        }
+        let mut captures = Captures::new();
+        for (index, systems) in retained {
+            let expanded = self.doc.groups[index].graph.expand(&self.doc, &mut BTreeSet::new())?;
+            for (system, names) in systems {
+                let fetch = expanded.validate(&self.doc.environments[system])?;
+                for name in names {
+                    captures.entry(name.to_owned()).or_default().insert(system.to_owned(), fetch.clone());
+                }
+            }
         }
         Ok(captures)
     }

@@ -1148,7 +1148,9 @@ fn install_moving(
 
     let mut graphs = Index::read(&previous)?;
     let (lock, resolve_ms) = resolve_and_build_lock(&mut graphs, &env, &plan, &mut msgs)?;
-    if !matches!(opts.restore, RestoreSystems::MetadataOnly(_)) {
+    // A system outside the lock can use common classpaths, but only a live
+    // query can explain them there. Never borrow another system's graph.
+    if !matches!(&opts.restore, RestoreSystems::MetadataOnly(system) if lock.systems.contains(system)) {
         graphs = None;
     }
     let RestoreOutcome { projection, outside_note, lock_stamp, lockfile_written, fetch, notices, fetch_ms } =

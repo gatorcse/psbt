@@ -471,6 +471,26 @@ fn v2_migration_and_offline_why_respect_locked_systems() {
 }
 
 #[test]
+fn v2_why_can_query_a_projectable_unlocked_system_only_in_live_mode() {
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    fs::write(dir.join("scpm.yaml"), format!(
+        "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\ndependencies:\n  org.fix:app: '1.0'\n",
+        server.url("/maven")
+    )).unwrap();
+    let cmd = || scpm(dir, cache.path());
+    let args = ["--json", "why", "base", "--system", "macos-x86_64"];
+    cmd().arg("install").assert().success();
+    let live = cmd().args(args).assert().success();
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let outside = cmd().args(args).assert().success();
+    assert_eq!(outside.get_output().stdout, live.get_output().stdout);
+    cmd().args(args).arg("--offline").assert().failure();
+}
+
+#[test]
 fn v2_partial_refresh_matches_clean_install_and_prunes_removed_contexts() {
     let server = fixture();
     let ws = tempfile::tempdir().unwrap();

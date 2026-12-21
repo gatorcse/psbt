@@ -1,6 +1,6 @@
 # `scpm why`
 
-Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`). With a v2 lock, scpm reads paths from the locked test runtime graph. For v1, it asks `rustier` to reconstruct them and may need Maven metadata.
+Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`). For a system recorded in a v2 lock, scpm reads paths from the locked test runtime graph. For v1 or a system outside the lock that can use the common classpath, it asks `rustier` to reconstruct them and may need Maven metadata.
 
 Use `--offline` to require a current [v2 lock](../guide/lockfile.md#offline-dependency-explanations). This skips installation, downloads and resolution, even when the cache is empty.
 
