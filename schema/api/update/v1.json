@@ -1,0 +1,243 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UpdateReport",
+  "type": "object",
+  "properties": {
+    "changes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/UpdateChange"
+      }
+    },
+    "dryRun": {
+      "type": "boolean"
+    },
+    "install": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/InstallSummary"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ok": {
+      "type": "boolean",
+      "const": true
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "const": 1,
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "schemaVersion",
+    "dryRun",
+    "changes"
+  ],
+  "$defs": {
+    "FetchReport": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "downloaded": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "present": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "repaired": {
+          "description": "Cached files that failed `--verify` and were downloaded again.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "verified": {
+          "description": "Cached files re-hashed with `--verify`.",
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "present",
+        "downloaded",
+        "bytes",
+        "verified",
+        "repaired"
+      ]
+    },
+    "InstallSummary": {
+      "type": "object",
+      "properties": {
+        "bootRelocked": {
+          "description": "Boot entries that were (re-)resolved.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "fetch": {
+          "$ref": "#/$defs/FetchReport"
+        },
+        "fetchMs": {
+          "type": "integer",
+          "format": "uint128",
+          "minimum": 0
+        },
+        "lockfileWritten": {
+          "type": "boolean"
+        },
+        "notes": {
+          "description": "Information for `scpm install`'s summary, such as a host system outside the lock's\nsystem set (design §5.4). Commands that install first don't print these.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "notices": {
+          "description": "Settings of other tools (Maven `settings.xml`, …) that touch the repositories this run\ncontacted and that scpm ignored (design §5.9).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "relocked": {
+          "description": "Variants that were (re-)resolved.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "removed": {
+          "description": "Variants dropped from the lock because they no longer exist.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "resolveMs": {
+          "type": "integer",
+          "format": "uint128",
+          "minimum": 0
+        },
+        "upToDate": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "relocked",
+        "bootRelocked",
+        "removed",
+        "upToDate",
+        "lockfileWritten",
+        "fetch",
+        "warnings",
+        "resolveMs",
+        "fetchMs"
+      ]
+    },
+    "UpdateChange": {
+      "type": "object",
+      "properties": {
+        "bundles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "coord": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "from": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "schemeSource": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "versionScheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "file",
+        "path",
+        "variants",
+        "source",
+        "coord",
+        "from",
+        "to",
+        "versionScheme",
+        "schemeSource"
+      ]
+    },
+    "VersionScheme": {
+      "type": "string",
+      "enum": [
+        "early-semver",
+        "semver-spec",
+        "pvp",
+        "strict",
+        "always"
+      ]
+    }
+  }
+}

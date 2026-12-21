@@ -6,6 +6,8 @@ Like [update](/cli/update#compatibility), scpm prefers the current POM's `info.v
 
 Each JSON suggestion has the same version owner `id` as [`scpm deps`](/cli/deps). Multiple scopes can report the same ID. Pass it and the expected current version to [`scpm update`](/cli/update#targeted-updates) to change only that owner.
 
+The [v1 JSON contract](/cli/#versioned-json-contracts) reports only owners with suggestions. For a shared pin, `compatible` reflects the intersection of available versions and compatibility rules across consumers. The reported scheme is the one that limited selection. Treat missing `compatible` as no automatic upgrade, even if `latest` is present.
+
 ## Examples
 
 ```bash

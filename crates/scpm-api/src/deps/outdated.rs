@@ -23,7 +23,7 @@ pub struct OutdatedOptions {
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OutdatedEntry {
     pub id: String,
@@ -45,10 +45,13 @@ pub struct OutdatedEntry {
     pub scheme: Scheme,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct OutdatedReport {
+    #[schemars(extend("const" = true))]
     pub ok: bool,
+    #[schemars(extend("const" = 1))]
+    pub schema_version: u32,
     pub outdated: Vec<OutdatedEntry>,
     pub checked: usize,
     pub up_to_date: usize,
@@ -70,7 +73,14 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
             .map(|coord| super::ownership::managed_warning(coord)),
     );
     if groups.is_empty() {
-        return Ok(OutdatedReport { ok: true, outdated: Vec::new(), checked: 0, up_to_date: 0, warnings });
+        return Ok(OutdatedReport {
+            ok: true,
+            schema_version: 1,
+            outdated: Vec::new(),
+            checked: 0,
+            up_to_date: 0,
+            warnings,
+        });
     }
 
     let (repos, machine) = install::repositories(&ws)?;
@@ -111,5 +121,5 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
         }
     }
 
-    Ok(OutdatedReport { ok: true, outdated: outdated_list, checked, up_to_date, warnings })
+    Ok(OutdatedReport { ok: true, schema_version: 1, outdated: outdated_list, checked, up_to_date, warnings })
 }

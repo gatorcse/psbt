@@ -1,5 +1,8 @@
 //! Versioned CLI contracts for clients of the project-selected scpm executable.
-use crate::{CommandError, deps::Inventory};
+use crate::{
+    CommandError,
+    deps::{Inventory, OutdatedReport, TargetedPin, UpdateReport},
+};
 use schemars::{JsonSchema, Schema, generate::SchemaSettings, transform::RecursiveTransform};
 use serde::Serialize;
 
@@ -36,6 +39,16 @@ fn output<T: JsonSchema>() -> Schema {
 }
 
 /// Paths relative to schema/api. Versions advance independently by contract.
-pub fn schemas() -> [(&'static str, Schema); 2] {
-    [("deps/v1.json", output::<Inventory>()), ("error/v1.json", output::<ErrorResponse>())]
+pub fn schemas() -> [(&'static str, Schema); 5] {
+    // Batch v1 has no envelope. Its version lives in the path; the CLI
+    // rejects empty batches before resolving any requests.
+    let mut batch = schemars::schema_for!(Vec<TargetedPin>);
+    batch.insert("minItems".into(), 1.into());
+    [
+        ("deps/v1.json", output::<Inventory>()),
+        ("error/v1.json", output::<ErrorResponse>()),
+        ("outdated/v1.json", output::<OutdatedReport>()),
+        ("update/v1.json", output::<UpdateReport>()),
+        ("update-batch/v1.json", batch),
+    ]
 }

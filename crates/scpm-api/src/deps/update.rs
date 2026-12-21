@@ -21,7 +21,7 @@ use super::scheme::{Metadata, Scheme};
 use super::{DepsError, EditPlan, MetadataContext, ParsedDepArg, matches_dep, parse_dep_arg};
 
 /// An exact update guarded by the version that the caller reviewed.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TargetedPin {
     pub id: String,
@@ -43,7 +43,7 @@ pub struct UpdateOptions {
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateChange {
     pub id: String,
@@ -60,10 +60,13 @@ pub struct UpdateChange {
     pub scheme: Scheme,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateReport {
+    #[schemars(extend("const" = true))]
     pub ok: bool,
+    #[schemars(extend("const" = 1))]
+    pub schema_version: u32,
     pub dry_run: bool,
     pub changes: Vec<UpdateChange>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -274,7 +277,14 @@ fn finish_update(
 ) -> Result<UpdateReport, DepsError> {
     plan.verify_versions(ws, &changes)?;
     if changes.is_empty() || opts.dry_run {
-        return Ok(UpdateReport { ok: true, dry_run: opts.dry_run, changes, install: None, warnings });
+        return Ok(UpdateReport {
+            ok: true,
+            schema_version: 1,
+            dry_run: opts.dry_run,
+            changes,
+            install: None,
+            warnings,
+        });
     }
     let committed = plan.commit_versions(ws, opts.no_install, opts.cancel.as_deref(), &changes)?;
     let mut commit_warnings = committed.warnings;
@@ -283,7 +293,14 @@ fn finish_update(
             commit_warnings.insert(0, w);
         }
     }
-    Ok(UpdateReport { ok: true, dry_run: false, changes, install: committed.install, warnings: commit_warnings })
+    Ok(UpdateReport {
+        ok: true,
+        schema_version: 1,
+        dry_run: false,
+        changes,
+        install: committed.install,
+        warnings: commit_warnings,
+    })
 }
 
 pub(super) fn apply_version_update(

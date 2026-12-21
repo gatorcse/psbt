@@ -116,7 +116,7 @@ pub struct Installed {
     pub lock_stamp: Option<(SystemTime, u64)>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallSummary {
     /// Variants that were (re-)resolved.
