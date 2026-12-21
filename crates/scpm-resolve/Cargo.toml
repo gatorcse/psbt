@@ -19,7 +19,7 @@ dirs.workspace = true
 futures-util.workspace = true
 indexmap.workspace = true
 reqwest.workspace = true
-rustier.workspace = true
+rustier = { workspace = true, features = ["lock"] }
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true

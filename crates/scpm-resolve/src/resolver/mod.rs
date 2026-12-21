@@ -16,6 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use rustier::cache::{HostThrottle, SystemClock};
+pub use rustier::lock as evidence;
 use serde::{Deserialize, Serialize};
 
 use crate::machine::Machine;
@@ -91,6 +92,16 @@ impl Resolution {
 }
 
 pub type ResolveOutcome = (Resolution, Vec<EvictionInfo>);
+
+/// One request's usual classpath and evictions plus evidence captured before merging systems.
+/// Publication positions include optional omissions and duplicates. They are not indexes
+/// into the merged classpath. Node and selection IDs are local to each system's graph.
+#[derive(Debug, PartialEq)]
+pub struct CapturedResolution {
+    pub resolution: Resolution,
+    pub evictions: Vec<EvictionInfo>,
+    pub evidence: BTreeMap<String, evidence::LockedFetch>,
+}
 
 /// A resolved artifact, in classpath order.
 #[derive(Debug, Clone, PartialEq)]
@@ -372,6 +383,29 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
     ) -> Result<Vec<Result<ResolveOutcome, String>>, ResolverError> {
+        let results = self.resolve_batch(requests, systems, jdk, engine::Capture::Skip)?;
+        Ok(results.into_iter().map(|r| r.map(|c| (c.resolution, c.evictions))).collect())
+    }
+
+    /// Like [`Self::resolve_detailed`], but capture each system's graph and ordered publication
+    /// outcomes from the very same fetch. A capture failure fails that request as a whole.
+    /// No additional resolution, digest verification or lockfile write is performed.
+    pub fn resolve_with_evidence(
+        &self,
+        requests: &[&ResolveRequest],
+        systems: &[String],
+        jdk: &str,
+    ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
+        self.resolve_batch(requests, systems, jdk, engine::Capture::Fetch)
+    }
+
+    fn resolve_batch(
+        &self,
+        requests: &[&ResolveRequest],
+        systems: &[String],
+        jdk: &str,
+        capture: engine::Capture,
+    ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
         let shared = Resolver::shared();
         let results = shared.runtime.block_on(engine::resolve_raw(
             &self.spec(false),
@@ -379,8 +413,12 @@ impl<'a> ResolverContext<'a> {
             requests,
             systems,
             jdk,
+            capture,
         ))?;
-        Ok(results.into_iter().map(engine::RequestResult::into_resolution).collect())
+        Ok(results
+            .into_iter()
+            .map(|r| r.map_err(|e| e.describe()).and_then(engine::RequestResult::into_resolution))
+            .collect())
     }
 
     /// Resolves every request concurrently.
