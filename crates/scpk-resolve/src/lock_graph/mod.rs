@@ -1,8 +1,10 @@
 //! Version 2 locks retain independent Rustier fetches and share common path records.
 //! Only v1 classpaths and artifact digests drive restore. Graphs explain their origin.
+mod inventory;
 mod read;
 mod records;
 
+pub use inventory::{InventoryGraph, inventory};
 pub use read::{Index, decode, decode_for_lock};
 use records::{Definition, Files, Request};
 use rustier::lock::{Environment, LockedFetch};

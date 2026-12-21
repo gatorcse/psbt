@@ -35,6 +35,14 @@ When current, `resolution.variants` gives the selected variants' ordered [classp
 
 A classpath list can contain artifact keys, workspace module references or objects with `artifact` and `systems`. Plain entries apply to every system in `resolution.systems`. A classpath with different orders uses a `bySystem` map of lists. Order does not imply a dependency edge.
 
+### Following dependency paths
+
+A current [v2 lock](/guide/lockfile#offline-dependency-explanations) adds `resolution.graphs`. A missing field means that topology is unavailable. Each graph serves one or more `contexts`, each naming a selected `variant`, a `classpath` (`compile`, `runtime`, `test-compile`, `test-runtime` or `plugins`) and the applicable `systems`. Boot closures stay private.
+
+`roots` and each node’s `children` are zero-based indices into that graph’s `nodes`. A node’s `artifact` points into `resolution.artifacts` when an unambiguous publication exists. A null value can represent a POM-only dependency. Native sibling files are still on the classpath. They do not imply a dependency edge.
+
+Follow indices within one graph at a time. Guard against cycles and keep repeated occurrences of one artifact distinct because their exclusions can differ.
+
 ## Reference
 
 <!-- BEGIN:CLI:deps -->

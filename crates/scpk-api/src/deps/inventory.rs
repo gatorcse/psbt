@@ -76,6 +76,9 @@ pub enum Resolution {
         systems: Vec<String>,
         variants: BTreeMap<String, VariantLock>,
         artifacts: BTreeMap<String, SelectedArtifact>,
+        /// Available only with lockfile v2. Boot contexts are excluded.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        graphs: Option<Vec<scpk_resolve::lock_graph::InventoryGraph>>,
     },
 }
 
@@ -139,7 +142,7 @@ fn resolution(ws: &workspace::Workspace, graph: &Graph, selected: &BTreeSet<Stri
     if !install::variant_inputs_current(ws, graph, &lock)? {
         return Ok(Resolution::Stale);
     }
-    scpk_resolve::lock_graph::Index::read(&lock).map_err(InstallError::from)?;
+    let graphs = scpk_resolve::lock_graph::inventory(&lock, selected).map_err(InstallError::from)?;
     lock.variants.retain(|id, _| selected.contains(id));
     let mut artifacts = BTreeMap::new();
     for key in lock.variants.values().flat_map(VariantLock::classpaths).flat_map(|cp| cp.artifact_keys()) {
@@ -159,5 +162,5 @@ fn resolution(ws: &workspace::Workspace, graph: &Graph, selected: &BTreeSet<Stri
             },
         );
     }
-    Ok(Resolution::Current { systems: lock.systems, variants: lock.variants, artifacts })
+    Ok(Resolution::Current { systems: lock.systems, variants: lock.variants, artifacts, graphs })
 }

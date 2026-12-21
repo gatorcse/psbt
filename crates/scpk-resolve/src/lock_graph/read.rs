@@ -117,6 +117,14 @@ impl From<Error> for LockError {
 
 impl Index {
     pub fn read(lock: &Lockfile) -> std::result::Result<Option<Self>, LockError> {
+        Self::inspect(lock, |_, _, _, _| {})
+    }
+
+    // Let inventory project the validated groups without decoding them a second time.
+    pub(super) fn inspect(
+        lock: &Lockfile,
+        mut inspect: impl FnMut(usize, &str, &str, &LockedFetch),
+    ) -> std::result::Result<Option<Self>, LockError> {
         let Some(value) = lock.graphs.as_deref() else { return Ok(None) };
         let mut doc: Fragment =
             serde_yaml_ng::with::singleton_map_recursive::deserialize(value.clone()).map_err(Error::from)?;
@@ -145,6 +153,7 @@ impl Index {
         visit(&doc, |index, name, system, fetch| {
             let cp = expected.get(name).ok_or(Error::Invalid("unknown graph context"))?;
             check_classpath(cp, system, fetch)?;
+            inspect(index, name, system, fetch);
             locations.entry(name.to_owned()).or_default().insert(system.to_owned(), index);
             Ok(())
         })?;
@@ -199,23 +208,8 @@ impl Index {
 }
 
 fn check_classpath(cp: &Classpath, system: &str, fetch: &LockedFetch) -> Result<()> {
-    let selected = fetch.resolution().selections();
     let mut seen = BTreeSet::new();
-    let keys = fetch
-        .publications()
-        .iter()
-        .filter(|p| p.outcome == rustier::lock::Outcome::Found)
-        .map(|p| {
-            let s = &selected[p.selection.0];
-            crate::resolver::maven::key(
-                &s.module.organization,
-                &s.module.name,
-                &s.version,
-                Some(&p.publication.classifier),
-                &p.publication.extension,
-            )
-        })
-        .filter(|k| seen.insert(k.clone()));
+    let keys = super::inventory::publications(fetch).map(|(_, key)| key).filter(|k| seen.insert(k.clone()));
     let locked = cp.project(system).into_iter().filter_map(|entry| match entry {
         ClasspathEntry::Artifact(key) => Some(key),
         _ => None,
