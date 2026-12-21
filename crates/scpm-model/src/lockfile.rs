@@ -41,7 +41,7 @@ pub struct Lockfile {
     pub artifacts: BTreeMap<String, ArtifactLock>,
     /// Shared Rustier evidence. scpm-resolve owns validation and reconstruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub graphs: Option<serde_yaml_ng::Value>,
+    pub graphs: Option<std::sync::Arc<serde_yaml_ng::Value>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -429,7 +429,7 @@ impl Lockfile {
                 if lock.lockfile_version != version {
                     return Err(LockError::Version(lock.lockfile_version));
                 }
-                match (version, &lock.graphs) {
+                match (version, lock.graphs.as_deref()) {
                     (LOCKFILE_VERSION, None) => {}
                     (GRAPH_LOCK_VERSION, Some(serde_yaml_ng::Value::Mapping(_))) => {}
                     _ => return Err(LockError::Graphs("expected a graphs mapping only in lockfileVersion 2".into())),
@@ -485,6 +485,8 @@ impl Lockfile {
             return None;
         }
         let mut lock = self.clone();
+        // Only the universal lock can carry evidence for other systems.
+        lock.graphs = None;
         let project = |c: &mut Classpath| *c = Classpath::plain(c.project(system));
         lock.boot.values_mut().for_each(project);
         for v in lock.variants.values_mut() {

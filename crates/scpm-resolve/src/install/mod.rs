@@ -52,6 +52,8 @@ pub(crate) const ZINC_VERSION: &str = "2.1.0";
 pub struct InstallOptions {
     /// Require dependency graph evidence and migrate legacy locks when writes are allowed.
     pub lock_graphs: bool,
+    /// Validate existing evidence even when no graph is read or rewritten (explicit install).
+    pub validate_graphs: bool,
     /// Fail instead of re-locking stale variants (the default when `CI=true`).
     pub frozen: bool,
     /// Re-hash cached files against the lock and re-download any that don't match.
@@ -75,6 +77,7 @@ impl InstallOptions {
     pub fn with_boot_specs(boot_specs: Vec<BootSpec>) -> Self {
         Self {
             lock_graphs: false,
+            validate_graphs: false,
             frozen: false,
             verify: false,
             restore: RestoreSystems::default(),
@@ -873,7 +876,7 @@ fn resolve_and_build_lock(
     msgs: &mut InstallMessages,
 ) -> Result<(Lockfile, u128), InstallError> {
     let started = Instant::now();
-    let capture = env.opts.lock_graphs || index.is_some();
+    let capture = env.opts.lock_graphs || env.previous.graphs.is_some();
     let mut lock = Lockfile {
         lockfile_version: if capture { GRAPH_LOCK_VERSION } else { LOCKFILE_VERSION },
         graphs: None,
@@ -999,6 +1002,11 @@ fn resolve_and_build_lock(
         retained.extend(
             lock.boot.keys().filter(|name| !boot_requests.contains_key(*name)).map(|name| lock_graph::boot(name)),
         );
+        // A removal or a changed header can force repacking without resolving
+        // any requests. Validate the previous evidence before reusing it.
+        if index.is_none() {
+            *index = Index::read(env.previous)?;
+        }
         let mut captures = match index.as_ref() {
             Some(previous) => previous.retain(retained.into_iter())?,
             None => lock_graph::Captures::new(),
@@ -1017,7 +1025,9 @@ fn resolve_and_build_lock(
             captures.insert(name, results[req].evidence.clone());
         }
         let yaml = lock_graph::encode_for_lock(&captures, &lock).map_err(LockError::from)?;
-        lock.graphs = Some(serde_yaml_ng::from_str(&yaml).map_err(|e| LockError::Graphs(e.to_string()))?);
+        let value: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(&yaml).map_err(|e| LockError::Graphs(e.to_string()))?;
+        lock.graphs = Some(value.into());
         *index = Index::read(&lock)?;
     }
     Ok((lock, started.elapsed().as_millis()))
@@ -1045,7 +1055,9 @@ fn write_and_restore(
         push_unique(&mut msgs.warnings, w);
     }
 
-    let lockfile_written = if env.opts.frozen {
+    // A no-op v2 build only consumes classpaths. Keep the original evidence
+    // bytes untouched without parsing or reserializing the graph records.
+    let lockfile_written = if env.opts.frozen || (lock.graphs.is_some() && lock == *env.previous) {
         false
     } else if let Some(slot) = written_lock {
         *slot = lock.write_tracking(&env.ws.root)?;
@@ -1146,7 +1158,13 @@ fn install_moving(
     };
     let plan = find_stale(&env, systems_note, moved, &mut msgs)?;
 
-    let mut graphs = Index::read(&previous)?;
+    // Implicit installs on the build path need no explanations. Materialize
+    // the index for graph queries, explicit checks and incremental writes only.
+    let read_graphs = plan.relocks
+        || opts.lock_graphs
+        || opts.validate_graphs
+        || matches!(opts.restore, RestoreSystems::MetadataOnly(_));
+    let mut graphs = if read_graphs { Index::read(&previous)? } else { None };
     let (lock, resolve_ms) = resolve_and_build_lock(&mut graphs, &env, &plan, &mut msgs)?;
     // A system outside the lock can use common classpaths, but only a live
     // query can explain them there. Never borrow another system's graph.

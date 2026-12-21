@@ -117,7 +117,7 @@ impl From<Error> for LockError {
 
 impl Index {
     pub fn read(lock: &Lockfile) -> std::result::Result<Option<Self>, LockError> {
-        let Some(value) = &lock.graphs else { return Ok(None) };
+        let Some(value) = lock.graphs.as_deref() else { return Ok(None) };
         let mut doc: Fragment =
             serde_yaml_ng::with::singleton_map_recursive::deserialize(value.clone()).map_err(Error::from)?;
         prepare(&mut doc, Some(lock))?;

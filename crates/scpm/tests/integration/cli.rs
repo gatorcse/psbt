@@ -2147,6 +2147,14 @@ fn doctor_reports_workspace_outside_and_warnings() {
             "lockfileVersion: 1\nsystems: [linux-x86_64]\ndefaultSystems: 1\njdk: '25'\nvariants: {}\nboot: {}\n",
         ),
     ]);
+    let broken_graphs = workspace(&[
+        ("scpm.yaml", "name: app\nscala: none\n"),
+        ("scpm-lock.yaml", "lockfileVersion: 2\nsystems: [linux-x86_64]\njdk: '25'\ngraphs: {format: 1}\n"),
+    ]);
+    let broken = doctor_json(broken_graphs.path(), false);
+    let check = broken["checks"].as_array().unwrap().iter().find(|c| c["id"] == "lockfile").unwrap();
+    assert_eq!(check["status"], "error");
+    assert!(check["help"].as_str().unwrap().contains("restore a valid v2 lock"));
     let report = doctor_json(healthy.path(), true);
     assert_eq!(report["ok"], true, "{report:#}");
     assert_eq!(report["summary"]["errors"], 0, "{report:#}");

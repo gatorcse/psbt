@@ -10,7 +10,7 @@ use scpm_fs::fs_util;
 use scpm_jvm::aot::{self, AotAvailability};
 use scpm_jvm::jdk;
 use scpm_jvm::worker;
-use scpm_model::lockfile::Lockfile;
+use scpm_model::lockfile::{LockError, Lockfile};
 use scpm_model::workspace;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -408,11 +408,21 @@ fn check_workspace(start: &Path, checks: &mut Vec<Check>) {
         );
     }
 
-    match Lockfile::read(&ws.root) {
+    let lock = Lockfile::read(&ws.root).and_then(|lock| {
+        if let Some(lock) = &lock {
+            scpm_resolve::lock_graph::Index::read(lock)?;
+        }
+        Ok(lock)
+    });
+    match lock {
         Ok(Some(_)) => checks.push(Check::ok("lockfile", "workspace", "scpm-lock.yaml is readable")),
         Ok(None) => checks.push(
             Check::warn("lockfile", "workspace", "scpm-lock.yaml not found")
                 .with_help("run `scpm install` to generate the lockfile"),
+        ),
+        Err(e @ LockError::Graphs(_)) => checks.push(
+            Check::error("lockfile", "workspace", e.to_string())
+                .with_help("restore a valid v2 lock from version control and run `scpm install`"),
         ),
         Err(e) => checks.push(
             Check::error("lockfile", "workspace", e.to_string())

@@ -27,7 +27,7 @@ Run the install once outside CI and commit `scpm-lock.yaml`. Migration resolves 
 
 Version 2 shares matching paths across variants, classpaths and systems. It preserves differences such as exclusions, BOM-managed versions and evictions. In three sample Scala workspaces the lock grew by about 55–68%. A very small lock can grow proportionally more.
 
-With a current v2 lock, `scpm why --offline` needs only the workspace files and the lock, even with an empty cache. Use `--system` to select another locked system. The command fails if the graph is missing, invalid or stale. If a v2 lock has a merge conflict, restore a valid copy and run `scpm install` after resolving the manifest changes.
+With a current v2 lock, `scpm why --offline` needs only the workspace files and the lock, even with an empty cache. Use `--system` to select another locked system. The command fails if the graph is missing, invalid or stale. Explicit installs and `scpm doctor` validate the saved graphs. An unchanged build can use the classpaths without expanding the graphs. If a v2 lock has a merge conflict, restore a valid copy and run `scpm install` after resolving the manifest changes.
 
 ## Universal multi-system locking
 
