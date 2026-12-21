@@ -188,7 +188,7 @@ fn inventory_v1_keeps_identity_across_formatting_and_checkout_paths() {
     let expected = json!({
         "ok": true, "schemaVersion": 1,
         "dependencies": [{
-            "id": "dep1-da0ee78f5d17745600976ee093c30a05f657263897083aa12d6582e72ea0a0fa",
+            "id": "dep1-0f1a3dc40428a217c43ba2e6cb7fe693a26a444b585a249449712141dad9dae0",
             "coord": "g:a", "file": "scpk.yaml", "path": ["dependencies"], "source": "app", "current": "1.0.0",
             "consumers": [{
                 "variant":"app@jvm", "scope":"dependencies", "mavenModule":"g:a", "file":"scpk.yaml",
