@@ -445,7 +445,10 @@ pub(super) fn fetch_common_versions<'a>(
         };
         common = Some(match common {
             None => list,
-            Some(prev) => prev.into_iter().filter(|v| list.contains(v)).collect(),
+            Some(prev) => {
+                let available: std::collections::HashSet<_> = list.into_iter().collect();
+                prev.into_iter().filter(|v| available.contains(v)).collect()
+            }
         });
     }
     Ok(common.unwrap_or_default())

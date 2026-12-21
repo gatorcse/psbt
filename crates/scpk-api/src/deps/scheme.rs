@@ -127,6 +127,10 @@ impl<'a> Metadata<'a> {
         Ok(scheme)
     }
 
+    pub fn has_versions(&self, module: &str) -> bool {
+        self.versions.get(module).is_some_and(|versions| !versions.is_empty())
+    }
+
     pub fn versions(&mut self, group: &DepGroup) -> Result<Vec<String>, DepsError> {
         fetch_common_versions(self.ctx, &group.maven_modules, &mut self.versions)
     }

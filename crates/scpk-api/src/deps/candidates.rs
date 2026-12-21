@@ -37,24 +37,26 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
     let ws = workspace::load(start)?;
     Graph::build(&ws)?;
     let selected = ws.variants().map(|v| v.id.clone()).collect();
-    let group = collect_dep_groups(&ws, &selected, &[])
-        .into_iter()
-        .find(|g| g.target.id(&g.coord) == id)
+    let groups = collect_dep_groups(&ws, &selected, &[]);
+    let by_id = super::ownership::declaration_indices(&groups)?;
+    let index = by_id
+        .get(id)
         .ok_or_else(|| DepsError::Usage("unknown dependency owner. Refresh the ID with `scpk deps --json`".into()))?;
+    let group = &groups[*index];
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
     let ctx = MetadataContext { resolver: ResolverContext::new(machine, &repos, &cache), cancel: None };
     // Do not expose raw repository failures (URLs, credentials or machine paths).
     let mut metadata = Metadata::new(&ws, &ctx, None, false);
-    let common = metadata.versions(&group).map_err(|_| {
-        DepsError::Command(format!("could not read version metadata for all consumers of {}", group.coord))
-    })?;
+    let common = metadata.versions(group).map_err(|e| diagnostic(e, "version metadata"))?;
     let mut modules = BTreeMap::new();
     for module in &group.maven_modules {
-        let scheme = metadata.scheme(module, &group.current, &mut Vec::new()).map_err(|_| {
-            DepsError::Command(format!("could not verify compatibility for {module} at the current pin"))
-        })?;
+        if !metadata.has_versions(module) {
+            return Err(DepsError::Command(format!("no version metadata available for {module}")));
+        }
+        let scheme =
+            metadata.scheme(module, &group.current, &mut Vec::new()).map_err(|e| diagnostic(e, "compatibility"))?;
         modules.insert(module.clone(), scheme);
     }
     let mut eligible: Vec<_> = version_scheme::upgrades(&common, &group.current, pre)
@@ -73,8 +75,30 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
         schema_version: 1,
         id: id.to_owned(),
         coord: group.coord.to_string(),
-        current: group.current,
+        current: group.current.clone(),
         modules,
         candidates,
     })
+}
+
+// Only rewrite resolver diagnostics that can contain repository URLs or paths.
+// Preserve the error variant, especially configuration and cancellation errors.
+fn diagnostic(mut error: DepsError, operation: &str) -> DepsError {
+    use scpk_resolve::resolver::ResolverError;
+    match &mut error {
+        DepsError::Install(crate::InstallError::Install(engine)) => {
+            if let install::InstallError::Resolver(resolver) = engine.as_mut() {
+                let (message, hint) = match resolver {
+                    ResolverError::Setup(msg) => (msg, "check repository configuration"),
+                    ResolverError::Failed(msg) => (msg, "check repository access, credentials and metadata"),
+                };
+                *message = format!("could not verify {operation}. {hint}");
+            }
+        }
+        DepsError::Command(message) => {
+            *message = format!("could not verify {operation}. Check the current POM and its info.versionScheme");
+        }
+        _ => {}
+    }
+    error
 }

@@ -10,7 +10,7 @@ The command queries repository metadata for every Maven module sharing that pin,
 
 `modules` gives each current POM's compatibility rule and its source. `candidates` contains exact newer versions listed for every module and compatible under every rule. They are ordered newest first by Maven version, with ties sorted by spelling. As with `outdated`, prereleases require `--pre` unless the pin is already a prerelease. JDK and Android flavors stay separate.
 
-An empty array means there is no common eligible version. Failed lookups or unavailable compatibility evidence produce an error. The query checks version lists and current POMs without downloading every candidate. Verify the selected files by applying a [guarded update](/cli/update#targeted-updates) in an isolated checkout using `id` and `current`.
+An empty array means there is no common eligible version. Missing version listings, failed lookups or unavailable compatibility evidence produce an error. The query checks version lists and current POMs without downloading every candidate. Verify the selected files by applying a [guarded update](/cli/update#targeted-updates) in an isolated checkout using `id` and `current`.
 
 `releasedAt` is null when the release time is unknown. The current resolver supplies no per-release dates. Clients enforcing a cooldown should skip undated candidates unless they have independent evidence for every module. Use the newest date among those modules.
 
