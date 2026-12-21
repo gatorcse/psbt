@@ -186,6 +186,18 @@ pub(super) fn collect_dep_groups(ws: &Workspace, selected: &BTreeSet<String>, de
     map.into_values().filter(|g| !g.scopes.is_empty()).collect()
 }
 
+/// Use the same ambiguity check for discovery and guarded writes.
+pub(super) fn declaration_indices(groups: &[DepGroup]) -> Result<BTreeMap<String, usize>, DepsError> {
+    let mut by_id = BTreeMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        let id = group.target.id(&group.coord);
+        if by_id.insert(id.clone(), index).is_some() {
+            return Err(DepsError::Usage(format!("ambiguous declaration `{id}`")));
+        }
+    }
+    Ok(by_id)
+}
+
 impl DepGroup {
     /// An explicit selection never transfers ownership, even if it includes all consumers.
     pub fn editable(

@@ -314,7 +314,7 @@ fn resolve_latest_stable(
             maven_modules.insert(format!("{}:{}", coord.org, art));
         }
     }
-    let all = fetch_common_versions(ctx, &maven_modules, versions_cache)?;
+    let all = fetch_common_versions(ctx, &maven_modules, versions_cache, |_, e| e)?;
     if all.is_empty() {
         return Err(DepsError::Command(format!(
             "no published versions found for `{coord}` ({}) in configured repositories",

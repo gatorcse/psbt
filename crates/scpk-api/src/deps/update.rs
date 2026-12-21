@@ -81,7 +81,7 @@ enum Request {
     Pin(String),
 }
 
-fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
+pub(super) fn exact_pin(coord: &Coord, spec: VersionSpec) -> Result<String, DepsError> {
     match spec {
         VersionSpec::Exact { version }
             if !version.is_empty()
@@ -163,13 +163,7 @@ fn targeted_pins(
             "targeted pins cannot be combined with coordinates, --latest, --pre or --scheme".into(),
         ));
     }
-    let mut by_id = BTreeMap::new();
-    for (index, group) in groups.iter().enumerate() {
-        let id = group.target.id(&group.coord);
-        if by_id.insert(id.clone(), index).is_some() {
-            return Err(DepsError::Usage(format!("ambiguous declaration `{id}`")));
-        }
-    }
+    let by_id = super::ownership::declaration_indices(groups)?;
     let mut targets = BTreeMap::new();
     for pin in pins {
         let Some(&index) = by_id.get(&pin.id) else {

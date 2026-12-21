@@ -127,8 +127,20 @@ impl<'a> Metadata<'a> {
         Ok(scheme)
     }
 
+    pub fn has_versions(&self, module: &str) -> bool {
+        self.versions.get(module).is_some_and(|versions| !versions.is_empty())
+    }
+
     pub fn versions(&mut self, group: &DepGroup) -> Result<Vec<String>, DepsError> {
-        fetch_common_versions(self.ctx, &group.maven_modules, &mut self.versions)
+        self.versions_with_context(group, |_, e| e)
+    }
+
+    pub fn versions_with_context(
+        &mut self,
+        group: &DepGroup,
+        on_failure: impl Fn(&str, DepsError) -> DepsError,
+    ) -> Result<Vec<String>, DepsError> {
+        fetch_common_versions(self.ctx, &group.maven_modules, &mut self.versions, on_failure)
     }
 
     /// A shared declaration can cover several Scala artifacts. Require every

@@ -355,6 +355,14 @@ pub(super) enum Command {
         #[arg(long)]
         locked: bool,
     },
+    /// List compatible releases for every consumer of one editable dependency.
+    Candidates {
+        /// Opaque declaration ID from `scpk deps --json`.
+        id: String,
+        /// Include pre-release candidate versions.
+        #[arg(long)]
+        pre: bool,
+    },
     /// Check configured dependencies for newer compatible and latest versions.
     Outdated {
         /// Specific coordinates to check; default: all dependencies in selected modules.

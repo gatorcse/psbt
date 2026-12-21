@@ -470,6 +470,18 @@ pub(super) fn print_inventory(report: &scpk_api::deps::Inventory) -> io::Result<
     out.flush()
 }
 
+pub(super) fn print_candidates(report: &scpk_api::deps::CandidateReport) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    for warning in &report.warnings {
+        eprintln!("warning: {warning}");
+    }
+    writeln!(out, "{} (current {})", report.coord, report.current)?;
+    for candidate in &report.candidates {
+        writeln!(out, "  {}", candidate.version)?;
+    }
+    Ok(())
+}
+
 pub(super) fn print_outdated(report: &scpk_api::deps::OutdatedReport) -> io::Result<()> {
     for w in &report.warnings {
         eprintln!("warning: {w}");

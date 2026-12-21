@@ -6,6 +6,7 @@
 //! validates the new manifests, but skips lockfile updates and IDE generation.
 
 mod add;
+mod candidates;
 mod convert;
 mod dedupe;
 mod eject;
@@ -18,6 +19,7 @@ mod transaction;
 mod update;
 
 pub use add::{AddChange, AddOptions, AddReport, add};
+pub use candidates::{CandidateReport, candidates};
 pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
 pub use eject::{EjectChange, EjectOptions, EjectReport, eject};
 pub use inventory::{Consumer, Declaration, Inventory, Resolution, SelectedArtifact, inventory};
@@ -426,6 +428,7 @@ pub(super) fn fetch_common_versions<'a>(
     ctx: &MetadataContext<'_>,
     maven_modules: impl IntoIterator<Item = &'a String>,
     versions_cache: &mut HashMap<String, Vec<String>>,
+    on_failure: impl Fn(&str, DepsError) -> DepsError,
 ) -> Result<Vec<String>, DepsError> {
     let mut common: Option<Vec<String>> = None;
     for mm in maven_modules {
@@ -436,14 +439,17 @@ pub(super) fn fetch_common_versions<'a>(
                 let fetched = ctx
                     .resolver
                     .list_versions_with_refresh(mm, true)
-                    .map_err(|e| DepsError::from(InstallError::from(e)))?;
+                    .map_err(|e| on_failure(mm, DepsError::from(InstallError::from(e))))?;
                 versions_cache.insert(mm.clone(), fetched.clone());
                 fetched
             }
         };
         common = Some(match common {
             None => list,
-            Some(prev) => prev.into_iter().filter(|v| list.contains(v)).collect(),
+            Some(prev) => {
+                let available: std::collections::HashSet<_> = list.into_iter().collect();
+                prev.into_iter().filter(|v| available.contains(v)).collect()
+            }
         });
     }
     Ok(common.unwrap_or_default())
