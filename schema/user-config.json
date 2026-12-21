@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "scpm user config",
+  "title": "scpk user config",
   "description": "The user config file as written.",
   "type": "object",
   "properties": {

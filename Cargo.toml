@@ -6,19 +6,19 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/gatorcse/scpm"
+repository = "https://github.com/gatorcse/scpk"
 rust-version = "1.100"
 
 [workspace.dependencies]
-scpm-api = { path = "crates/scpm-api" }
-scpm-bsp = { path = "crates/scpm-bsp" }
-scpm-build = { path = "crates/scpm-build" }
-scpm-fs = { path = "crates/scpm-fs" }
-scpm-ide = { path = "crates/scpm-ide" }
-scpm-import = { path = "crates/scpm-import" }
-scpm-jvm = { path = "crates/scpm-jvm" }
-scpm-model = { path = "crates/scpm-model" }
-scpm-resolve = { path = "crates/scpm-resolve" }
+scpk-api = { path = "crates/scpk-api" }
+scpk-bsp = { path = "crates/scpk-bsp" }
+scpk-build = { path = "crates/scpk-build" }
+scpk-fs = { path = "crates/scpk-fs" }
+scpk-ide = { path = "crates/scpk-ide" }
+scpk-import = { path = "crates/scpk-import" }
+scpk-jvm = { path = "crates/scpk-jvm" }
+scpk-model = { path = "crates/scpk-model" }
+scpk-resolve = { path = "crates/scpk-resolve" }
 
 assert_cmd = "2.2.2"
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -44,7 +44,7 @@ tempfile = "3.27.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "fs", "time", "sync", "io-util"] }
 
-# Line tables keep full file:line panic backtraces in scpm and tests while
+# Line tables keep full file:line panic backtraces in scpk and tests while
 # avoiding massive DWARF info on dependencies that slows linking and bloats target/.
 [profile.dev]
 debug = "line-tables-only"
@@ -53,7 +53,7 @@ debug = "line-tables-only"
 debug = false
 
 # Opt-in profile for interactive debugger sessions (`cargo build --profile debugging`);
-# inherits `dev`'s dependency `debug = false` override while enabling full debuginfo for scpm.
+# inherits `dev`'s dependency `debug = false` override while enabling full debuginfo for scpk.
 [profile.debugging]
 inherits = "dev"
 debug = true

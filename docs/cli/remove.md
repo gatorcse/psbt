@@ -1,14 +1,14 @@
-# `scpm remove`
+# `scpk remove`
 
-Remove dependencies from module manifests, pruning empty scope blocks and preserving comments, then re-lock `scpm-lock.yaml` (with automatic rollback on failure).
+Remove dependencies from module manifests, pruning empty scope blocks and preserving comments, then re-lock `scpk-lock.yaml` (with automatic rollback on failure).
 
 For [variant-specific edits](/guide/dependencies#editing-one-variant), `--variant` must match in every selected module and `-F` must include all matches.
 
 ## Examples
 
 ```bash
-scpm remove org.typelevel::cats-core -F core
-scpm remove org.scalameta::munit --test --prune-catalog
+scpk remove org.typelevel::cats-core -F core
+scpk remove org.scalameta::munit --test --prune-catalog
 ```
 
 ## Reference
@@ -17,7 +17,7 @@ scpm remove org.scalameta::munit --test --prune-catalog
 ```text
 Remove dependencies from module manifests and update the lockfile
 
-Usage: scpm remove [OPTIONS] <DEP>...
+Usage: scpk remove [OPTIONS] <DEP>...
 
 Arguments:
   <DEP>...  Coordinates (`org::name`, `org:name`) or workspace module names to remove
@@ -27,7 +27,7 @@ Options:
       --test                Target `testDependencies`
       --json                Machine-readable JSON output (including errors)
       --provided            Target `providedDependencies`
-      --no-daemon           Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --no-daemon           Don't use the shared compile daemon; run a worker for this command only (also `SCPK_NO_DAEMON=1`; always the case in CI)
       --runtime             Target `runtimeDependencies`
   -F, --filter <SELECTOR>   Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --plugin              Target `compilerPlugins`

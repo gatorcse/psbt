@@ -1,0 +1,26 @@
+[package]
+name = "scpk-ide"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# crates/scpk-ide/src/ currently has no doc-tests, avoiding a separate doc-test
+# compilation pass during `cargo test`.
+[lib]
+doctest = false
+
+[dependencies]
+scpk-build.workspace = true
+scpk-fs.workspace = true
+scpk-jvm.workspace = true
+scpk-model.workspace = true
+scpk-resolve.workspace = true
+
+dirs.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true

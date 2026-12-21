@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# End-to-end tests for the scpm JVM helpers: drives the compile worker and the test runner over
+# End-to-end tests for the scpk JVM helpers: drives the compile worker and the test runner over
 # the worker protocol, the way the CLI does. Needs java, cs (coursier), sbt and jq on PATH;
-# from the repo root: `mise exec -- worker/it/run.sh`. Set SCPM_IT_SKIP_BUILD=1 to reuse jars.
+# from the repo root: `mise exec -- worker/it/run.sh`. Set SCPK_IT_SKIP_BUILD=1 to reuse jars.
 set -euo pipefail
 
 IT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -42,13 +42,13 @@ expect() {
 # --- build and resolve --------------------------------------------------------------------
 
 section "build"
-if [ -z "${SCPM_IT_SKIP_BUILD:-}" ]; then
+if [ -z "${SCPK_IT_SKIP_BUILD:-}" ]; then
   (cd "$WORKER_DIR" && sbt --client package >/dev/null)
 fi
 # jar_of PROJECT -> the packaged jar of an sbt 2 project (target/out/jvm/<scala or u>/<name>/)
 jar_of() { ls "$WORKER_DIR"/target/out/jvm/*/"$1"/"$1"*.jar | grep -v -- '-tests\.jar$'; }
-WORKER_JAR="$(jar_of scpm-compile-worker)"
-RUNNER_JAR="$(jar_of scpm-test-runner)"
+WORKER_JAR="$(jar_of scpk-compile-worker)"
+RUNNER_JAR="$(jar_of scpk-test-runner)"
 echo "  $WORKER_JAR"
 echo "  $RUNNER_JAR"
 
@@ -99,7 +99,7 @@ JVM_FLAGS="-XX:+DisplayVMOutputToStderr -Xlog:disable -Xlog:all=warning:stderr -
 # --- worker process -----------------------------------------------------------------------
 
 mkfifo "$WORK/worker.in"
-java $JVM_FLAGS -cp "$WORKER_JAR:$WORKER_DEPS" scpm.worker.Main <"$WORK/worker.in" >"$WORK/worker.out" 2>"$WORK/worker.err" &
+java $JVM_FLAGS -cp "$WORKER_JAR:$WORKER_DEPS" scpk.worker.Main <"$WORK/worker.in" >"$WORK/worker.out" 2>"$WORK/worker.err" &
 WORKER_PID=$!
 exec 3>"$WORK/worker.in"
 trap 'kill "$WORKER_PID" 2>/dev/null || true' EXIT
@@ -300,7 +300,7 @@ expect "and is reported where it is used" "$(diagnostics "$ID")" \
   "any(.[]; .file == \"$SD/src/A.scala\" and (.message | test(\"Not found: B\")))"
 if [ "$(class_files "$SD")" = "$BEFORE_FULL" ]; then pass "a failed full compile restores the previous classesDir"
 else fail "a failed full compile restores the previous classesDir" "$(class_files "$SD")"; fi
-LEFTOVERS="$(find "$SD/out" -maxdepth 1 -name '.scpm-*')"
+LEFTOVERS="$(find "$SD/out" -maxdepth 1 -name '.scpk-*')"
 if [ -z "$LEFTOVERS" ]; then pass "and leaves no temporary directories behind"
 else fail "and leaves no temporary directories behind" "$LEFTOVERS"; fi
 
@@ -457,7 +457,7 @@ expect "and the worker keeps serving" "$R" '.result.status == "ok"'
 # stdin kept open on fd 4, as the CLI does; sets RUNNER_PID
 start_runner() {
   mkfifo "$WORK/$1.in"
-  java $JVM_FLAGS -cp "$RUNNER_JAR:$RUNNER_DEPS:$2" scpm.testrunner.Main \
+  java $JVM_FLAGS -cp "$RUNNER_JAR:$RUNNER_DEPS:$2" scpk.testrunner.Main \
     <"$WORK/$1.in" >"$WORK/$1.out" 2>"$WORK/$1.err" &
   RUNNER_PID=$!
   exec 4>"$WORK/$1.in"
@@ -579,7 +579,7 @@ expect "a named framework that is not on the classpath is a bad request" "$RUN_R
   '.error == {code: "bad_request", message: "framework no.such.Framework is not on the classpath"}'
 expect "and the runner exits 2" "$RUN_EXIT" '. == 2'
 BAD_ID="$(jq -nc '{id: "x", method: "run", params: {}}' |
-  java $JVM_FLAGS -cp "$RUNNER_JAR:$RUNNER_DEPS" scpm.testrunner.Main 2>/dev/null || true)"
+  java $JVM_FLAGS -cp "$RUNNER_JAR:$RUNNER_DEPS" scpk.testrunner.Main 2>/dev/null || true)"
 expect "a request whose id is not an integer is answered with a null id" "$BAD_ID" \
   '.id == null and .error.code == "bad_request"'
 

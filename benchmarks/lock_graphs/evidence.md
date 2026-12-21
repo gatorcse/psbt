@@ -1,6 +1,6 @@
 # Full Rustier evidence
 
-[Issue #244](https://github.com/gatorcse/psbt/issues/244) asks how much it costs to preserve
+[Issue #244](https://github.com/gatorcse/scpk/issues/244) asks how much it costs to preserve
 the requests behind each ordered classpath. On the [three Scala 3 subsets](README.md#what-the-inputs-represent),
 the most compact lossless prototype added **9–22 kB (49–61%)**. The earlier 21–24%
 figure covered sorted roots and a subset of edge data. [Complete v2 locks](#version-2-lockfiles) include the cost of nesting this data in YAML.
@@ -10,8 +10,8 @@ figure covered sorted roots and a subset of edge data. [Complete v2 locks](#vers
 From the repository root, build the CLI and measurement example.
 
 ```sh
-mise exec -- cargo nextest run -p scpm-resolve
-mise exec -- cargo build --release -p scpm --bin scpm --example lock_graphs
+mise exec -- cargo nextest run -p scpk-resolve
+mise exec -- cargo build --release -p scpk --bin scpk --example lock_graphs
 python3 -B benchmarks/lock_graphs/measure.py target/release
 ```
 
@@ -71,7 +71,7 @@ most frequent child list and move exceptions between groups.
 
 ## What the layouts preserve
 
-The [example](../../crates/scpm/examples/lock_graphs.rs) reads each fetch from the
+The [example](../../crates/scpk/examples/lock_graphs.rs) reads each fetch from the
 same resolver call as its classpath. Each run checks equality with Rustier's full
 `LockedFetch` after decoding, then checks byte stability after encoding again.
 
@@ -100,8 +100,8 @@ sequence is a compression baseline only. The decoder never fetches metadata.
 
 ## Version 2 lockfiles
 
-Run `scpm install --lock-graphs` on a copy of a current v1 workspace. Compare
-`wc -c scpm-lock.yaml` before and after migration. The complete v2 files include
+Run `scpk install --lock-graphs` on a copy of a current v1 workspace. Compare
+`wc -c scpk-lock.yaml` before and after migration. The complete v2 files include
 the `graphs` key and two spaces of indentation on each line of the fragment.
 
 | Scala 3 subset | v1 bytes | v2 bytes | Growth |
@@ -114,7 +114,7 @@ The synthetic cases ranged from 104,852 to 142,360 bytes (+36%) for the large
 workspace and 643 to 2,164 bytes (+237%) for the small one. Fixed costs matter
 most on small locks. These measurements include no compression.
 
-The [codec](../../crates/scpm-resolve/src/lock_graph/mod.rs) uses fragment
+The [codec](../../crates/scpk-resolve/src/lock_graph/mod.rs) uses fragment
 format 1 within lockfile version 2. Readers check the base fingerprint, systems,
 contexts, references and ordered publications. Workspace freshness is checked
 separately. Partial updates reuse unchanged contexts and repack the surviving

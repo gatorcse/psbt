@@ -59,7 +59,7 @@ def workspace(path, url, case, count, *, version="1"):
             f"    - {{module: 'fixture:root{i}', natives: {{linux-x86_64: linux, macos-aarch64: mac}}}}\n"
             for i in range(20))
     names = [f"module{i:02}" for i in range(count)]
-    (path / "scpm-workspace.yaml").write_text(settings + f"modules: {names}\n")
+    (path / "scpk-workspace.yaml").write_text(settings + f"modules: {names}\n")
     for i, name in enumerate(names):
         module = path / name
         module.mkdir(exist_ok=True)
@@ -74,7 +74,7 @@ def workspace(path, url, case, count, *, version="1"):
             deps = f"  fixture:root{i % 20}: '1'\n"
         else:
             deps = f"  fixture:lib{i}: '{version if i == 0 else '1'}'\n"
-        (module / "scpm.yaml").write_text(f"scala: {scala}\ndependencies:\n{deps}")
+        (module / "scpk.yaml").write_text(f"scala: {scala}\ndependencies:\n{deps}")
 
 
 def compare(before, after):
@@ -88,22 +88,22 @@ def compare(before, after):
 def run(base, url, target, timing):
     config = base / "config.yaml"
     config.write_text("")
-    env = dict(os.environ, SCPM_TEST_SKIP_BOOT="1", SCPM_NO_DAEMON="1", SCPM_DAEMON_DIR=str(base / "daemon"),
-               COURSIER_CACHE=str(base / "cache"), SCPM_CONFIG=str(config))
+    env = dict(os.environ, SCPK_TEST_SKIP_BOOT="1", SCPK_NO_DAEMON="1", SCPK_DAEMON_DIR=str(base / "daemon"),
+               COURSIER_CACHE=str(base / "cache"), SCPK_CONFIG=str(config))
     env.pop("CI", None)
     example = target / "examples" / "lock_graphs"
 
     def install(path):
-        subprocess.run([target / "scpm", "-C", path, "install", "--json"], env=env,
+        subprocess.run([target / "scpk", "-C", path, "install", "--json"], env=env,
                        check=True, stdout=subprocess.DEVNULL)
 
     for case, count in (("small", 1), ("large", 20), ("cross", 3), ("bom", 1), ("native", 1)):
         path = base / case
         workspace(path, url, case, count)
         install(path)
-        before = (path / "scpm-lock.yaml").read_bytes()
+        before = (path / "scpk-lock.yaml").read_bytes()
         subprocess.run([*timing, example, path], env=env, check=True)
-        if (path / "scpm-lock.yaml").read_bytes() != before:
+        if (path / "scpk-lock.yaml").read_bytes() != before:
             raise RuntimeError("benchmark modified the lock")
 
     path = base / "locality"
@@ -120,7 +120,7 @@ def run(base, url, target, timing):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("target", type=Path, help="directory containing scpm and examples/lock_graphs")
+    parser.add_argument("target", type=Path, help="directory containing scpk and examples/lock_graphs")
     parser.add_argument("--time", nargs=argparse.REMAINDER, help="e.g. /usr/bin/time -l on macOS")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:

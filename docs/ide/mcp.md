@@ -1,23 +1,23 @@
 # AI Agents & MCP
 
-`scpm mcp` runs a **Model Context Protocol (MCP)** server over newline-delimited JSON-RPC on stdio, designed so coding agents can build, test, and inspect a Scala workspace without wasting tokens on noisy logs.
+`scpk mcp` runs a **Model Context Protocol (MCP)** server over newline-delimited JSON-RPC on stdio, designed so coding agents can build, test, and inspect a Scala workspace without wasting tokens on noisy logs.
 
 ## Client configuration
 
-Point your MCP-capable editor or agent harness at `scpm mcp` inside your workspace directory (or pass `-C /path/to/workspace`):
+Point your MCP-capable editor or agent harness at `scpk mcp` inside your workspace directory (or pass `-C /path/to/workspace`):
 
 ```json
 {
   "mcpServers": {
-    "scpm": {
-      "command": "scpm",
+    "scpk": {
+      "command": "scpk",
       "args": ["mcp"]
     }
   }
 }
 ```
 
-`scpm mcp` uses the shared compile daemon when enabled (or keeps a warm foreground compile worker across calls) and supports `notifications/cancelled` plus `_meta.progressToken` progress notifications. Read-only tools execute concurrently while build actions serialize cleanly.
+`scpk mcp` uses the shared compile daemon when enabled (or keeps a warm foreground compile worker across calls) and supports `notifications/cancelled` plus `_meta.progressToken` progress notifications. Read-only tools execute concurrently while build actions serialize cleanly.
 
 Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024-11-05`.
 
@@ -27,7 +27,7 @@ Supported MCP protocol versions: `2025-11-25`, `2025-06-18`, `2025-03-26`, `2024
 |---|---|---|
 | `compile` | `targets?: string[]`, `tests?: boolean`, `maxItems?: integer` | Compiles selected targets; omits green task lists, truncates long messages (`1500` chars), caps ranked diagnostics at `maxItems` |
 | `test` | `targets?: string[]`, `suites?: string[]`, `tests?: string[]`, `frameworkArgs?: string[]`, `suiteParallelism?: integer` (1–2147483647), `timeoutSeconds?: integer`, `maxItems?: integer` | Compiles and runs tests; returns counts and capped failure details |
-| `diagnostics` | `file?: string`, `offset?: integer`, `withActions?: boolean`, `maxItems?: integer` | Reads `fingerprint.diagnostics.json` and `test-fingerprint.diagnostics.json` under `.scpm/out/<variant>/` for current variants, including failed compiles. Hides cached test diagnostics as soon as the last test source is removed. Pages by severity (errors first), file, position, task, code and message without rebuilding. |
+| `diagnostics` | `file?: string`, `offset?: integer`, `withActions?: boolean`, `maxItems?: integer` | Reads `fingerprint.diagnostics.json` and `test-fingerprint.diagnostics.json` under `.scpk/out/<variant>/` for current variants, including failed compiles. Hides cached test diagnostics as soon as the last test source is removed. Pages by severity (errors first), file, position, task, code and message without rebuilding. |
 | `ls` | `targets?: string[]` | Lists matching variants and directories |
 | `graph` | `targets?: string[]` | Returns topological `order` and `edges` |
 | `config` | `targets?: string[]` | Returns resolved variant configurations |
@@ -46,9 +46,9 @@ The `update` tool accepts automatic coordinates and exact pins together, for exa
 
 ### JDK checks and IDE updates
 
-By default, `install`, `compile` and `test` can update `scpm-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning. Tasks that need Java still require a working JDK.
+By default, `install`, `compile` and `test` can update `scpk-lock.yaml`. If the project sets [`toolchain.jdk`](/guide/java), a missing JDK or a different major version produces a warning. Tasks that need Java still require a working JDK.
 
-After a successful non-frozen install, including the one that prepares a build, scpm refreshes IDE files it manages, including `.metals/mbt.json`, IntelliJ project files under `.idea/` and `.bsp/scpm.json`. The tool result includes JDK and refresh warnings in `warnings`, repository notices in `notices` and test dependency guidance in `notes` when applicable.
+After a successful non-frozen install, including the one that prepares a build, scpk refreshes IDE files it manages, including `.metals/mbt.json`, IntelliJ project files under `.idea/` and `.bsp/scpk.json`. The tool result includes JDK and refresh warnings in `warnings`, repository notices in `notices` and test dependency guidance in `notes` when applicable.
 
 With `CI=true`, all three tools check the configured JDK major before checking for a missing or stale lockfile. Either problem fails the operation. The lockfile and IDE files stay unchanged. The `install` tool also supports `frozen: true` for this behavior outside CI.
 
@@ -62,8 +62,8 @@ An executed compile or test can return `isError: false` with `structuredContent.
 
 | URI | MIME type | Contents |
 |---|---|---|
-| `scpm://workspace` | `application/json` | Workspace variants (`ls` output) |
-| `scpm://run/latest` | `application/x-ndjson` | Raw NDJSON event log from `.scpm/runs/latest.ndjson` |
+| `scpk://workspace` | `application/json` | Workspace variants (`ls` output) |
+| `scpk://run/latest` | `application/x-ndjson` | Raw NDJSON event log from `.scpk/runs/latest.ndjson` |
 
 ::: info Not Yet Implemented in MCP
 MCP `prompts/*` are planned for a future release and are not implemented yet.

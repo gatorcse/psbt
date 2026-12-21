@@ -1,13 +1,13 @@
 # Presets & Variants
 
-`scpm` keeps `scpm.yaml` concise across large monorepos using **presets** (shared configuration fragments) and **variants** (cross-build targets and per-target overrides).
+`scpk` keeps `scpk.yaml` concise across large monorepos using **presets** (shared configuration fragments) and **variants** (cross-build targets and per-target overrides).
 
 ## Presets (`presets:` and `extends:`)
 
-Define reusable fragments under `presets:` in `scpm-workspace.yaml` (or a single-module `scpm.yaml`), then opt modules into them via `extends:`:
+Define reusable fragments under `presets:` in `scpk-workspace.yaml` (or a single-module `scpk.yaml`), then opt modules into them via `extends:`:
 
 ```yaml
-# scpm-workspace.yaml
+# scpk-workspace.yaml
 presets:
   common:
     scalacOptions:
@@ -25,13 +25,13 @@ presets:
 ```
 
 ```yaml
-# modules/core/scpm.yaml
+# modules/core/scpk.yaml
 extends: [strict-lib]
 ```
 
 Rules for presets:
-- Presets may `extends:` other presets; `scpm` resolves them depth-first, deduplicating shared ancestors, and rejects cycles at load time.
-- Presets accept the same keys as `scpm.yaml`, except they cannot set `name:`.
+- Presets may `extends:` other presets; `scpk` resolves them depth-first, deduplicating shared ancestors, and rejects cycles at load time.
+- Presets accept the same keys as `scpk.yaml`, except they cannot set `name:`.
 - Every preset is validated on load even if no module uses it.
 
 ## Variant expansion (`scala:` and `platforms:`)
@@ -39,7 +39,7 @@ Rules for presets:
 Each module expands into one or more **variants** based on its `platforms` and `scala` settings:
 
 ```yaml
-# modules/core/scpm.yaml
+# modules/core/scpk.yaml
 scala:
   - 3.9.0
   - 2.13.18
@@ -81,7 +81,7 @@ A selector matches `<platform>`, `<scala>`, or `<platform>-<scala>`:
 
 Rules:
 - Always quote float-like keys such as `'2.13'` or `'2.12'` so YAML does not turn `'2.10'` into `2.1`. Unquoted integers like `3` are accepted.
-- In a module's own `scpm.yaml`, an unmatched `variants:` key is an error (catching typos). In a `presets:` entry, unmatched variant keys are allowed because different modules using the preset may target different Scala versions.
+- In a module's own `scpk.yaml`, an unmatched `variants:` key is an error (catching typos). In a `presets:` entry, unmatched variant keys are allowed because different modules using the preset may target different Scala versions.
 - Variant overlays cannot set `name`, `extends`, `platforms`, `scala`, `variants`, or `ide`.
 
 ## Merge precedence & `!replace`
@@ -90,7 +90,7 @@ When a variant is resolved, layers merge in this order:
 
 1. `toolchain.scala` (workspace default)
 2. `extends:` presets (depth-first, in listed order)
-3. Module `scpm.yaml` top-level keys
+3. Module `scpk.yaml` top-level keys
 4. Matching `variants:` overlays (in order)
 
 How values combine:

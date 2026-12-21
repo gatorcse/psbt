@@ -3,7 +3,7 @@ import llmstxt from 'vitepress-plugin-llms'
 import { sidebar } from './sidebar'
 
 export default defineConfig({
-  title: 'scpm',
+  title: 'scpk',
   description: 'A fast, Cargo-like build and workspace tool for Scala',
   lang: 'en-US',
   cleanUrls: true,
@@ -18,7 +18,7 @@ export default defineConfig({
     logo: '/logo.svg',
 
     nav: [
-      { text: 'Guide', link: '/getting-started', activeMatch: '^/(what-is-scpm|getting-started|guide/)' },
+      { text: 'Guide', link: '/getting-started', activeMatch: '^/(what-is-scpk|getting-started|guide/)' },
       { text: 'Configuration', link: '/configuration/', activeMatch: '^/configuration/' },
       { text: 'CLI', link: '/cli/', activeMatch: '^/cli/' },
       { text: 'IDEs & Agents', link: '/ide/', activeMatch: '^/ide/' },
@@ -36,17 +36,17 @@ export default defineConfig({
     },
 
     socialLinks: [
-      { icon: 'github', link: 'https://github.com/gatorcse/scpm' },
+      { icon: 'github', link: 'https://github.com/gatorcse/scpk' },
     ],
 
     editLink: {
-      pattern: 'https://github.com/gatorcse/scpm/edit/main/docs/:path',
+      pattern: 'https://github.com/gatorcse/scpk/edit/main/docs/:path',
       text: 'Edit this page on GitHub',
     },
 
     footer: {
       message: 'Dual-licensed under Apache-2.0 or MIT. Early work in progress.',
-      copyright: 'scpm contributors',
+      copyright: 'scpk contributors',
     },
   },
 

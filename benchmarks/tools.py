@@ -13,7 +13,7 @@ from bsp import Client
 from fixtures import MAIN, SUITE, config, sources, write
 from mirror import URL
 
-TOOLS = ("scpm", "sbt", "bleep")
+TOOLS = ("scpk", "sbt", "bleep")
 PROMPT = b"sbt:root> "
 PROXY = [
     "-Dhttps.proxyHost=127.0.0.1",
@@ -46,10 +46,10 @@ def environment(home, jdk):
         "XDG_CACHE_HOME": str(home / "cache"),
         "XDG_CONFIG_HOME": str(home / "config"),
         "XDG_DATA_HOME": str(home / "data"),
-        "SCPM_CACHE_DIR": str(home / "scpm"),
-        "SCPM_DAEMON_DIR": str(home / "d"),
-        "SCPM_DAEMON_FALLBACK_DIR": str(home / "d"),
-        "SCPM_NO_DAEMON": "1",
+        "SCPK_CACHE_DIR": str(home / "scpk"),
+        "SCPK_DAEMON_DIR": str(home / "d"),
+        "SCPK_DAEMON_FALLBACK_DIR": str(home / "d"),
+        "SCPK_NO_DAEMON": "1",
     }
 
 
@@ -94,7 +94,7 @@ class Build:
             f"-Dsbt.repository.config={self.home}/repositories",
         ]
         self.bleep = ["bleep", f"-Duser.home={self.home}", *PROXY]
-        self.scpm = [str(binary)]
+        self.scpk = [str(binary)]
         self.shell = None
         if tool == "bleep":
             self.invoke(self.bleep + ["server", "config", "mode", "per-invocation"])
@@ -142,9 +142,9 @@ class Build:
                 "suite": f"app/testOnly {SUITE}",
                 "case": f"app/testOnly {SUITE} -- --tests=greets",
             }[op]
-        if self.tool == "scpm":
+        if self.tool == "scpk":
             return (
-                self.scpm
+                self.scpk
                 + {
                     "resolve": ["install"],
                     "compile": ["compile", "--tests"],
@@ -189,8 +189,8 @@ class Build:
 
     @contextlib.contextmanager
     def warm(self):
-        if self.tool == "scpm":
-            self.env.pop("SCPM_NO_DAEMON")
+        if self.tool == "scpk":
+            self.env.pop("SCPK_NO_DAEMON")
         elif self.tool == "bleep":
             self.invoke(self.bleep + ["server", "config", "mode", "shared"])
         else:
@@ -225,8 +225,8 @@ class Build:
                         raise
                     failure.add_note(f"Bleep cleanup failed: {exc}")
             else:
-                self.invoke(self.scpm + ["daemon", "stop"])
-                self.env["SCPM_NO_DAEMON"] = "1"
+                self.invoke(self.scpk + ["daemon", "stop"])
+                self.env["SCPK_NO_DAEMON"] = "1"
 
     def stop_bleep(self):
         # Bleep uses platform-specific cache directories under the trial home.
@@ -248,7 +248,7 @@ class Build:
     @contextlib.contextmanager
     def bsp(self):
         args = {
-            "scpm": self.scpm + ["bsp"],
+            "scpk": self.scpk + ["bsp"],
             "bleep": self.bleep + ["bsp"],
             "sbt": self.sbt + ["-bsp"],
         }[self.tool]
@@ -270,7 +270,7 @@ class Build:
 def products(build):
     tree = build.tree
     roots = {
-        "scpm": [tree / ".scpm/out"],
+        "scpk": [tree / ".scpk/out"],
         "bleep": [tree / ".bleep/projects"],
         "sbt": [
             p / "target" for p in tree.iterdir() if p.is_dir() and p.name != "project"

@@ -40,7 +40,7 @@ run = "cargo nextest run -P fast --no-fail-fast --status-level pass"
 [tasks.docs-check]
 description = "Check generated docs against schemas and CLI --help"
 run = [
-  "cargo build -p scpm",
+  "cargo build -p scpk",
   "node docs/scripts/sync-reference.mjs --check",
 ]
 
@@ -70,9 +70,9 @@ run = "sbt --server -batch package"
 description = "Regenerate JSON schemas in schema/"
 run = """
 for k in workspace module single-module user-config; do
-  cargo run -q -p scpm -- schema "$k" >| "schema/$k.json"
+  cargo run -q -p scpk -- schema "$k" >| "schema/$k.json"
 done
-cargo run -q -p scpm-api --example api_schemas
+cargo run -q -p scpk-api --example api_schemas
 """
 
 [tasks.lint-ci]

@@ -1,0 +1,40 @@
+[package]
+name = "scpk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# crates/scpk/src/ currently has no doc-tests, avoiding a separate doc-test
+# compilation pass during `cargo test`.
+[lib]
+doctest = false
+
+[dependencies]
+scpk-api.workspace = true
+scpk-bsp.workspace = true
+scpk-fs.workspace = true
+
+libc.workspace = true
+clap.workspace = true
+indexmap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+scpk-build.workspace = true
+scpk-jvm.workspace = true
+scpk-ide.workspace = true
+scpk-model.workspace = true
+scpk-resolve.workspace = true
+scpk-import.workspace = true
+assert_cmd.workspace = true
+dirs.workspace = true
+insta.workspace = true
+jsonschema.workspace = true
+predicates.workspace = true
+sha2.workspace = true
+tempfile.workspace = true

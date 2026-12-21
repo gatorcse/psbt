@@ -1,11 +1,11 @@
-# Comparing scpm, sbt and Bleep on the JVM
+# Comparing scpk, sbt and Bleep on the JVM
 
 This harness measures the time a developer waits for a result. It builds the same
 source graph three ways, checks the results and reports each operation separately.
 It targets local development on POSIX machines. The first validation machine ran macOS
-on Apple Silicon. See [#111](https://github.com/gatorcse/psbt/issues/111) for the scope.
+on Apple Silicon. See [#111](https://github.com/gatorcse/scpk/issues/111) for the scope.
 
-[20 December 2026 results on Apple M2 Pro](results/2026-12-20-m2-pro/README.md)
+[Archived 20 December 2026 results on Apple M2 Pro](https://github.com/gatorcse/scpk/tree/21ccd2ea0641209aa5475af56e5bd17023c300e4/benchmarks/results/2026-12-20-m2-pro)
 include the raw observations, generated tables, environment and limitations.
 
 For the independent offline [lock graph size experiment](lock_graphs/README.md),
@@ -25,15 +25,15 @@ output directory. Avoid other builds, indexing and power-state changes.
 mise exec -- python3 -B benchmarks/bench.py --output benchmarks/.local/first --notes "AC power, idle workstation"
 ```
 
-This builds a release scpm with embedded helpers, fetches the upstream checkout
+This builds a release scpk with embedded helpers, fetches the upstream checkout
 and primes a local Maven mirror by running each tool on each fixture once.
 Preparation needs network access and is excluded from the results. To use an
-existing release build, set `SCPM_BIN` to its absolute path. Keep a copy of the
+existing release build, set `SCPK_BIN` to its absolute path. Keep a copy of the
 binary and the `inputs` directory together for later runs. For an offline replay
 use the same JDK and launchers and a new output directory.
 
 ```sh
-SCPM_BIN="$PWD/target/release/scpm" mise exec -- python3 -B benchmarks/bench.py \
+SCPK_BIN="$PWD/target/release/scpk" mise exec -- python3 -B benchmarks/bench.py \
   --offline --data benchmarks/.local/first/inputs --output benchmarks/.local/replay
 ```
 
@@ -69,21 +69,21 @@ Fixture creation, edits, verification and cleanup are outside the timer.
 
 | State | Starting point | Operations |
 | --- | --- | --- |
-| cold-unlocked | Fresh tree and home, no lock, no server | `resolve` runs `scpm install`, sbt `update` or `bleep build evicted`. |
-| cold-clone | Second fresh tree and home, checked-in scpm lock, no server | `compile` builds all main and test sources, including dependency materialization and tool startup. |
-| warm-cache | Populated disk caches, no persistent server | `compile` repeats the build unchanged. `bsp` starts a fresh server after the warm CLI session ends. `idea` runs `scpm ide idea` in the first workspace after install, keeping downloaded sources out of the BSP timing. |
+| cold-unlocked | Fresh tree and home, no lock, no server | `resolve` runs `scpk install`, sbt `update` or `bleep build evicted`. |
+| cold-clone | Second fresh tree and home, checked-in scpk lock, no server | `compile` builds all main and test sources, including dependency materialization and tool startup. |
+| warm-cache | Populated disk caches, no persistent server | `compile` repeats the build unchanged. `bsp` starts a fresh server after the warm CLI session ends. `idea` runs `scpk ide idea` in the first workspace after install, keeping downloaded sources out of the BSP timing. |
 | warm | Running worker, shell or server, existing outputs | No-op compile, two edits, suite, case, main and repeated BSP requests. |
 
-**Resolution has different deliverables.** scpm writes a universal lock and
+**Resolution has different deliverables.** scpk writes a universal lock and
 installs artifacts. sbt also bootstraps the meta-build. Bleep can answer its
 eviction query from POMs alone. Avoid ranking the three resolve timers.
 sbt and Bleep have exact direct pins and the same frozen repository contents
-in both cold states. Neither consumes the scpm lock. The cold compile captures
+in both cold states. Neither consumes the scpk lock. The cold compile captures
 the end-to-end cost of reaching the same compiled state from those inputs.
 
-The compile commands are `scpm compile --tests`, sbt `Test/compile` and
+The compile commands are `scpk compile --tests`, sbt `Test/compile` and
 `bleep compile --no-tui`. Cold invocations use a one-shot worker, a batch sbt
-process and per-invocation Bleep mode. Warm commands use the scpm CLI with
+process and per-invocation Bleep mode. Warm commands use the scpk CLI with
 its daemon, an already running interactive sbt shell and the Bleep CLI with
 a shared server. Two untimed compiles change and restore a method body to
 warm the compiler. Shell timings exclude sbt client startup. Tool defaults
@@ -123,7 +123,7 @@ tool-internal dependencies.
 
 ### Isolation
 
-Each home has its own JVM user home, Coursier, XDG, scpm caches and daemon
+Each home has its own JVM user home, Coursier, XDG, scpk caches and daemon
 directory. The local mirror serves Maven Central artifacts over loopback.
 During measurement it has no upstream fallback. Both cold operations must
 request Cats Core from it. A changed lock, an unexpected HTTPS Coursier cache
@@ -154,10 +154,10 @@ the requests. Check the recorded item counts before interpreting differences.
 
 ### Cross-checking an IDE release
 
-With JAVA_HOME and SCPM_BIN set, use separate disposable directories and the
+With JAVA_HOME and SCPK_BIN set, use separate disposable directories and the
 prepared inputs. Run one check at a time outside the timed benchmark. Use a
 path without whitespace. The check keeps the loopback mirror running while you
-open the printed project path in IDEA. Select BSP for scpm and the native sbt
+open the printed project path in IDEA. Select BSP for scpk and the native sbt
 importer for sbt. Wait for sync, verify the modules, close the project, then
 press Enter in the terminal. Extract only the entries for that project.
 
@@ -175,12 +175,12 @@ python3 -B benchmarks/idea_check.py benchmarks/.local/idea --idea-log "$IDEA_LOG
 python3 -B benchmarks/idea_check.py benchmarks/.local/native --idea-log "$IDEA_LOG"
 ```
 
-The scpm wrapper records request methods, relative times and target counts in
+The scpk wrapper records request methods, relative times and target counts in
 `trace.jsonl`. Compare these to [bsp.py](bsp.py) when upgrading IDEA.
 Use the project-specific **sync executed in** entries in `idea.log`. Separate
 the initial project setup entry from the actual import. Record IDE build,
 importer, JDK and cache conditions. GUI import includes project model creation.
-Headless BSP stops at the protocol boundary, and `scpm ide idea` stops at file
+Headless BSP stops at the protocol boundary, and `scpk ide idea` stops at file
 generation. Keep these three measurements separate.
 
 ## Refreshing fixture locks
@@ -191,12 +191,12 @@ with current embedded helpers. Generate candidates with the same JDK as
 the benchmark, then review the changes before replacing any locks.
 
 ```sh
-SCPM_BIN="$PWD/target/release/scpm" mise exec -- python3 -B benchmarks/refresh_locks.py \
+SCPK_BIN="$PWD/target/release/scpk" mise exec -- python3 -B benchmarks/refresh_locks.py \
   --output benchmarks/.local/candidates
 git diff --no-index benchmarks/locks benchmarks/.local/candidates
 ```
 
-The generator runs a fresh `scpm install` for each fixture using a temporary
+The generator runs a fresh `scpk install` for each fixture using a temporary
 mirror and the pinned upstream checkout. To replay offline, add
 `--data benchmarks/.local/first/inputs` if that snapshot already contains
 all required artifacts. Use a new destination each time. Check that changed

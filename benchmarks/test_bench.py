@@ -115,7 +115,7 @@ class Fixtures(unittest.TestCase):
     def test_private_caches(self):
         with patch.dict(
             "os.environ",
-            {"SCPM_DAEMON_DIR": "external", "SBT_OPTS": "bad", "CI": "true"},
+            {"SCPK_DAEMON_DIR": "external", "SBT_OPTS": "bad", "CI": "true"},
         ):
             for i in range(2):
                 home = self.temp / str(i)
@@ -123,9 +123,9 @@ class Fixtures(unittest.TestCase):
                 self.assertFalse({"CI", "SBT_OPTS"} & env.keys())
                 for key in [
                     "HOME",
-                    "SCPM_CACHE_DIR",
-                    "SCPM_DAEMON_DIR",
-                    "SCPM_DAEMON_FALLBACK_DIR",
+                    "SCPK_CACHE_DIR",
+                    "SCPK_DAEMON_DIR",
+                    "SCPK_DAEMON_FALLBACK_DIR",
                     "COURSIER_CACHE",
                 ]:
                     self.assertTrue(Path(env[key]).is_relative_to(home))
@@ -157,7 +157,7 @@ class Fixtures(unittest.TestCase):
     def test_fixtures_and_reload(self):
         self.assertEqual(len(graph("small")), 3)
         self.assertEqual(len(graph("medium")), 35)
-        for tool, path in zip(TOOLS, ["app/scpm.yaml", "build.sbt", "bleep.yaml"]):
+        for tool, path in zip(TOOLS, ["app/scpk.yaml", "build.sbt", "bleep.yaml"]):
             tree = self.temp / tool
             sources(tree, "small", None)
             config(tree, tool, "small")
@@ -169,7 +169,7 @@ class Fixtures(unittest.TestCase):
             config(tree, tool, "small", extra=True)
             self.assertNotIn("cats-free", before)
             self.assertIn("cats-free", (tree / path).read_text())
-            if tool != "scpm":
+            if tool != "scpk":
                 for folder in ["util", "util213"]:
                     self.assertEqual(
                         manifest(tree / folder / "src"), manifest(tree / "util/src")
@@ -177,7 +177,7 @@ class Fixtures(unittest.TestCase):
 
     def test_no_missing_output(self):
         with self.assertRaises(ValueError):
-            products(SimpleNamespace(tree=self.temp, tool="scpm"))
+            products(SimpleNamespace(tree=self.temp, tool="scpk"))
 
     def test_cross_build_and_test_names(self):
         self.assertEqual(target("util@jvm-2.13"), "util213")

@@ -1,16 +1,16 @@
-# scpm JVM helpers
+# scpk JVM helpers
 
 The JVM processes the Rust CLI drives over the [worker protocol](../internal-docs/worker-protocol.md):
 
 | Helper | Main class | Language | Runtime dependencies |
 |---|---|---|---|
-| `scpmd`, the compile worker | `scpm.worker.Main` | Scala 3.9 | [`deps/compile-worker.txt`](deps/compile-worker.txt): Zinc 2.1.0, jsoniter-scala-core, scala3-library |
-| test runner | `scpm.testrunner.Main` | Java 17 | [`deps/test-runner.txt`](deps/test-runner.txt): `org.scala-sbt:test-interface:1.0` |
+| `scpkd`, the compile worker | `scpk.worker.Main` | Scala 3.9 | [`deps/compile-worker.txt`](deps/compile-worker.txt): Zinc 2.1.0, jsoniter-scala-core, scala3-library |
+| test runner | `scpk.testrunner.Main` | Java 17 | [`deps/test-runner.txt`](deps/test-runner.txt): `org.scala-sbt:test-interface:1.0` |
 
 Each ships as a plain jar. Release binaries embed the two helpers' own jars
-(`scpm-compile-worker.jar` and `scpm-test-runner.jar`, staged by `sbt embedHelpers` into
-`target/embed-helpers/` and passed via `SCPM_EMBED_HELPERS_DIR`) and materialize them into
-`<cache>/scpm/helpers/<sha256>.jar` with zero network. See
+(`scpk-compile-worker.jar` and `scpk-test-runner.jar`, staged by `sbt embedHelpers` into
+`target/embed-helpers/` and passed via `SCPK_EMBED_HELPERS_DIR`) and materialize them into
+`<cache>/scpk/helpers/<sha256>.jar` with zero network. See
 [internal-docs/releasing.md](../internal-docs/releasing.md). The `deps/*.txt` files list each
 helper's third-party dependencies as `org:name:version`, one per line, with full artifact names
 (`zinc_3`, not `zinc` with `::`), and `build.sbt` reads the same files so the sbt build and the
@@ -23,22 +23,22 @@ entries at runtime with its in-process `rustier` resolver.
 cd worker
 mise exec -- sbt package     # both jars
 mise exec -- sbt testFull    # unit tests (sbt 2's `test` only reruns what changed)
-mise exec -- it/run.sh       # end-to-end tests (needs jq); SCPM_IT_SKIP_BUILD=1 reuses the jars
+mise exec -- it/run.sh       # end-to-end tests (needs jq); SCPK_IT_SKIP_BUILD=1 reuses the jars
 ```
 
 sbt 2 writes every project's output under the build root:
 
-- `worker/target/out/jvm/scala-3.9.0/scpm-compile-worker/scpm-compile-worker_3-0.1.0.jar`
-- `worker/target/out/jvm/u/scpm-test-runner/scpm-test-runner-0.1.0.jar`
+- `worker/target/out/jvm/scala-3.9.0/scpk-compile-worker/scpk-compile-worker_3-0.1.0.jar`
+- `worker/target/out/jvm/u/scpk-test-runner/scpk-test-runner-0.1.0.jar`
 
 ## Launch by hand
 
 ```sh
 cd worker
-WORKER_JAR=target/out/jvm/scala-3.9.0/scpm-compile-worker/scpm-compile-worker_3-0.1.0.jar
+WORKER_JAR=target/out/jvm/scala-3.9.0/scpk-compile-worker/scpk-compile-worker_3-0.1.0.jar
 FLAGS="-XX:+DisplayVMOutputToStderr -Xlog:disable -Xlog:all=warning:stderr -XX:+ExitOnOutOfMemoryError"
 java $FLAGS --enable-native-access=ALL-UNNAMED --sun-misc-unsafe-memory-access=allow \
-  -cp "$WORKER_JAR:$(cs fetch -p $(cat deps/compile-worker.txt))" scpm.worker.Main
+  -cp "$WORKER_JAR:$(cs fetch -p $(cat deps/compile-worker.txt))" scpk.worker.Main
 ```
 
 then type requests, one per line:
@@ -53,10 +53,10 @@ its stdin open until it answers: end of input makes it exit (status 4), so it ne
 the CLI.
 
 ```sh
-RUNNER_JAR=target/out/jvm/u/scpm-test-runner/scpm-test-runner-0.1.0.jar
+RUNNER_JAR=target/out/jvm/u/scpk-test-runner/scpk-test-runner-0.1.0.jar
 { echo '{"id":1,"method":"run","params":{"target":"core@jvm-3","testClassesDirs":["/abs/test-classes"]}}'; sleep 600; } |
   java $FLAGS -cp "$RUNNER_JAR:$(cs fetch -p $(cat deps/test-runner.txt)):<test runtime classpath>:/abs/test-classes" \
-    scpm.testrunner.Main
+    scpk.testrunner.Main
 ```
 
 `it/run.sh` is a complete, working example of driving both helpers, including how to resolve

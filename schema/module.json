@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "scpm module",
-  "description": "`scpm.yaml`: one module. Also the shape of presets and of `variants` overrides.",
+  "title": "scpk module",
+  "description": "`scpk.yaml`: one module. Also the shape of presets and of `variants` overrides.",
   "type": "object",
   "properties": {
     "$schema": {
@@ -218,7 +218,7 @@
       }
     },
     "testDependencies": {
-      "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpm convert testkit` is recommended).",
+      "description": "Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test`\nto depend on another module's `test` sources and dependencies; extracting shared helpers\nwith `scpk convert testkit` is recommended).",
       "type": "object",
       "properties": {
         "bundles": {
@@ -351,7 +351,7 @@
           }
         },
         "natives": {
-          "description": "System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`),\nreplacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole\ninherited map); systems not listed get no native jar, and `{}`\nturns the mapping off.",
+          "description": "System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`),\nreplacing scpk's built-in mapping for it (and, in a preset or variant overlay, the whole\ninherited map); systems not listed get no native jar, and `{}`\nturns the mapping off.",
           "type": [
             "object",
             "null"
@@ -395,7 +395,7 @@
       ]
     },
     "GeneratorDef": {
-      "description": "Declarative out-of-process code or resource generator (`scpm.yaml` `generators:`).",
+      "description": "Declarative out-of-process code or resource generator (`scpk.yaml` `generators:`).",
       "type": "object",
       "properties": {
         "args": {
@@ -452,7 +452,7 @@
           ]
         },
         "perVariant": {
-          "description": "Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module\n(`.scpm/gen/<module>/<gen>/`).",
+          "description": "Run once per variant (`.scpk/gen/<module>/@<variant>/<gen>/`) instead of once per module\n(`.scpk/gen/<module>/<gen>/`).",
           "type": [
             "boolean",
             "null"
@@ -470,7 +470,7 @@
           ]
         },
         "tool": {
-          "description": "Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`).\nMutually exclusive with `run`.",
+          "description": "Locked Maven/Coursier JVM tool to execute (pinned in `scpk-lock.yaml` `boot:`).\nMutually exclusive with `run`.",
           "anyOf": [
             {
               "$ref": "#/$defs/ToolDef"
@@ -513,7 +513,7 @@
       "type": "object",
       "properties": {
         "primary": {
-          "description": "The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
+          "description": "The variant `scpk ide idea` turns into this module's IntelliJ module, as a variant selector\n(`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built\nmodule gets one IntelliJ module. Default: the first variant (the first Scala version\nlisted).",
           "type": [
             "string",
             "null"
@@ -559,7 +559,7 @@
       ]
     },
     "TestWorkingDir": {
-      "description": "Working directory for forked test JVMs (`scpm test`, BSP, and IDE runners).",
+      "description": "Working directory for forked test JVMs (`scpk test`, BSP, and IDE runners).",
       "oneOf": [
         {
           "description": "Run tests with the module's directory as the working directory (default).",
@@ -574,7 +574,7 @@
       ]
     },
     "ToolDef": {
-      "description": "Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpm-lock.yaml` `boot:`).",
+      "description": "Locked Maven/Coursier JVM tool dependency for a generator (pinned in `scpk-lock.yaml` `boot:`).",
       "type": "object",
       "properties": {
         "classifier": {

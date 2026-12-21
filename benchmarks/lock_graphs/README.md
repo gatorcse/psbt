@@ -2,9 +2,9 @@
 
 For the newer lossless measurements, see [Full Rustier evidence](evidence.md). The Python comparison below measures the earlier simplified graph.
 
-[#244](https://github.com/gatorcse/psbt/issues/244) explores how to keep request
+[#244](https://github.com/gatorcse/scpk/issues/244) explores how to keep request
 paths alongside the ordered classpaths in a universal lock. This experiment
-compares layouts on fixed resolver captures. It leaves scpm and lock v1 unchanged.
+compares layouts on fixed resolver captures. It leaves scpk and lock v1 unchanged.
 
 Run offline with Python 3.11+ and Git from the repository root.
 
@@ -69,7 +69,7 @@ the format.
 ## What the inputs represent
 
 The JSON files contain normalized graph captures from local Scala 3 JVM
-validation subsets at scpm `2847ecb`. They let a fresh checkout repeat the
+validation subsets at scpk `2847ecb`. They let a fresh checkout repeat the
 encoding experiment without repository access or the original validation
 workspaces. The upstream revisions identify the sources used for those local
 conversions.

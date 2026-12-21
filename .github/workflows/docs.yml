@@ -4,9 +4,9 @@ on:
     paths:
       - docs/**
       - schema/**
-      - crates/scpm/src/cli/**
-      - crates/scpm-model/src/config.rs
-      - crates/scpm-resolve/src/machine.rs
+      - crates/scpk/src/cli/**
+      - crates/scpk-model/src/config.rs
+      - crates/scpk-resolve/src/machine.rs
       - mise.toml
       - mise.lock
       - .github/workflows/docs.yml
@@ -15,9 +15,9 @@ on:
     paths:
       - docs/**
       - schema/**
-      - crates/scpm/src/cli/**
-      - crates/scpm-model/src/config.rs
-      - crates/scpm-resolve/src/machine.rs
+      - crates/scpk/src/cli/**
+      - crates/scpk-model/src/config.rs
+      - crates/scpk-resolve/src/machine.rs
       - mise.toml
       - mise.lock
       - .github/workflows/docs.yml

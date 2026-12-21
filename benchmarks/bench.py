@@ -1,4 +1,4 @@
-"""Run the scpm, sbt and Bleep comparison. See README.md for prerequisites and scope."""
+"""Run the scpk, sbt and Bleep comparison. See README.md for prerequisites and scope."""
 
 import argparse
 import json
@@ -71,8 +71,8 @@ def machine(jdk, binary, args):
         "notes": args.notes,
         "python": platform.python_version(),
         "jdk": output(jdk / "bin/java", "-version"),
-        "scpm": output(binary, "--version"),
-        "scpm_sha256": digest(binary),
+        "scpk": output(binary, "--version"),
+        "scpk_sha256": digest(binary),
         "sbt": SBT,
         "bleep": BLEEP,
         "scala": SCALA,
@@ -84,8 +84,8 @@ def machine(jdk, binary, args):
 
 
 def release():
-    if os.environ.get("SCPM_BIN"):
-        return Path(os.environ["SCPM_BIN"]).resolve(strict=True)
+    if os.environ.get("SCPK_BIN"):
+        return Path(os.environ["SCPK_BIN"]).resolve(strict=True)
     root = HERE.parent
     subprocess.run(
         ["mise", "exec", "--", "sbt", "--server", "-batch", "embedHelpers"],
@@ -93,14 +93,14 @@ def release():
         check=True,
     )
     subprocess.run(
-        ["mise", "exec", "--", "cargo", "build", "--release", "--locked", "-p", "scpm"],
+        ["mise", "exec", "--", "cargo", "build", "--release", "--locked", "-p", "scpk"],
         cwd=root,
         env=dict(
-            os.environ, SCPM_EMBED_HELPERS_DIR=str(root / "worker/target/embed-helpers")
+            os.environ, SCPK_EMBED_HELPERS_DIR=str(root / "worker/target/embed-helpers")
         ),
         check=True,
     )
-    return root / "target/release/scpm"
+    return root / "target/release/scpk"
 
 
 def table(rows, count):
@@ -115,7 +115,7 @@ def table(rows, count):
         lines += [
             "## " + size,
             "",
-            "| State / operation | scpm | sbt | Bleep |",
+            "| State / operation | scpk | sbt | Bleep |",
             "|---|---:|---:|---:|",
         ]
         subset = [r for r in rows if r["fixture"] == size]
@@ -127,7 +127,7 @@ def table(rows, count):
                     for row in subset
                     if row["tool"] == tool and key in row["seconds"]
                 ]
-                if not values and key == "warm-cache/idea" and tool != "scpm":
+                if not values and key == "warm-cache/idea" and tool != "scpk":
                     cells.append("—")
                     continue
                 if len(values) != count:
@@ -247,8 +247,8 @@ def main():
         parser.error("Set JAVA_HOME to Temurin 25.0.5.1+2")
     args.jdk = Path(os.environ["JAVA_HOME"]).resolve(strict=True)
     require_jdk(args.jdk)
-    if args.offline and not os.environ.get("SCPM_BIN"):
-        parser.error("Set SCPM_BIN for offline runs to avoid building a binary")
+    if args.offline and not os.environ.get("SCPK_BIN"):
+        parser.error("Set SCPK_BIN for offline runs to avoid building a binary")
     args.output = args.output.resolve()
     if args.output.exists():
         parser.error("Choose a new output directory")

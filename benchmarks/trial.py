@@ -17,7 +17,7 @@ def run(base, tool, size, jdk, binary, upstream, lock, log, requests):
 
     def start(folder):
         b = Build(Path(folder), tool, size, jdk, binary, upstream, log)
-        if (b.home / "coursier").exists() or (b.tree / "scpm-lock.yaml").exists():
+        if (b.home / "coursier").exists() or (b.tree / "scpk-lock.yaml").exists():
             raise ValueError("Cold run was already populated")
         return b
 
@@ -35,8 +35,8 @@ def run(base, tool, size, jdk, binary, upstream, lock, log, requests):
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         b = start(tmp)
         times["cold-unlocked/resolve"] = cold(b, "resolve")
-        if tool == "scpm":
-            current = b.tree / "scpm-lock.yaml"
+        if tool == "scpk":
+            current = b.tree / "scpk-lock.yaml"
             if digest(current) != digest(lock):
                 raise ValueError("Resolution changed from the fixture lock")
             # IDEA downloads source JARs. Keep those out of the separate BSP home.
@@ -44,12 +44,12 @@ def run(base, tool, size, jdk, binary, upstream, lock, log, requests):
 
     with tempfile.TemporaryDirectory(dir=base) as tmp:
         b = start(tmp)
-        current = b.tree / "scpm-lock.yaml"
-        if tool == "scpm":
+        current = b.tree / "scpk-lock.yaml"
+        if tool == "scpk":
             shutil.copyfile(lock, current)
         times["cold-clone/compile"] = cold(b, "compile")
         original = sorted(products(b))
-        if tool == "scpm" and digest(current) != digest(lock):
+        if tool == "scpk" and digest(current) != digest(lock):
             raise ValueError("Cold clone rewrote lock")
         times["warm-cache/compile"] = b.measure("compile")
         source = b.tree / "app/src/scala/Main.scala"
@@ -67,19 +67,19 @@ def run(base, tool, size, jdk, binary, upstream, lock, log, requests):
             return elapsed
 
         with b.warm():
-            # A no-op alone would never start the scpm worker.
+            # A no-op alone would never start the scpk worker.
             edit(body)
             edit(initial)
             if tool == "sbt" and size != "real":
                 args = b.invoke("show javalib/Compile/javacOptions")[0]
                 if not all(opt in args for opt in JAVAC):
                     raise ValueError("sbt javac settings do not match")
-            if tool == "scpm" and not list((b.home / "d").rglob("*.sock")):
-                evidence["daemon"] = b.invoke(b.scpm + ["daemon", "ls", "--json"])[
+            if tool == "scpk" and not list((b.home / "d").rglob("*.sock")):
+                evidence["daemon"] = b.invoke(b.scpk + ["daemon", "ls", "--json"])[
                     0
                 ].strip()
                 if evidence["daemon"] in ("", "[]"):
-                    raise ValueError("No warm scpm daemon")
+                    raise ValueError("No warm scpk daemon")
             times["warm/compile"] = b.measure("compile")
             times["warm/body"] = edit(body)
             times["warm/abi"] = edit(abi)

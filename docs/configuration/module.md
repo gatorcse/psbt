@@ -1,6 +1,6 @@
-# `scpm.yaml`
+# `scpk.yaml`
 
-`scpm.yaml` configures a single module inside a workspace—or, when no ancestor directory contains `scpm-workspace.yaml`, a standalone single-module project.
+`scpk.yaml` configures a single module inside a workspace—or, when no ancestor directory contains `scpk-workspace.yaml`, a standalone single-module project.
 
 The same module shape is also used inside [`presets`](/configuration/workspace#top-level-keys) and `variants` overlays (with `name`, `extends`, `platforms`, `scala`, `variants`, and `ide` disallowed inside `variants`).
 
@@ -48,7 +48,7 @@ Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any
 | `scala` | Ver \| Ver[] | — | Scala version(s). A list cross-builds. `none` marks a Java-only module. Defaults to `toolchain.scala`. |
 | `scalacOptions` | string[] | — | — |
 | `sources` | string[] | — | Source directories relative to the module. Default `src/main/scala`, `src/main/java` plus version- and platform-specific `src/main/scala-<x>` directories that exist. |
-| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpm convert testkit` is recommended). |
+| `testDependencies` | map&lt;string, Ver \| DepDetails&gt; + `bundles` (string[]) | — | Test dependencies (`bundles: [name]`, `org::name: <version>`, `<module>: workspace:*`, or `<module>: workspace:test` to depend on another module's `test` sources and dependencies; extracting shared helpers with `scpk convert testkit` is recommended). |
 | `testParallelism` | integer | — | Maximum number of test suites to run concurrently inside the forked test JVM (default `1`, sequential). |
 | `testResources` | string[] | — | — |
 | `testSources` | string[] | — | — |
@@ -64,7 +64,7 @@ Select [named dependency bundles](/guide/dependencies#dependency-bundles) in any
 Choose individual keys from [workspace settings](/configuration/workspace#settings). With the groups defined in the workspace example, this module shares a Java release and selects Scala compiler options independently for each Scala version.
 
 ```yaml
-# scpm.yaml
+# scpk.yaml
 scala: [2.13.16, 3.9.0]
 use:
   common: [release, javacOptions]
@@ -81,7 +81,7 @@ Each selection takes the entire value, including a complete list. Changes to sel
 
 For each effective variant, only one provider can supply a selected key. For example, to experiment with local `javacOptions`, remove `javacOptions` from the selection above and declare it locally. The module still tracks `release`. The same rule applies to overlapping variants and to keys supplied by `extends`. Existing presets keep their merge behavior and cannot contain `use`.
 
-In a single-module project, define `settings` and `use` in the same `scpm.yaml`. Run [`scpm config`](/cli/config) to see the source of each selected value.
+In a single-module project, define `settings` and `use` in the same `scpk.yaml`. Run [`scpk config`](/cli/config) to see the source of each selected value.
 
 ## Detailed dependency object (`DepDetails`)
 
@@ -92,7 +92,7 @@ When a dependency entry is an object instead of a version string, it accepts the
 |---|---|---|---|
 | `classifier` | string | — | — |
 | `exclude` | string[] | — | `org:name` patterns; `*` allowed in either part. |
-| `natives` | object | — | System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`), replacing scpm's built-in mapping for it (and, in a preset or variant overlay, the whole inherited map); systems not listed get no native jar, and `{}` turns the mapping off. |
+| `natives` | object | — | System → classifier of this module's native jar (e.g. `linux-x86_64: linux-x86_64`), replacing scpk's built-in mapping for it (and, in a preset or variant overlay, the whole inherited map); systems not listed get no native jar, and `{}` turns the mapping off. |
 | `transitive` | boolean | — | Default `true`. |
 | `type` | string | — | Artifact type, default `jar`. |
 | `version` | string \| integer | required | — |
@@ -103,20 +103,20 @@ When a dependency entry is an object instead of a version string, it accepts the
 <!-- BEGIN:SCHEMA:module-ide -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `primary` | string | — | The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
+| `primary` | string | — | The variant `scpk ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
 <!-- END:SCHEMA:module-ide -->
 
 ## Single-module `ide`
 
-When `scpm.yaml` is the root of a single-module project, `ide` combines module and workspace IDE flags:
+When `scpk.yaml` is the root of a single-module project, `ide` combines module and workspace IDE flags:
 
 <!-- BEGIN:SCHEMA:single-module-ide -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpm ide idea`) after every non-frozen install. Without it, they are regenerated only when scpm generated them before. |
+| `idea` | boolean | — | Regenerate the IntelliJ project files (`scpk ide idea`) after every non-frozen install. Without it, they are regenerated only when scpk generated them before. |
 | `metals` | boolean | — | Regenerate `.metals/mbt.json` (Metals v2) after every non-frozen install. Without it, the file is regenerated only when it already exists. |
-| `primary` | string | — | The variant `scpm ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
-| `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpm compile` and `scpm bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
+| `primary` | string | — | The variant `scpk ide idea` turns into this module's IntelliJ module, as a variant selector (`2.13`, `jvm-3`, …). IntelliJ modules can't share a content root, so a cross-built module gets one IntelliJ module. Default: the first variant (the first Scala version listed). |
+| `semanticdb` | boolean | — | Compile Scala sources with SemanticDB output (in each classes directory, under `META-INF/semanticdb`), which Metals v1 needs over BSP for references, rename, implementations and code lenses. `scpk compile` and `scpk bsp` both apply it, so they share build outputs. Scala 3 uses the compiler's own `-Xsemanticdb`; Scala 2 the locked `semanticdb-scalac` compiler plugin. |
 <!-- END:SCHEMA:single-module-ide -->
 
 ## `generators` (`GeneratorDef`)
@@ -137,15 +137,15 @@ generators:
     args: ["--out", "${outDir}", "--name", "${name}"]
 ```
 
-Each generator needs exactly one of `run` and `tool` after presets and variants are applied. An argument list invokes the program directly. A string invokes a shell. Use the argument list form when possible. In a shell command scpm quotes substitutions such as `${outDir}` and expands `${inputs}` to separate arguments. Commands run in the module directory by default. A Maven tool has its own classpath under `boot` in the lockfile. Its dependencies stay off the application classpath.
+Each generator needs exactly one of `run` and `tool` after presets and variants are applied. An argument list invokes the program directly. A string invokes a shell. Use the argument list form when possible. In a shell command scpk quotes substitutions such as `${outDir}` and expands `${inputs}` to separate arguments. Commands run in the module directory by default. A Maven tool has its own classpath under `boot` in the lockfile. Its dependencies stay off the application classpath.
 
-Write the complete output tree into `${outDir}`. After the command succeeds, scpm updates changed files and removes stale files under `.scpm/gen/<module>/<generator>/`. A failed command leaves the last successful output in place. The compiler, Metals, IntelliJ and BSP use these directories automatically.
+Write the complete output tree into `${outDir}`. After the command succeeds, scpk updates changed files and removes stale files under `.scpk/gen/<module>/<generator>/`. A failed command leaves the last successful output in place. The compiler, Metals, IntelliJ and BSP use these directories automatically.
 
-By default, variants share one execution per module. Set `perVariant: true` for variant-specific output. For example, a cross-build can pass `${scalaBinaryVersion}` to generate different sources under `.scpm/gen/<module>/@<variant>/<generator>/`.
+By default, variants share one execution per module. Set `perVariant: true` for variant-specific output. For example, a cross-build can pass `${scalaBinaryVersion}` to generate different sources under `.scpk/gen/<module>/@<variant>/<generator>/`.
 
 List the files that influence the result in `inputs`, including any scripts. Globs are relative to the module. Prefix a pattern with `!` to exclude files. Use `depfile: "${outDir}/inputs.json"` to report additional inputs discovered at runtime. Write a JSON array of paths or a Makefile dependency rule to `${depfile}`. A relative depfile location resolves from the module directory. Relative paths inside the file resolve from the command’s working directory (`cwd`). Set `cache: false` if inputs such as an external database cannot be tracked.
 
-Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` include `${outDir}` (staged output directory), `${inputs}`, `${moduleDir}`, `${workspaceRoot}`, `${name}`, `${variant}`, `${platform}`, `${scalaVersion}`, `${scalaBinaryVersion}`, `${organization}`, `${version}`, `${depfile}`, `${compileClasspath}`, and `${upstreamResourceDirs}`. Generated processes also receive `SCPM_GEN_OUT`, `SCPM_MODULE_DIR`, and `SCPM_WORKSPACE_ROOT` environment variables.
+Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` include `${outDir}` (staged output directory), `${inputs}`, `${moduleDir}`, `${workspaceRoot}`, `${name}`, `${variant}`, `${platform}`, `${scalaVersion}`, `${scalaBinaryVersion}`, `${organization}`, `${version}`, `${depfile}`, `${compileClasspath}`, and `${upstreamResourceDirs}`. Generated processes also receive `SCPK_GEN_OUT`, `SCPK_MODULE_DIR`, and `SCPK_WORKSPACE_ROOT` environment variables.
 
 <!-- BEGIN:SCHEMA:module-generator -->
 | Key | Type | Default | Description |
@@ -157,14 +157,14 @@ Available template variables in `run`, `args`, `env`, `cwd`, and `depfile` inclu
 | `env` | map&lt;string, string&gt; | — | Environment variables passed to the generator process (also part of the input hash). |
 | `inputs` | string[] | — | Input file globs relative to the module directory (`!` excludes). |
 | `outputKind` | `sources` \| `resources` \| `test-sources` \| `test-resources` | — | How generated files are registered (`sources`, `resources`, `test-sources`, `test-resources`). |
-| `perVariant` | boolean | — | Run once per variant (`.scpm/gen/<module>/@<variant>/<gen>/`) instead of once per module (`.scpm/gen/<module>/<gen>/`). |
+| `perVariant` | boolean | — | Run once per variant (`.scpk/gen/<module>/@<variant>/<gen>/`) instead of once per module (`.scpk/gen/<module>/<gen>/`). |
 | `run` | string \| string[] | — | External command to execute (shell string or argv list). Mutually exclusive with `tool`. |
-| `tool` | ToolDef | — | Locked Maven/Coursier JVM tool to execute (pinned in `scpm-lock.yaml` `boot:`). Mutually exclusive with `run`. |
+| `tool` | ToolDef | — | Locked Maven/Coursier JVM tool to execute (pinned in `scpk-lock.yaml` `boot:`). Mutually exclusive with `run`. |
 <!-- END:SCHEMA:module-generator -->
 
 ### `tool` (`ToolDef`)
 
-Instead of an external shell/process `run:` command, a generator can execute a locked Maven/Coursier JVM tool (`tool:`). Tool dependencies are locked under `boot:` in `scpm-lock.yaml`, verified by SHA-256 on restore, and warmed with JDK 25+ Leyden AOT caching. A merged `tool` requires `coord`, `mainClass`, and `version` (unless included in `coord`).
+Instead of an external shell/process `run:` command, a generator can execute a locked Maven/Coursier JVM tool (`tool:`). Tool dependencies are locked under `boot:` in `scpk-lock.yaml`, verified by SHA-256 on restore, and warmed with JDK 25+ Leyden AOT caching. A merged `tool` requires `coord`, `mainClass`, and `version` (unless included in `coord`).
 
 <!-- BEGIN:SCHEMA:module-tool -->
 | Key | Type | Default | Description |

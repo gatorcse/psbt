@@ -1,18 +1,18 @@
-# `scpm add`
+# `scpk add`
 
-Add external Maven/Scala dependencies or workspace module links (`workspace:*`) to module manifests—and optionally a workspace catalog—preserving comments and formatting, then update `scpm-lock.yaml` with `versionScheme` conflict checks. If validation or installation fails, scpm attempts to [roll back its edits](/guide/dependencies#rollback) while preserving later saves.
+Add external Maven/Scala dependencies or workspace module links (`workspace:*`) to module manifests—and optionally a workspace catalog—preserving comments and formatting, then update `scpk-lock.yaml` with `versionScheme` conflict checks. If validation or installation fails, scpk attempts to [roll back its edits](/guide/dependencies#rollback) while preserving later saves.
 
 For [variant-specific edits](/guide/dependencies#editing-one-variant), `--variant` must match in every selected module and `-F` must include all matches.
 
 ## Examples
 
 ```bash
-scpm add org.typelevel::cats-core:2.13.0
-scpm add org.scalameta::munit:1.2.1 --test -F core
-scpm add org.typelevel::cats-effect --catalog
+scpk add org.typelevel::cats-core:2.13.0
+scpk add org.scalameta::munit:1.2.1 --test -F core
+scpk add org.typelevel::cats-effect --catalog
 # If the workspace imports jackson-bom
-scpm add com.fasterxml.jackson.core:jackson-databind@bom
-scpm add util -F app
+scpk add com.fasterxml.jackson.core:jackson-databind@bom
+scpk add util -F app
 ```
 
 ## Reference
@@ -21,7 +21,7 @@ scpm add util -F app
 ```text
 Add dependencies to a module (and optionally a workspace catalog) and update the lockfile
 
-Usage: scpm add [OPTIONS] <DEP>...
+Usage: scpk add [OPTIONS] <DEP>...
 
 Arguments:
   <DEP>...  Dependencies (`org::name:version`, `org::name`, `org::name:catalog`, `org::name@bom`, or workspace module name)
@@ -31,7 +31,7 @@ Options:
       --test                Target `testDependencies`
       --json                Machine-readable JSON output (including errors)
       --provided            Target `providedDependencies`
-      --no-daemon           Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --no-daemon           Don't use the shared compile daemon; run a worker for this command only (also `SCPK_NO_DAEMON=1`; always the case in CI)
       --runtime             Target `runtimeDependencies`
   -F, --filter <SELECTOR>   Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --plugin              Target `compilerPlugins`

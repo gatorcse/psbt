@@ -107,14 +107,14 @@
           "type": "boolean"
         },
         "notes": {
-          "description": "Information for `scpm install`'s summary, such as a host system outside the lock's\nsystem set (design §5.4). Commands that install first don't print these.",
+          "description": "Information for `scpk install`'s summary, such as a host system outside the lock's\nsystem set (design §5.4). Commands that install first don't print these.",
           "type": "array",
           "items": {
             "type": "string"
           }
         },
         "notices": {
-          "description": "Settings of other tools (Maven `settings.xml`, …) that touch the repositories this run\ncontacted and that scpm ignored (design §5.9).",
+          "description": "Settings of other tools (Maven `settings.xml`, …) that touch the repositories this run\ncontacted and that scpk ignored (design §5.9).",
           "type": "array",
           "items": {
             "type": "string"
