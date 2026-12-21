@@ -7,8 +7,8 @@ use serde::Serialize;
 
 use super::records::Request;
 use super::{Captures, Error, Fragment, Graph, Result, dictionary};
-use scpm_fs::fs_util::sha256_hex;
-use scpm_model::lockfile::Lockfile;
+
+use scpm_model::lockfile::{Classpath, ClasspathEntry, ClasspathKind, LockError, Lockfile};
 
 /// Expand entirely in memory. Rustier checks the reconstructed record, including
 /// selection decisions, management, reachability and publication references.
@@ -24,10 +24,20 @@ pub fn decode_for_lock(yaml: &str, lock: &Lockfile) -> Result<Captures> {
 fn unpack(yaml: &str, lock: Option<&Lockfile>) -> Result<Captures> {
     let mut doc: Fragment =
         serde_yaml_ng::with::singleton_map_recursive::deserialize(serde_yaml_ng::Deserializer::from_str(yaml))?;
+    prepare(&mut doc, lock)?;
+    let mut captures = Captures::new();
+    visit(&doc, |_, name, system, fetch| {
+        captures.entry(name.to_owned()).or_default().insert(system.to_owned(), fetch.clone());
+        Ok(())
+    })?;
+    Ok(captures)
+}
+
+fn prepare(doc: &mut Fragment, lock: Option<&Lockfile>) -> Result<()> {
     if doc.format != 1 {
         return Err(Error::Invalid("unsupported graph format"));
     }
-    if doc.base != lock.map(|l| sha256_hex(l.to_yaml().as_bytes())) {
+    if doc.base != lock.map(super::base_hash) {
         return Err(Error::Invalid("missing or different base lock"));
     }
     if let Some(lock) = lock {
@@ -44,20 +54,26 @@ fn unpack(yaml: &str, lock: Option<&Lockfile>) -> Result<Captures> {
             }
         }
     }
-    let mut captures = Captures::new();
+    Ok(())
+}
+
+// Validate one group at a time. A shared graph must never require a materialized
+// copy for every consumer just to read a single classpath.
+fn visit(doc: &Fragment, mut consume: impl FnMut(usize, &str, &str, &LockedFetch) -> Result<()>) -> Result<()> {
+    let mut seen = BTreeSet::new();
     let mut used = BTreeSet::new();
     let mut systems_used = BTreeSet::new();
-    for group in &doc.groups {
+    for (index, group) in doc.groups.iter().enumerate() {
         if group.contexts.is_empty() {
             return Err(Error::Invalid("unreferenced graph"));
         }
-        let expanded = group.graph.expand(&doc, &mut used)?;
+        let expanded = group.graph.expand(doc, &mut used)?;
         let mut validated = BTreeMap::<_, LockedFetch>::new();
         for (name, systems) in &group.contexts {
             if name.is_empty() {
                 return Err(Error::Invalid("empty context"));
             }
-            let contexts = captures.entry(name.clone()).or_default();
+
             let selected =
                 if systems.is_empty() { doc.environments.keys().collect::<Vec<_>>() } else { systems.iter().collect() };
             if selected.is_empty() {
@@ -65,15 +81,15 @@ fn unpack(yaml: &str, lock: Option<&Lockfile>) -> Result<Captures> {
             }
             for system in selected {
                 let env = doc.environments.get(system).ok_or(Error::Invalid("unknown system"))?;
-                if system.is_empty() || contexts.contains_key(system) {
+                if system.is_empty() || !seen.insert((name, system)) {
                     return Err(Error::Invalid("invalid or repeated context"));
                 }
                 systems_used.insert(system);
                 let fetch = match validated.entry(system) {
-                    std::collections::btree_map::Entry::Occupied(entry) => entry.get().clone(),
-                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(expanded.validate(env)?).clone(),
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => entry.insert(expanded.validate(env)?),
                 };
-                contexts.insert(system.clone(), fetch);
+                consume(index, name, system, fetch)?;
             }
         }
     }
@@ -83,7 +99,120 @@ fn unpack(yaml: &str, lock: Option<&Lockfile>) -> Result<Captures> {
     {
         return Err(Error::Invalid("unused shared record"));
     }
-    Ok(captures)
+    Ok(())
+}
+
+/// Validated context lookup for a single immutable install snapshot.
+#[derive(Debug)]
+pub struct Index {
+    doc: Fragment,
+    locations: BTreeMap<String, BTreeMap<String, usize>>,
+}
+
+impl From<Error> for LockError {
+    fn from(e: Error) -> Self {
+        Self::Graphs(e.to_string())
+    }
+}
+
+impl Index {
+    pub fn read(lock: &Lockfile) -> std::result::Result<Option<Self>, LockError> {
+        let Some(value) = &lock.graphs else { return Ok(None) };
+        let mut doc: Fragment =
+            serde_yaml_ng::with::singleton_map_recursive::deserialize(value.clone()).map_err(Error::from)?;
+        prepare(&mut doc, Some(lock))?;
+        let mut expected = BTreeMap::new();
+        for (id, v) in &lock.variants {
+            for kind in ClasspathKind::ALL {
+                expected.insert(super::classpath(id, kind), kind.classpath(v));
+            }
+            if !v.compiler_plugins.is_empty() {
+                expected.insert(super::plugins(id), &v.compiler_plugins);
+            }
+        }
+        for (name, cp) in &lock.boot {
+            expected.insert(super::boot(name), cp);
+        }
+        if !doc.environments.keys().eq(lock.systems.iter()) || lock.systems.is_empty() {
+            return Err(Error::Invalid("graph systems disagree with the lock").into());
+        }
+        for (system, env) in &doc.environments {
+            if env.jdk.as_ref() != Some(&lock.jdk) || !crate::resolver::matches_system(system, env) {
+                return Err(Error::Invalid("graph environment disagrees with the lock").into());
+            }
+        }
+        let mut locations = BTreeMap::<String, BTreeMap<String, usize>>::new();
+        visit(&doc, |index, name, system, fetch| {
+            let cp = expected.get(name).ok_or(Error::Invalid("unknown graph context"))?;
+            check_classpath(cp, system, fetch)?;
+            locations.entry(name.to_owned()).or_default().insert(system.to_owned(), index);
+            Ok(())
+        })?;
+        if locations.len() != expected.len() || locations.values().any(|m| m.len() != lock.systems.len()) {
+            return Err(Error::Invalid("missing graph context or system").into());
+        }
+        Ok(Some(Self { doc, locations }))
+    }
+
+    fn fetch(&self, index: usize, system: &str) -> Result<LockedFetch> {
+        self.doc.groups[index].graph.expand(&self.doc, &mut BTreeSet::new())?.validate(&self.doc.environments[system])
+    }
+
+    /// A system outside the recorded set has no historical graph, even if
+    /// the classpath can be projected there.
+    pub fn test_runtime(
+        &self,
+        variant: &str,
+        system: &str,
+    ) -> std::result::Result<crate::resolver::DependencyGraph, LockError> {
+        let name = super::classpath(variant, ClasspathKind::TestRuntime);
+        let index = self.locations.get(&name).and_then(|m| m.get(system)).ok_or_else(|| {
+            LockError::Graphs(format!("no graph for {variant} on {system}. Choose a locked system with --system"))
+        })?;
+        let fetch = self.fetch(*index, system)?;
+        Ok(crate::resolver::DependencyGraph::from_locked(fetch.resolution()))
+    }
+
+    pub(crate) fn retain(&self, names: impl Iterator<Item = String>) -> std::result::Result<Captures, LockError> {
+        let mut captures = Captures::new();
+        for name in names {
+            let systems = self.locations.get(&name).ok_or(Error::Invalid("missing retained context"))?;
+            let retained = systems
+                .iter()
+                .map(|(sys, &index)| Ok((sys.clone(), self.fetch(index, sys)?)))
+                .collect::<Result<_>>()?;
+            captures.insert(name, retained);
+        }
+        Ok(captures)
+    }
+}
+
+fn check_classpath(cp: &Classpath, system: &str, fetch: &LockedFetch) -> Result<()> {
+    let selected = fetch.resolution().selections();
+    let mut seen = BTreeSet::new();
+    let keys = fetch
+        .publications()
+        .iter()
+        .filter(|p| p.outcome == rustier::lock::Outcome::Found)
+        .map(|p| {
+            let s = &selected[p.selection.0];
+            crate::resolver::maven::key(
+                &s.module.organization,
+                &s.module.name,
+                &s.version,
+                Some(&p.publication.classifier),
+                &p.publication.extension,
+            )
+        })
+        .filter(|k| seen.insert(k.clone()));
+    let locked = cp.project(system).into_iter().filter_map(|entry| match entry {
+        ClasspathEntry::Artifact(key) => Some(key),
+        _ => None,
+    });
+    if !keys.eq(locked) {
+        return Err(Error::Invalid("graph publications disagree with the ordered classpath"));
+    }
+    Ok(())
 }
 
 impl Graph {

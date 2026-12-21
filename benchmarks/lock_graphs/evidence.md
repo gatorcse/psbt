@@ -3,16 +3,14 @@
 [Issue #244](https://github.com/gatorcse/psbt/issues/244) asks how much it costs to preserve
 the requests behind each ordered classpath. On the [three Scala 3 subsets](README.md#what-the-inputs-represent),
 the most compact lossless prototype added **9–22 kB (49–61%)**. The earlier 21–24%
-figure covered sorted roots and a subset of edge data. Today's installs still write v1.
+figure covered sorted roots and a subset of edge data. [Complete v2 locks](#version-2-lockfiles) include the cost of nesting this data in YAML.
 
 ## Reproduce
 
-From the repository root, build the CLI and measurement example. The regular CLI
-build leaves the `lock-graphs` feature off. The example and workspace tests opt in.
-When testing `scpm-resolve` alone, include the feature explicitly.
+From the repository root, build the CLI and measurement example.
 
 ```sh
-mise exec -- cargo nextest run -p scpm-resolve --features lock-graphs
+mise exec -- cargo nextest run -p scpm-resolve
 mise exec -- cargo build --release -p scpm --bin scpm --example lock_graphs
 python3 -B benchmarks/lock_graphs/measure.py target/release
 ```
@@ -100,17 +98,24 @@ and selection source. Publication exceptions preserve optional files, concrete
 versions, source aliases, native sibling positions and omissions. A normal JAR
 sequence is a compression baseline only. The decoder never fetches metadata.
 
-## Before enabling writes
+## Version 2 lockfiles
 
-The [codec](../../crates/scpm-resolve/src/lock_graph/mod.rs) is experimental. Its
-fragment version is independent of the lockfile version. Reads reject unsupported
-formats, bad references, unreachable records and inconsistent Rustier decisions.
-The example checks current inputs separately. A matching fingerprint alone cannot
-prove workspace freshness or completeness.
+Run `scpm install --lock-graphs` on a copy of a current v1 workspace. Compare
+`wc -c scpm-lock.yaml` before and after migration. The complete v2 files include
+the `graphs` key and two spaces of indentation on each line of the fragment.
 
-Keep v1 readable, avoid rewriting frozen locks, and require a versioned migration
-before storing graphs in the workspace. For partial updates, retain valid contexts,
-replace stale ones, drop removed ones and repack the complete set. The tests cover
-this operation in memory. Production work still needs install integration, a
-bounded reader that can inspect a single graph, and offline `why` with a fallback
-for legacy locks. See [design §5.4](../../internal-docs/design.md#proposed-shared-dependency-graphs-244).
+| Scala 3 subset | v1 bytes | v2 bytes | Growth |
+|---|---:|---:|---:|
+| Cats | 14,811 | 24,864 | 67.9% |
+| Cats Effect | 28,494 | 44,017 | 54.5% |
+| http4s | 38,328 | 63,009 | 64.4% |
+
+The synthetic cases ranged from 104,852 to 142,360 bytes (+36%) for the large
+workspace and 643 to 2,164 bytes (+237%) for the small one. Fixed costs matter
+most on small locks. These measurements include no compression.
+
+The [codec](../../crates/scpm-resolve/src/lock_graph/mod.rs) uses fragment
+format 1 within lockfile version 2. Readers check the base fingerprint, systems,
+contexts, references and ordered publications. Workspace freshness is checked
+separately. Partial updates reuse unchanged contexts and repack the surviving
+set. See [design §5.4](../../internal-docs/design.md#shared-dependency-graphs-244).

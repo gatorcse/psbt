@@ -1,11 +1,14 @@
 # `scpm why`
 
-Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`), querying `rustier`'s dependency graph.
+Explain why a dependency artifact is present on the classpath (`org::name`, `org:name_3`, or `name`). With a v2 lock, scpm reads paths from the locked test runtime graph. For v1, it asks `rustier` to reconstruct them and may need Maven metadata.
+
+Use `--offline` to require a current [v2 lock](../guide/lockfile.md#offline-dependency-explanations). This skips installation, downloads and resolution, even when the cache is empty.
 
 ## Examples
 
 ```bash
 scpm why munit
+scpm why --offline munit
 scpm why org.typelevel::cats-core -F api
 scpm why io.netty:netty-transport-native-epoll --system linux-x86_64
 ```
@@ -23,8 +26,9 @@ Arguments:
 
 Options:
   -C, --dir <DIR>          Run as if started in this directory
-      --system <SYSTEM>    Explain this system's classpath instead of the host system's
+      --offline            Require current locked graphs. Never resolve, download or update the lock
       --json               Machine-readable JSON output (including errors)
+      --system <SYSTEM>    Explain this system's classpath instead of the host system's
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
   -h, --help               Print help

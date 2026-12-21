@@ -1,10 +1,9 @@
-//! Experimental storage for evidence from independent classpath fetches (#244).
-//! This is a benchmarkable YAML fragment, never used for v1 restore or writes.
-//! Rebuild from the complete set of retained and replaced contexts after edits.
+//! Version 2 locks retain independent Rustier fetches and share common path records.
+//! Only v1 classpaths and artifact digests drive restore. Graphs explain their origin.
 mod read;
 mod records;
 
-pub use read::{decode, decode_for_lock};
+pub use read::{Index, decode, decode_for_lock};
 use records::{Definition, Files, Request};
 use rustier::lock::{Environment, LockedFetch};
 use scpm_fs::fs_util::sha256_hex;
@@ -159,6 +158,25 @@ fn dictionary(lock: &Lockfile) -> Result<BTreeMap<String, Definition>> {
     Ok(candidates.into_iter().filter_map(|(k, d)| d.map(|v| (k, v))).collect())
 }
 
+// Bind to the ordinary lock contents, without recursively hashing the evidence.
+fn base_hash(lock: &Lockfile) -> String {
+    let mut base = lock.clone();
+    base.graphs = None;
+    base.lockfile_version = scpm_model::lockfile::LOCKFILE_VERSION;
+    sha256_hex(base.to_yaml().as_bytes())
+}
+
+pub(crate) fn classpath(id: &str, kind: scpm_model::lockfile::ClasspathKind) -> String {
+    format!("{id}:{}", kind.name())
+}
+
+pub(crate) fn plugins(id: &str) -> String {
+    format!("{id}:plugins")
+}
+pub(crate) fn boot(name: &str) -> String {
+    format!("boot:{name}")
+}
+
 /// Standalone YAML with no dependency on an artifact table.
 pub fn encode(captures: &Captures, layout: Layout) -> Result<String> {
     pack(captures, layout, None)
@@ -215,7 +233,7 @@ fn pack(captures: &Captures, layout: Layout, lock: Option<&Lockfile>) -> Result<
     let base = if let Some(lock) = lock {
         let known = dictionary(lock)?;
         nodes.retain(|id, d| known.get(id) != Some(d));
-        Some(sha256_hex(lock.to_yaml().as_bytes()))
+        Some(base_hash(lock))
     } else {
         None
     };

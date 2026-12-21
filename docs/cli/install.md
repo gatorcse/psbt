@@ -2,6 +2,8 @@
 
 Lock stale variants into `scpm-lock.yaml` in pure Rust using `rustier` and restore locked artifacts into the shared Coursier cache over HTTP/2.
 
+Use [`--lock-graphs`](../guide/lockfile.md#offline-dependency-explanations) once to capture dependency paths in a v2 lock. Later installs keep the format automatically.
+
 ## Examples
 
 ```bash
@@ -33,13 +35,14 @@ Usage: scpm install [OPTIONS]
 
 Options:
   -C, --dir <DIR>          Run as if started in this directory
+      --lock-graphs        Create or migrate to a v2 lock with dependency graphs for offline explanations
       --frozen             Fail if the lockfile is out of date instead of updating it (default when CI=true)
       --json               Machine-readable JSON output (including errors)
-      --verify             Re-hash cached artifacts against the lock and re-download any that don't match
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPM_NO_DAEMON=1`; always the case in CI)
+      --verify             Re-hash cached artifacts against the lock and re-download any that don't match
+  -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --system <SYSTEM>    Also restore these systems' files (e.g. `linux-x86_64`), besides the host system's
       --all-systems        Restore every system's files, not just the host system's
-  -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
       --reset-systems      Lock for scpm's current default system set, replacing the one the lock's header recorded (only when `lock.systems` is unset)
   -h, --help               Print help
 ```

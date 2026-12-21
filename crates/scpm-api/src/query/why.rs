@@ -1,10 +1,7 @@
 //! `scpm why`: explain how an artifact ends up on a variant's classpath.
 //!
-//! The lock records classpaths, not the dependency graph (which would depend on the order
-//! variants were locked in), so `why` asks the resolver: it rebuilds the variant's widest
-//! resolution request (the test runtime classpath) at the locked versions and queries the
-//! resolver's dependency graph on the system being explained (`graph`, design §5.2.1),
-//! computing chains from it.
+//! Version 2 carries the exact graph of the locked test runtime classpath.
+//! Legacy locks use the equivalent resolver query against Maven metadata.
 
 use std::collections::BTreeSet;
 
@@ -199,16 +196,14 @@ pub(super) fn why(
     ws: &Workspace,
     graph: &Graph,
     lock: &ProjectedLock,
+    graphs: Option<&scpm_resolve::lock_graph::Index>,
     pattern: &str,
     selected: &[String],
     prior_notice: bool,
 ) -> Result<WhyReport, InstallError> {
     let system = lock.system();
-    let (repos, machine) = scpm_resolve::install::repositories(ws)?;
-    let cache = cache::cache_dir();
-    let mut report = WhyReport { warnings: machine.warnings.clone(), ..Default::default() };
-    let resolver = scpm_resolve::resolver::ResolverContext::new(machine, &repos, &cache);
-    let mut ran_resolver = false;
+    let mut report = WhyReport::default();
+    let mut legacy = None;
     for id in selected {
         let (Some(variant), Some(vlock)) = (ws.variant(id), lock.variant(id)) else { continue };
         let found: Vec<&str> = ClasspathKind::TestRuntime
@@ -222,16 +217,27 @@ pub(super) fn why(
         if found.is_empty() {
             continue;
         }
-        let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, lock.jdk());
+
         let modules: BTreeSet<String> =
             found.iter().map(|k| k.split(':').take(2).collect::<Vec<_>>().join(":")).collect();
         let mut owners: Vec<(String, bool)> = vec![(id.clone(), true)];
         owners.extend(collapsed_upstream_variants(graph, id, ClasspathKind::TestRuntime));
         let mut unexplained: Vec<String> = Vec::new();
-        ran_resolver = true;
-        let dependency_graph = resolver.graph(&req, system, lock.jdk()).map_err(|e| {
-            if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), &repos, true) }
-        })?;
+        let dependency_graph = if let Some(index) = graphs {
+            index.test_runtime(id, system).map_err(scpm_resolve::install::InstallError::from)?
+        } else {
+            let req = classpath_request(ws, graph, variant, ClasspathKind::TestRuntime, lock.jdk());
+            if legacy.is_none() {
+                let (repos, machine) = scpm_resolve::install::repositories(ws)?;
+                report.warnings.extend(machine.warnings.iter().cloned());
+                legacy = Some((repos, machine, cache::cache_dir()));
+            }
+            let (repos, machine, cache) = legacy.as_ref().expect("initialized above");
+            let resolver = scpm_resolve::resolver::ResolverContext::new(machine, repos, cache);
+            resolver.graph(&req, system, lock.jdk()).map_err(|e| {
+                if prior_notice { e.into() } else { scpm_resolve::install::with_notice(e.into(), repos, true) }
+            })?
+        };
         for module in &modules {
             let result = dependency_graph.chains_to(module);
             if result.chains.is_empty() {
@@ -294,7 +300,9 @@ pub(super) fn why(
         }
     }
     // Contacting the repositories: an ignored setting of another tool may be why it went wrong.
-    if ran_resolver && !prior_notice {
+    if let Some((repos, _, _)) = legacy
+        && !prior_notice
+    {
         report.notices.extend(scpm_resolve::foreign::notice_for(&repos, true));
     }
     Ok(report)

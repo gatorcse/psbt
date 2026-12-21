@@ -9,12 +9,14 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::fetch::{self as net_fetch, FetchOptions, FetchReport};
+use crate::lock_graph::{self, Index};
 use crate::machine::Machine;
 use crate::repo::{self, Repo};
-use crate::resolver::{EvictionInfo, Resolution, ResolveRequest};
+use crate::resolver::{CapturedResolution, Resolution, ResolveRequest};
 use scpm_fs::cache;
 use scpm_fs::fs_util;
 use scpm_model::graph::Graph;
+use scpm_model::lockfile::GRAPH_LOCK_VERSION;
 use scpm_model::lockfile::{
     BootSpec, Classpath, ClasspathEntry, ClasspathKind, LOCKFILE_VERSION, LockEntry, LockError, Lockfile,
     LockfileChange, ProjectedLock, VariantLock,
@@ -48,6 +50,8 @@ pub(crate) const ZINC_VERSION: &str = "2.1.0";
 
 #[derive(Debug, Clone)]
 pub struct InstallOptions {
+    /// Require dependency graph evidence and migrate legacy locks when writes are allowed.
+    pub lock_graphs: bool,
     /// Fail instead of re-locking stale variants (the default when `CI=true`).
     pub frozen: bool,
     /// Re-hash cached files against the lock and re-download any that don't match.
@@ -70,6 +74,7 @@ impl InstallOptions {
     /// (`boot_specs`).
     pub fn with_boot_specs(boot_specs: Vec<BootSpec>) -> Self {
         Self {
+            lock_graphs: false,
             frozen: false,
             verify: false,
             restore: RestoreSystems::default(),
@@ -108,6 +113,8 @@ pub enum RestoreSystems {
 /// and graph. A concurrent writer can replace the file during restore.
 #[derive(Debug)]
 pub struct Installed {
+    /// From the same lock snapshot as the projected classpath, for metadata-only queries.
+    pub graphs: Option<crate::lock_graph::Index>,
     pub lock: ProjectedLock,
     pub summary: InstallSummary,
     /// Metadata-only callers report this in their own notices.
@@ -696,9 +703,13 @@ fn find_stale(
     let table = &scpm_model::natives::BUILT_IN;
     let hashes: BTreeMap<String, String> =
         env.ws.variants().map(|v| (v.id.clone(), inputs_hash(env.ws, env.graph, v, env.repos, env.ctx))).collect();
+    let migrate = env.opts.lock_graphs && env.previous.graphs.is_none();
+    if migrate && env.opts.frozen {
+        return Err(InstallError::Systems("scpm-lock.yaml needs dependency graphs. Run `scpm install --lock-graphs` outside frozen mode and commit the lock".into()));
+    }
     let mut stale: Vec<String> = hashes
         .iter()
-        .filter(|(id, hash)| env.previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
+        .filter(|(id, hash)| migrate || env.previous.variants.get(*id).is_none_or(|l| &l.inputs_hash != *hash))
         .map(|(id, _)| id.clone())
         .collect();
     // With a newer mapping table than the lock's, re-lock every variant holding a module whose
@@ -727,7 +738,7 @@ fn find_stale(
     let boot_inputs = (!boot.is_empty() || !missing_boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
     let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
     let boot_names = boot.iter().map(|b| b.name.clone()).chain(missing_boot.keys().cloned()).collect();
-    let needs_boot = |name: &str| boot_inputs_changed || !env.previous.boot.contains_key(name);
+    let needs_boot = |name: &str| migrate || boot_inputs_changed || !env.previous.boot.contains_key(name);
     missing_boot.retain(|name, _| needs_boot(name));
     let mut missing_labels: Vec<_> = missing_boot.keys().cloned().collect();
     for spec in boot.into_iter().filter(|spec| needs_boot(&spec.name)) {
@@ -770,7 +781,7 @@ fn check_version_conflicts(
     ws: &Workspace,
     requests: &BTreeMap<(String, ClasspathKind), ResolveRequest>,
     plugin_requests: &BTreeMap<String, ResolveRequest>,
-    results: &HashMap<&ResolveRequest, (Resolution, Vec<EvictionInfo>)>,
+    results: &HashMap<&ResolveRequest, CapturedResolution>,
     warnings: &mut Vec<String>,
 ) -> Result<(), InstallError> {
     let conflict_policy = ws.config.policy.version_conflicts.unwrap_or_default();
@@ -784,7 +795,7 @@ fn check_version_conflicts(
         .map(|((id, kind), req)| (format!("{id} ({})", kind.name()), req))
         .chain(plugin_requests.iter().map(|(id, req)| (format!("{id} (compilerPlugins)"), req)));
     for (label, req) in variant_reqs {
-        for ev in &results[req].1 {
+        for ev in &results[req].evictions {
             if ev.forced || ev.compatible {
                 continue;
             }
@@ -827,13 +838,13 @@ fn collect_native_findings(
     ws: &Workspace,
     stale: &[String],
     requests: &BTreeMap<(String, ClasspathKind), ResolveRequest>,
-    results: &HashMap<&ResolveRequest, (Resolution, Vec<EvictionInfo>)>,
+    results: &HashMap<&ResolveRequest, CapturedResolution>,
     systems: &[String],
     msgs: &mut InstallMessages,
 ) -> Result<(), InstallError> {
     let mut errors: Vec<String> = Vec::new();
     for req in requests.values() {
-        let found = native_notes(req, &results[req].0, systems);
+        let found = native_notes(req, &results[req].resolution, systems);
         for item in found.notes {
             push_unique(&mut msgs.notes, item);
         }
@@ -856,13 +867,16 @@ fn collect_native_findings(
 /// Resolves stale variant/boot requests, validates conflicts and native mappings, and builds the
 /// updated [`Lockfile`] in memory.
 fn resolve_and_build_lock(
+    index: &mut Option<Index>,
     env: &InstallEnv<'_>,
     plan: &StalePlan,
     msgs: &mut InstallMessages,
 ) -> Result<(Lockfile, u128), InstallError> {
     let started = Instant::now();
+    let capture = env.opts.lock_graphs || index.is_some();
     let mut lock = Lockfile {
-        lockfile_version: LOCKFILE_VERSION,
+        lockfile_version: if capture { GRAPH_LOCK_VERSION } else { LOCKFILE_VERSION },
+        graphs: None,
         systems: env.ctx.systems.clone(),
         default_systems: env.ctx.default_systems,
         native_mappings: env.previous.native_mappings,
@@ -907,11 +921,12 @@ fn resolve_and_build_lock(
             &all,
             &labels,
             env.ctx,
+            capture,
         )
     }
     .map_err(|e| with_notice(e, env.repos, true))?;
 
-    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].0.artifacts()), env.repos)?;
+    record_artifacts(&mut lock, all.iter().flat_map(|req| results[*req].resolution.artifacts()), env.repos)?;
     check_version_conflicts(env.ws, &requests, &plugin_requests, &results, &mut msgs.warnings)?;
     // Systems a mapped module got no native jar on (design §5.4): unmapped ones are a note, a
     // built-in mapping's missing jar a warning, a user-written mapping's an error (before the
@@ -919,13 +934,13 @@ fn resolve_and_build_lock(
     collect_native_findings(env.ws, &plan.stale, &requests, &results, &env.ctx.systems, msgs)?;
 
     for (name, req) in &boot_requests {
-        lock.boot.insert(name.clone(), resolution_classpath(&results[req].0, Vec::new()));
+        lock.boot.insert(name.clone(), resolution_classpath(&results[req].resolution, Vec::new()));
     }
     for v in env.ws.variants() {
         let entry = if plan.stale.contains(&v.id) {
             let classpath = |kind: ClasspathKind| -> Classpath {
                 resolution_classpath(
-                    &results[&requests[&(v.id.clone(), kind)]].0,
+                    &results[&requests[&(v.id.clone(), kind)]].resolution,
                     upstream_targets(env.graph, &v.id, kind),
                 )
             };
@@ -937,7 +952,7 @@ fn resolve_and_build_lock(
                 test_runtime_classpath: classpath(ClasspathKind::TestRuntime),
                 compiler_plugins: plugin_requests
                     .get(&v.id)
-                    .map(|r| resolution_classpath(&results[r].0, Vec::new()))
+                    .map(|r| resolution_classpath(&results[r].resolution, Vec::new()))
                     .unwrap_or_default(),
             }
         } else {
@@ -947,6 +962,64 @@ fn resolve_and_build_lock(
     }
 
     lock.prune();
+    if capture
+        && !plan.relocks
+        && let Some(old) = &env.previous.graphs
+    {
+        lock.graphs = Some(old.clone());
+        if lock == *env.previous {
+            return Ok((lock, started.elapsed().as_millis()));
+        }
+        lock.graphs = None;
+    }
+    let table = &scpm_model::natives::BUILT_IN;
+    // Whenever an install writes the lock at all, every variant was re-locked against this
+    // scpm's mapping table (affected ones in this run), so the header becomes its version; a
+    // newer header (only possible when nothing re-locked) stays (design §5.4). A re-lock always
+    // raises it, even one whose result equals the lock: otherwise it would repeat.
+    if !env.opts.frozen
+        && env.previous.native_mappings.is_none_or(|n| n <= table.version)
+        && (plan.relocks
+            || std::fs::read_to_string(env.ws.root.join(scpm_model::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
+    {
+        lock.native_mappings = Some(table.version);
+    }
+    if capture {
+        // Repack *all* surviving contexts together. A change of shared defaults
+        // must not change what an unchanged variant or boot entry sees.
+        let mut retained = Vec::new();
+        for (id, v) in &lock.variants {
+            if !plan.stale.contains(id) {
+                retained.extend(ClasspathKind::ALL.map(|kind| lock_graph::classpath(id, kind)));
+                if !v.compiler_plugins.is_empty() {
+                    retained.push(lock_graph::plugins(id));
+                }
+            }
+        }
+        retained.extend(
+            lock.boot.keys().filter(|name| !boot_requests.contains_key(*name)).map(|name| lock_graph::boot(name)),
+        );
+        let mut captures = match index.as_ref() {
+            Some(previous) => previous.retain(retained.into_iter())?,
+            None => lock_graph::Captures::new(),
+        };
+        let changed = requests
+            .iter()
+            .map(|((id, kind), r)| (lock_graph::classpath(id, *kind), r))
+            .chain(
+                plugin_requests
+                    .iter()
+                    .filter(|(id, _)| !lock.variants[*id].compiler_plugins.is_empty())
+                    .map(|(id, r)| (lock_graph::plugins(id), r)),
+            )
+            .chain(boot_requests.iter().map(|(name, r)| (lock_graph::boot(name), r)));
+        for (name, req) in changed {
+            captures.insert(name, results[req].evidence.clone());
+        }
+        let yaml = lock_graph::encode_for_lock(&captures, &lock).map_err(LockError::from)?;
+        lock.graphs = Some(serde_yaml_ng::from_str(&yaml).map_err(|e| LockError::Graphs(e.to_string()))?);
+        *index = Index::read(&lock)?;
+    }
     Ok((lock, started.elapsed().as_millis()))
 }
 
@@ -955,7 +1028,7 @@ fn resolve_and_build_lock(
 fn write_and_restore(
     env: &InstallEnv<'_>,
     plan: &StalePlan,
-    mut lock: Lockfile,
+    lock: Lockfile,
     install_lock: Option<InstallGuard>,
     written_lock: Option<&mut Option<LockfileChange>>,
     msgs: &mut InstallMessages,
@@ -972,17 +1045,6 @@ fn write_and_restore(
         push_unique(&mut msgs.warnings, w);
     }
 
-    // Whenever an install writes the lock at all, every variant was re-locked against this
-    // scpm's mapping table (affected ones in this run), so the header becomes its version; a
-    // newer header (only possible when nothing re-locked) stays (design §5.4). A re-lock always
-    // raises it, even one whose result equals the lock: otherwise it would repeat.
-    if !env.opts.frozen
-        && env.previous.native_mappings.is_none_or(|n| n <= table.version)
-        && (plan.relocks
-            || std::fs::read_to_string(env.ws.root.join(scpm_model::lockfile::LOCK_FILE)).ok() != Some(lock.to_yaml()))
-    {
-        lock.native_mappings = Some(table.version);
-    }
     let lockfile_written = if env.opts.frozen {
         false
     } else if let Some(slot) = written_lock {
@@ -1084,7 +1146,11 @@ fn install_moving(
     };
     let plan = find_stale(&env, systems_note, moved, &mut msgs)?;
 
-    let (lock, resolve_ms) = resolve_and_build_lock(&env, &plan, &mut msgs)?;
+    let mut graphs = Index::read(&previous)?;
+    let (lock, resolve_ms) = resolve_and_build_lock(&mut graphs, &env, &plan, &mut msgs)?;
+    if !matches!(opts.restore, RestoreSystems::MetadataOnly(_)) {
+        graphs = None;
+    }
     let RestoreOutcome { projection, outside_note, lock_stamp, lockfile_written, fetch, notices, fetch_ms } =
         write_and_restore(&env, &plan, lock, install_lock, written_lock, &mut msgs)?;
 
@@ -1102,7 +1168,7 @@ fn install_moving(
         resolve_ms,
         fetch_ms,
     };
-    Ok(Installed { lock: projection, summary, outside_note, lock_stamp })
+    Ok(Installed { graphs, lock: projection, summary, outside_note, lock_stamp })
 }
 
 /// Adds the notice about ignored settings of other tools to an error from contacting the

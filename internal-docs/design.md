@@ -170,7 +170,7 @@ The existing scpm fetcher handles the entire projection if a repository needs cr
 | `scpm pipeline` all cache hits | No | Restore outputs + replay logs/annotations from the remote cache. |
 | `scpm compile` with changes | Yes | Daemon locally; foreground worker in CI. |
 | `scpm test` | Yes | Forked JVM per test run (needed for isolation anyway). |
-| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` (§5.8) | No | Pure Rust (in-process `rustier` graph/version queries for `why` and `outdated`). |
+| `scpm graph`, `scpm why`, `scpm outdated`, `scpm deps --json` (§5.8) | No | Pure Rust (locked graphs or in-process `rustier` queries). |
 
 ---
 
@@ -611,13 +611,13 @@ Each variant locks four ordered classpaths:
 
 **Boot** records external compiler, bridge and helper runtime dependencies by reference to `artifacts`. The compile worker and test runner themselves ship with the binary (§5.2.1). Rustier is linked into scpm.
 
-#### Proposed shared dependency graphs ([#244](https://github.com/gatorcse/psbt/issues/244))
+#### Shared dependency graphs ([#244](https://github.com/gatorcse/psbt/issues/244))
 
 The ordered classpaths answer *which files load, in what order?* A graph answers *who asked for this module and why did this version win?* Capture those facts from the same resolution that produces each classpath. Offline `why`, tree views, SBOMs and GitHub dependency snapshots can then use the reviewed lock even with an empty cache. Keep the existing artifact table, digest verification and classpath order authoritative for restore.
 
 **What to preserve.** For each root and parent → child relationship, retain the pre-management request when present, the effective request before reconciliation, the selection and any exceptional decision such as an override or eviction. A declaration of `bom`, a managed request of `1.4` and a selection of `1.6` are three different facts. Join declarations from the workspace by their effective inputs so moving an unchanged pin into a catalog does not invalidate the lock. Record the supplying BOM only when the resolver identifies it. A winning BOM group, artifact and version suffice where known. Leave the source unknown where attribution is unavailable. Omit solver traces and precomputed chains.
 
-**Capture boundary.** [`ResolverContext::resolve_with_evidence`](../crates/scpm-resolve/src/resolver/mod.rs) opts into [Rustier graph capture](https://github.com/gatorcse/rustier/blob/68bae277e897b7d79073c6b7adc310838b0b3574/docs/locked-resolution.md) for each request and system. It captures the graph and ordered publication outcomes from the same fetch that produces the classpath, before merging systems. Root order preserves separate requests even when they select one module. Keep graph IDs local to each capture. Publication positions include omitted native siblings and repeated requests, so they cannot index the merged classpath. A failed capture fails that request. Ordinary installs still skip capture and write v1.
+**Capture boundary.** [`ResolverContext::resolve_with_evidence`](../crates/scpm-resolve/src/resolver/mod.rs) opts into [Rustier graph capture](https://github.com/gatorcse/rustier/blob/68bae277e897b7d79073c6b7adc310838b0b3574/docs/locked-resolution.md) for each request and system. It captures the graph and ordered publication outcomes from the same fetch that produces the classpath, before merging systems. Root order preserves separate requests even when they select one module. Keep graph IDs local to each capture. Publication positions include omitted native siblings and repeated requests, so they cannot index the merged classpath. A failed capture fails that request. New workspaces default to v1 and skip capture.
 
 **How to share data.** Resolve independently first. Share only equivalent results.
 
@@ -638,9 +638,9 @@ The sketch used the most frequent outgoing list per path node, grouped contexts 
 
 **Full evidence experiment (2026-12-20).** The [Rust prototype](../benchmarks/lock_graphs/evidence.md) round-trips complete Rustier fetches, including ordered publication outcomes. On the same 300 contexts, standalone shared graphs added **64–85%**. Using the existing artifact table for ordinary nodes brought that down to **49–61%** (9,027 to 22,169 bytes). Budget about half again as much space on similar workspaces. The earlier 21–24% measured a smaller set of facts. The small synthetic case more than tripled in total size because fixed costs dominate a 643-byte v1 lock. The experiment leaves installs and v1 bytes unchanged.
 
-The draft stores environments once per system and groups matching roots, child-list replacements and publication outcomes across contexts. Common child lists are chosen per path occurrence by frequency, with a deterministic tie break. Decode follows only reachable requests in discovery order, then uses Rustier to validate the reconstructed records. Explicit exceptions preserve forced versions, different BOM requests and selections, omitted files, and nonstandard publications. A short reference can abbreviate an existing artifact only if its full definition matches unambiguously. It never substitutes for a digest. The draft binds indexed fragments to the canonical v1 lock for the experiment.
+Version 2 stores environments once per system and groups matching roots, child-list replacements and publication outcomes across contexts. Common child lists are chosen per path occurrence by frequency, with a deterministic tie break. Decode follows only reachable requests in discovery order, then uses Rustier to validate the reconstructed records. Explicit exceptions preserve forced versions, different BOM requests and selections, omitted files, and nonstandard publications. A short reference can abbreviate an existing artifact only if its full definition matches unambiguously. It never substitutes for a digest. The `graphs` mapping binds the fragment to a fingerprint of the same lock serialized as v1. Readers validate one group at a time and check system coverage and ordered publications against the classpaths.
 
-**Migration.** Keep v1 readable. Readers must distinguish unavailable graph data from an empty graph. Use the existing resolver-backed `why` for legacy locks where appropriate. Offline inspection must never silently resolve. Specify a format version and explicit upgrade path before writing new data, including mixed fresh/stale variants, dangling references and unknown versions. Frozen operations must never rewrite a lock or discard newer graph data.
+**Migration.** `scpm install --lock-graphs` creates a v2 lock or re-resolves v1 in full. All subsequent writers retain v2. For a partial update, replace stale contexts, drop removed contexts and repack surviving graphs together. Frozen commands never migrate. A missing graph, unsupported format or invalid reference in v2 is an error. The [complete files](../benchmarks/lock_graphs/evidence.md#version-2-lockfiles) grew by 54.5–67.9% on the three subsets, including the YAML indentation.
 
 #### Systems: a universal lock
 
@@ -752,7 +752,7 @@ artifacts:                           # every system's files, one entry each, all
   - The resolver evaluates affected classpaths for each locked system concurrently in process (§5.2).
   - A re-lock also **downloads every system's files**, because Rust hashes them for the lock. JavaFX or LWJGL natives are then fetched five times over (once per system), on a re-lock only. Restores still fetch only the host's.
 
-**Default systems and compatibility.** The [lock writer](../crates/scpm-model/src/lockfile.rs) uses `lockfileVersion: 1`. With no explicit `lock.systems`, scpm remembers the default set recorded by an existing lock. An explicit non-frozen install can advance an older default. `--reset-systems` requests the current default when no explicit set is configured. See [system selection](../crates/scpm-resolve/src/install/mod.rs) and [install options](../docs/cli/install.md).
+**Default systems and compatibility.** The [lock writer](../crates/scpm-model/src/lockfile.rs) defaults to `lockfileVersion: 1` and supports version 2 with graphs. With no explicit `lock.systems`, scpm remembers the default set recorded by an existing lock. An explicit non-frozen install can advance an older default. `--reset-systems` requests the current default when no explicit set is configured. See [system selection](../crates/scpm-resolve/src/install/mod.rs) and [install options](../docs/cli/install.md).
 
 The [earlier migration plan](https://github.com/gatorcse/psbt/blob/9e53ef26129c0f359295ac5b9fcfdaf7c64624b8/internal-docs/design.md#L998-L1027) described switching between the Coursier CLI and the resolver sidecar. Its version 2 markers and resolver switches are historical.
 
@@ -784,7 +784,7 @@ A variant is **stale** when its recomputed `inputsHash` differs from the lock's.
 - `scpm eject -F <module> <coordinate>[@<version>]` replaces a direct catalog reference with an exact module-local pin. A shared catalog stays unchanged.
 - `scpm update [selector]` — update exact versions in manifests/catalogs (defaulting to binary-compatible bumps per `versionScheme`) and re-lock.
 - `scpm outdated` — list newer versions.
-- `scpm why <coord>` — explain why a coordinate is on the classpath. It queries `rustier` in-process: it rebuilds the variant's widest request (the test runtime classpath) at the locked versions and computes the dependency graph on the system explained, printing each chain from a direct dependency (and which variant declared it), plus any evictions. If the artifact is on the classpath but no chain is found, it says so.
+- `scpm why <coord>` explains a coordinate on the test runtime classpath for the chosen system. Version 2 supplies the recorded paths. Version 1 uses a live `rustier` graph query. Both report the declaring variant and evictions, and flag matches without a chain. `--offline` requires current variant inputs and a v2 graph for the system. It bypasses installation and resolution.
 - `scpm dedupe` — collapse duplicate versions.
 
 ### 5.5 Exact versions only (no manifest semver ranges)

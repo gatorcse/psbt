@@ -19,12 +19,12 @@ Instead of silently ignoring unimplemented config keys, `scpm` validates them ag
 
 ### Dependency Locking & Restore
 - Pure-Rust dependency resolution (`rustier`, Coursier-compatible semantics) with no JVM needed to resolve or restore dependencies
-- Universal `scpm-lock.yaml` (`lockfileVersion: 1`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
+- Universal `scpm-lock.yaml` (v1 by default, v2 with `scpm install --lock-graphs`) covering 5 default systems (`linux-aarch64`, `linux-x86_64`, `macos-aarch64`, `macos-x86_64`, `windows-x86_64`)
 - Built-in native classifier mappings (Netty epoll/kqueue/io_uring, LWJGL 3.3+) with hints when hand-declared classifiers are covered, plus per-dependency `natives:` and `lock.nativeClassifiers` overrides
 - Exclusive repository `exclusiveGroups:` and non-exclusive `alsoServes:` routing
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs`
 - Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpm config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
-- `scpm why` (offline graph queries without restoring JARs, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
+- `scpm why` (`--offline` with v2 locks, eviction display, and chain/step truncation reporting) and `scpm classpath` (with `--system` cross-system inspection)
 - Dependency maintenance ([`scpm deps`](/cli/deps), `scpm add`, `scpm remove`, `scpm update`, `scpm outdated`, `scpm dedupe`) with offline inventory, [targeted batch updates](/cli/update#targeted-updates), comment-preserving, rollback-safe YAML edits, POM `info.versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
 - In-process `rustier` resolver shared across `scpm bsp` and `scpm mcp` sessions with shared HTTP host throttling
 

@@ -1,6 +1,6 @@
 # Lockfile & Multi-System Installs
 
-`scpm-lock.yaml` (`lockfileVersion: 1`) pins the exact dependency graph, SHA-256 digests, and compiler boot jars for your entire workspace across operating systems and CPU architectures.
+`scpm-lock.yaml` pins the ordered classpaths, SHA-256 digests, and compiler boot jars for your entire workspace across operating systems and CPU architectures.
 
 ## How resolution and restore are split
 
@@ -13,6 +13,21 @@
 - Locally, `scpm compile`, `scpm test`, and `scpm run` automatically run a non-frozen install if the lock is stale, printing what changed.
 - Under `CI=true` or `--frozen`, a missing or stale lockfile is a hard error naming the stale variants.
 :::
+
+## Offline dependency explanations
+
+By default, scpm writes a version 1 lock. To keep dependency paths as well as the selected files, use a version 2 lock. Upgrade scpm on developer machines and CI first. Older versions cannot read v2.
+
+```bash
+scpm install --lock-graphs
+scpm why --offline org.typelevel::cats-core
+```
+
+Run the install once outside CI and commit `scpm-lock.yaml`. Migration resolves every classpath again to capture its actual requests. Later installs and updates keep v2 automatically. A frozen install with `--lock-graphs` checks that the lock already has graphs.
+
+Version 2 shares matching paths across variants, classpaths and systems. It preserves differences such as exclusions, BOM-managed versions and evictions. In three sample Scala workspaces the lock grew by about 55–68%. A very small lock can grow proportionally more.
+
+With a current v2 lock, `scpm why --offline` needs only the workspace files and the lock, even with an empty cache. Use `--system` to select another locked system. The command fails if the graph is missing, invalid or stale. If a v2 lock has a merge conflict, restore a valid copy and run `scpm install` after resolving the manifest changes.
 
 ## Universal multi-system locking
 
