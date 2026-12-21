@@ -434,6 +434,13 @@ fn v2_migration_and_offline_why_respect_locked_systems() {
     let cmd = || scpk(dir, cache.path());
     json_install(dir, cache.path());
     let v1 = fs::read(&file).unwrap();
+    let inventory = || {
+        let out = cmd().args(["deps", "--locked", "--json", "-F", "a"]).assert().success();
+        let value: Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+        crate::support::cli_contract("deps/v1.json").validate(&value).unwrap();
+        value
+    };
+    assert!(inventory()["resolution"].get("graphs").is_none());
     let windows = ["--json", "why", "winonly", "--system", "windows-x86_64"];
     let live = cmd().args(windows).assert().success();
     cmd().args(windows).arg("--offline").assert().failure();
@@ -451,7 +458,35 @@ fn v2_migration_and_offline_why_respect_locked_systems() {
     }
     let v2 = fs::read(&file).unwrap();
     cmd().args(["install", "--frozen", "--lock-graphs"]).assert().success();
-    cmd().args(["deps", "--locked", "--json"]).assert().success();
+    let result = inventory();
+    assert_eq!(result, inventory());
+    let mut covered = std::collections::BTreeSet::new();
+    for graph in result["resolution"]["graphs"].as_array().unwrap() {
+        let nodes = graph["nodes"].as_array().unwrap();
+        let app = graph["roots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &nodes[i.as_u64().unwrap() as usize])
+            .find(|n| n["artifact"] == "org.fix:app:1.0")
+            .unwrap();
+        let children: Vec<_> = app["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| &nodes[i.as_u64().unwrap() as usize]["artifact"])
+            .collect();
+        assert!(children.iter().any(|k| **k == "org.fix:base:1.0"));
+        assert!(!children.iter().any(|k| k.as_str().is_some_and(|s| s.contains("osx-aarch"))));
+        for c in graph["contexts"].as_array().unwrap() {
+            assert_eq!(c["variant"], "a@jvm");
+            for system in c["systems"].as_array().unwrap() {
+                assert!(covered.insert((c["classpath"].as_str().unwrap(), system.as_str().unwrap())));
+                assert_eq!(children.iter().any(|k| **k == "org.fix:winonly:1.0"), system == "windows-x86_64");
+            }
+        }
+    }
+    assert_eq!(covered.len(), 16);
     assert_eq!(json_install(dir, cache.path())["relocked"], serde_json::json!([]));
 
     drop(server);
@@ -568,6 +603,19 @@ fn why_preserves_exclusions_on_each_path_to_a_shared_module() {
         "{report}"
     );
     scpk(ws.path(), cache.path()).args(["install", "--lock-graphs"]).assert().success();
+    let out_graph = scpk(ws.path(), cache.path()).args(["deps", "--locked", "--json"]).assert().success();
+    let inventory: Value = serde_json::from_slice(&out_graph.get_output().stdout).unwrap();
+    for graph in inventory["resolution"]["graphs"].as_array().unwrap() {
+        let mut counts: Vec<_> = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|n| n["artifact"] == "org.fix:bridge:1.0")
+            .map(|n| n["children"].as_array().unwrap().len())
+            .collect();
+        counts.sort();
+        assert_eq!(counts, [0, 1]);
+    }
     let offline = scpk(ws.path(), cache.path()).args(["--json", "why", "--offline", "org.fix:leaf"]).assert().success();
     assert_eq!(offline.get_output().stdout, out.get_output().stdout);
 }
