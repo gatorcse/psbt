@@ -117,6 +117,61 @@ fn fixture_with(epoll_classifiers: &[&str]) -> Server {
     Server::maven(r.files, None)
 }
 
+#[test]
+fn capture_preserves_system_specific_paths_and_native_publications_before_merging() {
+    use scpm_model::natives::NativeSpec;
+    use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency, evidence::Outcome};
+
+    let server = fixture();
+    let machine = scpm_resolve::machine::Machine::none();
+    let repos = [scpm_resolve::repo::Repo { id: "local".into(), url: server.url("/maven/"), ..Default::default() }];
+    let cache = tempfile::tempdir().unwrap();
+    let resolver = ResolverContext::new(&machine, &repos, cache.path());
+    let app = RootDependency::new("org.fix:app", "1.0");
+    let request = ResolveRequest {
+        roots: vec![RootDependency { exclusions: vec!["org.fix:base".into()], ..app.clone() }, app],
+        natives: vec![NativeSpec {
+            module: "org.fix:nat".into(),
+            versions: None,
+            natives: [("linux-x86_64".into(), "linux-x86_64".into()), ("windows-x86_64".into(), "missing".into())]
+                .into(),
+            written: false,
+        }],
+        jdk_version: Some("17".into()),
+        ..Default::default()
+    };
+    let mut systems = ["windows-x86_64".to_string(), "linux-x86_64".to_string()];
+    let resolve = |systems: &[String]| {
+        resolver.resolve_with_evidence(&[&request], systems, "25").unwrap().pop().unwrap().unwrap()
+    };
+    let captured = resolve(&systems);
+    systems.reverse();
+    assert_eq!(captured, resolve(&systems));
+    assert_eq!(captured.evidence.len(), 2);
+    for (system, fetch) in captured.evidence {
+        let windows = system == "windows-x86_64";
+        let graph = fetch.resolution();
+        assert_eq!(graph.environment().jdk.as_deref(), Some("17"));
+        let children = |index: usize| {
+            graph.nodes()[graph.roots()[index].target.0]
+                .children
+                .iter()
+                .map(|edge| {
+                    let child = &graph.nodes()[edge.target.0];
+                    graph.selections()[child.selection.0].module.name.as_str()
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(!children(0).contains(&"base"));
+        assert!(children(1).contains(&"base"));
+        assert_eq!(children(1).contains(&"winonly"), windows);
+        let sibling = fetch.publications().iter().find(|p| p.parent.is_some()).unwrap();
+        assert_eq!(sibling.publication.classifier, if windows { "missing" } else { "linux-x86_64" });
+        assert_eq!(sibling.outcome, if windows { Outcome::Absent } else { Outcome::Found });
+        assert_eq!(fetch.publications()[sibling.parent.unwrap().0].selection, sibling.selection);
+    }
+}
+
 /// A mapped native jar the repository doesn't serve: a warning under scpm's own mapping (its
 /// table follows Maven Central, so a proxy or mirror is missing it), an error under one the
 /// user wrote (most likely a typo in the classifier).

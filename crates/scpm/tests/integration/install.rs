@@ -1420,8 +1420,7 @@ fn foreign_mirror_settings_do_not_redirect_resolver() {
     assert!(err.contains("note: ") && err.contains("scpm config explain"), "{err}");
 }
 
-#[test]
-fn direct_bom_managed_dependency_uses_the_imported_version() {
+fn managed_hello_repository() -> Server {
     let mut files = hello_repo_files(b"hello jar");
     let pom = String::from_utf8(files["/maven/com/example/hello/1.0/hello-1.0.pom"].clone()).unwrap();
     files.insert(
@@ -1441,7 +1440,58 @@ fn direct_bom_managed_dependency_uses_the_imported_version() {
 </project>"#
             .to_vec(),
     );
-    let server = Server::maven(files, None);
+    Server::maven(files, None)
+}
+
+#[test]
+fn capture_keeps_the_managing_bom_and_effective_request_across_classpaths() {
+    use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency, evidence::ManagementOrigin};
+
+    let server = managed_hello_repository();
+    let machine = scpm_resolve::machine::Machine::none();
+    let repos = [scpm_resolve::repo::Repo { id: "local".into(), url: server.url("/maven/"), ..Default::default() }];
+    let cache = tempfile::tempdir().unwrap();
+    let resolver = ResolverContext::new(&machine, &repos, cache.path());
+    let compile = ResolveRequest {
+        roots: vec![RootDependency::new("com.example:hello", "")],
+        boms: vec!["com.example:platform:1".into()],
+        ..Default::default()
+    };
+    let mut test = compile.clone();
+    test.roots.push(RootDependency::new("com.example:hello", "2.0"));
+    let mut invalid = compile.clone();
+    invalid.boms.clear();
+    let systems = ["linux-x86_64".to_owned()];
+    let requests = [&compile, &invalid, &test];
+    let results = resolver.resolve_with_evidence(&requests, &systems, "25").unwrap();
+    let ordinary = resolver.resolve_detailed(&requests, &systems, "25").unwrap();
+    assert_eq!(results[1].as_ref().unwrap_err(), ordinary[1].as_ref().unwrap_err());
+    for (index, expected) in [(0, "1.0"), (2, "2.0")] {
+        let capture = results[index].as_ref().unwrap();
+        let (classpath, evictions) = ordinary[index].as_ref().unwrap();
+        assert_eq!(&capture.resolution, classpath);
+        assert_eq!(&capture.evictions, evictions);
+        let graph = capture.evidence[&systems[0]].resolution();
+        let managed = &graph.roots()[0];
+        assert_eq!(managed.declared_version, "");
+        assert_eq!(managed.requested_version, "1.0");
+        let origin = &managed.management.as_ref().unwrap().origin;
+        assert!(matches!(origin, ManagementOrigin::GlobalBom(bom)
+            if bom.module.organization == "com.example" && bom.module.name == "platform" && bom.constraint == "1"));
+        let node = &graph.nodes()[managed.target.0];
+        assert_eq!(graph.selections()[node.selection.0].version, expected);
+        assert_eq!(classpath.artifacts()[0].key, format!("com.example:hello:{expected}"));
+    }
+    let test_graph = results[2].as_ref().unwrap().evidence[&systems[0]].resolution();
+    assert_eq!(test_graph.roots().len(), 2);
+    let explicit = &test_graph.roots()[1];
+    assert_eq!(explicit.declared_version, "2.0");
+    assert!(explicit.management.is_none());
+}
+
+#[test]
+fn direct_bom_managed_dependency_uses_the_imported_version() {
+    let server = managed_hello_repository();
     let ws = tempfile::tempdir().unwrap();
     let cache = tempfile::tempdir().unwrap();
     let settings = format!(

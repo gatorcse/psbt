@@ -10,6 +10,7 @@ use rustier::core::{
     ActivationOs, BomDependency, Classifier, Configuration, Dependency, MinimizedExclusions, Module, ModuleName,
     Organization, Requester, Resolution, SelectionSource,
 };
+use rustier::lock::LockedFetch;
 use rustier::versions::{Version, VersionCompatibility, VersionConstraint};
 use rustier::{
     Artifacts, ChecksumAlgorithm, Error, Extension, Fetch, FileCache, ProxyConfig, RepositoryError, ResolutionError,
@@ -33,6 +34,18 @@ pub(crate) struct CacheSpec<'a> {
     pub offline: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Capture {
+    Skip,
+    Fetch,
+}
+
+struct SystemResult {
+    entries: Vec<Entry>,
+    evictions: Vec<EvictionInfo>,
+    evidence: Option<LockedFetch>,
+}
+
 #[derive(Debug, Clone)]
 struct RequestSpec {
     label: String,
@@ -45,12 +58,10 @@ struct RequestSpec {
     artifact_types: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct RequestResult {
-    pub classpath: Option<Vec<Entry>>,
-    pub by_system: Option<BTreeMap<String, Vec<Entry>>>,
-    pub evictions: Vec<EvictionInfo>,
-    pub error: Option<ErrorBody>,
+pub(super) struct RequestResult {
+    classpaths: Result<Vec<Entry>, BTreeMap<String, Vec<Entry>>>,
+    evictions: Vec<EvictionInfo>,
+    evidence: BTreeMap<String, LockedFetch>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,28 +93,21 @@ impl ErrorBody {
 }
 
 impl RequestResult {
-    pub fn into_resolution(self) -> Result<(super::Resolution, Vec<EvictionInfo>), String> {
+    pub(super) fn into_resolution(self) -> Result<super::CapturedResolution, String> {
         use super::Resolution;
-        if let Some(e) = self.error {
-            return Err(e.describe());
-        }
-        let evictions = self.evictions;
-        if let Some(list) = self.classpath {
-            let res = list
-                .into_iter()
-                .map(|e| Ok((to_resolved_artifact(&e)?, e.systems)))
-                .collect::<Result<_, String>>()
-                .map(Resolution::Merged)?;
-            return Ok((res, evictions));
-        }
-        let by =
-            self.by_system.ok_or_else(|| "the resolver answered with neither a classpath nor an error".to_string())?;
-        let res = by
-            .into_iter()
-            .map(|(s, list)| Ok((s, list.iter().map(to_resolved_artifact).collect::<Result<Vec<_>, String>>()?)))
-            .collect::<Result<_, String>>()
-            .map(Resolution::BySystem)?;
-        Ok((res, evictions))
+        let resolution = match self.classpaths {
+            Ok(list) => Resolution::Merged(
+                list.into_iter().map(|e| Ok((to_resolved_artifact(&e)?, e.systems))).collect::<Result<_, String>>()?,
+            ),
+            Err(by) => Resolution::BySystem(
+                by.into_iter()
+                    .map(|(s, list)| {
+                        Ok((s, list.iter().map(to_resolved_artifact).collect::<Result<Vec<_>, String>>()?))
+                    })
+                    .collect::<Result<_, String>>()?,
+            ),
+        };
+        Ok(super::CapturedResolution { resolution, evictions: self.evictions, evidence: self.evidence })
     }
 }
 
@@ -560,7 +564,8 @@ async fn resolve_system(
     req: &RequestSpec,
     system: &str,
     offline: bool,
-) -> Result<(Vec<Entry>, Vec<EvictionInfo>), ErrorBody> {
+    capture: Capture,
+) -> Result<SystemResult, ErrorBody> {
     struct NativeRule {
         org: String,
         name: String,
@@ -652,20 +657,27 @@ async fn resolve_system(
         }
     }
 
-    Ok((entries, evictions_of(result.resolution())))
+    let evidence = match capture {
+        Capture::Skip => None,
+        Capture::Fetch => Some(
+            LockedFetch::capture(&result)
+                .map_err(|err| ErrorBody::plain("graph_capture", format!("{} on {system}: {err}", req.label)))?,
+        ),
+    };
+    Ok(SystemResult { entries, evictions: evictions_of(result.resolution()), evidence })
 }
 
-async fn resolve_request(resolver: Resolver, req: Arc<RequestSpec>, offline: bool) -> RequestResult {
+async fn resolve_request(
+    resolver: Resolver,
+    req: Arc<RequestSpec>,
+    offline: bool,
+    capture: Capture,
+) -> Result<RequestResult, ErrorBody> {
     let mut systems = req.systems.clone();
     systems.sort();
     systems.dedup();
     if systems.is_empty() {
-        return RequestResult {
-            classpath: None,
-            by_system: None,
-            evictions: Vec::new(),
-            error: Some(ErrorBody::plain("bad_request", format!("{}: no systems", req.label))),
-        };
+        return Err(ErrorBody::plain("bad_request", format!("{}: no systems", req.label)));
     }
 
     let handles = systems.into_iter().map(|s| {
@@ -674,7 +686,7 @@ async fn resolve_request(resolver: Resolver, req: Arc<RequestSpec>, offline: boo
         let sys_name = s.clone();
         async move {
             match tokio::spawn(async move {
-                let outcome = resolve_system(&resolver, &req, &s, offline).await;
+                let outcome = resolve_system(&resolver, &req, &s, offline, capture).await;
                 (s, outcome)
             })
             .await
@@ -689,23 +701,16 @@ async fn resolve_request(resolver: Resolver, req: Arc<RequestSpec>, offline: boo
     let mut classpaths = BTreeMap::new();
     let mut evictions: Vec<EvictionInfo> = Vec::new();
     let mut seen_evictions = HashSet::new();
+    let mut evidence = BTreeMap::new();
     for (system, res) in results {
-        match res {
-            Ok((entries, evs)) => {
-                classpaths.insert(system, entries);
-                for ev in evs {
-                    if seen_evictions.insert((
-                        ev.module.clone(),
-                        ev.from.clone(),
-                        ev.requested.clone(),
-                        ev.selected.clone(),
-                    )) {
-                        evictions.push(ev);
-                    }
-                }
-            }
-            Err(err) => {
-                return RequestResult { classpath: None, by_system: None, evictions: Vec::new(), error: Some(err) };
+        let resolved = res?;
+        if let Some(fetch) = resolved.evidence {
+            evidence.insert(system.clone(), fetch);
+        }
+        classpaths.insert(system, resolved.entries);
+        for ev in resolved.evictions {
+            if seen_evictions.insert((ev.module.clone(), ev.from.clone(), ev.requested.clone(), ev.selected.clone())) {
+                evictions.push(ev);
             }
         }
     }
@@ -718,19 +723,17 @@ async fn resolve_request(resolver: Resolver, req: Arc<RequestSpec>, offline: boo
         ))
     });
 
-    match merge::merge(classpaths) {
-        Ok(list) => RequestResult { classpath: Some(list), by_system: None, evictions, error: None },
-        Err(by) => RequestResult { classpath: None, by_system: Some(by), evictions, error: None },
-    }
+    Ok(RequestResult { classpaths: merge::merge(classpaths), evictions, evidence })
 }
 
-pub(crate) async fn resolve_raw(
+pub(super) async fn resolve_raw(
     spec: &CacheSpec<'_>,
     throttle: &Arc<HostThrottle>,
     requests: &[&ResolveRequest],
     systems: &[String],
     jdk: &str,
-) -> Result<Vec<RequestResult>, ResolverError> {
+    capture: Capture,
+) -> Result<Vec<Result<RequestResult, ErrorBody>>, ResolverError> {
     let resolver = resolver_for(spec, throttle)?;
     let req_specs: Vec<Arc<RequestSpec>> = requests
         .iter()
@@ -752,15 +755,9 @@ pub(crate) async fn resolve_raw(
     let handles = req_specs.into_iter().map(|r| {
         let resolver = resolver.clone();
         async move {
-            match tokio::spawn(resolve_request(resolver, r, spec.offline)).await {
-                Ok(res) => res,
-                Err(e) => RequestResult {
-                    classpath: None,
-                    by_system: None,
-                    evictions: Vec::new(),
-                    error: Some(ErrorBody::plain("internal", format!("resolver request task failed: {e}"))),
-                },
-            }
+            tokio::spawn(resolve_request(resolver, r, spec.offline, capture))
+                .await
+                .map_err(|e| ErrorBody::plain("internal", format!("resolver request task failed: {e}")))?
         }
     });
     Ok(join_all(handles).await)
@@ -903,18 +900,21 @@ pub(crate) async fn sources(
         })
         .collect::<Result<_, ResolverError>>()?;
     let refs: Vec<&ResolveRequest> = requests.iter().collect();
-    let results = resolve_raw(spec, throttle, &refs, &[system.to_string()], jdk).await?;
+    let results = resolve_raw(spec, throttle, &refs, &[system.to_string()], jdk, Capture::Skip).await?;
     let mut out = SourcesFetch::default();
     for (module, result) in modules.iter().zip(results) {
-        if let Some(e) = &result.error {
-            if !matches!(e.code, "not_found" | "no_artifact") {
-                out.failed.insert(module.clone(), e.describe());
+        let result = match result {
+            Ok(result) => result,
+            Err(e) => {
+                if !matches!(e.code, "not_found" | "no_artifact") {
+                    out.failed.insert(module.clone(), e.describe());
+                }
+                continue;
             }
-            continue;
-        }
+        };
         let want = format!("{module}:sources");
         match result.into_resolution() {
-            Ok((resolution, _)) => match resolution.artifacts().into_iter().find(|a| a.key == want) {
+            Ok(resolved) => match resolved.resolution.artifacts().into_iter().find(|a| a.key == want) {
                 Some(a) => {
                     out.found.insert(module.clone(), a.file.clone());
                 }

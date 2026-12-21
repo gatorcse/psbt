@@ -32,7 +32,7 @@ jsonschema = { version = "0.67.0", default-features = false }
 libc = "0.2.191"
 predicates = "3.1.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "stream"] }
-rustier = { git = "https://github.com/gatorcse/rustier.git", rev = "ed045366922fdf488ea9766455eaad7ce621d076" }
+rustier = { git = "https://github.com/gatorcse/rustier.git", rev = "68bae277e897b7d79073c6b7adc310838b0b3574" }
 schemars = { version = "1.2.3", features = ["indexmap2"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
