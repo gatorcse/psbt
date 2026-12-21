@@ -27,6 +27,8 @@ Each object must have exactly three string fields, `id`, `from` and `to`. Target
 
 A successful batch re-locks once. If installation fails, scpm rolls back the edits. Use `--no-install` for offline manifest-only changes. Each reported change includes its owner ID.
 
+The [v1 JSON contracts](/cli/#versioned-json-contracts) cover the batch input, previews and results. A preview, no-op or `--no-install` response omits `install`. The `schemeSource` of a targeted change is `pin`, so retain the original `outdated` evidence when explaining an automatic update.
+
 ## Compatibility
 
 For each automatic update, scpm reads `info.versionScheme` from the **currently declared version's POM**. A literal `default` in a POM means `pvp`, as in the resolver. If the property is absent, scpm uses `--scheme` or, if omitted, `early-semver`. A shared version must satisfy every affected artifact's scheme. A failed lookup or an unrecognized scheme stops the update before writing. Use `--latest` to allow incompatible versions explicitly.

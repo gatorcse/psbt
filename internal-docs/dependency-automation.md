@@ -31,7 +31,7 @@ A BOM import owns an editable pin. Its managed member has null ID and current ve
 
 ### 1. Publish the shared contracts
 
-Split [#254](https://github.com/gatorcse/psbt/issues/254) into inventory and standalone errors first, then outdated, update and batch input. Generate JSON Schemas from Rust types in versioned paths under `schema/api`. Check drift, compatibility, actual CLI documents, exit codes and semantic guarantees in CI. Preserve `deps` schema version 1 and version the strict batch array externally.
+The [five v1 contracts](../docs/cli/index.md#versioned-json-contracts) in [#254](https://github.com/gatorcse/psbt/issues/254) cover inventory, errors, outdated, update and strict batch input. Run `mise run schemas` to regenerate them and `python3 scripts/check_contracts.py origin/main` to compare with the base and its most recent stable release tag. CI runs the same check with full history. Until a stable release exists, the base protects existing contracts. Integration tests independently verify schema drift, CLI documents, error kinds, exit codes and guarded edits.
 
 Version contracts independently. Existing readers must understand new output, and newer writers must continue to accept existing inputs. Ignore additive output fields. Define which values can expand. A breaking change requires a new contract version and, from scpm 1.0, a major release to change the default incompatibly. Add negotiation when a second version needs it.
 

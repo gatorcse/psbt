@@ -143,6 +143,7 @@ fn failed_pom_lookup_never_authorizes_a_compatible_update() {
         assert_eq!(fs::read(&file).unwrap(), before);
     }
     let out = run(ws.path(), cache.path(), &["outdated", "--scheme", "always"]);
+    crate::support::cli_contract("outdated/v1.json").validate(&out).unwrap();
     assert_eq!(out["outdated"][0]["schemeSource"], "unavailable", "{out}");
     assert!(out["outdated"][0].get("compatible").is_none());
     assert_eq!(out["outdated"][0]["latest"], "1.1.0");

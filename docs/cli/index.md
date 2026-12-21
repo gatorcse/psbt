@@ -97,11 +97,23 @@ Options:
 
 ## Versioned JSON contracts
 
-Use the release tag matching your scpm executable. In the [development schema directory](https://github.com/gatorcse/psbt/tree/main/schema/api), switch from `main` to that tag before copying files from `schema/api`. The [dependency inventory](/cli/deps) uses `deps/v1.json`. A standalone error after argument parsing uses `error/v1.json`. Both return `schemaVersion: 1` and have independent version histories. A build summary or MCP response has its own format.
+Use the release tag matching your scpm executable. In the [development schema directory](https://github.com/gatorcse/psbt/tree/main/schema/api), switch from `main` to that tag before copying files from `schema/api`. Each response contract has its own `schemaVersion`, currently `1`.
 
-Select the schema using the command, `ok` and `schemaVersion`. Ignore additional output fields. Reject unknown versions and unknown values of closed enums such as resolution status and error kind. Treat scope strings on dependency consumers as open-ended. Leave unfamiliar scopes unclassified.
+| Document | Schema under `schema/api` |
+| --- | --- |
+| [Dependency inventory](/cli/deps), including `--locked` | `deps/v1.json` |
+| [Available upgrades](/cli/outdated) | `outdated/v1.json` |
+| [Update preview or result](/cli/update) | `update/v1.json` |
+| Input to `update --batch` | `update-batch/v1.json` |
+| Standalone error after argument parsing | `error/v1.json` |
 
-Older binaries may omit the version on errors. Check the exit code and report the failure even when the payload is unsupported. A supported inventory alone says nothing about support for writes. Before editing, verify the executable against a tested release and preview the exact [guarded update](/cli/update#targeted-updates). If support is unknown, stop before writing.
+Select a response schema using the command, `ok` and `schemaVersion`. Ignore additional output fields. Reject unknown versions and unfamiliar values of closed enums such as resolution status, version scheme and error kind. Consumer scope and scheme source strings may expand. Leave unfamiliar scopes unclassified and skip automatic edits when compatibility evidence is missing or unfamiliar. Build summaries and MCP responses have separate formats.
+
+The batch schema version lives in its path. Send a nonempty array of strict `{id, from, to}` objects. Older scpm versions may reject new optional input fields. Omit those fields until you know the selected executable supports them. A schema validates structure. Only scpm can verify ownership, exact pins and current workspace state.
+
+Before writing, validate the inventory and outdated results, then run the exact [guarded batch](/cli/update#targeted-updates) with `--dry-run --json`. Require a supported response with `dryRun: true` and the expected changes. Apply the same batch using the same executable. For a full update verify the changed lock with `deps --locked --json`. Older binaries may omit version fields. Check the exit code even if the response is unsupported, and stop before writing if support is unknown.
+
+An incompatible change requires a new contract version. From scpm 1.0 onward, changing the default contract incompatibly requires a major scpm release.
 
 ## `--json` error envelope
 

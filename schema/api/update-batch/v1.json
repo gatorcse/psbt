@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Array_of_TargetedPin",
+  "type": "array",
+  "items": {
+    "$ref": "#/$defs/TargetedPin"
+  },
+  "minItems": 1,
+  "$defs": {
+    "TargetedPin": {
+      "description": "An exact update guarded by the version that the caller reviewed.",
+      "type": "object",
+      "properties": {
+        "from": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "to": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "from",
+        "to"
+      ]
+    }
+  }
+}

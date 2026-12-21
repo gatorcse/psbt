@@ -72,6 +72,7 @@ fn offline_inventory_groups_cross_builds_and_distinguishes_managed_members() {
     filtered.extend(["-F", "api"]);
     assert!(reject(root, &cache, &filtered, 2).contains("workspace"));
     let applied = run(root, &cache, &pin);
+    cli_contract("update/v1.json").validate(&applied).unwrap();
     assert_eq!(applied["changes"][0]["variants"].as_array().unwrap().len(), 2);
     assert_eq!(fs::read_to_string(root.join("pins.yaml")).unwrap(), "catalog: {org.fix::lib: 1.1.0}\n");
 }
@@ -106,13 +107,27 @@ fn scoped_pins_check_the_whole_batch_before_writing() {
         reject(root, &cache, &["update", "--no-install", &format!("g:a@{invalid}")], 2);
         reject(root, &cache, &["update", "--no-install", "--id", first, "--from", "1.0.0", "--to", invalid], 2);
     }
+    let batch_schema = cli_contract("update-batch/v1.json");
     for invalid in [
         json!([]),
+        json!({"pins":[one]}),
+        json!([{"id":first,"from":"1.0.0"}]),
+        json!([{"id":first,"from":"1.0.0","to":2}]),
+        json!([{"id":first,"from":"1.0.0","to":"1.1.0","extra":true}]),
+    ] {
+        assert!(!batch_schema.is_valid(&invalid));
+        fs::write(&batch, invalid.to_string()).unwrap();
+        reject(root, &cache, &args, 2);
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), current);
+    }
+    // Structurally valid pins can still fail workspace validation.
+    for invalid in [
         json!([one,{"id":second,"from":"2.0.0","to":"2.2.0"}]),
         json!([one,{"id":first,"from":"1.0.0","to":"1.3.0"}]),
         json!([one,{"id":"missing","from":"1.0.0","to":"2.0.0"}]),
         json!([one,{"id":second,"from":"2.1.0","to":"latest.release"}]),
     ] {
+        batch_schema.validate(&invalid).unwrap();
         fs::write(&batch, invalid.to_string()).unwrap();
         reject(root, &cache, &args, 2);
         assert_eq!(fs::read_to_string(&manifest).unwrap(), current);
@@ -207,7 +222,18 @@ fn batch_relocks_both_pins_together() {
         "name: app\nscala: none\nrepositories: [{{id: local, url: '{}'}}]\ndependencies: {{g:a: 1.0.0, g:b: 1.0.0}}\n",
         server.url("/maven"))).unwrap();
     cli(&["install"]);
+    let inventory = cli(&["deps", "--locked"]);
     let updates = cli(&["outdated"]);
+    cli_contract("outdated/v1.json").validate(&updates).unwrap();
+    for item in updates["outdated"].as_array().unwrap() {
+        assert!(
+            inventory["dependencies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["id"] == item["id"] && d["current"] == item["current"])
+        );
+    }
     let pins: Vec<_> = updates["outdated"]
         .as_array()
         .unwrap()
@@ -215,6 +241,7 @@ fn batch_relocks_both_pins_together() {
         .map(|r| json!({"id":r["id"], "from":r["current"], "to":r["compatible"]}))
         .collect();
     assert_eq!(pins.len(), 2);
+    cli_contract("update-batch/v1.json").validate(&json!(pins)).unwrap();
     fs::write(root.join("batch.json"), serde_json::to_vec(&pins).unwrap()).unwrap();
     for bad in [
         vec!["update", "--batch", "batch.json", "--latest"],
@@ -224,7 +251,16 @@ fn batch_relocks_both_pins_together() {
     ] {
         reject(root, cache.path(), &bad, 2);
     }
+    let update = cli_contract("update/v1.json");
+    let preview = cli(&["update", "--batch", "batch.json", "--dry-run"]);
+    update.validate(&preview).unwrap();
+    assert_eq!(preview["dryRun"], true);
+    assert!(preview.get("install").is_none());
     let updated = cli(&["update", "--batch", "batch.json"]);
+    update.validate(&updated).unwrap();
+    assert_eq!(updated["dryRun"], false);
+    assert_eq!(updated["install"]["lockfileWritten"], true);
+    assert_eq!(updated["changes"], preview["changes"]);
     assert_eq!(updated["changes"].as_array().unwrap().len(), 2);
     let current = cli(&["deps", "--locked"]);
     assert_eq!(current["resolution"]["variants"]["app@jvm"]["compileClasspath"], json!(["g:a:1.1.0", "g:b:1.1.0"]));

@@ -1,0 +1,143 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OutdatedReport",
+  "type": "object",
+  "properties": {
+    "checked": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "ok": {
+      "type": "boolean",
+      "const": true
+    },
+    "outdated": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/OutdatedEntry"
+      }
+    },
+    "schemaVersion": {
+      "type": "integer",
+      "format": "uint32",
+      "const": 1,
+      "minimum": 0
+    },
+    "upToDate": {
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0
+    },
+    "warnings": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "ok",
+    "schemaVersion",
+    "outdated",
+    "checked",
+    "upToDate"
+  ],
+  "$defs": {
+    "OutdatedEntry": {
+      "type": "object",
+      "properties": {
+        "bundles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "compatible": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "coord": {
+          "type": "string"
+        },
+        "current": {
+          "type": "string"
+        },
+        "file": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "latest": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mavenModules": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "path": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "schemeSource": {
+          "type": "string"
+        },
+        "scope": {
+          "type": "string"
+        },
+        "source": {
+          "type": "string"
+        },
+        "variants": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "versionScheme": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/VersionScheme"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "coord",
+        "mavenModules",
+        "scope",
+        "source",
+        "file",
+        "path",
+        "variants",
+        "current",
+        "versionScheme",
+        "schemeSource"
+      ]
+    },
+    "VersionScheme": {
+      "type": "string",
+      "enum": [
+        "early-semver",
+        "semver-spec",
+        "pvp",
+        "strict",
+        "always"
+      ]
+    }
+  }
+}

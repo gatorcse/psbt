@@ -60,7 +60,7 @@ pub struct FetchOptions {
     pub proxy: ProxyChoice,
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct FetchReport {
     pub present: usize,

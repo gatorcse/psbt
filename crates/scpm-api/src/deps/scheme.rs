@@ -13,7 +13,7 @@ use serde::Serialize;
 use super::ownership::DepGroup;
 use super::{DepsError, MetadataContext, fetch_common_versions, metadata_jdk};
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize, schemars::JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct Scheme {
     pub version_scheme: Option<VersionScheme>,
