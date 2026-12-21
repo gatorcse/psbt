@@ -217,7 +217,61 @@ pub struct Chains {
     pub step_limit_hit: bool,
 }
 
+pub(crate) fn matches_system(system: &str, env: &evidence::Environment) -> bool {
+    engine::os_info(system).is_ok_and(|os| os == env.os)
+}
+
 impl DependencyGraph {
+    /// Restore occurrence-specific parents in the same shape as a live graph query.
+    pub(crate) fn from_locked(graph: &evidence::LockedResolution) -> Self {
+        let nodes: Vec<_> = graph
+            .selections()
+            .iter()
+            .map(|s| GraphNode {
+                module: format!("{}:{}", s.module.organization, s.module.name),
+                version: s.version.clone(),
+                version_scheme: s.version_scheme.clone(),
+            })
+            .collect();
+        let mut contexts: Vec<_> = graph
+            .nodes()
+            .iter()
+            .map(|n| PathNode { module: nodes[n.selection.0].module.clone(), ..Default::default() })
+            .collect();
+        let mut managed = Vec::new();
+        for edge in graph.roots() {
+            let context = &mut contexts[edge.target.0];
+            context.root = true;
+            if edge.declared_version.is_empty() && edge.management.is_some() {
+                let spec = &graph.nodes()[edge.target.0].publication;
+                managed.push(ManagedRequest {
+                    module: context.module.clone(),
+                    classifier: spec.classifier.clone(),
+                    kind: if spec.ty.is_empty() { "jar".into() } else { spec.ty.clone() },
+                    version: edge.requested_version.clone(),
+                });
+            }
+        }
+        for (parent, node) in graph.nodes().iter().enumerate() {
+            for edge in &node.children {
+                let entry = (parent, edge.requested_version.clone());
+                let parents = &mut contexts[edge.target.0].parents;
+                if !parents.contains(&entry) {
+                    parents.push(entry);
+                }
+            }
+        }
+        Self::ordered(nodes, contexts, managed)
+    }
+
+    fn ordered(nodes: Vec<GraphNode>, mut contexts: Vec<PathNode>, managed: Vec<ManagedRequest>) -> Self {
+        let roots: Vec<_> = contexts.iter().map(|n| n.root).collect();
+        for node in &mut contexts {
+            node.parents.sort_by_key(|(id, _)| !roots[*id]);
+        }
+        Self { nodes, contexts, managed }
+    }
+
     /// The direct request after BOM management, before reconciliation and overrides.
     pub fn requested_version<'a>(&'a self, module: &str, dep: &'a scpm_model::workspace::Dependency) -> &'a str {
         if !dep.is_bom_managed() {
@@ -383,7 +437,7 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
     ) -> Result<Vec<Result<ResolveOutcome, String>>, ResolverError> {
-        let results = self.resolve_batch(requests, systems, jdk, engine::Capture::Skip)?;
+        let results = self.resolve_batch(requests, systems, jdk, false)?;
         Ok(results.into_iter().map(|r| r.map(|c| (c.resolution, c.evictions))).collect())
     }
 
@@ -396,15 +450,15 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
     ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
-        self.resolve_batch(requests, systems, jdk, engine::Capture::Fetch)
+        self.resolve_batch(requests, systems, jdk, true)
     }
 
-    fn resolve_batch(
+    pub(crate) fn resolve_batch(
         &self,
         requests: &[&ResolveRequest],
         systems: &[String],
         jdk: &str,
-        capture: engine::Capture,
+        capture: bool,
     ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
         let shared = Resolver::shared();
         let results = shared.runtime.block_on(engine::resolve_raw(
@@ -413,7 +467,7 @@ impl<'a> ResolverContext<'a> {
             requests,
             systems,
             jdk,
-            capture,
+            if capture { engine::Capture::Fetch } else { engine::Capture::Skip },
         ))?;
         Ok(results
             .into_iter()

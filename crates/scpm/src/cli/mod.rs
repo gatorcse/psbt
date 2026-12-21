@@ -126,7 +126,7 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Schema { file } => deps::schema(file),
         Command::Ls => query::ls(&start, &cli.filter, cli.json),
         Command::Config { action, targets } => query::config(&start, &cli.filter, cli.json, action, targets),
-        Command::Install { frozen, verify, systems, all_systems, reset_systems } => {
+        Command::Install { lock_graphs, frozen, verify, systems, all_systems, reset_systems } => {
             let systems = if all_systems {
                 scpm_api::InstallSystems::All
             } else if systems.is_empty() {
@@ -134,7 +134,11 @@ fn run(cli: Cli) -> Result<(), Failure> {
             } else {
                 scpm_api::InstallSystems::Also(systems)
             };
-            deps::install_cmd(&start, cli.json, scpm_api::InstallRequest { frozen, verify, systems, reset_systems })
+            deps::install_cmd(
+                &start,
+                cli.json,
+                scpm_api::InstallRequest { lock_graphs, frozen, verify, systems, reset_systems },
+            )
         }
         Command::Ide { target } => build::ide(&start, cli.json, target),
         Command::Compile { targets, tests, frozen } => {
@@ -197,7 +201,9 @@ fn run(cli: Cli) -> Result<(), Failure> {
         Command::Daemon { action } => build::daemon(cli.json, action),
         Command::Bsp => build::bsp(start, use_daemon),
         Command::Mcp => build::mcp(start, use_daemon),
-        Command::Why { artifact, system } => query::why(&start, &cli.filter, cli.json, artifact, system),
+        Command::Why { artifact, system, offline } => {
+            query::why(&start, &cli.filter, cli.json, artifact, system, offline)
+        }
         Command::Classpath { target, kind, frozen, system } => {
             query::classpath(&start, &cli.filter, cli.json, target, kind, frozen, system)
         }

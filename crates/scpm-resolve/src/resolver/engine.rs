@@ -124,7 +124,7 @@ fn to_resolved_artifact(e: &Entry) -> Result<super::ResolvedArtifact, String> {
 
 /// JVM system properties matched by Maven profile OS activation (design §5.2.1).
 /// `os.version` is left unset so version-specific profiles never activate.
-fn os_info(system: &str) -> Result<ActivationOs, ErrorBody> {
+pub(super) fn os_info(system: &str) -> Result<ActivationOs, ErrorBody> {
     let (name, arch, sep) = match system {
         "linux-x86_64" => ("Linux", "amd64", ":"),
         "linux-aarch64" => ("Linux", "aarch64", ":"),
@@ -855,10 +855,6 @@ pub(crate) async fn graph(
             }
         }
     }
-    let roots: Vec<_> = contexts.iter().map(|node| node.root).collect();
-    for node in &mut contexts {
-        node.parents.sort_by_key(|(id, _)| !roots[*id]);
-    }
     let resolution = result.resolution();
     let mut managed = Vec::new();
     if resolution.root_dependencies().iter().any(|dep| dep.version_constraint.as_str().is_empty()) {
@@ -875,7 +871,7 @@ pub(crate) async fn graph(
             }
         }
     }
-    Ok(DependencyGraph { nodes, contexts, managed })
+    Ok(DependencyGraph::ordered(nodes, contexts, managed))
 }
 
 pub(crate) async fn sources(

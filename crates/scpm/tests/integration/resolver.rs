@@ -424,6 +424,125 @@ fn why_explains_any_system_from_the_resolvers_graph() {
 }
 
 #[test]
+fn v2_migration_and_offline_why_respect_locked_systems() {
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    workspace(dir, &server, FOUR);
+    let file = dir.join("scpm-lock.yaml");
+    let cmd = || scpm(dir, cache.path());
+    json_install(dir, cache.path());
+    let v1 = fs::read(&file).unwrap();
+    let windows = ["--json", "why", "winonly", "--system", "windows-x86_64"];
+    let live = cmd().args(windows).assert().success();
+    cmd().args(windows).arg("--offline").assert().failure();
+    cmd().args(["install", "--lock-graphs", "--frozen"]).assert().failure();
+    cmd().env("CI", "true").args(["install", "--lock-graphs"]).assert().failure();
+    assert_eq!(fs::read(&file).unwrap(), v1);
+
+    let before = lock(dir);
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let after = lock(dir);
+    assert_eq!(after["lockfileVersion"], 2);
+    assert_eq!(after["graphs"]["format"], 1);
+    for field in ["artifacts", "variants", "systems"] {
+        assert_eq!(before[field], after[field]);
+    }
+    let v2 = fs::read(&file).unwrap();
+    cmd().args(["install", "--frozen", "--lock-graphs"]).assert().success();
+    cmd().args(["deps", "--locked", "--json"]).assert().success();
+    assert_eq!(json_install(dir, cache.path())["relocked"], serde_json::json!([]));
+
+    drop(server);
+    let empty = tempfile::tempdir().unwrap();
+    let cold = || scpm(dir, empty.path());
+    for flag in [vec![], vec!["--offline"]] {
+        let result = cold().args(windows).args(flag).assert().success();
+        assert_eq!(result.get_output().stdout, live.get_output().stdout);
+    }
+    let linux = cold().args(["--json", "why", "winonly", "--system", "linux-x86_64", "--offline"]).assert().success();
+    let report: Value = serde_json::from_slice(&linux.get_output().stdout).unwrap();
+    assert_eq!(report["paths"], serde_json::json!([]));
+    cold().args(["why", "base", "--system", "macos-x86_64", "--offline"]).assert().failure();
+    fs::write(dir.join("modules/b/scpm.yaml"), "scala: none\n").unwrap();
+    cold().args(windows).arg("--offline").assert().failure();
+    assert_eq!(fs::read(file).unwrap(), v2);
+}
+
+#[test]
+fn v2_why_can_query_a_projectable_unlocked_system_only_in_live_mode() {
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    fs::write(dir.join("scpm.yaml"), format!(
+        "name: app\nscala: none\nrepositories:\n  - {{id: local, url: '{}'}}\nlock:\n  systems: [linux-x86_64]\ndependencies:\n  org.fix:app: '1.0'\n",
+        server.url("/maven")
+    )).unwrap();
+    let cmd = || scpm(dir, cache.path());
+    let args = ["--json", "why", "base", "--system", "macos-x86_64"];
+    cmd().arg("install").assert().success();
+    let live = cmd().args(args).assert().success();
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let outside = cmd().args(args).assert().success();
+    assert_eq!(outside.get_output().stdout, live.get_output().stdout);
+    cmd().args(args).arg("--offline").assert().failure();
+}
+
+#[test]
+fn v2_partial_refresh_matches_clean_install_and_prunes_removed_contexts() {
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    workspace(dir, &server, FOUR);
+    let file = dir.join("scpm-lock.yaml");
+    let fresh = || scpm(dir, cache.path()).args(["install", "--lock-graphs"]).assert().success();
+    fresh();
+    fs::write(dir.join("modules/b/scpm.yaml"), "scala: none\ndependencies:\n  org.fix:base: '1.0'\n").unwrap();
+    assert_eq!(json_install(dir, cache.path())["relocked"], serde_json::json!(["b@jvm"]));
+    let incremental = fs::read_to_string(&file).unwrap();
+    fs::remove_file(&file).unwrap();
+    fresh();
+    assert_eq!(incremental, fs::read_to_string(&file).unwrap());
+    fs::remove_dir_all(dir.join("modules/b")).unwrap();
+    json_install(dir, cache.path());
+    let pruned = fs::read_to_string(&file).unwrap();
+    assert!(!pruned.contains("b@jvm"));
+    fs::remove_file(&file).unwrap();
+    fresh();
+    assert_eq!(pruned, fs::read_to_string(&file).unwrap());
+}
+
+#[test]
+fn v2_invalid_evidence_is_never_silently_rebuilt_or_downgraded() {
+    let server = fixture();
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let dir = ws.path();
+    workspace(dir, &server, FOUR);
+    let file = dir.join("scpm-lock.yaml");
+    let cmd = || scpm(dir, cache.path());
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let good = fs::read_to_string(&file).unwrap();
+    for bad in [
+        good.replacen("  format: 1", "  format: 99", 1),
+        good.replacen("  base: ", "  base: bad", 1),
+        good.replacen("a@jvm:compile", "x@jvm:compile", 1),
+        format!("{good}broken: ["),
+        format!("{good}<<<<<<< ours\n=======\n>>>>>>> theirs\n"),
+    ] {
+        assert_ne!(bad, good);
+        fs::write(&file, &bad).unwrap();
+        cmd().arg("install").assert().failure();
+        cmd().args(["install", "--frozen"]).assert().failure();
+        cmd().args(["deps", "--locked"]).assert().failure();
+        assert_eq!(fs::read_to_string(&file).unwrap(), bad);
+    }
+}
+
+#[test]
 fn why_preserves_exclusions_on_each_path_to_a_shared_module() {
     let mut repo = Repo::default();
     repo.module("org.fix:left:1.0", &["org.fix:bridge:1.0"], &[], &[])
@@ -448,6 +567,9 @@ fn why_preserves_exclusions_on_each_path_to_a_shared_module() {
         }]),
         "{report}"
     );
+    scpm(ws.path(), cache.path()).args(["install", "--lock-graphs"]).assert().success();
+    let offline = scpm(ws.path(), cache.path()).args(["--json", "why", "--offline", "org.fix:leaf"]).assert().success();
+    assert_eq!(offline.get_output().stdout, out.get_output().stdout);
 }
 
 /// `scpm ide metals-v2` fetches missing sources jars through the resolver: base publishes one,

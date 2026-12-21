@@ -228,6 +228,7 @@ impl Server {
 
     fn why(&self, args: &Value) -> Result<Value, ToolError> {
         let request = WhyRequest {
+            offline: false,
             artifact: args["artifact"].as_str().unwrap_or_default(),
             selectors: &string_array(args, "targets"),
             system: None,

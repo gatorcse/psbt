@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::workspace::Scope;
 
 pub const LOCK_FILE: &str = "scpm-lock.yaml";
+/// Default for new workspaces. Version 2 is opt-in and retained across edits.
 pub const LOCKFILE_VERSION: u32 = 1;
+pub const GRAPH_LOCK_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -37,6 +39,9 @@ pub struct Lockfile {
     pub variants: BTreeMap<String, VariantLock>,
     #[serde(default)]
     pub artifacts: BTreeMap<String, ArtifactLock>,
+    /// Shared Rustier evidence. scpm-resolve owns validation and reconstruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphs: Option<std::sync::Arc<serde_yaml_ng::Value>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -348,8 +353,13 @@ pub enum LockError {
     Parse(String),
     #[error("{LOCK_FILE} contains merge conflict markers (line {0})")]
     Conflict(usize),
-    #[error("{LOCK_FILE} has lockfileVersion {0}; this scpm understands version {LOCKFILE_VERSION}")]
+    #[error(
+        "{LOCK_FILE} has lockfileVersion {0}; this scpm understands versions {LOCKFILE_VERSION} and {GRAPH_LOCK_VERSION}"
+    )]
     Version(u32),
+    // Don't let recovery of corrupt v1 files downgrade graph locks or future formats.
+    #[error("{LOCK_FILE} has invalid dependency graphs: {0}")]
+    Graphs(String),
     #[error("cannot write {}: {source}", .path.display())]
     Write { path: std::path::PathBuf, source: std::io::Error },
 }
@@ -381,11 +391,9 @@ impl Lockfile {
     }
 
     pub fn parse(text: &str) -> Result<Lockfile, LockError> {
-        if let Some(line) = text.lines().position(|l| {
+        let conflict = text.lines().position(|l| {
             l.starts_with("<<<<<<< ") || l == "=======" || l.starts_with(">>>>>>> ") || l.starts_with("||||||| ")
-        }) {
-            return Err(LockError::Conflict(line + 1));
-        }
+        });
         // The version first, leniently: a newer format may add fields this version's strict
         // schema rejects, and such a lock must not be mistaken for a corrupt (rebuildable) one.
         #[derive(Deserialize)]
@@ -395,14 +403,36 @@ impl Lockfile {
         }
         let version = match serde_yaml_ng::from_str::<Header>(text) {
             Ok(Header { lockfile_version: Some(version) }) => version,
-            _ => LOCKFILE_VERSION,
+            // A syntax error or conflict later in a generated lock can prevent
+            // even a lenient header parse. Preserve the newest declared format.
+            _ => text
+                .lines()
+                .filter(|line| line.starts_with("lockfileVersion:"))
+                .filter_map(|line| serde_yaml_ng::from_str::<Header>(line).ok()?.lockfile_version)
+                .max()
+                .unwrap_or(LOCKFILE_VERSION),
         };
+        if let Some(line) = conflict {
+            let err = LockError::Conflict(line + 1);
+            return Err(match version {
+                LOCKFILE_VERSION => err,
+                GRAPH_LOCK_VERSION => LockError::Graphs(err.to_string()),
+                other => LockError::Version(other),
+            });
+        }
         let parse_err = |e: serde_yaml_ng::Error| LockError::Parse(e.to_string());
         match version {
-            LOCKFILE_VERSION => {
-                let lock: Lockfile = serde_yaml_ng::from_str(text).map_err(parse_err)?;
-                if lock.lockfile_version != LOCKFILE_VERSION {
+            LOCKFILE_VERSION | GRAPH_LOCK_VERSION => {
+                let lock: Lockfile = serde_yaml_ng::from_str(text).map_err(|e| {
+                    if version == GRAPH_LOCK_VERSION { LockError::Graphs(e.to_string()) } else { parse_err(e) }
+                })?;
+                if lock.lockfile_version != version {
                     return Err(LockError::Version(lock.lockfile_version));
+                }
+                match (version, lock.graphs.as_deref()) {
+                    (LOCKFILE_VERSION, None) => {}
+                    (GRAPH_LOCK_VERSION, Some(serde_yaml_ng::Value::Mapping(_))) => {}
+                    _ => return Err(LockError::Graphs("expected a graphs mapping only in lockfileVersion 2".into())),
                 }
                 Ok(lock)
             }
@@ -455,6 +485,8 @@ impl Lockfile {
             return None;
         }
         let mut lock = self.clone();
+        // Only the universal lock can carry evidence for other systems.
+        lock.graphs = None;
         let project = |c: &mut Classpath| *c = Classpath::plain(c.project(system));
         lock.boot.values_mut().for_each(project);
         for v in lock.variants.values_mut() {
@@ -682,9 +714,9 @@ variants:
         fs::write(&path, "lockfileVersion: 99\nsystems: [linux-x86_64]\njdk: '25'\n").unwrap();
         assert!(!Lockfile::read(dir.path()).unwrap_err().is_corrupt());
         // A newer format with fields this version doesn't know is a version error, not corruption.
-        fs::write(&path, "lockfileVersion: 2\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
+        fs::write(&path, "lockfileVersion: 3\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
         let err = Lockfile::read(dir.path()).unwrap_err();
-        assert!(matches!(err, LockError::Version(2)) && !err.is_corrupt(), "{err}");
+        assert!(matches!(err, LockError::Version(3)) && !err.is_corrupt(), "{err}");
         // An unknown field in a v1 lock is still corruption.
         fs::write(&path, "lockfileVersion: 1\nsystems: [linux-x86_64]\njdk: '25'\nnewField: {}\n").unwrap();
         assert!(Lockfile::read(dir.path()).unwrap_err().is_corrupt());

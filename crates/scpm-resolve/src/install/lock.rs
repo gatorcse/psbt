@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::repo::{self, Repo};
 use crate::resolver::ResolverContext;
-use crate::resolver::{EvictionInfo, Resolution, ResolveRequest, ResolvedArtifact};
+use crate::resolver::{CapturedResolution, Resolution, ResolveRequest, ResolvedArtifact};
 use scpm_fs::fs_util;
 use scpm_model::lockfile::{ArtifactLock, Lockfile};
 
@@ -121,7 +121,8 @@ pub(super) fn resolve_requests<'a>(
     requests: &[&'a ResolveRequest],
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
-) -> Result<HashMap<&'a ResolveRequest, (Resolution, Vec<EvictionInfo>)>, InstallError> {
+    capture: bool,
+) -> Result<HashMap<&'a ResolveRequest, CapturedResolution>, InstallError> {
     let repos = resolver.repos;
     resolver.machine.check_proxies(repos)?;
     let mut distinct: Vec<&ResolveRequest> = Vec::new();
@@ -130,7 +131,7 @@ pub(super) fn resolve_requests<'a>(
             distinct.push(r);
         }
     }
-    let results = resolver.resolve_detailed(&distinct, &ctx.systems, &ctx.jdk)?;
+    let results = resolver.resolve_batch(&distinct, &ctx.systems, &ctx.jdk, capture)?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {

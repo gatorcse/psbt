@@ -206,6 +206,9 @@ pub(super) enum Command {
     },
     /// Lock stale variants and restore every locked artifact into the coursier cache.
     Install {
+        /// Create or migrate to a v2 lock with dependency graphs for offline explanations.
+        #[arg(long)]
+        lock_graphs: bool,
         /// Fail if the lockfile is out of date instead of updating it (default when CI=true).
         #[arg(long)]
         frozen: bool,
@@ -264,6 +267,9 @@ pub(super) enum Command {
     /// Explain why an artifact is on the classpath (`org::name`, `org:name_3` or `name`).
     Why {
         artifact: String,
+        /// Require current locked graphs. Never resolve, download or update the lock.
+        #[arg(long)]
+        offline: bool,
         /// Explain this system's classpath instead of the host system's.
         #[arg(long, value_name = "SYSTEM")]
         system: Option<String>,

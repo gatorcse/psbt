@@ -21,6 +21,8 @@ pub enum InstallSystems {
 
 #[derive(Debug, Default)]
 pub struct InstallRequest {
+    /// Require dependency graph evidence and migrate legacy locks when writes are allowed.
+    pub lock_graphs: bool,
     /// Require an up-to-date lock. CI implies frozen mode.
     pub frozen: bool,
     /// Verify cached artifacts and embedded helpers, repairing mismatches.
@@ -114,6 +116,8 @@ pub fn install(start: &Path, request: InstallRequest) -> Result<InstallReport, I
 
     let mut opts = toolchain::install_options();
     opts.frozen = frozen;
+    opts.lock_graphs = request.lock_graphs;
+    opts.validate_graphs = true;
     opts.verify = request.verify;
     opts.restore = match request.systems {
         InstallSystems::Host => RestoreSystems::Host,

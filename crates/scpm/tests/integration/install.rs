@@ -82,6 +82,32 @@ fn strings(v: &Value) -> Vec<String> {
 }
 
 #[test]
+fn v2_keeps_plugins_and_boot_separate_across_partial_updates() {
+    let ws = copy_fixture("deps");
+    let dir = ws.path();
+    let core = dir.join("modules/core/scpm.yaml");
+    let original = fs::read_to_string(&core).unwrap();
+    // Reuse a fixture publication as a plugin. Installation never executes it.
+    fs::write(&core, format!("{original}\ncompilerPlugins:\n  io.circe::circe-core: 0.14.10\n")).unwrap();
+    let cmd = || scpm(dir, &shared_cache());
+    cmd().arg("install").assert().success();
+    let before = lock(dir);
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let migrated = lock(dir);
+    assert_eq!(migrated["boot"], before["boot"]);
+    assert_eq!(migrated["variants"], before["variants"]);
+    let yaml = fs::read_to_string(dir.join("scpm-lock.yaml")).unwrap();
+    assert!(yaml.contains("core@jvm-3:plugins"));
+    assert!(yaml.contains("boot:scala-compiler@3.9.0"));
+    fs::write(core, original).unwrap();
+    cmd().arg("install").assert().success();
+    let yaml = fs::read_to_string(dir.join("scpm-lock.yaml")).unwrap();
+    assert!(!yaml.contains("core@jvm-3:plugins"));
+    assert!(yaml.contains("boot:scala-compiler@3.9.0"));
+    cmd().args(["install", "--frozen"]).assert().success();
+}
+
+#[test]
 fn install_locks_joint_classpaths() {
     let ws = copy_fixture("deps");
     scpm(ws.path(), &shared_cache()).arg("install").assert().success();
@@ -1540,6 +1566,9 @@ fn direct_bom_managed_dependency_uses_the_imported_version() {
     let why = cmd().args(["why", "com.example:hello"]).assert().success().get_output().stdout.clone();
     let why = String::from_utf8(why).unwrap();
     assert!(why.contains("requested 1.0, got 2.0"), "{why}");
+    cmd().args(["install", "--lock-graphs"]).assert().success();
+    let offline = cmd().args(["why", "--offline", "com.example:hello"]).assert().success();
+    assert_eq!(offline.get_output().stdout, why.as_bytes());
     java_workspace(ws.path(), &settings, "dependencies:\n  com.example:hello: '1.0'\n");
     cmd().arg("install").assert().success();
     let explicit = lock(ws.path());

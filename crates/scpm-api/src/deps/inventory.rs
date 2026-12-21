@@ -139,6 +139,7 @@ fn resolution(ws: &workspace::Workspace, graph: &Graph, selected: &BTreeSet<Stri
     if !install::variant_inputs_current(ws, graph, &lock)? {
         return Ok(Resolution::Stale);
     }
+    scpm_resolve::lock_graph::Index::read(&lock).map_err(InstallError::from)?;
     lock.variants.retain(|id, _| selected.contains(id));
     let mut artifacts = BTreeMap::new();
     for key in lock.variants.values().flat_map(VariantLock::classpaths).flat_map(|cp| cp.artifact_keys()) {

@@ -82,8 +82,9 @@ pub(super) fn why(
     json: bool,
     artifact: String,
     system: Option<String>,
+    offline: bool,
 ) -> Result<(), Failure> {
-    let request = WhyRequest { selectors: filter, artifact: &artifact, system: system.as_deref() };
+    let request = WhyRequest { offline, selectors: filter, artifact: &artifact, system: system.as_deref() };
     let outcome = render_query(query::why(start, request))?;
     let report = outcome.value;
     if json {

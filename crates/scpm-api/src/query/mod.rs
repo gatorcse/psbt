@@ -185,6 +185,7 @@ pub fn graph(start: &Path, request: Selection<'_>) -> QueryResult<GraphView> {
 
 #[derive(Debug)]
 pub struct WhyRequest<'a> {
+    pub offline: bool,
     pub selectors: &'a [String],
     pub artifact: &'a str,
     pub system: Option<&'a str>,
@@ -197,12 +198,38 @@ pub fn why(start: &Path, request: WhyRequest<'_>) -> QueryResult<WhyReport> {
             check_system_name(s)?;
         }
         let ids: Vec<_> = select(&ws, &graph, request.selectors, &invocation_dir(start)?)?.into_iter().collect();
+        if request.offline {
+            let required = || {
+                InstallError::Usage(
+                    "offline explanations require a v2 lock. Run `scpm install --lock-graphs` first".into(),
+                )
+            };
+            let lock = scpm_model::lockfile::Lockfile::read(&ws.root)
+                .map_err(install::InstallError::from)?
+                .ok_or_else(required)?;
+            if !install::variant_inputs_current(&ws, &graph, &lock)? {
+                return Err(InstallError::Usage("scpm-lock.yaml is out of date. Run `scpm install` first".into()));
+            }
+            let index = scpm_resolve::lock_graph::Index::read(&lock)
+                .map_err(install::InstallError::from)?
+                .ok_or_else(required)?;
+            let system = request.system.unwrap_or_else(|| &scpm_jvm::jdk::host().system);
+            if !lock.systems.iter().any(|s| s == system) {
+                return Err(InstallError::Usage(format!(
+                    "no graph for {system}. Choose a locked system with --system"
+                )));
+            }
+            let view = lock.project(system).expect("locked system");
+            let mut report = why::why(&ws, &graph, &view, Some(&index), request.artifact, &ids, false)?;
+            report.warnings.splice(0..0, ws.warnings);
+            return Ok(report);
+        }
         // A graph query needs metadata only, even for another system.
-        let install::Installed { lock, summary, outside_note, .. } =
+        let install::Installed { lock, graphs, summary, outside_note, .. } =
             toolchain::ensure_without_restore(&ws, &graph, false, request.system)?;
         let install = messages.install.insert(InstallReport::finish(&ws, &lock, summary, false));
         let notices = &install.summary.notices;
-        let mut report = why::why(&ws, &graph, &lock, request.artifact, &ids, !notices.is_empty())?;
+        let mut report = why::why(&ws, &graph, &lock, graphs.as_ref(), request.artifact, &ids, !notices.is_empty())?;
         report.notices.splice(0..0, notices.iter().cloned());
         report.notices.extend(outside_note);
         report.warnings.splice(0..0, ws.warnings);

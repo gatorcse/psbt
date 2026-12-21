@@ -1,5 +1,5 @@
 //! Maven artifact identity and repository-relative paths for v1 locks.
-pub(super) fn key(group: &str, artifact: &str, version: &str, classifier: Option<&str>, extension: &str) -> String {
+pub(crate) fn key(group: &str, artifact: &str, version: &str, classifier: Option<&str>, extension: &str) -> String {
     let mut key = format!("{group}:{artifact}:{version}");
     if let Some(c) = classifier.filter(|c| !c.is_empty()) {
         key.push(':');
