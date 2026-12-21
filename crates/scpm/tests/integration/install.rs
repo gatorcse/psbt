@@ -1445,6 +1445,7 @@ fn managed_hello_repository() -> Server {
 
 #[test]
 fn capture_keeps_the_managing_bom_and_effective_request_across_classpaths() {
+    use scpm_resolve::lock_graph::{Captures, Layout, decode, encode};
     use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency, evidence::ManagementOrigin};
 
     let server = managed_hello_repository();
@@ -1482,7 +1483,18 @@ fn capture_keeps_the_managing_bom_and_effective_request_across_classpaths() {
         assert_eq!(graph.selections()[node.selection.0].version, expected);
         assert_eq!(classpath.artifacts()[0].key, format!("com.example:hello:{expected}"));
     }
-    let test_graph = results[2].as_ref().unwrap().evidence[&systems[0]].resolution();
+    let captures = Captures::from([
+        ("app:compile".into(), results[0].as_ref().unwrap().evidence.clone()),
+        ("app:test-compile".into(), results[2].as_ref().unwrap().evidence.clone()),
+    ]);
+    drop(server);
+    cache.close().unwrap();
+    let yaml = encode(&captures, Layout::Shared).unwrap();
+    assert!(yaml.contains("bom: 0"));
+    assert!(decode(&yaml.replace("bom: 0", "bom: 99")).is_err());
+    let offline = decode(&yaml).unwrap();
+    assert_eq!(offline, captures);
+    let test_graph = offline["app:test-compile"][&systems[0]].resolution();
     assert_eq!(test_graph.roots().len(), 2);
     let explicit = &test_graph.roots()[1];
     assert_eq!(explicit.declared_version, "2.0");

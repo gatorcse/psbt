@@ -29,7 +29,7 @@ scpm-build.workspace = true
 scpm-jvm.workspace = true
 scpm-ide.workspace = true
 scpm-model.workspace = true
-scpm-resolve.workspace = true
+scpm-resolve = { workspace = true, features = ["lock-graphs"] }
 scpm-import.workspace = true
 assert_cmd.workspace = true
 dirs.workspace = true

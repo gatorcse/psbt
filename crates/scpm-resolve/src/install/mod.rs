@@ -662,6 +662,29 @@ pub fn variant_inputs_current(ws: &Workspace, graph: &Graph, lock: &Lockfile) ->
         }))
 }
 
+/// Collect compiler, helper and tool requests before filtering fresh entries.
+pub fn boot_requests(
+    ws: &Workspace,
+    helpers: &[BootSpec],
+) -> Result<(Vec<BootSpec>, BTreeMap<String, ResolveRequest>), InstallError> {
+    // Compilers for every Scala version in use (Java-only variants drive Zinc with one too),
+    // plus any caller-provided helper boot closures.
+    let scala_versions: BTreeSet<String> = ws.variants().map(|v| compiler_scala(ws, v)).collect();
+    // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
+    // these; commands that need a boot entry then say it is missing.
+    let boot: Vec<BootSpec> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
+        Vec::new()
+    } else {
+        scala_versions
+            .iter()
+            .flat_map(|v| boot_roots(v))
+            .chain(helpers.iter().cloned())
+            .chain(semanticdb_roots(ws)?)
+            .collect()
+    };
+    Ok((boot, plan::tool_roots(ws)))
+}
+
 /// Computes variant and boot staleness, checks frozen-mode/downgrade/credential preconditions,
 /// and surfaces system-set notes.
 fn find_stale(
@@ -700,22 +723,7 @@ fn find_stale(
         msgs.notes.push(format!("the lock uses native mapping table {n}, this scpm has {}", table.version));
     }
 
-    // Compilers for every Scala version in use (Java-only variants drive Zinc with one too),
-    // plus any caller-provided helper boot closures.
-    let scala_versions: BTreeSet<String> = env.ws.variants().map(|v| compiler_scala(env.ws, v)).collect();
-    // `SCPM_TEST_SKIP_BOOT` is a hidden switch for tests whose fake repositories can't serve
-    // these; commands that need a boot entry then say it is missing.
-    let boot: Vec<BootSpec> = if std::env::var_os("SCPM_TEST_SKIP_BOOT").is_some() {
-        Vec::new()
-    } else {
-        scala_versions
-            .iter()
-            .flat_map(|v| boot_roots(v))
-            .chain(env.opts.boot_specs.iter().cloned())
-            .chain(semanticdb_roots(env.ws)?)
-            .collect()
-    };
-    let mut missing_boot = plan::tool_roots(env.ws);
+    let (boot, mut missing_boot) = boot_requests(env.ws, &env.opts.boot_specs)?;
     let boot_inputs = (!boot.is_empty() || !missing_boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
     let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
     let boot_names = boot.iter().map(|b| b.name.clone()).chain(missing_boot.keys().cloned()).collect();

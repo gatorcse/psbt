@@ -1642,6 +1642,7 @@ dependencies = [
  "rustier-cache",
  "rustier-core",
  "rustier-versions",
+ "serde",
  "thiserror",
  "tokio",
  "url",
@@ -1677,6 +1678,7 @@ dependencies = [
  "html-escape",
  "quick-xml",
  "rustier-versions",
+ "serde",
  "thiserror",
 ]
 

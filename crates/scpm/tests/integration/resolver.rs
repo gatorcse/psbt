@@ -120,6 +120,7 @@ fn fixture_with(epoll_classifiers: &[&str]) -> Server {
 #[test]
 fn capture_preserves_system_specific_paths_and_native_publications_before_merging() {
     use scpm_model::natives::NativeSpec;
+    use scpm_resolve::lock_graph::{Captures, Layout, decode, encode};
     use scpm_resolve::resolver::{ResolveRequest, ResolverContext, RootDependency, evidence::Outcome};
 
     let server = fixture();
@@ -148,7 +149,14 @@ fn capture_preserves_system_specific_paths_and_native_publications_before_mergin
     systems.reverse();
     assert_eq!(captured, resolve(&systems));
     assert_eq!(captured.evidence.len(), 2);
-    for (system, fetch) in captured.evidence {
+    let captures = Captures::from([("app:compile".to_string(), captured.evidence)]);
+    drop(server);
+    cache.close().unwrap();
+    let yaml = encode(&captures, Layout::Shared).unwrap();
+    let mut offline = decode(&yaml).unwrap();
+    assert_eq!(captures, offline);
+    assert_eq!(encode(&offline, Layout::Shared).unwrap(), yaml);
+    for (system, fetch) in offline.remove("app:compile").unwrap() {
         let windows = system == "windows-x86_64";
         let graph = fetch.resolution();
         assert_eq!(graph.environment().jdk.as_deref(), Some("17"));
