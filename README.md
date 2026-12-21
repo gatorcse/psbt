@@ -128,13 +128,21 @@ it alone, unless the lock was written without `fullContext`, which re-locks whol
 
 ## Development
 
-Tools are pinned in `mise.toml` (Rust with `mr-boxington`/`mbx`, JDK, coursier, sbt; requires `mise >= 2026.9.2`). Run the commands below via `mise exec --` (or in an activated `mise` shell / shims) so the pinned toolchain and project-scoped `mbx` wrapper are active.
+Use mise 2026.12.13 or newer. `mise.toml` declares the development tools and
+`mise.lock` records the versions used locally and in CI. Run Cargo through mise
+to use the project's Rust toolchain and Mr Boxington build cache.
 
 ```bash
+mise status
 mise install
-cargo test
-cargo run -- -C crates/scpm/tests/fixtures/basic ls
+mise exec -- scripts/ensure-helpers.sh
+mise run test
+mise exec -- cargo run -- -C crates/scpm/tests/fixtures/basic ls
 ```
+
+After changing tool versions, run `mise lock` and include the updated lockfile
+with the change. Use `mise lock --bump` to refresh versions within the existing
+constraints. Check the result with `mise lock --check`.
 
 JSON Schemas for the config files live in `schema/`. Regenerate them after changing
 `crates/scpm-model/src/config.rs`:
