@@ -148,6 +148,28 @@
         "source"
       ]
     },
+    "Context": {
+      "type": "object",
+      "properties": {
+        "classpath": {
+          "type": "string"
+        },
+        "systems": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "variant": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "variant",
+        "classpath",
+        "systems"
+      ]
+    },
     "Declaration": {
       "type": "object",
       "properties": {
@@ -210,6 +232,37 @@
         }
       ]
     },
+    "InventoryGraph": {
+      "type": "object",
+      "properties": {
+        "contexts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Context"
+          }
+        },
+        "nodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Occurrence"
+          }
+        },
+        "roots": {
+          "description": "Zero-based indices in this graph's nodes, in request order.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "contexts",
+        "roots",
+        "nodes"
+      ]
+    },
     "ModuleRepr": {
       "type": "object",
       "properties": {
@@ -222,6 +275,31 @@
       },
       "required": [
         "module"
+      ]
+    },
+    "Occurrence": {
+      "type": "object",
+      "properties": {
+        "artifact": {
+          "description": "Null for a POM-only node or an ambiguous publication.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "children": {
+          "description": "Indices refer to occurrences, not module identities. Cycles are possible.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "artifact",
+        "children"
       ]
     },
     "Resolution": {
@@ -257,6 +335,16 @@
               "type": "object",
               "additionalProperties": {
                 "$ref": "#/$defs/SelectedArtifact"
+              }
+            },
+            "graphs": {
+              "description": "Available only with lockfile v2. Boot contexts are excluded.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "$ref": "#/$defs/InventoryGraph"
               }
             },
             "status": {
