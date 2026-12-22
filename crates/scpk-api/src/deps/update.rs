@@ -17,7 +17,7 @@ use scpk_model::yaml_edit;
 use scpk_resolve::install::{self, InstallSummary};
 
 use super::ownership::{DepGroup, collect_dep_groups};
-use super::scheme::{Metadata, Scheme};
+use super::scheme::{Metadata, Scheme, Suggestions};
 use super::{DepsError, EditPlan, MetadataContext, ParsedDepArg, matches_dep, parse_dep_arg};
 
 /// An exact update guarded by the version that the caller reviewed.
@@ -239,13 +239,15 @@ pub fn update(start: &Path, opts: &UpdateOptions) -> Result<UpdateReport, DepsEr
     if !automatic.is_empty() {
         let (repos, machine) = install::repositories(&ws)?;
         let cache = cache::cache_dir();
-        let rctx = MetadataContext {
-            resolver: scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
-            cancel: opts.cancel.as_deref(),
-        };
+        let rctx = MetadataContext::new(
+            &ws,
+            scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+            opts.cancel.as_deref(),
+        )?;
         let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.latest);
+        let mode = if opts.latest { Suggestions::Latest } else { Suggestions::Compatible };
         for (g, proposal) in automatic {
-            let (cand, scheme) = metadata.candidates(g, opts.pre, &mut warnings)?;
+            let (cand, scheme) = metadata.candidates(g, opts.pre, &mut warnings, mode)?;
             if let Some(version) = if opts.latest { cand.latest } else { cand.compatible } {
                 *proposal = Some((version, scheme));
             }

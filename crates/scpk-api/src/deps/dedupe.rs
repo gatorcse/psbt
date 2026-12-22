@@ -106,10 +106,7 @@ pub fn dedupe(start: &Path, opts: &DedupeOptions) -> Result<DedupeReport, DepsEr
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
 
-    let rctx = MetadataContext {
-        resolver: scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
-        cancel: None,
-    };
+    let rctx = MetadataContext::new(&ws, scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache), None)?;
     let resolved_versions = resolved_versions(&ws, &graph, &selected, &rctx, &mut warnings)?;
     let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, opts.force);
 

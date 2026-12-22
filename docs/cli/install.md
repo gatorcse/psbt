@@ -2,6 +2,8 @@
 
 Lock stale variants into `scpk-lock.yaml` in pure Rust using `rustier` and restore locked artifacts into the shared Coursier cache over HTTP/2.
 
+When [minimum release age](/configuration/workspace#minimum-release-age) is enabled, a newly resolved classpath must meet the policy before scpk writes the lock. Restoring a current lock does not query dates.
+
 Use [`--lock-graphs`](../guide/lockfile.md#offline-dependency-explanations) once to capture dependency paths in a v2 lock. Later installs keep the format automatically.
 
 ## Examples

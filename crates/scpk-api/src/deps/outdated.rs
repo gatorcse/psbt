@@ -11,7 +11,7 @@ use scpk_model::graph::Graph;
 use scpk_resolve::install;
 
 use super::ownership::collect_dep_groups;
-use super::scheme::{Metadata, Scheme};
+use super::scheme::{Metadata, Scheme, Suggestions};
 use super::{DepsError, MetadataContext};
 
 #[derive(Debug, Clone, Default)]
@@ -90,14 +90,15 @@ pub fn outdated(start: &Path, opts: &OutdatedOptions) -> Result<OutdatedReport, 
     let mut checked = 0usize;
     let mut up_to_date = 0usize;
 
-    let rctx = MetadataContext {
-        resolver: scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
-        cancel: opts.cancel.as_deref(),
-    };
+    let rctx = MetadataContext::new(
+        &ws,
+        scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+        opts.cancel.as_deref(),
+    )?;
     let mut metadata = Metadata::new(&ws, &rctx, opts.scheme, true);
     for g in groups {
         checked += g.scopes.len();
-        let (cand, scheme) = metadata.candidates(&g, opts.pre, &mut warnings)?;
+        let (cand, scheme) = metadata.candidates(&g, opts.pre, &mut warnings, Suggestions::Both)?;
         if cand.compatible.is_none() && cand.latest.is_none() {
             up_to_date += g.scopes.len();
         } else {

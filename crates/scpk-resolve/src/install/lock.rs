@@ -122,6 +122,7 @@ pub(super) fn resolve_requests<'a>(
     labels: &[(ResolveRequest, String)],
     ctx: &LockContext,
     capture: bool,
+    age: Option<scpk_model::release_age::ReleaseAge>,
 ) -> Result<HashMap<&'a ResolveRequest, CapturedResolution>, InstallError> {
     let repos = resolver.repos;
     resolver.machine.check_proxies(repos)?;
@@ -131,7 +132,7 @@ pub(super) fn resolve_requests<'a>(
             distinct.push(r);
         }
     }
-    let results = resolver.resolve_batch(&distinct, &ctx.systems, &ctx.jdk, capture)?;
+    let results = resolver.resolve_batch(&distinct, &ctx.systems, &ctx.jdk, capture, age)?;
     let mut out = HashMap::new();
     for (req, result) in distinct.into_iter().zip(results) {
         let resolution = result.map_err(|msg| {

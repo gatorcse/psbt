@@ -1161,7 +1161,6 @@ fn later_phase_module_keys_say_not_supported_yet() {
     let err = config_error(dir.path(), &["ls"]);
     for expected in [
         "scpk-workspace.yaml: scpk: `scpk` is not supported yet (planned for Phase 3)",
-        "scpk-workspace.yaml: policy.minimumReleaseAgeExclude: `policy.minimumReleaseAgeExclude` is not supported yet (planned for Phase 3)",
         "scpk-workspace.yaml: policy.securityBypass: `policy.securityBypass` is not supported yet (planned for Phase 3)",
         "modules/a/scpk.yaml: platforms: the `native` platform is not supported yet (planned for Phase 2)",
     ] {

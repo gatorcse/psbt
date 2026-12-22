@@ -2,6 +2,8 @@
 
 Check configured dependencies, compiler plugins, and BOMs against configured repositories (`refresh: true`) and report newer compatible (`versionScheme`) and latest versions.
 
+With a [minimum release age](/configuration/workspace#minimum-release-age), both suggestions skip young and undated versions. Check warnings for skipped candidates.
+
 Like [update](/cli/update#compatibility), scpk prefers the current POM's `info.versionScheme`, then `--scheme`, then `early-semver`. If the POM lookup fails, scpk warns and can still show the latest version. It omits the compatible suggestion and reports `schemeSource: unavailable` in JSON.
 
 Each JSON suggestion has the same version owner `id` as [`scpk deps`](/cli/deps). Multiple scopes can report the same ID. Pass it and the expected current version to [`scpk update`](/cli/update#targeted-updates) to change only that owner.

@@ -22,8 +22,6 @@ const PLANNED_KEYS = {
   workspace: {
     scpk: { type: 'warning', label: 'Planned (Phase 3)' },
     versioning: { type: 'warning', label: 'Planned (Phase 4)' },
-    'policy.minimumReleaseAge': { type: 'warning', label: 'Planned (Phase 3)' },
-    'policy.minimumReleaseAgeExclude': { type: 'warning', label: 'Planned (Phase 3)' },
     'policy.securityBypass': { type: 'warning', label: 'Planned (Phase 3)' },
   },
   module: {

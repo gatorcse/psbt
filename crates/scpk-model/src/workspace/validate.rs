@@ -190,11 +190,12 @@ pub(super) fn validate_workspace(ctx: &Ctx, diags: &mut Diagnostics) {
         );
     }
     let policy = &config.policy;
+    if let Err(d) = crate::release_age::ReleaseAge::parse(policy) {
+        diags.push(ctx.in_ws(d));
+    }
     let unsupported = [
         (config.scpk.is_some(), "scpk", 3),
         (config.versioning.is_some(), "versioning", 4),
-        (policy.minimum_release_age.is_some(), "policy.minimumReleaseAge", 3),
-        (!policy.minimum_release_age_exclude.is_empty(), "policy.minimumReleaseAgeExclude", 3),
         (policy.security_bypass.is_some(), "policy.securityBypass", 3),
     ];
     for (used, key, phase) in unsupported {

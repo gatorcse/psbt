@@ -71,11 +71,12 @@ pub fn add(start: &Path, opts: &AddOptions) -> Result<AddReport, DepsError> {
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
-    let rctx = MetadataContext {
-        resolver: scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
-        cancel: opts.cancel.as_deref(),
-    };
-    let mut versions_cache: HashMap<String, Vec<String>> = HashMap::new();
+    let rctx = MetadataContext::new(
+        &ws,
+        scpk_resolve::resolver::ResolverContext::new(machine, &repos, &cache),
+        opts.cancel.as_deref(),
+    )?;
+    let mut versions_cache: super::Listings = HashMap::new();
     // Pre-parse all arguments and resolve bare versions before touching files.
     let mut parsed_args: Vec<ParsedDepArg> = Vec::with_capacity(opts.dependencies.len());
     let mut catalog_args = HashMap::new();
@@ -296,7 +297,7 @@ fn resolve_latest_stable(
     ctx: &MetadataContext<'_>,
     coord: &Coord,
     targets: &[EditTarget<'_>],
-    versions_cache: &mut HashMap<String, Vec<String>>,
+    versions_cache: &mut super::Listings,
 ) -> Result<String, DepsError> {
     let mut maven_modules = BTreeSet::new();
     for target in targets {
@@ -321,8 +322,17 @@ fn resolve_latest_stable(
             maven_modules.into_iter().collect::<Vec<_>>().join(", ")
         )));
     }
-    let best_stable =
-        all.iter().filter(|v| !version_scheme::is_prerelease(v)).max_by_key(|v| MavenVersion::parse(v)).cloned();
-    let best = best_stable.or_else(|| all.iter().max_by_key(|v| MavenVersion::parse(v)).cloned());
-    Ok(best.expect("all is non-empty"))
+    let mut ordered: Vec<_> = all.iter().collect();
+    // Retain the previous tie break and only consider prereleases if no
+    // stable version exists at all.
+    if ordered.iter().any(|v| !version_scheme::is_prerelease(v)) {
+        ordered.retain(|v| !version_scheme::is_prerelease(v));
+    }
+    ordered.sort_by_cached_key(|v| MavenVersion::parse(v));
+    for version in ordered.into_iter().rev() {
+        if let super::Eligibility::Eligible(_) = ctx.eligibility(versions_cache, &maven_modules, version, false)? {
+            return Ok(version.clone());
+        }
+    }
+    Err(DepsError::Command(format!("no version of `{coord}` meets policy.minimumReleaseAge")))
 }

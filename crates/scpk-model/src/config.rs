@@ -418,9 +418,10 @@ pub struct GeneratorDef {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Policy {
-    /// Refuse to lock versions younger than this, e.g. `1d`, `12h`.
+    /// Require POM Last-Modified evidence at least this old, e.g. `1d`, `12h` or `30m`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_release_age: Option<String>,
+    /// Exempt concrete Maven modules, patterns or exact versions from the release-age policy.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub minimum_release_age_exclude: Vec<ReleaseAgeExclude>,
     /// `advisory-fixed` (default) or `off`.

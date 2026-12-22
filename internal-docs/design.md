@@ -554,7 +554,7 @@ Design goals, taking lessons from pnpm 12's experimental v13 lockfile format: fe
 lockfileVersion: 1
 systems: [linux-aarch64, linux-x86_64, macos-aarch64, macos-x86_64, windows-x86_64]   # see "Systems" (also defaultSystems and nativeMappings)
 jdk: 25
-bootInputs: sha256:…             # repositories + systems + jdk; a change re-resolves every boot entry
+bootInputs: sha256:…             # repositories + systems + jdk + active age policy
 
 boot:                            # everything needed before a JVM starts; lists reference `artifacts`
   jdk:                           # planned format (not written by Phase 1): project JDK per system, a JVM index id
@@ -704,7 +704,7 @@ dependencies:
 
   A mapping for a module that first arrives in a re-lock is applied by that re-lock. A lock without `nativeMappings` gets it on the next re-lock.
 - **`inputsHash`** covers the system set and `lock.jdk`, and the configured overrides (`natives:`, `lock.nativeClassifiers`), which live in the manifest like any other dependency setting. The **whole** workspace-level `lock.nativeClassifiers` list is in every JVM variant's hash, not just the entries that apply to it, so any edit to it re-locks every JVM variant. Nothing in it depends on the lock or on the binary's table, so it can be computed before resolving.
-- **`bootInputs`** covers the repositories, the system set and the JDK. No mappings apply to boot closures.
+- **`bootInputs`** covers the repositories, the system set, the JDK and any active release-age policy. No mappings apply to boot closures.
 
 **Lock format.** An entry that is on every system stays a plain string. Only an entry that isn't carries `systems`:
 
@@ -802,11 +802,19 @@ Transitive Maven ranges inside third-party POMs continue to be resolved by Rusti
 ### 5.6 Supply-chain policy (cheap wins borrowed from pnpm 11 / aube)
 
 - **sha256 in the lock**, verified on every fetch. Central reliably serves `.sha1` and `.md5` but not always `.sha256`, so we compute sha256 at lock time.
-- **`minimumReleaseAge`.** Refuse to lock a version published less than N ago: `scpk update` skips young candidates, and resolving a young direct or transitive version fails with an error naming the dependency path (§5.5). Use the POM's `Last-Modified` header (one HEAD request, only for *new* versions at lock time), the Central search API timestamp, or Artifactory's `createdAt` (§5.7). Overrides for security fixes are below.
+- **`minimumReleaseAge`** is opt-in. Use the [workspace policy](../docs/configuration/workspace.md#minimum-release-age) for a positive whole number of minutes, hours or days. Automatic selection skips young and undated versions. A failed lookup is an error. Resolve exact pins normally, then reject ineligible selections before writing either lock format. Include the dependency path when available. Restoring a current lock requires no release-date evidence.
 - **`trustPolicy: no-downgrade`** for PGP or Sigstore signatures (later).
 - **Vulnerability audit.** `scpk audit` checks every locked artifact in one `POST https://api.osv.dev/v1/querybatch`. OSV covers Maven, including GHSA data. OSV's Maven package names are `groupId:artifactId`, so Scala artifacts are queried with the suffixed artifactId, e.g. `org.typelevel:cats-core_3`.
 
-#### Overriding the release-age gate for CVE fixes
+#### Release-age evidence and ownership
+
+[Rustier #92](https://github.com/gatorcse/rustier/issues/92) owns versioned POM `Last-Modified` retrieval. Reuse evidence from successful downloads and issue a lazy HEAD on a cache miss. Candidate queries use the first eligible repository listing that exact version spelling, even if another repository has an older copy. During resolution use the selected POM's repository, which can differ from the artifact download source. Check explicit BOM imports separately. Respect mirrors, exclusive groups and credentials throughout. Keep dates out of locks. No separate Central search, directory parsing or local file timestamps.
+
+The HTTP date estimates publication time. A mirror can rewrite or omit it. scpk neither infers private status nor exempts a repository automatically. Use `minimumReleaseAgeExclude` with concrete Maven names, including Scala suffixes. A structured exception targets one exact version and can expire at UTC midnight. A clock change alone never invalidates a current lock. A policy edit changes the input hashes. Recheck every selected module of each re-resolved classpath, plugin or boot request, including transitives and POM-only nodes.
+
+scpk filters common versions, prereleases and compatibility before probing candidates. For a shared owner each non-exempt consumer must qualify. Use the newest observed timestamp when evidence covers every consumer. The [candidate contract](../docs/cli/candidates.md) also supports opt-in inspection without a policy. Bot ignores and additional cooldowns belong in the client.
+
+#### Overriding the release-age gate for CVE fixes (planned audit integration)
 
 Prior art:
 - **pnpm**: `minimumReleaseAgeExclude` takes names, globs or exact versions. `pnpm audit --fix` *writes* an exact-version exclusion for you when the gate would block a patched version. Resolution itself has no automatic bypass.
@@ -823,7 +831,7 @@ policy:
     - coord: com.fasterxml.jackson.core:jackson-databind@2.20.2   # exact version only
       reason: GHSA-xxxx-xxxx-xxxx                   # written by `scpk audit --fix` / the update bot
       expires: 2026-12-24                          # removed by `scpk audit --prune` once the version ages in
-  securityBypass: off                              # default; `advisory-fixed` = also bypass during install (opt-in)
+  # securityBypass is reserved for future work.
 ```
 
 How it works:
@@ -865,7 +873,7 @@ The following proposed repository integrations would accelerate metadata and che
         edges { node { version createdAt } } } }
   }
   ```
-  - `createdAt` also feeds `minimumReleaseAge`.
+  - Search results do not supply the release-age check. Use the routed POM date described in §5.6.
   - Requires Artifactory **7.104+**. Self-managed instances must set `metadata.onemodel.enabled: true`.
   - Alias batching is standard GraphQL, but JFrog's docs don't show it **[verify]**.
   - **Caveat: it indexes *stored* packages** (local repos and the cached part of remote repos), most likely not everything upstream on Central **[verify]**. So it can't be the only source for `outdated`.

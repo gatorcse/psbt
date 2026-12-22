@@ -224,9 +224,15 @@ pub(super) fn inventory(start: &Path, filter: &[String], json: bool, locked: boo
     Ok(())
 }
 
-pub(super) fn candidates(start: &Path, filter: &[String], json: bool, id: &str, pre: bool) -> Result<(), Failure> {
+pub(super) fn candidates(
+    start: &Path,
+    filter: &[String],
+    json: bool,
+    id: &str,
+    opts: scpk_api::deps::CandidateOptions,
+) -> Result<(), Failure> {
     super::reject_filter(filter, "candidates")?;
-    let report = scpk_api::deps::candidates(start, id, pre)?;
+    let report = scpk_api::deps::candidates_with_options(start, id, opts)?;
     if json {
         render::print_json(&report)?;
     } else {

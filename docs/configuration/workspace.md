@@ -190,16 +190,38 @@ The shorthand string `'central'` expands to Maven Central (`https://repo1.maven.
 
 ## `policy`
 
-`policy.versionConflicts` is active; `policy.*` keys marked `Planned (Phase 3)` fail validation at load time until Phase 3 lands.
+`securityBypass` is reserved for a future release and fails validation today.
 
 <!-- BEGIN:SCHEMA:workspace-policy -->
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `minimumReleaseAge` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> Refuse to lock versions younger than this, e.g. `1d`, `12h`. |
-| `minimumReleaseAgeExclude` | ReleaseAgeExclude[] | — | <Badge type="warning" text="Planned (Phase 3)" /> — |
+| `minimumReleaseAge` | string | — | Require POM Last-Modified evidence at least this old, e.g. `1d`, `12h` or `30m`. |
+| `minimumReleaseAgeExclude` | ReleaseAgeExclude[] | — | Exempt concrete Maven modules, patterns or exact versions from the release-age policy. |
 | `securityBypass` | string | — | <Badge type="warning" text="Planned (Phase 3)" /> `advisory-fixed` (default) or `off`. |
 | `versionConflicts` | VersionConflictPolicy | — | `error` (default), `warn`, or `off`: evictions that violate the evicted library's `info.versionScheme`. |
 <!-- END:SCHEMA:workspace-policy -->
+
+### Minimum release age
+
+To give new releases time to settle, add a delay in `scpk-workspace.yaml` or the single-module `scpk.yaml`. Omit the setting to disable it. Durations are positive whole minutes (`m`), hours (`h`) or 24-hour days (`d`).
+
+```yaml
+policy:
+  minimumReleaseAge: 3d
+  minimumReleaseAgeExclude:
+    - 'com.acme:*'
+    - coord: 'org.example:parser_3@1.2.3'
+      reason: 'Reviewed security fix'
+      expires: '2027-01-15'
+```
+
+The example lets internal `com.acme` modules update immediately and exempts one Scala 3 release until the start of January 15, 2027 UTC. Strings match concrete Maven names (`group:artifact`, including Scala suffixes) with optional `*` wildcards and an optional exact `@version`. Object entries require an exact module and version. Use a reason and expiry to explain and limit a temporary exception.
+
+- Bare `add`, automatic `update`, `outdated` and [`candidates`](/cli/candidates) skip releases that are too new or lack a date. Every non-exempt consumer must pass. A repository access failure stops selection.
+- When resolving a lock, scpk checks the selected direct and transitive modules, explicit BOM imports, compiler plugins and boot entries. An ineligible selection prevents the lock write. This applies to exact pins too.
+- Restoring a current lock, including `--frozen`, makes no date requests. Changing the policy invalidates the relevant lock inputs. Expiry takes effect on the next selection or resolution. Time passing alone never changes the lock.
+
+scpk estimates age from the versioned POM's HTTP `Last-Modified` header. Rustier reuses cached evidence or makes a `HEAD` request through the configured repository route. A mirror may rewrite or omit the header. No separate lookup goes to Maven Central. For a private or local repository without reliable headers, explicitly exempt only the modules you trust. This delay cannot guarantee the authenticity or safety of a release.
 
 ## `versioning` <Badge type="warning" text="Planned (Phase 4)" />
 

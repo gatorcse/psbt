@@ -4,6 +4,7 @@ List compatible releases for a declaration ID from [`scpk deps --json`](/cli/dep
 
 ```bash
 scpk candidates "$id" --json
+scpk candidates "$id" --release-dates --limit 5 --json
 ```
 
 The command queries repository metadata for every Maven module sharing that pin, including cross-built variants. It rejects `-F` because a partial view could recommend an unavailable version. Separate pins for the same coordinate keep separate IDs. For a BOM-managed member use the BOM import's ID.
@@ -12,7 +13,9 @@ The command queries repository metadata for every Maven module sharing that pin,
 
 An empty array means there is no common eligible version. Missing version listings, failed lookups or unavailable compatibility evidence produce an error. The query checks version lists and current POMs without downloading every candidate. Verify the selected files by applying a [guarded update](/cli/update#targeted-updates) in an isolated checkout using `id` and `current`.
 
-`releasedAt` is null when the release time is unknown. The current resolver supplies no per-release dates. Clients enforcing a cooldown should skip undated candidates unless they have independent evidence for every module. Use the newest date among those modules.
+With [minimum release age](/configuration/workspace#minimum-release-age) enabled, scpk skips candidates that are too young or lack required dates. Use `--release-dates` to request dates even with the policy disabled. Use `--limit 5` to stop after five eligible releases. A long history can otherwise require many POM checks.
+
+`releasedAt` is the newest POM `Last-Modified` time across required Maven modules, expressed in UTC. It estimates publication time. It is null when dates were not requested or evidence is incomplete, including an exempt module that went unchecked. Repository errors stop the query.
 
 ## Reference
 
@@ -29,6 +32,8 @@ Options:
   -C, --dir <DIR>          Run as if started in this directory
       --pre                Include pre-release candidate versions
       --json               Machine-readable JSON output (including errors)
+      --release-dates      Query version-specific POM Last-Modified dates even without a workspace age policy
+      --limit <LIMIT>      Stop after this many eligible releases
       --no-daemon          Don't use the shared compile daemon; run a worker for this command only (also `SCPK_NO_DAEMON=1`; always the case in CI)
   -F, --filter <SELECTOR>  Select modules/variants with pnpm-style selectors (repeatable): `core`, `core...`, `...core`, `core@jvm-3`, `./modules/**`, `[origin/main]`, `!core`
   -h, --help               Print help
