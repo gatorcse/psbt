@@ -87,6 +87,12 @@ pub(crate) fn no_repository_for(group: &str) -> String {
     )
 }
 
+/// Original workspace settings retained only for an opted-in date route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpstreamDates {
+    pub(crate) workspace_credentials: Option<Box<RepoCredentials>>,
+}
+
 /// A mirror applied to a repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mirror {
@@ -94,6 +100,7 @@ pub struct Mirror {
     pub url: String,
     /// The `mirrorOf` entry that matched: the repository id, a URL prefix, or `*`.
     pub matched: String,
+    pub upstream_dates: Option<UpstreamDates>,
     /// The mirror entry's `allowInsecureCredentials`: credentials may go to its `http://` origin
     /// (exactly its scheme, host and port) for the repositories reached through it.
     pub allow_insecure_credentials: bool,
@@ -675,6 +682,7 @@ mod tests {
             mirror: Some(Mirror {
                 url: "https://acme.jfrog.io/artifactory/maven-remote/".into(),
                 matched: "*".into(),
+                upstream_dates: None,
                 allow_insecure_credentials: false,
             }),
             ..repo("central", CENTRAL_URL, None)

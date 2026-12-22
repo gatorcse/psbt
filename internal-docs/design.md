@@ -810,6 +810,8 @@ Transitive Maven ranges inside third-party POMs continue to be resolved by Rusti
 
 [Rustier #92](https://github.com/gatorcse/rustier/issues/92) owns versioned POM `Last-Modified` retrieval. Reuse evidence from successful downloads and issue a lazy HEAD on a cache miss. Candidate queries use the first eligible repository listing that exact version spelling, even if another repository has an older copy. During resolution use the selected POM's repository, which can differ from the artifact download source. Check explicit BOM imports separately. Respect mirrors, exclusive groups and credentials throughout. Keep dates out of locks. No separate Central search, directory parsing or local file timestamps.
 
+Mirror entries default to `releaseDatesFrom: mirror`. With [`releaseDatesFrom: upstream`](../docs/configuration/user-config.md#release-dates-through-a-mirror), the eligible logical source ID determines the original repository for date probes. Check eligibility against the full repository set before switching endpoints. Keep the original credential scope and HTTP opt-in separate from the mirror. Preserve the selected snapshot filename and bind BOM checks to their resolved project. Missing upstream evidence stays unknown. The setting never changes version discovery, file downloads, lock inputs or frozen restores.
+
 The HTTP date estimates publication time. A mirror can rewrite or omit it. scpk neither infers private status nor exempts a repository automatically. Use `minimumReleaseAgeExclude` with concrete Maven names, including Scala suffixes. A structured exception targets one exact version and can expire at UTC midnight. A clock change alone never invalidates a current lock. A policy edit changes the input hashes. Recheck every selected module of each re-resolved classpath, plugin or boot request, including transitives and POM-only nodes.
 
 scpk filters common versions, prereleases and compatibility before probing candidates. For a shared owner each non-exempt consumer must qualify. Use the newest observed timestamp when evidence covers every consumer. The [candidate contract](../docs/cli/candidates.md) also supports opt-in inspection without a policy. Bot ignores and additional cooldowns belong in the client.
@@ -933,6 +935,7 @@ A machine setting therefore decides whether a download *succeeds*, not *what* a 
    mirrors:                           # applied at fetch time, never recorded (§5.4)
      - url: https://nexus.example.com/repository/maven-public
        mirrorOf: [central]            # repository ids, URL prefixes, or "*"
+       # releaseDatesFrom: upstream        # direct POM date checks for this mirror only
        # allowInsecureCredentials: true   # only for an http:// mirror; covers exactly its origin (below)
    proxy:
      https: http://proxy.example.com:3128

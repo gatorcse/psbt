@@ -163,8 +163,7 @@ fn invalid_policy_is_a_configuration_error() {
     }
 }
 
-#[test]
-fn imported_bom_checked_even_without_a_classpath_file() {
+fn managed_repo() -> Repo {
     let mut repo = Repo::default();
     repo.module("org.fix:managed:1.0.0", &[], None);
     repo.files.insert(
@@ -177,11 +176,16 @@ fn imported_bom_checked_even_without_a_classpath_file() {
       </dependency></dependencies></dependencyManagement></project>"#
             .to_vec(),
     );
-    let (_server, ws, cache) = project(
-        repo,
-        "scala: none\nboms: {org.fix:platform: 1}\ndependencies: {org.fix:managed: bom}\npolicy: {minimumReleaseAge: 1d}\n",
-        |p| Some(if p.contains("/platform/") { FUTURE } else { OLD }),
-    );
+    repo
+}
+
+const MANAGED: &str =
+    "scala: none\nboms: {org.fix:platform: 1}\ndependencies: {org.fix:managed: bom}\npolicy: {minimumReleaseAge: 1d}\n";
+
+#[test]
+fn imported_bom_checked_even_without_a_classpath_file() {
+    let (_server, ws, cache) =
+        project(managed_repo(), MANAGED, |p| Some(if p.contains("/platform/") { FUTURE } else { OLD }));
     let output = scpk_cmd(ws.path(), cache.path()).arg("install").assert().failure();
     let msg = String::from_utf8_lossy(&output.get_output().stderr);
     assert!(msg.contains("org.fix:platform:1") && msg.contains("too recent"), "{msg}");
@@ -254,4 +258,144 @@ fn missing_candidate_pom_cannot_borrow_another_repositorys_timestamp() {
     assert!(result["warnings"].to_string().contains("no usable POM"), "{result}");
     assert_eq!(heads(&first).len(), 1);
     assert!(heads(&second).is_empty());
+}
+
+#[test]
+fn upstream_dates_follow_logical_source_at_a_shared_mirror() {
+    let mut repo = Repo::default();
+    for version in ["1.0.0", "1.1.0"] {
+        repo.module(&format!("org.fix:lib:{version}"), &["org.fix:transitive:1"], None).module(
+            &format!("com.acme.team:private:{version}"),
+            &[],
+            None,
+        );
+    }
+    repo.module("org.fix:transitive:1", &[], None);
+    let mirror = Server::start(move |r, _| match repo.files.get(&r.path) {
+        Some(_) if r.method == "HEAD" => {
+            let date = if r.path.contains("/com/acme/") { OLD } else { FUTURE };
+            Reply::Status(200, vec![("Last-Modified".into(), date.into())])
+        }
+        Some(body) => Reply::Ok(body.clone()),
+        None => Reply::Status(404, vec![]),
+    });
+    let upstream = Server::start(|_, _| Reply::Status(200, vec![("Last-Modified".into(), OLD.into())]));
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    let user = ws.path().join(".user-config.yaml");
+    let config = format!(
+        "credentials:\n  - {{url: '{0}', user: alice, password: mirror-only}}\nmirrors:\n  - url: '{0}'\n    mirrorOf: [central]\n    allowInsecureCredentials: true\n",
+        mirror.url("/maven"),
+    );
+    fs::write(ws.path().join("scpk.yaml"),format!(
+        "name: app\nscala: none\nrepositories:\n  - {{id: central, url: '{}'}}\n  - {{id: internal, url: '{}', exclusiveGroups: [com.acme], allowInsecureCredentials: true}}\ndependencies:\n  org.fix:lib: 1.0.0\n  com.acme.team:private: 1.0.0\npolicy: {{minimumReleaseAge: 1d}}\n",
+        upstream.url("/central"), mirror.url("/maven"),
+    )).unwrap();
+    let cli = |args: &[&str]| run(ws.path(), cache.path(), args);
+    for option in ["", "    releaseDatesFrom: mirror\n"] {
+        fs::write(&user, format!("{config}{option}")).unwrap();
+        let report = cli(&["outdated"]);
+        assert_eq!(report["outdated"].as_array().unwrap().len(), 1, "{report}");
+        assert!(report["warnings"].to_string().contains("org.fix:lib:1.1.0"), "{report}");
+    }
+    assert!(upstream.requests.lock().unwrap().is_empty());
+    fs::write(&user, format!("{config}    releaseDatesFrom: upstream\n")).unwrap();
+    let explain = cli(&["config", "explain"]);
+    assert_eq!(explain["repositories"][0]["mirror"]["releaseDatesFrom"], "upstream", "{explain}");
+    let report = cli(&["outdated"]);
+    assert_eq!(report["outdated"].as_array().unwrap().len(), 2, "{report}");
+    cli(&["install"]);
+    let probes = heads(&upstream);
+    for path in ["lib/1.1.0/lib-1.1.0.pom", "lib/1.0.0/lib-1.0.0.pom", "transitive/1/transitive-1.pom"] {
+        assert!(probes.iter().any(|p| p.ends_with(path)), "{probes:?}");
+    }
+    assert!(heads(&mirror).iter().any(|p| p.contains("/com/acme/team/private/1.0.0/")));
+    assert!(mirror.requests.lock().unwrap().iter().any(|r| r.authorization.is_some()));
+    assert!(upstream.requests.lock().unwrap().iter().all(|r| r.method == "HEAD"
+        && r.path.starts_with("/central/org/fix/")
+        && r.path.ends_with(".pom")
+        && r.authorization.is_none()));
+    fs::write(&user, config).unwrap();
+    cli(&["install", "--frozen"]);
+    assert_eq!(heads(&upstream), probes);
+}
+
+#[test]
+fn missing_upstream_evidence_never_falls_back_to_the_mirror() {
+    let mut repo = Repo::default();
+    for version in ["1.0.0", "1.1.0"] {
+        repo.module(&format!("org.fix:lib:{version}"), &[], None);
+    }
+    let (upstream, ws, cache) = project(
+        Repo::default(),
+        "scala: none\ndependencies: {org.fix:lib: 1.0.0}\npolicy: {minimumReleaseAge: 1d}\n",
+        |_| None,
+    );
+    let mirror = Server::start(move |r, _| match repo.files.get(&r.path) {
+        Some(_) if r.method == "HEAD" => Reply::Status(200, vec![("Last-Modified".into(), OLD.into())]),
+        Some(body) => Reply::Ok(body.clone()),
+        None => Reply::Status(404, vec![]),
+    });
+    fs::write(
+        ws.path().join(".user-config.yaml"),
+        format!("mirrors:\n  - {{url: '{}', mirrorOf: ['*'], releaseDatesFrom: upstream}}\n", mirror.url("/maven")),
+    )
+    .unwrap();
+    let report = run(ws.path(), cache.path(), &["outdated"]);
+    assert_eq!(report["outdated"], json!([]), "{report}");
+    let err = scpk_cmd(ws.path(), cache.path()).arg("install").assert().failure();
+    let message = String::from_utf8_lossy(&err.get_output().stderr);
+    assert!(message.contains("no usable POM"), "{message}");
+    assert!(heads(&mirror).is_empty());
+    assert!(heads(&upstream).len() >= 2);
+}
+
+#[test]
+fn upstream_dates_cover_imported_boms_and_propagate_access_failures() {
+    let (mirror, ws, cache) = project(managed_repo(), MANAGED, |_| Some(OLD));
+    let upstream = Server::start(|r, _| {
+        if r.path.contains("/platform/") {
+            Reply::Status(403, vec![])
+        } else {
+            Reply::Status(200, vec![("Last-Modified".into(), OLD.into())])
+        }
+    });
+    let workspace = ws.path().join("scpk.yaml");
+    let manifest = fs::read_to_string(&workspace).unwrap().replace(&mirror.url("/maven"), &upstream.url("/maven"));
+    fs::write(workspace, manifest).unwrap();
+    fs::write(
+        ws.path().join(".user-config.yaml"),
+        format!("mirrors:\n  - {{url: '{}', mirrorOf: [local], releaseDatesFrom: upstream}}\n", mirror.url("/maven")),
+    )
+    .unwrap();
+    let err = scpk_cmd(ws.path(), cache.path()).arg("install").assert().failure();
+    let message = String::from_utf8_lossy(&err.get_output().stderr);
+    assert!(message.contains("org.fix:platform:1") && message.contains("HTTP 403"), "{message}");
+    assert!(heads(&mirror).is_empty());
+    assert!(!ws.path().join("scpk-lock.yaml").exists());
+}
+
+#[test]
+fn upstream_dates_are_lazy_without_a_workspace_policy() {
+    let mut repo = Repo::default();
+    repo.module("org.fix:lib:1.0.0", &[], None).module("org.fix:lib:1.1.0", &[], None);
+    let mirror = Server::maven(repo.files, None);
+    let mut releases = Repo::default();
+    releases.module("org.fix:lib:1.1.0", &[], None);
+    let (upstream, ws, cache) = project(releases, "scala: none\ndependencies: {org.fix:lib: 1.0.0}\n", |_| Some(OLD));
+    fs::write(
+        ws.path().join(".user-config.yaml"),
+        format!("mirrors:\n  - {{url: '{}', mirrorOf: [local], releaseDatesFrom: upstream}}\n", mirror.url("/maven")),
+    )
+    .unwrap();
+    let cli = |args: &[&str]| run(ws.path(), cache.path(), args);
+    let inventory = cli(&["deps"]);
+    let id = inventory["dependencies"][0]["id"].as_str().unwrap();
+    cli(&["install"]);
+    cli(&["outdated"]);
+    cli(&["candidates", id]);
+    assert!(upstream.requests.lock().unwrap().is_empty());
+    let report = cli(&["candidates", id, "--release-dates"]);
+    assert_eq!(report["candidates"], json!([{"version":"1.1.0","releasedAt":"2020-07-01T10:00:00Z"}]));
+    assert_eq!(heads(&upstream), ["/maven/org/fix/lib/1.1.0/lib-1.1.0.pom"]);
 }

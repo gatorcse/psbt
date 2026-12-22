@@ -121,6 +121,11 @@
           },
           "minItems": 1
         },
+        "releaseDatesFrom": {
+          "description": "Source of versioned POM dates. `mirror` uses the download route.\n`upstream` allows date checks directly against the original repository.",
+          "$ref": "#/$defs/ReleaseDatesFrom",
+          "default": "mirror"
+        },
         "url": {
           "type": "string"
         }
@@ -157,6 +162,13 @@
         }
       },
       "additionalProperties": false
+    },
+    "ReleaseDatesFrom": {
+      "type": "string",
+      "enum": [
+        "mirror",
+        "upstream"
+      ]
     }
   }
 }

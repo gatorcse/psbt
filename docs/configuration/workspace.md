@@ -221,7 +221,7 @@ The example lets internal `com.acme` modules update immediately and exempts one 
 - When resolving a lock, scpk checks the selected direct and transitive modules, explicit BOM imports, compiler plugins and boot entries. An ineligible selection prevents the lock write. This applies to exact pins too.
 - Restoring a current lock, including `--frozen`, makes no date requests. Changing the policy invalidates the relevant lock inputs. Expiry takes effect on the next selection or resolution. Time passing alone never changes the lock.
 
-scpk estimates age from the versioned POM's HTTP `Last-Modified` header. Rustier reuses cached evidence or makes a `HEAD` request through the configured repository route. A mirror may rewrite or omit the header. No separate lookup goes to Maven Central. For a private or local repository without reliable headers, explicitly exempt only the modules you trust. This delay cannot guarantee the authenticity or safety of a release.
+scpk estimates age from the versioned POM's HTTP `Last-Modified` header. Rustier reuses cached evidence or makes a `HEAD` request through the configured repository route. A mirror may rewrite or omit the header. By default, date checks stay on the download route. You can [check the original repository for dates](/configuration/user-config#release-dates-through-a-mirror) for a specific mirror. For a private or local repository without reliable headers, explicitly exempt only the modules you trust. This delay cannot guarantee the authenticity or safety of a release.
 
 ## `versioning` <Badge type="warning" text="Planned (Phase 4)" />
 

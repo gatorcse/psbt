@@ -10,7 +10,7 @@ use crate::InstallError;
 use scpk_model::workspace::Workspace;
 use scpk_resolve::foreign::{self, Locations};
 use scpk_resolve::install;
-use scpk_resolve::machine::{Machine, ProxySettings};
+use scpk_resolve::machine::{Machine, ProxySettings, ReleaseDatesFrom};
 use scpk_resolve::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 
 #[derive(Debug, Serialize)]
@@ -69,6 +69,7 @@ pub struct MirrorInfo {
     pub url: String,
     /// The `mirrorOf` entry that matched.
     pub mirror_of: String,
+    pub release_dates_from: ReleaseDatesFrom,
     pub source: &'static str,
 }
 
@@ -205,6 +206,11 @@ fn build(
                 mirror: repo.mirror.as_ref().map(|m| MirrorInfo {
                     url: m.url.clone(),
                     mirror_of: m.matched.clone(),
+                    release_dates_from: if m.upstream_dates.is_some() {
+                        ReleaseDatesFrom::Upstream
+                    } else {
+                        ReleaseDatesFrom::Mirror
+                    },
                     source: "user config",
                 }),
                 credentials,
@@ -254,6 +260,9 @@ pub fn render(e: &Explanation) -> String {
         let _ = writeln!(out, "{:width$}  {}", r.id, r.url);
         if let Some(m) = &r.mirror {
             let _ = writeln!(out, "{pad}via mirror {}  ({}, mirrorOf {})", m.url, m.source, m.mirror_of);
+            if m.release_dates_from == ReleaseDatesFrom::Upstream {
+                let _ = writeln!(out, "{pad}release dates from upstream (original repository)");
+            }
         }
         match &r.credentials {
             Some(c) => {
@@ -412,6 +421,7 @@ mod tests {
                 mirror: Some(repo::Mirror {
                     url: "https://acme.example/remote/".into(),
                     matched: "*".into(),
+                    upstream_dates: None,
                     allow_insecure_credentials: false,
                 }),
                 ..Default::default()

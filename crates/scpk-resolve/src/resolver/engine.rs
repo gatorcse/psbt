@@ -21,6 +21,7 @@ use scpk_model::release_age::ReleaseAge;
 use crate::machine::{Machine, ProxyServer};
 use crate::repo::{self, Repo};
 
+use super::dates::DateResolver;
 use super::merge::{self, Entry};
 use super::routing::routed_repos;
 use super::{DependencyGraph, EvictionInfo, GraphNode, PathNode, ResolveRequest, ResolverError, SourcesFetch};
@@ -49,7 +50,7 @@ struct SystemResult {
 
 #[derive(Debug, Clone)]
 struct RequestSpec {
-    age: Option<Arc<ReleaseAge>>,
+    age: Option<Arc<(ReleaseAge, DateResolver)>>,
     label: String,
     systems: Vec<String>,
     jdk: String,
@@ -576,7 +577,7 @@ fn pom_date_failure(coordinate: &str, error: &rustier::PomLastModifiedError) -> 
 /// Check the reconciled graph while Rustier still knows which repository
 /// supplied each POM. The artifact URL can point to a different repository.
 async fn check_ages(
-    resolver: &Resolver,
+    resolver: &DateResolver,
     resolution: &Resolution,
     boms: &[String],
     age: &ReleaseAge,
@@ -594,7 +595,7 @@ async fn check_ages(
         .map(|(module, selection)| async move {
             let name = module.repr();
             let version = selection.as_str();
-            let date = resolver.selected_pom_last_modified(resolution, &module).await.map_err(|error| {
+            let date = resolver.selected(resolution, &module).await.map_err(|error| {
                 ErrorBody::plain("release_age", pom_date_failure(&format!("{name}:{version}"), &error))
             })?;
             age.check(&name, version, date).map_err(|reason| {
@@ -620,8 +621,7 @@ async fn check_ages(
             continue;
         }
         let date = resolver
-            .pom_last_modified(core_module(org, artifact), Version::new(version))
-            .run()
+            .bom(resolution, core_module(org, artifact), Version::new(version))
             .await
             .map_err(|e| ErrorBody::plain("release_age", pom_date_failure(bom, &e)))?;
         age.check(&name, version, date)
@@ -682,8 +682,8 @@ async fn resolve_system(
         .add_siblings(native);
     let result = Fetch::from_parts(resolve, artifacts).run().await.map_err(|e| map_error(&e, offline))?;
     check_managed_roots(result.resolution())?;
-    if let Some(age) = &req.age {
-        check_ages(resolver, result.resolution(), &req.boms, age)
+    if let Some((age, dates)) = req.age.as_deref() {
+        check_ages(dates, result.resolution(), &req.boms, age)
             .await
             .map_err(|e| ErrorBody::plain(e.code, format!("{system}: {}", e.message)))?;
     }
@@ -812,7 +812,10 @@ pub(super) async fn resolve_raw(
     age: Option<ReleaseAge>,
 ) -> Result<Vec<Result<RequestResult, ErrorBody>>, ResolverError> {
     let resolver = resolver_for(spec, throttle)?;
-    let age = age.map(Arc::new);
+    let age = match age {
+        Some(age) => Some(Arc::new((age, DateResolver::new(resolver.clone(), spec, throttle)?))),
+        None => None,
+    };
     let req_specs: Vec<Arc<RequestSpec>> = requests
         .iter()
         .enumerate()
@@ -843,16 +846,14 @@ pub(super) async fn resolve_raw(
 }
 
 pub(super) async fn pom_date(
-    resolver: &Resolver,
+    resolver: &DateResolver,
     module: &str,
     version: &str,
     source: rustier::routing::SourceId,
 ) -> Result<Option<std::time::SystemTime>, ResolverError> {
     let (org, name) = module_parts(module).map_err(|e| ResolverError::Setup(e.message))?;
     resolver
-        .pom_last_modified(core_module(org, name), Version::new(version))
-        .with_source(source)
-        .run()
+        .candidate(core_module(org, name), Version::new(version), source)
         .await
         .map_err(|e| ResolverError::Failed(pom_date_failure(&format!("{module}:{version}"), &e)))
 }
