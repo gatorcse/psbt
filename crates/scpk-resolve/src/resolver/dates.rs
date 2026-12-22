@@ -78,15 +78,14 @@ impl DateResolver {
     }
 
     pub(super) async fn bom(&self, resolution: &Resolution, module: Module, version: Version) -> DateResult {
-        if self.upstream.is_some() {
-            let dep = Dependency::new(module.clone(), rustier::versions::VersionConstraint::new(version.as_str()));
-            let source = source_for(resolution, &dep).ok_or(PomLastModifiedError::UnavailableSource)?;
-            if let Some((upstream, repo)) = self.route(&module, &source.id)? {
-                return upstream.project_date(repo, resolution, &dep).await;
-            }
-            return self.normal.pom_last_modified(module, version).with_source(source.id.clone()).run().await;
+        // An explicit import is in the project cache even when it has no graph
+        // node. A missing date must never borrow another repository's copy.
+        let dep = Dependency::new(module.clone(), rustier::versions::VersionConstraint::new(version.as_str()));
+        let source = source_for(resolution, &dep).ok_or(PomLastModifiedError::UnavailableSource)?;
+        if let Some((upstream, repo)) = self.route(&module, &source.id)? {
+            return upstream.project_date(repo, resolution, &dep).await;
         }
-        self.normal.pom_last_modified(module, version).run().await
+        self.normal.pom_last_modified(module, version).with_source(source.id.clone()).run().await
     }
 }
 

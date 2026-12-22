@@ -399,3 +399,30 @@ fn upstream_dates_are_lazy_without_a_workspace_policy() {
     assert_eq!(report["candidates"], json!([{"version":"1.1.0","releasedAt":"2020-07-01T10:00:00Z"}]));
     assert_eq!(heads(&upstream), ["/maven/org/fix/lib/1.1.0/lib-1.1.0.pom"]);
 }
+
+#[test]
+fn bom_date_stays_with_its_source_even_without_a_mirror() {
+    let repo = managed_repo();
+    let first = Server::start(move |r, _| match repo.files.get(&r.path) {
+        Some(_) if r.method == "HEAD" && r.path.contains("/platform/") => Reply::Status(404, vec![]),
+        Some(_) if r.method == "HEAD" => Reply::Status(200, vec![("Last-Modified".into(), OLD.into())]),
+        Some(body) => Reply::Ok(body.clone()),
+        None => Reply::Status(404, vec![]),
+    });
+    let second = Server::start(|_, _| Reply::Status(200, vec![("Last-Modified".into(), OLD.into())]));
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpk.yaml"),
+        format!(
+            "name: app\nrepositories:\n  - {{id: first, url: '{}'}}\n  - {{id: second, url: '{}'}}\n{MANAGED}",
+            first.url("/maven"),
+            second.url("/maven")
+        ),
+    )
+    .unwrap();
+    let err = scpk_cmd(ws.path(), cache.path()).arg("install").assert().failure();
+    let message = String::from_utf8_lossy(&err.get_output().stderr);
+    assert!(message.contains("org.fix:platform:1") && message.contains("no usable POM"), "{message}");
+    assert!(heads(&second).is_empty());
+}
