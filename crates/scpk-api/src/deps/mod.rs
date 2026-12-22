@@ -373,6 +373,7 @@ enum Eligibility {
 
 pub(super) struct MetadataContext<'a> {
     age: Option<scpk_model::release_age::ReleaseAge>,
+    dates: scpk_resolve::resolver::PomDates<'a>,
     resolver: ResolverContext<'a>,
     pub(super) cancel: Option<&'a AtomicBool>,
 }
@@ -380,7 +381,7 @@ pub(super) struct MetadataContext<'a> {
 impl<'a> MetadataContext<'a> {
     fn new(ws: &Workspace, resolver: ResolverContext<'a>, cancel: Option<&'a AtomicBool>) -> Result<Self, DepsError> {
         let age = scpk_model::release_age::ReleaseAge::parse(&ws.config.policy).map_err(Diagnostics::from)?;
-        Ok(Self { age, resolver, cancel })
+        Ok(Self { age, dates: scpk_resolve::resolver::PomDates::new(resolver), resolver, cancel })
     }
 
     /// A catalog pin is only as old as its newest concrete Maven release.
@@ -395,15 +396,17 @@ impl<'a> MetadataContext<'a> {
         if self.age.is_none() && !dates {
             return Ok(Eligibility::Eligible(None));
         }
+        let required: Vec<_> =
+            modules.iter().filter(|m| !self.age.as_ref().is_some_and(|age| age.exempt(m, version))).collect();
+        if required.is_empty() {
+            return Ok(Eligibility::Eligible(None));
+        }
+        self.check_access()?;
+        let sources: Vec<_> = required.iter().map(|m| &listings[*m]).collect();
+        let timestamps = self.dates.lookup(&sources, version).map_err(InstallError::from)?;
+        let mut complete = required.len() == modules.len();
         let mut newest = None;
-        let mut complete = true;
-        for module in modules {
-            if self.age.as_ref().is_some_and(|age| age.exempt(module, version)) {
-                complete = false;
-                continue;
-            }
-            self.check_access()?;
-            let timestamp = listings[module].pom_date(&self.resolver, version).map_err(InstallError::from)?;
+        for (module, timestamp) in required.into_iter().zip(timestamps) {
             if let Some(age) = &self.age
                 && let Err(reason) = age.check(module, version, timestamp)
             {

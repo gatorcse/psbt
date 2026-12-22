@@ -318,7 +318,7 @@ fn to_core_dependency(root: &super::RootDependency) -> Result<Dependency, ErrorB
     Ok(dep)
 }
 
-fn resolver_for(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<Resolver, ResolverError> {
+pub(super) fn resolver_for(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<Resolver, ResolverError> {
     Ok(Resolver::with_cache(build_file_cache(spec, throttle)?).with_routing(routed_repos(spec.repositories)?))
 }
 
@@ -843,14 +843,13 @@ pub(super) async fn resolve_raw(
 }
 
 pub(super) async fn pom_date(
-    spec: &CacheSpec<'_>,
-    throttle: &Arc<HostThrottle>,
+    resolver: &Resolver,
     module: &str,
     version: &str,
     source: rustier::routing::SourceId,
 ) -> Result<Option<std::time::SystemTime>, ResolverError> {
     let (org, name) = module_parts(module).map_err(|e| ResolverError::Setup(e.message))?;
-    resolver_for(spec, throttle)?
+    resolver
         .pom_last_modified(core_module(org, name), Version::new(version))
         .with_source(source)
         .run()

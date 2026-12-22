@@ -132,7 +132,7 @@ pub(crate) fn artifact_types(req: &ResolveRequest) -> Vec<String> {
     types
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ResolverError {
     #[error("{0}")]
     Setup(String),
@@ -412,24 +412,46 @@ pub struct VersionListing {
     sources: std::collections::HashMap<String, rustier::routing::SourceId>,
 }
 
-impl VersionListing {
-    pub fn pom_date(
+/// Reuse one connection pool for the entire command. Version discovery
+/// refreshes metadata but POM dates can use the normal cache TTL.
+pub struct PomDates<'a> {
+    ctx: ResolverContext<'a>,
+    resolver: std::cell::OnceCell<Result<rustier::Resolver, ResolverError>>,
+}
+
+impl<'a> PomDates<'a> {
+    pub fn new(ctx: ResolverContext<'a>) -> Self {
+        Self { ctx, resolver: std::cell::OnceCell::new() }
+    }
+
+    /// Probe one candidate across its consumers, preserving caller order.
+    pub fn lookup(
         &self,
-        ctx: &ResolverContext<'_>,
+        listings: &[&VersionListing],
         version: &str,
-    ) -> Result<Option<std::time::SystemTime>, ResolverError> {
-        let source = self
-            .sources
-            .get(version)
-            .ok_or_else(|| ResolverError::Failed(format!("{}:{version} was not listed", self.module)))?;
+    ) -> Result<Vec<Option<std::time::SystemTime>>, ResolverError> {
+        use futures_util::{StreamExt, TryStreamExt, stream};
+        if listings.is_empty() {
+            return Ok(Vec::new());
+        }
         let shared = Resolver::shared();
-        shared.runtime.block_on(engine::pom_date(
-            &ctx.spec(false),
-            &shared.throttle,
-            &self.module,
-            version,
-            source.clone(),
-        ))
+        let resolver = self
+            .resolver
+            .get_or_init(|| engine::resolver_for(&self.ctx.spec(false), &shared.throttle))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        shared.runtime.block_on(
+            stream::iter(listings)
+                .map(|listing| async move {
+                    let source = listing
+                        .sources
+                        .get(version)
+                        .ok_or_else(|| ResolverError::Failed(format!("{}:{version} was not listed", listing.module)))?;
+                    engine::pom_date(resolver, &listing.module, version, source.clone()).await
+                })
+                .buffered(8)
+                .try_collect(),
+        )
     }
 }
 
