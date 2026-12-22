@@ -343,7 +343,7 @@ impl Machine {
 
     /// Build a separate credential scope for direct POM dates. Discard both
     /// mirror credentials and the mirror's plain-HTTP opt-in before matching.
-    pub(crate) fn date_upstreams(&self, repos: &[Repo]) -> Vec<Repo> {
+    pub fn date_upstreams(&self, repos: &[Repo]) -> Vec<Repo> {
         let mut upstreams: Vec<_> = repos
             .iter()
             .filter_map(|repo| {

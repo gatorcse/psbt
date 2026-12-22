@@ -91,7 +91,7 @@ mirrors:
 - `upstream` applies to every repository matched by that mirror. Use specific IDs to limit direct requests. The original repository's credentials and HTTP policy apply separately. The mirror's credentials and HTTP opt-in stay on the mirror route.
 - A missing upstream date stays unknown, even if the mirror has a date. Access and transport errors stop the check. Changing this machine setting does not invalidate an existing lock. Frozen restores make no date requests.
 
-Run `scpk config explain` to inspect the matched mirror and any upstream date override.
+Run `scpk config explain` to inspect the matched mirror, the date source and any upstream credential source.
 
 ## `proxy`
 

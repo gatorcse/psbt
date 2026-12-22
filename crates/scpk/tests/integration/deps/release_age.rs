@@ -426,3 +426,40 @@ fn bom_date_stays_with_its_source_even_without_a_mirror() {
     assert!(message.contains("org.fix:platform:1") && message.contains("no usable POM"), "{message}");
     assert!(heads(&second).is_empty());
 }
+
+#[test]
+fn upstream_date_diagnostics_distinguish_the_original_repository_from_the_mirror() {
+    let mut repo = Repo::default();
+    repo.module("org.fix:lib:1.0.0", &[], None).module("org.fix:lib:1.1.0", &[], None);
+    let mirror = Server::maven(repo.files, None);
+    let ws = tempfile::tempdir().unwrap();
+    let cache = tempfile::tempdir().unwrap();
+    fs::write(
+        ws.path().join("scpk.yaml"),
+        "name: app\nscala: none\nrepositories: [central]\ndependencies: {org.fix:lib: 1.0.0}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".user-config.yaml"),
+        format!("mirrors:\n  - {{url: '{}', mirrorOf: [central], releaseDatesFrom: upstream}}\ncredentials:\n  - {{url: 'https://repo1.maven.org/maven2', token: env:TEST_CENTRAL_TOKEN}}\n", mirror.url("/maven")),
+    ).unwrap();
+    let cli = |args: &[&str]| {
+        let mut cmd = scpk_cmd(ws.path(), cache.path());
+        cmd.env("TEST_CENTRAL_TOKEN", "redact-this-value")
+            .env("HTTPS_PROXY", "socks5://127.0.0.1:1080")
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .args(args);
+        cmd
+    };
+    let out = cli(&["config", "explain"]).assert().success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout);
+    assert!(text.contains("upstream release date credentials: user config") && text.contains("HTTPS_PROXY"), "{text}");
+    assert!(!text.contains("redact-this-value"));
+    cli(&["outdated"]).assert().success();
+    let inventory = run(ws.path(), cache.path(), &["deps"]);
+    let id = inventory["dependencies"][0]["id"].as_str().unwrap();
+    let out = cli(&["candidates", id, "--release-dates"]).assert().failure();
+    let err = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(err.contains("HTTPS_PROXY") && !err.contains("redact-this-value"), "{err}");
+}

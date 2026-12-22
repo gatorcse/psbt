@@ -41,6 +41,7 @@ impl DateResolver {
         let upstream = if upstreams.is_empty() {
             None
         } else {
+            spec.machine.check_proxies(&upstreams).map_err(|e| ResolverError::Setup(e.to_string()))?;
             let cache = build_file_cache(&CacheSpec { repositories: &upstreams, ..*spec }, throttle)?;
             let resolver = Resolver::with_cache(cache.clone()).with_routing(routed_repos(&upstreams)?);
             Some(Upstream { routes: spec.repositories.to_vec(), cache, resolver })
