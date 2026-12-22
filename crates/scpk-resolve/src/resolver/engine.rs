@@ -16,6 +16,7 @@ use rustier::{
     Artifacts, ChecksumAlgorithm, Error, Extension, Fetch, FileCache, ProxyConfig, RepositoryError, ResolutionError,
     ResolutionParams, Resolve, Resolver, Sibling, TlsConfig, Type,
 };
+use scpk_model::release_age::ReleaseAge;
 
 use crate::machine::{Machine, ProxyServer};
 use crate::repo::{self, Repo};
@@ -48,6 +49,7 @@ struct SystemResult {
 
 #[derive(Debug, Clone)]
 struct RequestSpec {
+    age: Option<Arc<ReleaseAge>>,
     label: String,
     systems: Vec<String>,
     jdk: String,
@@ -316,7 +318,7 @@ fn to_core_dependency(root: &super::RootDependency) -> Result<Dependency, ErrorB
     Ok(dep)
 }
 
-fn resolver_for(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<Resolver, ResolverError> {
+pub(super) fn resolver_for(spec: &CacheSpec<'_>, throttle: &Arc<HostThrottle>) -> Result<Resolver, ResolverError> {
     Ok(Resolver::with_cache(build_file_cache(spec, throttle)?).with_routing(routed_repos(spec.repositories)?))
 }
 
@@ -559,6 +561,75 @@ fn map_error(e: &Error, offline: bool) -> ErrorBody {
     ErrorBody { code, message, tried }
 }
 
+// Preserve actionable status without printing transport URLs or credentials.
+fn pom_date_failure(coordinate: &str, error: &rustier::PomLastModifiedError) -> String {
+    let detail = match error {
+        rustier::PomLastModifiedError::Transfer { repository, source } => {
+            let status = source.http_status().map(|s| format!(" (HTTP {s})")).unwrap_or_default();
+            format!(" in repository `{}`{status}", repository.as_str())
+        }
+        _ => String::new(),
+    };
+    format!("could not check POM Last-Modified for {coordinate}{detail}")
+}
+
+/// Check the reconciled graph while Rustier still knows which repository
+/// supplied each POM. The artifact URL can point to a different repository.
+async fn check_ages(
+    resolver: &Resolver,
+    resolution: &Resolution,
+    boms: &[String],
+    age: &ReleaseAge,
+) -> Result<(), ErrorBody> {
+    use futures_util::{StreamExt, TryStreamExt, stream};
+    let graph = resolution.graph();
+    let mut selected: Vec<_> = graph
+        .selected_modules()
+        .iter()
+        .filter(|(m, v)| !age.exempt(&m.repr(), v.version.as_str()))
+        .map(|(m, v)| (m.clone(), v.version.clone()))
+        .collect();
+    selected.sort_by_key(|(m, _)| m.repr());
+    stream::iter(selected)
+        .map(|(module, selection)| async move {
+            let name = module.repr();
+            let version = selection.as_str();
+            let date = resolver.selected_pom_last_modified(resolution, &module).await.map_err(|error| {
+                ErrorBody::plain("release_age", pom_date_failure(&format!("{name}:{version}"), &error))
+            })?;
+            age.check(&name, version, date).map_err(|reason| {
+                let path = dependency_graph(resolution)
+                    .chains_to(&name)
+                    .chains
+                    .into_iter()
+                    .next()
+                    .map(|c| format!("\n  path: {}", c.join(" -> ")))
+                    .unwrap_or_default();
+                ErrorBody::plain("release_age", format!("{reason}{path}"))
+            })
+        })
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    // Explicit imports can supply management without selecting a file or graph node.
+    for bom in boms {
+        let (org, artifact, version) = coordinate_parts(bom)?;
+        let name = format!("{org}:{artifact}");
+        if age.exempt(&name, version) {
+            continue;
+        }
+        let date = resolver
+            .pom_last_modified(core_module(org, artifact), Version::new(version))
+            .run()
+            .await
+            .map_err(|e| ErrorBody::plain("release_age", pom_date_failure(bom, &e)))?;
+        age.check(&name, version, date)
+            .map_err(|reason| ErrorBody::plain("release_age", format!("BOM import {reason}")))?;
+    }
+    Ok(())
+}
+
 async fn resolve_system(
     resolver: &Resolver,
     req: &RequestSpec,
@@ -611,6 +682,11 @@ async fn resolve_system(
         .add_siblings(native);
     let result = Fetch::from_parts(resolve, artifacts).run().await.map_err(|e| map_error(&e, offline))?;
     check_managed_roots(result.resolution())?;
+    if let Some(age) = &req.age {
+        check_ages(resolver, result.resolution(), &req.boms, age)
+            .await
+            .map_err(|e| ErrorBody::plain(e.code, format!("{system}: {}", e.message)))?;
+    }
     let mut entries = Vec::new();
     let mut seen = HashSet::new();
     for record in result.artifacts().records() {
@@ -733,13 +809,16 @@ pub(super) async fn resolve_raw(
     systems: &[String],
     jdk: &str,
     capture: Capture,
+    age: Option<ReleaseAge>,
 ) -> Result<Vec<Result<RequestResult, ErrorBody>>, ResolverError> {
     let resolver = resolver_for(spec, throttle)?;
+    let age = age.map(Arc::new);
     let req_specs: Vec<Arc<RequestSpec>> = requests
         .iter()
         .enumerate()
         .map(|(i, r)| {
             Arc::new(RequestSpec {
+                age: age.clone(),
                 label: format!("request {i}"),
                 systems: systems.to_vec(),
                 jdk: r.jdk_version.as_deref().unwrap_or(jdk).to_string(),
@@ -763,18 +842,40 @@ pub(super) async fn resolve_raw(
     Ok(join_all(handles).await)
 }
 
+pub(super) async fn pom_date(
+    resolver: &Resolver,
+    module: &str,
+    version: &str,
+    source: rustier::routing::SourceId,
+) -> Result<Option<std::time::SystemTime>, ResolverError> {
+    let (org, name) = module_parts(module).map_err(|e| ResolverError::Setup(e.message))?;
+    resolver
+        .pom_last_modified(core_module(org, name), Version::new(version))
+        .with_source(source)
+        .run()
+        .await
+        .map_err(|e| ResolverError::Failed(pom_date_failure(&format!("{module}:{version}"), &e)))
+}
+
 pub(crate) async fn list_versions(
     spec: &CacheSpec<'_>,
     throttle: &Arc<HostThrottle>,
     module: &str,
-) -> Result<Vec<String>, ResolverError> {
+) -> Result<super::VersionListing, ResolverError> {
     let (org, name) = module_parts(module).map_err(|e| ResolverError::Setup(e.message))?;
     let mod_ = core_module(org, name);
     let query =
         resolver_for(spec, throttle)?.versions(mod_).run().await.map_err(|e| ResolverError::Failed(e.to_string()))?;
+    let mut sources = HashMap::new();
     for lookup in query.results() {
-        let Err(cause) = &lookup.result else {
-            continue;
+        let cause = match &lookup.result {
+            Ok(listing) => {
+                for version in &listing.available {
+                    sources.entry(version.as_str().to_owned()).or_insert_with(|| lookup.source.id.clone());
+                }
+                continue;
+            }
+            Err(cause) => cause,
         };
         let id = lookup.source.id.as_str();
         let message = match cause {
@@ -797,7 +898,8 @@ pub(crate) async fn list_versions(
     let mut versions: Vec<_> = query.versions().into_iter().flat_map(|v| v.available).collect();
     versions.sort();
     let mut seen = HashSet::new();
-    Ok(versions.iter().filter(|v| seen.insert(v.as_str())).map(|v| v.as_str().to_owned()).collect())
+    let versions = versions.iter().filter(|v| seen.insert(v.as_str())).map(|v| v.as_str().to_owned()).collect();
+    Ok(super::VersionListing { module: module.to_owned(), versions, sources })
 }
 
 pub(crate) async fn graph(
@@ -809,6 +911,7 @@ pub(crate) async fn graph(
 ) -> Result<DependencyGraph, ResolverError> {
     let resolver = resolver_for(spec, throttle)?;
     let req_spec = RequestSpec {
+        age: None,
         label: "why".to_string(),
         systems: vec![system.to_string()],
         jdk: req.jdk_version.as_deref().unwrap_or(jdk).to_string(),
@@ -822,7 +925,11 @@ pub(crate) async fn graph(
     let result =
         resolve.run().await.map_err(|e| ResolverError::Failed(map_error(&e.into(), spec.offline).describe()))?;
     check_managed_roots(result.resolution()).map_err(|error| ResolverError::Failed(error.describe()))?;
-    let graph = result.resolution().graph();
+    Ok(dependency_graph(result.resolution()))
+}
+
+fn dependency_graph(resolution: &Resolution) -> DependencyGraph {
+    let graph = resolution.graph();
     let nodes = graph
         .selected_modules()
         .iter()
@@ -855,7 +962,6 @@ pub(crate) async fn graph(
             }
         }
     }
-    let resolution = result.resolution();
     let mut managed = Vec::new();
     if resolution.root_dependencies().iter().any(|dep| dep.version_constraint.as_str().is_empty()) {
         let overrides = resolution.bom_dep_mgmt_overrides();
@@ -871,7 +977,7 @@ pub(crate) async fn graph(
             }
         }
     }
-    Ok(DependencyGraph::ordered(nodes, contexts, managed))
+    DependencyGraph::ordered(nodes, contexts, managed)
 }
 
 pub(crate) async fn sources(
@@ -896,7 +1002,7 @@ pub(crate) async fn sources(
         })
         .collect::<Result<_, ResolverError>>()?;
     let refs: Vec<&ResolveRequest> = requests.iter().collect();
-    let results = resolve_raw(spec, throttle, &refs, &[system.to_string()], jdk, Capture::Skip).await?;
+    let results = resolve_raw(spec, throttle, &refs, &[system.to_string()], jdk, Capture::Skip, None).await?;
     let mut out = SourcesFetch::default();
     for (module, result) in modules.iter().zip(results) {
         let result = match result {

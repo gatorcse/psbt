@@ -2,6 +2,8 @@
 
 Update exact dependency versions in module manifests, presets, and catalogs, then re-lock `scpk-lock.yaml`.
 
+Automatic selection honors [minimum release age](/configuration/workspace#minimum-release-age), including with `--latest`. Exact pins and batches are checked when the lock is resolved. A manifest-only preview or `--no-install` edit does not certify that the eventual lock will pass.
+
 With `-F`, only [module-owned versions](/guide/dependencies#which-version-will-change) can change. Omit the filter and use `--dry-run` to preview edits to shared versions and see all affected variants.
 
 Mix exact pins and automatic updates in any order. A pin sets the requested version directly. With only pins, `--no-install` works offline. Repeated identical requests count once. Unmatched arguments, conflicting pins, and a pin plus an automatic request for the same declaration fail before any writes (exit 2). The short form `org:name` can also match `org::name`.

@@ -35,7 +35,18 @@ pub struct Candidate {
     pub released_at: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CandidateOptions {
+    pub pre: bool,
+    pub release_dates: bool,
+    pub limit: Option<std::num::NonZeroUsize>,
+}
+
 pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, DepsError> {
+    candidates_with_options(start, id, CandidateOptions { pre, ..Default::default() })
+}
+
+pub fn candidates_with_options(start: &Path, id: &str, opts: CandidateOptions) -> Result<CandidateReport, DepsError> {
     let ws = workspace::load(start)?;
     Graph::build(&ws)?;
     let selected = ws.variants().map(|v| v.id.clone()).collect();
@@ -48,7 +59,7 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
 
     let (repos, machine) = install::repositories(&ws)?;
     let cache = cache::cache_dir();
-    let ctx = MetadataContext { resolver: ResolverContext::new(machine, &repos, &cache), cancel: None };
+    let ctx = MetadataContext::new(&ws, ResolverContext::new(machine, &repos, &cache), None)?;
     // Do not expose raw repository failures (URLs, credentials or machine paths).
     let mut metadata = Metadata::new(&ws, &ctx, None, false);
     let common = metadata.versions_with_context(group, |module, err| diagnostic(err, "version metadata", module))?;
@@ -62,17 +73,29 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
             .map_err(|e| diagnostic(e, "compatibility", module))?;
         modules.insert(module.clone(), scheme);
     }
-    let mut eligible: Vec<_> = version_scheme::upgrades(&common, &group.current, pre)
+    let mut eligible: Vec<_> = version_scheme::upgrades(&common, &group.current, opts.pre)
         .filter(|(_, v)| modules.values().all(|s| s.compatible(&group.current, v)))
         .filter(|(_, v)| {
             VersionSpec::parse(v).ok().and_then(|spec| exact_pin(&group.coord, spec).ok()).as_ref() == Some(*v)
         })
         .collect();
     eligible.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.cmp(y)));
-    // Rustier lists versions but does not yet expose per-release timestamps.
-    // Neither the cache mtime nor the module metadata timestamp is a release date.
-    let candidates =
-        eligible.into_iter().map(|(_, version)| Candidate { version: version.clone(), released_at: None }).collect();
+    let mut warnings = ws.warnings;
+    let mut candidates = Vec::new();
+    for (_, version) in eligible {
+        match metadata.eligibility(group, version, opts.release_dates)? {
+            super::Eligibility::Blocked(reason) => warnings.push(format!("skipping {reason}")),
+            super::Eligibility::Eligible(date) => {
+                candidates.push(Candidate {
+                    version: version.clone(),
+                    released_at: date.map(scpk_model::release_age::timestamp_utc),
+                });
+                if opts.limit.is_some_and(|limit| candidates.len() >= limit.get()) {
+                    break;
+                }
+            }
+        }
+    }
     Ok(CandidateReport {
         ok: true,
         schema_version: 1,
@@ -81,7 +104,7 @@ pub fn candidates(start: &Path, id: &str, pre: bool) -> Result<CandidateReport, 
         current: group.current.clone(),
         modules,
         candidates,
-        warnings: ws.warnings,
+        warnings,
     })
 }
 

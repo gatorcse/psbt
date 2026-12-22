@@ -831,13 +831,14 @@
       "type": "object",
       "properties": {
         "minimumReleaseAge": {
-          "description": "Refuse to lock versions younger than this, e.g. `1d`, `12h`.",
+          "description": "Require POM Last-Modified evidence at least this old, e.g. `1d`, `12h` or `30m`.",
           "type": [
             "string",
             "null"
           ]
         },
         "minimumReleaseAgeExclude": {
+          "description": "Exempt concrete Maven modules, patterns or exact versions from the release-age policy.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/ReleaseAgeExclude"

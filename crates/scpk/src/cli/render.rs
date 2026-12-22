@@ -477,7 +477,10 @@ pub(super) fn print_candidates(report: &scpk_api::deps::CandidateReport) -> io::
     }
     writeln!(out, "{} (current {})", report.coord, report.current)?;
     for candidate in &report.candidates {
-        writeln!(out, "  {}", candidate.version)?;
+        match &candidate.released_at {
+            Some(date) => writeln!(out, "  {}  {date}", candidate.version)?,
+            None => writeln!(out, "  {}", candidate.version)?,
+        }
     }
     Ok(())
 }

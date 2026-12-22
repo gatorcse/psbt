@@ -14,6 +14,7 @@ pub(crate) mod merge;
 pub mod natives;
 pub mod out_layout;
 pub mod platform;
+pub mod release_age;
 pub mod selector;
 pub mod semver;
 pub mod system;

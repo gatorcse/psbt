@@ -48,13 +48,20 @@ impl fmt::Display for Scheme {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Suggestions {
+    Compatible,
+    Latest,
+    Both,
+}
+
 pub(super) struct Metadata<'a> {
     ctx: &'a MetadataContext<'a>,
     jdk: String,
     fallback: Option<VersionScheme>,
     allow_unavailable: bool,
     schemes: HashMap<(String, String), Scheme>,
-    versions: HashMap<String, Vec<String>>,
+    versions: super::Listings,
 }
 
 impl<'a> Metadata<'a> {
@@ -128,7 +135,11 @@ impl<'a> Metadata<'a> {
     }
 
     pub fn has_versions(&self, module: &str) -> bool {
-        self.versions.get(module).is_some_and(|versions| !versions.is_empty())
+        self.versions.get(module).is_some_and(|versions| !versions.versions.is_empty())
+    }
+
+    pub fn eligibility(&self, group: &DepGroup, version: &str, dates: bool) -> Result<super::Eligibility, DepsError> {
+        self.ctx.eligibility(&self.versions, &group.maven_modules, version, dates)
     }
 
     pub fn versions(&mut self, group: &DepGroup) -> Result<Vec<String>, DepsError> {
@@ -168,18 +179,50 @@ impl<'a> Metadata<'a> {
         group: &DepGroup,
         pre: bool,
         warnings: &mut Vec<String>,
+        mode: Suggestions,
     ) -> Result<(CandidateVersions, Scheme), DepsError> {
-        let mut available = self.versions(group)?;
-        if group.maven_modules.len() == 1 {
+        let available = self.versions(group)?;
+        // Keep the single-module fast path for projects without an age policy.
+        if self.ctx.age.is_none() && group.maven_modules.len() == 1 {
             let module = group.maven_modules.first().expect("one artifact");
             let scheme = self.scheme(module, &group.current, warnings)?;
             if let Some(s) = scheme.version_scheme {
                 return Ok((version_scheme::pick_candidates(&available, &group.current, s, pre), scheme));
             }
         }
-        let latest = version_scheme::pick_candidates(&available, &group.current, VersionScheme::Always, pre).latest;
-        let scheme = self.restrict(group, &mut available, warnings)?;
-        let compatible = version_scheme::pick_candidates(&available, &group.current, VersionScheme::Always, pre).latest;
-        Ok((CandidateVersions { compatible, latest }, scheme))
+        let mut compatible = available.clone();
+        let scheme = self.restrict(group, &mut compatible, warnings)?;
+        if self.ctx.age.is_none() {
+            let pick = |versions: &[String]| {
+                version_scheme::pick_candidates(versions, &group.current, VersionScheme::Always, pre).latest
+            };
+            return Ok((CandidateVersions { latest: pick(&available), compatible: pick(&compatible) }, scheme));
+        }
+
+        // Only outdated needs both answers. update skips incompatible probes
+        // unless --latest was requested. Stop once both answers are known.
+        let mut result = CandidateVersions::default();
+        let mut ordered: Vec<_> = version_scheme::upgrades(&available, &group.current, pre).collect();
+        ordered.sort_by(|(a, x), (b, y)| b.cmp(a).then_with(|| x.cmp(y)));
+        let compatible: std::collections::HashSet<_> = compatible.iter().collect();
+        for (_, version) in ordered {
+            let allowed = compatible.contains(version);
+            if !allowed && (mode == Suggestions::Compatible || result.latest.is_some()) {
+                continue;
+            }
+            if let super::Eligibility::Blocked(reason) = self.eligibility(group, version, false)? {
+                warnings.push(format!("skipping {reason}"));
+                continue;
+            }
+            result.latest.get_or_insert_with(|| version.clone());
+            if mode == Suggestions::Latest {
+                break;
+            }
+            if allowed {
+                result.compatible = Some(version.clone());
+                break;
+            }
+        }
+        Ok((result, scheme))
     }
 }

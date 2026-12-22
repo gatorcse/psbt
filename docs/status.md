@@ -25,6 +25,7 @@ Instead of silently ignoring unimplemented config keys, `scpk` validates them ag
 - Pure-Rust HTTP/2 lock restore into the shared Coursier cache (interoperable `.part` + file locks, with cached fallback SHA-256 verdicts), needing no JVM or `cs`
 - Machine-local user config (`credentials`, `mirrors`, `proxy`) and `scpk config explain` (including reporting ignored `~/.m2/settings.xml`, Coursier mirrors, and Scala CLI configs)
 - `scpk why` (`--offline` with v2 locks, eviction display, and chain/step truncation reporting) and `scpk classpath` (with `--system` cross-system inspection)
+- [Minimum release age](/configuration/workspace#minimum-release-age) for updates and new lock resolutions, including expiring exact-version exemptions.
 - Dependency maintenance ([`scpk deps`](/cli/deps), `scpk add`, `scpk remove`, `scpk update`, `scpk outdated`, `scpk dedupe`) with offline inventory, [targeted batch updates](/cli/update#targeted-updates), comment-preserving, rollback-safe YAML edits, POM `info.versionScheme` eviction checks (`policy.versionConflicts`), Renovate JSONata preset, and lock fix-up GitHub Action
 - In-process `rustier` resolver shared across `scpk bsp` and `scpk mcp` sessions with shared HTTP host throttling
 
@@ -68,7 +69,7 @@ Instead of silently ignoring unimplemented config keys, `scpk` validates them ag
 ### Phase 3 — Remote Compile Cache & Supply Chain
 - **Portable Zinc compile cache & CI extras**: Local and remote content-addressed compile cache (Turborepo / Bazel / GHA cache backends), duration-balanced test sharding, GitHub Checks API reporter and SARIF (`#52`).
 - **Dependency automation** includes planned Actions for [dependency submission](https://github.com/gatorcse/scpk/issues/246) and [grouped update PRs](https://github.com/gatorcse/scpk/issues/247). [Native Dependabot support](https://github.com/gatorcse/scpk/issues/248) requires separate upstream approval.
-- **Supply-chain policy & self-bootstrap**: `scpk audit` (`--fix`), `policy.minimumReleaseAge`, and workspace `scpk:` pin re-exec (`#53`). (These `policy.minimumReleaseAge*`/`policy.securityBypass` and `scpk:` keys are currently rejected at load time.)
+- Supply-chain audit and self-bootstrap remain planned in #53. `policy.securityBypass` and the workspace `scpk:` pin are rejected at load time.
 
 ### Phase 4 — Release Management
 - **`scpk change`, `scpk version`, `scpk publish`**: MiMa / tasty-mima compatibility checks, workspace version propagation, keyless Sigstore signing on by default (plus PGP where Central requires it), and per-group signature verification policies (`#54`). (`versioning:` is currently rejected at load time; `publish:` and `versionScheme:` are stored but not yet acted on.)

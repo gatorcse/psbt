@@ -362,6 +362,12 @@ pub(super) enum Command {
         /// Include pre-release candidate versions.
         #[arg(long)]
         pre: bool,
+        /// Query version-specific POM Last-Modified dates even without a workspace age policy.
+        #[arg(long)]
+        release_dates: bool,
+        /// Stop after this many eligible releases.
+        #[arg(long)]
+        limit: Option<std::num::NonZeroUsize>,
     },
     /// Check configured dependencies for newer compatible and latest versions.
     Outdated {

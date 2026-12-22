@@ -19,7 +19,7 @@ mod transaction;
 mod update;
 
 pub use add::{AddChange, AddOptions, AddReport, add};
-pub use candidates::{CandidateReport, candidates};
+pub use candidates::{CandidateOptions, CandidateReport, candidates, candidates_with_options};
 pub use dedupe::{DedupeConflict, DedupeOptions, DedupeReport, dedupe};
 pub use eject::{EjectChange, EjectOptions, EjectReport, eject};
 pub use inventory::{Consumer, Declaration, Inventory, Resolution, SelectedArtifact, inventory};
@@ -364,12 +364,60 @@ fn matches_dep(coord: &Coord, name: &str) -> bool {
     name == coord.name || name == coord.to_string() || name == format!("{}:{}", coord.org, coord.name)
 }
 
+type Listings = HashMap<String, scpk_resolve::resolver::VersionListing>;
+
+enum Eligibility {
+    Eligible(Option<std::time::SystemTime>),
+    Blocked(String),
+}
+
 pub(super) struct MetadataContext<'a> {
+    age: Option<scpk_model::release_age::ReleaseAge>,
+    dates: scpk_resolve::resolver::PomDates<'a>,
     resolver: ResolverContext<'a>,
     pub(super) cancel: Option<&'a AtomicBool>,
 }
 
-impl MetadataContext<'_> {
+impl<'a> MetadataContext<'a> {
+    fn new(ws: &Workspace, resolver: ResolverContext<'a>, cancel: Option<&'a AtomicBool>) -> Result<Self, DepsError> {
+        let age = scpk_model::release_age::ReleaseAge::parse(&ws.config.policy).map_err(Diagnostics::from)?;
+        Ok(Self { age, dates: scpk_resolve::resolver::PomDates::new(resolver), resolver, cancel })
+    }
+
+    /// A catalog pin is only as old as its newest concrete Maven release.
+    /// Never claim a complete date when an exempt consumer went unchecked.
+    fn eligibility(
+        &self,
+        listings: &Listings,
+        modules: &BTreeSet<String>,
+        version: &str,
+        dates: bool,
+    ) -> Result<Eligibility, DepsError> {
+        if self.age.is_none() && !dates {
+            return Ok(Eligibility::Eligible(None));
+        }
+        let required: Vec<_> =
+            modules.iter().filter(|m| !self.age.as_ref().is_some_and(|age| age.exempt(m, version))).collect();
+        if required.is_empty() {
+            return Ok(Eligibility::Eligible(None));
+        }
+        self.check_access()?;
+        let sources: Vec<_> = required.iter().map(|m| &listings[*m]).collect();
+        let timestamps = self.dates.lookup(&sources, version).map_err(InstallError::from)?;
+        let mut complete = required.len() == modules.len();
+        let mut newest = None;
+        for (module, timestamp) in required.into_iter().zip(timestamps) {
+            if let Some(age) = &self.age
+                && let Err(reason) = age.check(module, version, timestamp)
+            {
+                return Ok(Eligibility::Blocked(reason));
+            }
+            complete &= timestamp.is_some();
+            newest = newest.max(timestamp);
+        }
+        Ok(Eligibility::Eligible(if complete { newest } else { None }))
+    }
+
     fn check_access(&self) -> Result<(), DepsError> {
         check_cancelled(self.cancel)?;
         self.resolver.machine.check_proxies(self.resolver.repos).map_err(|e| DepsError::from(InstallError::from(e)))
@@ -427,21 +475,22 @@ fn resolved_versions(
 pub(super) fn fetch_common_versions<'a>(
     ctx: &MetadataContext<'_>,
     maven_modules: impl IntoIterator<Item = &'a String>,
-    versions_cache: &mut HashMap<String, Vec<String>>,
+    versions_cache: &mut Listings,
     on_failure: impl Fn(&str, DepsError) -> DepsError,
 ) -> Result<Vec<String>, DepsError> {
     let mut common: Option<Vec<String>> = None;
     for mm in maven_modules {
         let list = match versions_cache.get(mm) {
-            Some(v) => v.clone(),
+            Some(v) => v.versions.clone(),
             None => {
                 ctx.check_access()?;
                 let fetched = ctx
                     .resolver
-                    .list_versions_with_refresh(mm, true)
+                    .version_listing(mm, true)
                     .map_err(|e| on_failure(mm, DepsError::from(InstallError::from(e))))?;
-                versions_cache.insert(mm.clone(), fetched.clone());
-                fetched
+                let versions = fetched.versions.clone();
+                versions_cache.insert(mm.clone(), fetched);
+                versions
             }
         };
         common = Some(match common {

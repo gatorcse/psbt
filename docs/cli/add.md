@@ -2,6 +2,8 @@
 
 Add external Maven/Scala dependencies or workspace module links (`workspace:*`) to module manifests—and optionally a workspace catalog—preserving comments and formatting, then update `scpk-lock.yaml` with `versionScheme` conflict checks. If validation or installation fails, scpk attempts to [roll back its edits](/guide/dependencies#rollback) while preserving later saves.
 
+For a bare coordinate, scpk applies [minimum release age](/configuration/workspace#minimum-release-age) when choosing the version. Explicit pins are checked during lock resolution.
+
 For [variant-specific edits](/guide/dependencies#editing-one-variant), `--variant` must match in every selected module and `-F` must include all matches.
 
 ## Examples

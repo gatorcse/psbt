@@ -738,7 +738,14 @@ fn find_stale(
     }
 
     let (boot, mut missing_boot) = boot_requests(env.ws, &env.opts.boot_specs)?;
-    let boot_inputs = (!boot.is_empty() || !missing_boot.is_empty()).then(|| boot_inputs_hash(env.repos, env.ctx));
+    let boot_inputs = (!boot.is_empty() || !missing_boot.is_empty()).then(|| {
+        let base = boot_inputs_hash(env.repos, env.ctx);
+        let policy = &env.ws.config.policy;
+        match &policy.minimum_release_age {
+            None => base,
+            Some(minimum) => plan::sha256_json(&serde_json::json!([base, minimum, policy.minimum_release_age_exclude])),
+        }
+    });
     let boot_inputs_changed = env.previous.boot_inputs != boot_inputs;
     let boot_names = boot.iter().map(|b| b.name.clone()).chain(missing_boot.keys().cloned()).collect();
     let needs_boot = |name: &str| migrate || boot_inputs_changed || !env.previous.boot.contains_key(name);
@@ -925,6 +932,8 @@ fn resolve_and_build_lock(
             &labels,
             env.ctx,
             capture,
+            scpk_model::release_age::ReleaseAge::parse(&env.ws.config.policy)
+                .map_err(|d| InstallError::Workspace(d.into()))?,
         )
     }
     .map_err(|e| with_notice(e, env.repos, true))?;

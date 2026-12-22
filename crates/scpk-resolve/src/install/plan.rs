@@ -196,7 +196,6 @@ pub(super) fn inputs_hash(ws: &Workspace, graph: &Graph, v: &Variant, repos: &[R
         "repositories": repo_inputs(repos),
         "context": context_input(ctx),
         "minimumReleaseAge": ws.config.policy.minimum_release_age,
-        // Rejected as unsupported for now (so always empty), but part of the contract.
         "minimumReleaseAgeExclude": ws.config.policy.minimum_release_age_exclude,
         "versionConflicts": ws.config.policy.version_conflicts,
         "nativeClassifiers": native_classifiers,

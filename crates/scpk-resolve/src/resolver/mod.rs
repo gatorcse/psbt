@@ -132,7 +132,7 @@ pub(crate) fn artifact_types(req: &ResolveRequest) -> Vec<String> {
     types
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Clone, Debug, thiserror::Error)]
 pub enum ResolverError {
     #[error("{0}")]
     Setup(String),
@@ -404,6 +404,57 @@ impl Resolver {
     }
 }
 
+/// Keep the first eligible repository listing each exact spelling. A
+/// missing POM at that source must not borrow another repository's date.
+pub struct VersionListing {
+    module: String,
+    pub versions: Vec<String>,
+    sources: std::collections::HashMap<String, rustier::routing::SourceId>,
+}
+
+/// Reuse one connection pool for the entire command. Version discovery
+/// refreshes metadata but POM dates can use the normal cache TTL.
+pub struct PomDates<'a> {
+    ctx: ResolverContext<'a>,
+    resolver: std::cell::OnceCell<Result<rustier::Resolver, ResolverError>>,
+}
+
+impl<'a> PomDates<'a> {
+    pub fn new(ctx: ResolverContext<'a>) -> Self {
+        Self { ctx, resolver: std::cell::OnceCell::new() }
+    }
+
+    /// Probe one candidate across its consumers, preserving caller order.
+    pub fn lookup(
+        &self,
+        listings: &[&VersionListing],
+        version: &str,
+    ) -> Result<Vec<Option<std::time::SystemTime>>, ResolverError> {
+        use futures_util::{StreamExt, TryStreamExt, stream};
+        if listings.is_empty() {
+            return Ok(Vec::new());
+        }
+        let shared = Resolver::shared();
+        let resolver = self
+            .resolver
+            .get_or_init(|| engine::resolver_for(&self.ctx.spec(false), &shared.throttle))
+            .as_ref()
+            .map_err(Clone::clone)?;
+        shared.runtime.block_on(
+            stream::iter(listings)
+                .map(|listing| async move {
+                    let source = listing
+                        .sources
+                        .get(version)
+                        .ok_or_else(|| ResolverError::Failed(format!("{}:{version} was not listed", listing.module)))?;
+                    engine::pom_date(resolver, &listing.module, version, source.clone()).await
+                })
+                .buffered(8)
+                .try_collect(),
+        )
+    }
+}
+
 /// Inputs shared by operations on one ordered repository set. The runtime and
 /// host throttle remain process-wide. Refresh is specific to a version query.
 #[derive(Clone, Copy)]
@@ -437,7 +488,7 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
     ) -> Result<Vec<Result<ResolveOutcome, String>>, ResolverError> {
-        let results = self.resolve_batch(requests, systems, jdk, false)?;
+        let results = self.resolve_batch(requests, systems, jdk, false, None)?;
         Ok(results.into_iter().map(|r| r.map(|c| (c.resolution, c.evictions))).collect())
     }
 
@@ -450,7 +501,7 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
     ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
-        self.resolve_batch(requests, systems, jdk, true)
+        self.resolve_batch(requests, systems, jdk, true, None)
     }
 
     pub(crate) fn resolve_batch(
@@ -459,6 +510,7 @@ impl<'a> ResolverContext<'a> {
         systems: &[String],
         jdk: &str,
         capture: bool,
+        age: Option<scpk_model::release_age::ReleaseAge>,
     ) -> Result<Vec<Result<CapturedResolution, String>>, ResolverError> {
         let shared = Resolver::shared();
         let results = shared.runtime.block_on(engine::resolve_raw(
@@ -468,6 +520,7 @@ impl<'a> ResolverContext<'a> {
             systems,
             jdk,
             if capture { engine::Capture::Fetch } else { engine::Capture::Skip },
+            age,
         ))?;
         Ok(results
             .into_iter()
@@ -493,6 +546,10 @@ impl<'a> ResolverContext<'a> {
 
     /// Like [`Self::list_versions`], optionally forcing a metadata refresh (`refresh: true`).
     pub fn list_versions_with_refresh(&self, module: &str, refresh: bool) -> Result<Vec<String>, ResolverError> {
+        Ok(self.version_listing(module, refresh)?.versions)
+    }
+
+    pub fn version_listing(&self, module: &str, refresh: bool) -> Result<VersionListing, ResolverError> {
         let shared = Resolver::shared();
         shared.runtime.block_on(engine::list_versions(&self.spec(refresh), &shared.throttle, module))
     }
