@@ -773,8 +773,14 @@ fn an_internal_artifact_found_elsewhere_is_refused() {
 
     // The same through a user config mirror: the mirror, one machine's setting, is to blame,
     // not the repository's URL in the workspace.
-    let mirror =
-        |url: &str| Some(repo::Mirror { url: url.into(), matched: "acme".into(), allow_insecure_credentials: false });
+    let mirror = |url: &str| {
+        Some(repo::Mirror {
+            url: url.into(),
+            matched: "acme".into(),
+            upstream_dates: None,
+            allow_insecure_credentials: false,
+        })
+    };
     let mirrored = vec![repos[0].clone(), Repo { mirror: mirror("https://nexus.example/group/"), ..repos[1].clone() }];
     let err = record_artifacts(&mut lock, &[from("nexus", "org.x:y:1", "group/org/x/y/1/y-1.jar")], &mirrored)
         .unwrap_err()
@@ -864,8 +870,14 @@ fn repo_matching_prefers_longest_prefix() {
 
 #[test]
 fn mirror_urls_map_back_to_repository_ids() {
-    let mirror =
-        |url: &str| Some(repo::Mirror { url: url.into(), matched: "*".into(), allow_insecure_credentials: false });
+    let mirror = |url: &str| {
+        Some(repo::Mirror {
+            url: url.into(),
+            matched: "*".into(),
+            upstream_dates: None,
+            allow_insecure_credentials: false,
+        })
+    };
     let repos = vec![
         Repo { id: "central".into(), url: "https://c/".into(), mirror: mirror("https://m/all/"), ..Default::default() },
         Repo { id: "acme".into(), url: "https://a/".into(), mirror: mirror("https://m/all/"), ..Default::default() },
@@ -905,6 +917,7 @@ fn the_fetcher_sends_an_origins_credentials() {
             mirror: Some(repo::Mirror {
                 url: "https://acme.example:443/remote/".into(),
                 matched: "*".into(),
+                upstream_dates: None,
                 allow_insecure_credentials: false,
             }),
             ..Default::default()
@@ -933,8 +946,12 @@ fn a_notice_keeps_the_error_it_is_added_to() {
 
 #[test]
 fn relocking_through_a_shared_mirror_keeps_existing_repository_ids() {
-    let mirror =
-        Some(repo::Mirror { url: "https://m/all/".into(), matched: "*".into(), allow_insecure_credentials: false });
+    let mirror = Some(repo::Mirror {
+        url: "https://m/all/".into(),
+        matched: "*".into(),
+        upstream_dates: None,
+        allow_insecure_credentials: false,
+    });
     let repos = vec![
         Repo { id: "central".into(), url: "https://c/".into(), mirror: mirror.clone(), ..Default::default() },
         Repo { id: "acme".into(), url: "https://a/".into(), mirror, ..Default::default() },

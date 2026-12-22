@@ -98,7 +98,7 @@ Kill the riskiest assumptions with throwaway code before committing to the archi
 - GitHub extras: Checks API reporter for more annotations than the workflow-command cap, SARIF output, [Dependency Submission #246](https://github.com/gatorcse/scpk/issues/246) from a current v1 lock for GitHub dependency review and alerts.
 - [Dependency automation](dependency-automation.md) ([#257](https://github.com/gatorcse/scpk/issues/257)). Use [CLI contracts #254](https://github.com/gatorcse/scpk/issues/254) and [candidate discovery #256](https://github.com/gatorcse/scpk/issues/256) for external clients.
 - [Shared dependency graphs #244](https://github.com/gatorcse/scpk/issues/244) for offline explanations and richer snapshots. Compare encodings across variants, classpaths and systems before choosing a lock format (design §5.4).
-- [x] `minimumReleaseAge` with exact-version, expiring exemptions for update selection and locking (#53).
+- [x] `minimumReleaseAge` with exact-version, expiring exemptions for update selection and locking (#53). Mirrors can opt into upstream POM dates with [`releaseDatesFrom`](../docs/configuration/user-config.md#release-dates-through-a-mirror).
 - `scpk audit` (OSV querybatch) and `scpk audit --fix` with recorded exemptions.
 - [x] Pure-Rust in-process resolver (`rustier`, `#127`, superseding the interim JVM resolver sidecar in design §5.2.1) and embedded helper JARs (`#97`, embedding `compile-worker` and `test-runner` directly in release binaries; Maven Central helper publishing `#60` closed as not planned).
 - [x] Universal lock (design §5.4, "Systems"): default since M2; built-in native mappings and hand-declared native classifier hints landed (`#63`).

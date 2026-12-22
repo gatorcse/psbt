@@ -59,8 +59,39 @@ proxy:
 |---|---|---|---|
 | `allowInsecureCredentials` | boolean | — | Send credentials to this mirror although it is `http://` and plain HTTP exposes them: to exactly its scheme, host and port, for the repositories reached through it, and nowhere else. Without it, credentials go to a mirror only over HTTPS. |
 | `mirrorOf` | string[] | required | Repository ids, URL prefixes, or `*` for every repository. |
+| `releaseDatesFrom` | ReleaseDatesFrom | `"mirror"` | Source of versioned POM dates. `mirror` uses the download route. `upstream` allows date checks directly against the original repository. |
 | `url` | string | required | — |
 <!-- END:SCHEMA:user-mirror -->
+
+### Release dates through a mirror
+
+By default, scpk uses the mirror's POM `Last-Modified` header. A mirror may omit it or replace it with the time it cached the file. Set `releaseDatesFrom: upstream` to check the original repository directly when the [release-age policy](/configuration/workspace#minimum-release-age) or [candidate query](/cli/candidates) needs a date.
+
+For example, to use one Artifactory endpoint for all downloads and ask Central for dates only for public packages, declare the internal groups in `scpk-workspace.yaml` (or the single-module `scpk.yaml`).
+
+```yaml
+repositories:
+  - central
+  - id: internal
+    url: https://artifactory.acme.com/maven
+    exclusiveGroups: [com.acme]
+```
+
+Then add this mirror to your user config.
+
+```yaml
+mirrors:
+  - url: https://artifactory.acme.com/maven
+    mirrorOf: [central]
+    releaseDatesFrom: upstream
+```
+
+- Version listings, POM downloads and JARs all go to Artifactory. For releases routed to `central`, scpk uses cached upstream evidence or requests the versioned POM headers directly from Central. The HTTP date estimates publication time.
+- `com.acme` and its subgroups stay on the internal route, including date checks. List every private namespace under [`exclusiveGroups`](/guide/repositories). scpk uses the logical repository ID after group routing, even when URLs match. It cannot infer which packages are private from a shared URL. Configure Artifactory itself to keep those groups off public remotes too.
+- `upstream` applies to every repository matched by that mirror. Use specific IDs to limit direct requests. The original repository's credentials and HTTP policy apply separately. The mirror's credentials and HTTP opt-in stay on the mirror route.
+- A missing upstream date stays unknown, even if the mirror has a date. Access and transport errors stop the check. Changing this machine setting does not invalidate an existing lock. Frozen restores make no date requests.
+
+Run `scpk config explain` to inspect the matched mirror, the date source and any upstream credential source.
 
 ## `proxy`
 

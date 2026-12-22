@@ -10,7 +10,7 @@ use crate::InstallError;
 use scpk_model::workspace::Workspace;
 use scpk_resolve::foreign::{self, Locations};
 use scpk_resolve::install;
-use scpk_resolve::machine::{Machine, ProxySettings};
+use scpk_resolve::machine::{Machine, ProxySettings, ReleaseDatesFrom};
 use scpk_resolve::repo::{self, CredentialsFrom, Repo, RepoCredentials, Secret};
 
 #[derive(Debug, Serialize)]
@@ -69,6 +69,7 @@ pub struct MirrorInfo {
     pub url: String,
     /// The `mirrorOf` entry that matched.
     pub mirror_of: String,
+    pub release_dates_from: ReleaseDatesFrom,
     pub source: &'static str,
 }
 
@@ -168,6 +169,8 @@ fn build(
     };
     // What both download paths send each repository: its origin's readable credentials.
     let repo::CredentialSources { sources, clashes } = repo::credential_sources(repos, env, &mut Vec::new());
+    let upstreams = machine.date_upstreams(repos);
+    let upstream_auth = repo::credential_sources(&upstreams, env, &mut Vec::new());
     let repositories = repos
         .iter()
         .enumerate()
@@ -198,6 +201,20 @@ fn build(
                     from.id
                 ));
             }
+            if let Some((idx, original)) = upstreams.iter().enumerate().find(|(_, r)| r.id == repo.id) {
+                let source = match &upstream_auth.sources[idx] {
+                    Some((from, _)) if *from != idx => format!("shared from {}", upstreams[*from].id),
+                    Some(_) => original.credentials_from.describe().to_string(),
+                    None if original.credentials.is_some() => {
+                        format!("{} (unavailable)", original.credentials_from.describe())
+                    }
+                    None => "none".to_string(),
+                };
+                notes.push(format!("upstream release date credentials: {source}"));
+                if let Some(error) = proxy.and_then(|p| p.route(&original.url).err()) {
+                    notes.push(format!("upstream release date proxy error: {error}"));
+                }
+            }
             RepoExplanation {
                 id: repo.id.clone(),
                 url: repo.url.clone(),
@@ -205,6 +222,11 @@ fn build(
                 mirror: repo.mirror.as_ref().map(|m| MirrorInfo {
                     url: m.url.clone(),
                     mirror_of: m.matched.clone(),
+                    release_dates_from: if m.upstream_dates.is_some() {
+                        ReleaseDatesFrom::Upstream
+                    } else {
+                        ReleaseDatesFrom::Mirror
+                    },
                     source: "user config",
                 }),
                 credentials,
@@ -229,7 +251,7 @@ fn build(
             .warnings
             .iter()
             .cloned()
-            .chain(clashes.iter().map(scpk_model::diag::Diagnostic::with_help_inline))
+            .chain(clashes.iter().chain(&upstream_auth.clashes).map(scpk_model::diag::Diagnostic::with_help_inline))
             .collect(),
     }
 }
@@ -254,6 +276,9 @@ pub fn render(e: &Explanation) -> String {
         let _ = writeln!(out, "{:width$}  {}", r.id, r.url);
         if let Some(m) = &r.mirror {
             let _ = writeln!(out, "{pad}via mirror {}  ({}, mirrorOf {})", m.url, m.source, m.mirror_of);
+            if m.release_dates_from == ReleaseDatesFrom::Upstream {
+                let _ = writeln!(out, "{pad}release dates from upstream (original repository)");
+            }
         }
         match &r.credentials {
             Some(c) => {
@@ -412,6 +437,7 @@ mod tests {
                 mirror: Some(repo::Mirror {
                     url: "https://acme.example/remote/".into(),
                     matched: "*".into(),
+                    upstream_dates: None,
                     allow_insecure_credentials: false,
                 }),
                 ..Default::default()

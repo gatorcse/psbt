@@ -72,6 +72,14 @@ fn credential_forms(schema: &mut schemars::Schema) {
     );
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ReleaseDatesFrom {
+    #[default]
+    Mirror,
+    Upstream,
+}
+
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MirrorEntry {
@@ -79,6 +87,10 @@ pub struct MirrorEntry {
     /// Repository ids, URL prefixes, or `*` for every repository.
     #[schemars(length(min = 1))]
     pub mirror_of: Vec<String>,
+    /// Source of versioned POM dates. `mirror` uses the download route.
+    /// `upstream` allows date checks directly against the original repository.
+    #[serde(default)]
+    pub release_dates_from: ReleaseDatesFrom,
     /// Send credentials to this mirror although it is `http://` and plain HTTP exposes them: to
     /// exactly its scheme, host and port, for the repositories reached through it, and nowhere
     /// else. Without it, credentials go to a mirror only over HTTPS.
@@ -116,6 +128,7 @@ pub struct UserMirror {
     /// Ends with `/`.
     pub url: String,
     pub mirror_of: Vec<String>,
+    pub release_dates_from: ReleaseDatesFrom,
     pub allow_insecure_credentials: bool,
 }
 
@@ -242,6 +255,7 @@ impl Machine {
             mirrors.push(UserMirror {
                 url,
                 mirror_of: m.mirror_of.iter().map(|p| p.trim().to_string()).collect(),
+                release_dates_from: m.release_dates_from,
                 allow_insecure_credentials: m.allow_insecure_credentials,
             });
         }
@@ -300,6 +314,13 @@ impl Machine {
         (comparable_url(&found.0.url) != comparable_url(&repo.url)).then(|| Mirror {
             url: found.0.url.clone(),
             matched: found.1.clone(),
+            upstream_dates: (found.0.release_dates_from == ReleaseDatesFrom::Upstream).then(|| repo::UpstreamDates {
+                workspace_credentials: if repo.credentials_from == CredentialsFrom::Workspace {
+                    repo.credentials.clone().map(Box::new)
+                } else {
+                    None
+                },
+            }),
             allow_insecure_credentials: found.0.allow_insecure_credentials,
         })
     }
@@ -316,8 +337,32 @@ impl Machine {
                 repo.credentials = None;
             }
         }
-        let insecure = repo::insecure_credential_origins(&repos);
-        for repo in &mut repos {
+        self.apply_user_credentials(&mut repos);
+        repos
+    }
+
+    /// Build a separate credential scope for direct POM dates. Discard both
+    /// mirror credentials and the mirror's plain-HTTP opt-in before matching.
+    pub fn date_upstreams(&self, repos: &[Repo]) -> Vec<Repo> {
+        let mut upstreams: Vec<_> = repos
+            .iter()
+            .filter_map(|repo| {
+                let dates = repo.mirror.as_ref()?.upstream_dates.as_ref()?;
+                Some(Repo {
+                    mirror: None,
+                    credentials: dates.workspace_credentials.as_deref().cloned(),
+                    credentials_from: CredentialsFrom::Workspace,
+                    ..repo.clone()
+                })
+            })
+            .collect();
+        self.apply_user_credentials(&mut upstreams);
+        upstreams
+    }
+
+    fn apply_user_credentials(&self, repos: &mut [Repo]) {
+        let insecure = repo::insecure_credential_origins(repos);
+        for repo in repos {
             if repo.credentials.is_some() {
                 continue;
             }
@@ -326,7 +371,6 @@ impl Machine {
                 repo.credentials_from = CredentialsFrom::UserConfig { url: c.url.clone() };
             }
         }
-        repos
     }
 
     /// The user config credential that applies to `repo`, if the plain-HTTP policy allows it.
@@ -964,6 +1008,36 @@ mod tests {
         // Workspace credentials never go to a mirror (another host).
         assert_eq!(repos[4].mirror.as_ref().unwrap().url, "https://all.example/m/");
         assert_eq!(repos[4].credentials, None);
+    }
+
+    #[test]
+    fn upstream_date_credentials_use_the_original_origin_and_http_policy() {
+        let m = machine(
+            r#"
+mirrors:
+  - {url: 'http://mirror.example', mirrorOf: ['*'], releaseDatesFrom: upstream, allowInsecureCredentials: true}
+credentials:
+  - {url: 'http://mirror.example', token: 'env:MIRROR'}
+  - {url: 'http://repo.example', token: 'env:UPSTREAM'}
+"#,
+        )
+        .unwrap();
+        let repo = Repo { id: "public".into(), url: "http://repo.example/".into(), ..Default::default() };
+        let mirrored = m.apply(vec![repo.clone()]);
+        assert!(mirrored[0].credentials.is_some());
+        let dates = m.date_upstreams(&mirrored);
+        assert_eq!(dates[0].fetch_url(), repo.url);
+        assert!(!dates[0].opted_in());
+        assert_eq!(dates[0].credentials, None);
+
+        let open = Repo { allow_insecure_credentials: true, ..repo };
+        let direct = |repo| m.date_upstreams(&m.apply(vec![repo])).remove(0);
+        let token = |key: &str| Some(RepoCredentials::Bearer { token: Secret::Env(key.into()) });
+        assert_eq!(direct(open.clone()).credentials, token("UPSTREAM"));
+        assert_eq!(direct(Repo { credentials: token("WORKSPACE"), ..open }).credentials, token("WORKSPACE"));
+        assert!(
+            machine("mirrors: [{url: 'https://mirror.example', mirrorOf: [central], releaseDatesFrom: typo}]").is_err()
+        );
     }
 
     #[test]

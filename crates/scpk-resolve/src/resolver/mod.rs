@@ -3,6 +3,7 @@
 //! Sealed from every ambient setting by construction: repositories, credentials, proxies,
 //! TLS trust, OS/JDK activation, and cache policy are passed explicitly on every request.
 
+mod dates;
 mod engine;
 pub(crate) mod maven;
 pub use maven::{MavenParts, parts as maven_parts};
@@ -416,7 +417,7 @@ pub struct VersionListing {
 /// refreshes metadata but POM dates can use the normal cache TTL.
 pub struct PomDates<'a> {
     ctx: ResolverContext<'a>,
-    resolver: std::cell::OnceCell<Result<rustier::Resolver, ResolverError>>,
+    resolver: std::cell::OnceCell<Result<dates::DateResolver, ResolverError>>,
 }
 
 impl<'a> PomDates<'a> {
@@ -437,7 +438,11 @@ impl<'a> PomDates<'a> {
         let shared = Resolver::shared();
         let resolver = self
             .resolver
-            .get_or_init(|| engine::resolver_for(&self.ctx.spec(false), &shared.throttle))
+            .get_or_init(|| {
+                let spec = self.ctx.spec(false);
+                let normal = engine::resolver_for(&spec, &shared.throttle)?;
+                dates::DateResolver::new(normal, &spec, &shared.throttle)
+            })
             .as_ref()
             .map_err(Clone::clone)?;
         shared.runtime.block_on(
